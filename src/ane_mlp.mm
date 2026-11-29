@@ -116,6 +116,47 @@ std::string detect_tag(const std::string& dir, const std::string& ane_arch, int&
     return "";
 }
 
+void detect_mil_layout(const std::string& mlmodelc_dir, int& out_rows, bool& out_conv4d) {
+    out_rows = 256;
+    out_conv4d = false;
+    std::ifstream ifs(mlmodelc_dir + "/model.mil", std::ios::binary);
+    if (!ifs) return;
+    std::string head(4096, '\0');
+    ifs.read(head.data(), static_cast<std::streamsize>(head.size()));
+    head.resize(static_cast<size_t>(ifs.gcount()));
+    size_t fm = head.find("func main<");
+    if (fm == std::string::npos) fm = 0;
+    size_t tp = head.find("tensor<fp16, [", fm);
+    if (tp == std::string::npos) return;
+    size_t p = tp + 14u;
+    size_t rb = head.find(']', p);
+    if (rb == std::string::npos) return;
+    std::vector<int> dims;
+    while (p < rb) {
+        while (p < rb && (head[p] == ' ' || head[p] == ',')) ++p;
+        if (p >= rb) break;
+        int val = 0;
+        bool any = false;
+        while (p < rb && head[p] >= '0' && head[p] <= '9') {
+            val = val * 10 + (head[p] - '0');
+            any = true;
+            ++p;
+            if (val > 1000000) return;
+        }
+        if (!any) return;
+        dims.push_back(val);
+    }
+    if (dims.size() == 4 && dims[0] == 1 && dims[2] == 1 &&
+        dims[3] > 0 && dims[3] <= 512 && (dims[3] % 16) == 0) {
+        out_conv4d = true;
+        out_rows = dims[3];
+    } else if (dims.size() == 2 &&
+               dims[0] > 0 && dims[0] <= 512 && (dims[0] % 16) == 0) {
+        out_conv4d = false;
+        out_rows = dims[0];
+    }
+}
+
 } // namespace
 
 std::string AneMlpEngine::detect_ane_arch() {
@@ -139,14 +180,18 @@ std::string AneMlpEngine::detect_ane_arch() {
     return cached;
 }
 
-AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int rows, int cols) {
+AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int seq_rows, int channels, bool conv4d) {
     IoSurfaceBinding b{};
+    // 2D linear: [seq_rows, channels] -> width=channels, height=seq_rows (texture coord (ch, tok))
+    // 4D conv1x1: [1, channels, 1, seq_rows] -> width=seq_rows, height=channels (texture coord (tok, ch))
+    const int width  = conv4d ? seq_rows : channels;
+    const int height = conv4d ? channels : seq_rows;
     CVPixelBufferRef pb = nullptr;
     NSDictionary* attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey : @{} };
     CVReturn st = CVPixelBufferCreate(
         kCFAllocatorDefault,
-        static_cast<size_t>(cols),
-        static_cast<size_t>(rows),
+        static_cast<size_t>(width),
+        static_cast<size_t>(height),
         kOneComponent16Half,
         (__bridge CFDictionaryRef)attrs,
         &pb
@@ -158,11 +203,13 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int rows, int c
 
     // Zero-initialize the IOSurface once
     CVPixelBufferLockBaseAddress(pb, 0);
-    std::memset(CVPixelBufferGetBaseAddress(pb), 0, CVPixelBufferGetBytesPerRow(pb) * static_cast<size_t>(rows));
+    std::memset(CVPixelBufferGetBaseAddress(pb), 0, CVPixelBufferGetBytesPerRow(pb) * static_cast<size_t>(height));
     CVPixelBufferUnlockBaseAddress(pb, 0);
 
     // CoreML MLMultiArray wrapping the exact same CVPixelBuffer / IOSurface
-    NSArray<NSNumber*>* shape = @[@(rows), @(cols)];
+    NSArray<NSNumber*>* shape = conv4d
+        ? @[@1, @(channels), @1, @(seq_rows)]
+        : @[@(seq_rows), @(channels)];
     b.multi_array = [[MLMultiArray alloc] initWithPixelBuffer:pb shape:shape];
     if (!b.multi_array) {
         CVPixelBufferRelease(pb);
@@ -176,8 +223,8 @@ AneMlpEngine::IoSurfaceBinding AneMlpEngine::create_iosurface_io(int rows, int c
         throw std::runtime_error("CVPixelBufferGetIOSurface returned null");
     }
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
-                                                                                  width:static_cast<NSUInteger>(cols)
-                                                                                 height:static_cast<NSUInteger>(rows)
+                                                                                  width:static_cast<NSUInteger>(width)
+                                                                                 height:static_cast<NSUInteger>(height)
                                                                               mipmapped:NO];
     td.storageMode = MTLStorageModeShared;
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -243,13 +290,17 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
         throw std::runtime_error("No L0_mlp_p0_*.mlmodelc found in " + models_dir);
     }
 
-    // Create zero-copy IOSurface IO slots (2 halves x 2 sub-blocks = 4 input + 4*pieces output)
+    // Auto-detect compiled ANE batch rows (256/64/32) and layout (4D conv1x1 vs 2D linear) from L0 model.mil!
+    detect_mil_layout(models_dir + "/L0_mlp_p0_" + tag_ + ".mlmodelc", block_rows_, is_conv4d_);
+    active_subs_ = std::clamp(512 / std::max(1, block_rows_), 1, MAX_SUBS);
+
+    // Create zero-copy IOSurface IO slots (2 halves x active_subs_ sub-blocks; 0 extra RAM for rows=256!)
     try {
         for (int s = 0; s < MAX_SLOTS; ++s) {
-            for (int sub = 0; sub < MAX_SUBS; ++sub) {
-                in_io_[s][sub] = create_iosurface_io(block_rows_, packed_width_);
+            for (int sub = 0; sub < active_subs_; ++sub) {
+                in_io_[s][sub] = create_iosurface_io(block_rows_, packed_width_, is_conv4d_);
                 for (int k = 0; k < num_pieces_; ++k) {
-                    out_io_[s][sub][k] = create_iosurface_io(block_rows_, hidden_width_);
+                    out_io_[s][sub][k] = create_iosurface_io(block_rows_, hidden_width_, is_conv4d_);
                 }
             }
         }
@@ -301,7 +352,17 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
                         for (int k = 0; k < num_pieces_; ++k) {
                             std::string path = models_dir + "/L" + std::to_string(L) + "_mlp_p" +
                                                std::to_string(k) + "_" + tag_ + ".mlmodelc";
-                            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+                            NSString* ns_path = [[NSString alloc] initWithBytes:path.data()
+                                                                         length:path.size()
+                                                                       encoding:NSUTF8StringEncoding];
+                            if (!ns_path) {
+                                std::lock_guard<std::mutex> lk(err_mtx);
+                                if (load_err.empty()) {
+                                    load_err = "Invalid UTF-8 path for ANE model: " + path;
+                                }
+                                return;
+                            }
+                            NSURL* url = [NSURL fileURLWithPath:ns_path];
                             NSError* err = nil;
                             MLModel* m = [MLModel modelWithContentsOfURL:url configuration:cfg error:&err];
                             if (!m) {
@@ -327,7 +388,7 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
 
                             // Pre-bind providers & outputBackings for all (slot, sub) pairs (ZERO runtime allocs!)
                             for (int s = 0; s < MAX_SLOTS; ++s) {
-                                for (int sub = 0; sub < MAX_SUBS; ++sub) {
+                                for (int sub = 0; sub < active_subs_; ++sub) {
                                     MLFeatureValue* fv = [MLFeatureValue featureValueWithMultiArray:(MLMultiArray*)in_io_[s][sub].multi_array];
                                     NSError* perr = nil;
                                     MLDictionaryFeatureProvider* prov = fv
@@ -407,13 +468,13 @@ void AneMlpEngine::run_warmup_4deep() {
     std::string* werr_p = &werr;
     std::mutex* wmtx_p = &wmtx;
 
-    // 4-deep async warmup cycling across all 4 (slot, sub) IOSurfaces:
+    // 4-deep async warmup cycling across distinct (slot, sub) IOSurfaces:
     // keeps ANE hardware command ring saturated with ZERO IOSurface races!
     @autoreleasepool {
-        constexpr int kLanes = MAX_SLOTS * MAX_SUBS; // 4
-        dispatch_group_t lane_grp[kLanes];
-        std::atomic<bool> lane_piece_left[kLanes][MAX_PIECES];
-        for (int i = 0; i < kLanes; ++i) {
+        const int n_lanes = std::min(4, MAX_SLOTS * std::max(1, active_subs_));
+        dispatch_group_t lane_grp[4];
+        std::atomic<bool> lane_piece_left[4][MAX_PIECES];
+        for (int i = 0; i < n_lanes; ++i) {
             lane_grp[i] = dispatch_group_create();
             for (int k = 0; k < MAX_PIECES; ++k) {
                 lane_piece_left[i][k].store(true, std::memory_order_relaxed);
@@ -421,9 +482,9 @@ void AneMlpEngine::run_warmup_4deep() {
         }
 
         for (int L = 0; L < num_layers_; ++L) {
-            int lane = L & (kLanes - 1);
-            int s = lane >> 1;
-            int sub = lane & 1;
+            int lane = L % n_lanes;
+            int s = lane % MAX_SLOTS;
+            int sub = (lane / MAX_SLOTS) % active_subs_;
             dispatch_group_wait(lane_grp[lane], DISPATCH_TIME_FOREVER);
             {
                 std::lock_guard<std::mutex> lk(wmtx);
@@ -476,7 +537,7 @@ void AneMlpEngine::run_warmup_4deep() {
                 }
             }
         }
-        for (int i = 0; i < kLanes; ++i) {
+        for (int i = 0; i < n_lanes; ++i) {
             dispatch_group_wait(lane_grp[i], DISPATCH_TIME_FOREVER);
         }
     }
@@ -525,7 +586,7 @@ void AneMlpEngine::submit_slot(int layer, int slot, int n_subs) {
     if (layer < 0 || layer >= num_layers_) {
         throw std::out_of_range("AneMlpEngine::submit_slot invalid layer: " + std::to_string(layer));
     }
-    if (n_subs < 0 || n_subs > MAX_SUBS) {
+    if (n_subs < 0 || n_subs > active_subs_) {
         throw std::out_of_range("AneMlpEngine::submit_slot invalid n_subs: " + std::to_string(n_subs));
     }
     if (warmup_started_) wait_warmup();

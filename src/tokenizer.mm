@@ -114,12 +114,15 @@ struct StreamCursor {
                     case 'u': {
                         uint32_t cp = parse_hex4();
                         if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                            if (end - p >= 2 && p[0] == '\\' && p[1] == 'u') {
+                            if (end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                                const char* saved_p = p;
                                 p += 2;
                                 uint32_t lo = parse_hex4();
                                 if (lo >= 0xDC00u && lo <= 0xDFFFu) {
                                     cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
                                 } else {
+                                    // Lone high surrogate followed by non-low \uXXXX: rewind so next escape isn't dropped
+                                    p = saved_p;
                                     cp = 0xFFFDu;
                                 }
                             } else {
@@ -160,12 +163,22 @@ struct StreamCursor {
         bool neg = false;
         if (p < end && *p == '-') { neg = true; ++p; }
         if (p >= end || *p < '0' || *p > '9') throw std::runtime_error("tokenizer.json: expected integer");
-        int64_t v = 0;
+        uint64_t v = 0;
+        const uint64_t limit = neg ? (static_cast<uint64_t>(INT64_MAX) + 1ull)
+                                   : static_cast<uint64_t>(INT64_MAX);
         while (p < end && *p >= '0' && *p <= '9') {
-            v = v * 10 + (*p - '0');
+            const uint64_t d = static_cast<uint64_t>(*p - '0');
+            if (v > (limit - d) / 10ull) {
+                throw std::runtime_error("tokenizer.json: integer overflow");
+            }
+            v = v * 10ull + d;
             ++p;
         }
-        return neg ? -v : v;
+        if (neg) {
+            if (v == static_cast<uint64_t>(INT64_MAX) + 1ull) return INT64_MIN;
+            return -static_cast<int64_t>(v);
+        }
+        return static_cast<int64_t>(v);
     }
 
     std::string_view skip_value(int depth = 0) {
@@ -201,6 +214,9 @@ struct StreamCursor {
             while (p < end && *p != ',' && *p != '}' && *p != ']' &&
                    *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
                 ++p;
+            }
+            if (p == start) {
+                throw std::runtime_error("tokenizer.json: unexpected token");
             }
         }
         return std::string_view(start, static_cast<size_t>(p - start));
@@ -323,6 +339,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     added_tokens_sorted_.clear();
     std::memset(added_first_byte_, 0, sizeof(added_first_byte_));
     special_ids_.clear();
+    added_ids_.clear();
     init_byte_level_tables();
 
     std::string tok_path = model_dir + "/tokenizer.json";
@@ -406,33 +423,48 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         }
     }
     if (!pattern.empty()) {
-        NSString* ns_pat = [NSString stringWithUTF8String:pattern.c_str()];
-        NSError* err = nil;
-        NSRegularExpression* re = [NSRegularExpression regularExpressionWithPattern:ns_pat
-                                                                            options:0
-                                                                              error:&err];
-        if (!re) {
-            throw std::runtime_error("Failed to compile tokenizer regex: " + pattern);
+        @autoreleasepool {
+            NSString* ns_pat = [[NSString alloc] initWithBytes:pattern.data()
+                                                        length:pattern.size()
+                                                      encoding:NSUTF8StringEncoding];
+            if (!ns_pat) {
+                throw std::runtime_error("Tokenizer regex pattern is not valid UTF-8");
+            }
+            NSError* err = nil;
+            NSRegularExpression* re = [NSRegularExpression regularExpressionWithPattern:ns_pat
+                                                                                options:0
+                                                                                  error:&err];
+            if (!re) {
+                throw std::runtime_error("Failed to compile tokenizer regex: " + pattern);
+            }
+            regex_handle_ = (void*)CFBridgingRetain(re);
         }
-        regex_handle_ = (void*)CFBridgingRetain(re);
     }
 
+    constexpr int64_t kMaxVocabId = 16 * 1024 * 1024;
     struct AddedRec {
         int id = -1;
         std::string content;
         bool is_sp = false;
     };
     std::vector<AddedRec> added_recs;
-    int max_id = 0;
+    int max_id = -1;
     size_t added_str_bytes = 0;
     if (!added_sv.empty()) {
         Json aj = parse_json(added_sv);
         if (aj.is_array()) {
             added_recs.reserve(aj.as_array().size());
             for (const auto& at : aj.as_array()) {
-                int id = static_cast<int>(at["id"].as_int());
+                if (!at.is_object() || !at.contains("id") || !at["id"].is_int()) {
+                    throw std::runtime_error("tokenizer.json: added_tokens entry missing integer id");
+                }
+                const int64_t raw_id = at["id"].as_int();
+                if (raw_id < 0 || raw_id > kMaxVocabId) {
+                    throw std::runtime_error("tokenizer.json: added_tokens id out of range: " + std::to_string(raw_id));
+                }
+                int id = static_cast<int>(raw_id);
                 if (id > max_id) max_id = id;
-                std::string content = at["content"].as_string();
+                std::string content = at.contains("content") ? at["content"].as_string() : "";
                 added_str_bytes += content.size();
                 bool is_sp = at.contains("special") && at["special"].as_bool(false);
                 added_recs.push_back(AddedRec{id, std::move(content), is_sp});
@@ -458,7 +490,11 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
             cur.skip_ws();
             if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json: expected ':' in vocab");
             ++cur.p;
-            int id = static_cast<int>(cur.parse_int64());
+            const int64_t raw_id = cur.parse_int64();
+            if (raw_id < 0 || raw_id > kMaxVocabId) {
+                throw std::runtime_error("tokenizer.json: vocab id out of range: " + std::to_string(raw_id));
+            }
+            int id = static_cast<int>(raw_id);
             if (id > max_id) max_id = id;
             vocab_str_bytes += tmp_tok.size();
             ++vocab_count;
@@ -471,6 +507,9 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     id_to_span_.assign(static_cast<size_t>(max_id + 1), TokenSpan{});
 
     auto append_arena = [&](std::string_view sv) -> TokenSpan {
+        if (vocab_arena_.size() + sv.size() > static_cast<size_t>(UINT32_MAX - 1u)) {
+            throw std::runtime_error("tokenizer.json: vocab arena exceeds 4 GiB limit");
+        }
         uint32_t off = static_cast<uint32_t>(vocab_arena_.size());
         vocab_arena_.insert(vocab_arena_.end(), sv.begin(), sv.end());
         return TokenSpan{off, static_cast<uint32_t>(sv.size())};
@@ -479,18 +518,21 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     if (!vocab_sv.empty()) {
         StreamCursor cur{vocab_sv.data(), vocab_sv.data() + vocab_sv.size()};
         cur.skip_ws();
+        if (cur.p >= cur.end || *cur.p != '{') throw std::runtime_error("tokenizer.json: vocab must be an object");
         ++cur.p; // '{'
         std::string tmp_tok;
         tmp_tok.reserve(128);
-        while (true) {
+        while (cur.p < cur.end) {
             cur.skip_ws();
+            if (cur.p >= cur.end) throw std::runtime_error("tokenizer.json: unexpected EOF in vocab");
             if (*cur.p == '}') break;
             cur.parse_string_into(tmp_tok);
             cur.skip_ws();
+            if (cur.p >= cur.end || *cur.p != ':') throw std::runtime_error("tokenizer.json: expected ':' in vocab");
             ++cur.p; // ':'
-            int id = static_cast<int>(cur.parse_int64());
-            if (id >= 0 && id < static_cast<int>(id_to_span_.size())) {
-                id_to_span_[static_cast<size_t>(id)] = append_arena(tmp_tok);
+            const int64_t raw_id = cur.parse_int64();
+            if (raw_id >= 0 && raw_id < static_cast<int64_t>(id_to_span_.size())) {
+                id_to_span_[static_cast<size_t>(raw_id)] = append_arena(tmp_tok);
             }
             cur.skip_ws();
             if (cur.p < cur.end && *cur.p == ',') ++cur.p;
@@ -504,6 +546,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
                 added_tokens_sorted_.push_back(rec.content);
             }
             added_to_id_[rec.content] = rec.id;
+            added_ids_.insert(rec.id);
             added_first_byte_[static_cast<unsigned char>(rec.content[0])] = true;
         }
         if (rec.is_sp) {
@@ -571,14 +614,16 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
 
         StreamCursor cur{merges_sv.data(), merges_sv.data() + merges_sv.size()};
         cur.skip_ws();
+        if (cur.p >= cur.end || *cur.p != '[') throw std::runtime_error("tokenizer.json: merges must be an array");
         ++cur.p; // '['
         std::string a_buf, b_buf, line_buf;
         a_buf.reserve(64);
         b_buf.reserve(64);
         line_buf.reserve(128);
         int rank = 0;
-        while (true) {
+        while (cur.p < cur.end) {
             cur.skip_ws();
+            if (cur.p >= cur.end) throw std::runtime_error("tokenizer.json: unexpected EOF in merges");
             if (*cur.p == ']') break;
             std::string_view a, b;
             bool ok_pair = false;
@@ -645,60 +690,219 @@ bool Tokenizer::is_special(int id) const {
     return special_ids_.find(id) != special_ids_.end();
 }
 
-std::vector<int> Tokenizer::bpe_encode_piece(const std::string& raw_bytes) const {
+struct Tokenizer::BpeScratch {
+    static constexpr size_t kCacheSize = 4096;
+    static constexpr size_t kCacheMask = kCacheSize - 1u;
+    static constexpr size_t kMaxPieceBytes = 32;
+    static constexpr size_t kMaxPieceIds = 8;
+
+    struct PieceCacheSlot {
+        uint64_t hash = 0;
+        uint8_t byte_len = 0;
+        uint8_t id_count = 0;
+        int32_t ids[kMaxPieceIds];
+        char bytes[kMaxPieceBytes];
+    };
+
+    std::vector<int> tok;
+    std::vector<int32_t> prev;
+    std::vector<int32_t> next;
+    std::vector<uint64_t> heap;
+    std::string merged;
+    std::vector<int32_t> touched;
+    std::vector<PieceCacheSlot> cache;
+    size_t pieces_seen = 0;
+
+    BpeScratch() {
+        tok.reserve(128);
+        prev.reserve(128);
+        next.reserve(128);
+        heap.reserve(128);
+        merged.reserve(64);
+        touched.reserve(32);
+    }
+
+    void ensure_cache() {
+        if (cache.empty()) {
+            cache.resize(kCacheSize);
+        }
+    }
+};
+
+void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<int>& out, BpeScratch& scratch) const {
+    if (raw_bytes.empty()) return;
+    if (raw_bytes.size() == 1) {
+        int id = byte_to_id_[static_cast<unsigned char>(raw_bytes[0])];
+        if (id >= 0) out.push_back(id);
+        return;
+    }
+
+    ++scratch.pieces_seen;
+    const bool use_cache = (raw_bytes.size() <= BpeScratch::kMaxPieceBytes) &&
+                           (!scratch.cache.empty() || scratch.pieces_seen >= 16u);
+    uint64_t piece_hash = 0;
+    size_t cache_slot = 0;
+    if (use_cache) {
+        scratch.ensure_cache();
+        piece_hash = hash_sv_fnv1a(raw_bytes);
+        cache_slot = static_cast<size_t>(hash_u64_mix(piece_hash)) & BpeScratch::kCacheMask;
+        const auto& slot = scratch.cache[cache_slot];
+        if (slot.byte_len == raw_bytes.size() &&
+            slot.hash == piece_hash &&
+            std::memcmp(slot.bytes, raw_bytes.data(), raw_bytes.size()) == 0) {
+            out.insert(out.end(), slot.ids, slot.ids + slot.id_count);
+            return;
+        }
+    }
+
     // Convert raw bytes to initial ByteLevel token IDs via O(1) table
-    std::vector<int> ids;
-    ids.reserve(raw_bytes.size());
+    auto& tok = scratch.tok;
+    tok.clear();
+    tok.reserve(raw_bytes.size());
     for (unsigned char b : raw_bytes) {
         int id = byte_to_id_[b];
-        if (id >= 0) ids.push_back(id);
+        if (id >= 0) tok.push_back(id);
     }
-    if (ids.size() <= 1) return ids;
 
-    // Iterative lowest-rank BPE merge (reusing scratch buffers -> zero per-merge heap allocs)
-    std::string merged;
-    merged.reserve(64);
-    std::vector<int> next;
-    next.reserve(ids.size());
-
-    while (ids.size() > 1) {
-        int best_rank = INT_MAX;
-        size_t best_pos = SIZE_MAX;
-        for (size_t i = 0; i + 1 < ids.size(); ++i) {
-            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ids[i])) << 32) |
-                           static_cast<uint32_t>(ids[i + 1]);
-            int r = find_merge_rank(key);
-            if (r >= 0 && r < best_rank) {
-                best_rank = r;
-                best_pos = i;
-            }
+    auto store_cache = [&](size_t out_start) {
+        if (!use_cache) return;
+        const size_t n_ids = out.size() - out_start;
+        if (n_ids > BpeScratch::kMaxPieceIds) return;
+        auto& slot = scratch.cache[cache_slot];
+        slot.hash = piece_hash;
+        slot.byte_len = static_cast<uint8_t>(raw_bytes.size());
+        slot.id_count = static_cast<uint8_t>(n_ids);
+        std::memcpy(slot.bytes, raw_bytes.data(), raw_bytes.size());
+        for (size_t k = 0; k < n_ids; ++k) {
+            slot.ids[k] = out[out_start + k];
         }
-        if (best_pos == SIZE_MAX) break;
+    };
 
-        int left_id = ids[best_pos];
-        int right_id = ids[best_pos + 1];
+    const size_t out_start = out.size();
+    const size_t n = tok.size();
+    if (n <= 1) {
+        if (n == 1) out.push_back(tok[0]);
+        store_cache(out_start);
+        return;
+    }
+
+    // O(N log N) BPE merge using doubly-linked array + min-heap over (rank, left_pos),
+    // preserving exact leftmost non-overlapping round semantics!
+    auto& prev = scratch.prev;
+    auto& next = scratch.next;
+    prev.resize(n);
+    next.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        prev[i] = static_cast<int32_t>(i) - 1;
+        next[i] = (i + 1 < n) ? static_cast<int32_t>(i + 1) : -1;
+    }
+
+    auto make_pair_key = [](int a, int b) -> uint64_t {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
+               static_cast<uint32_t>(b);
+    };
+    auto make_heap_item = [](int rank, int32_t pos) -> uint64_t {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(rank)) << 32) |
+               static_cast<uint32_t>(pos);
+    };
+
+    auto& heap = scratch.heap;
+    heap.clear();
+    heap.reserve(n);
+    for (size_t i = 0; i + 1 < n; ++i) {
+        int r = find_merge_rank(make_pair_key(tok[i], tok[i + 1]));
+        if (r >= 0) {
+            heap.push_back(make_heap_item(r, static_cast<int32_t>(i)));
+        }
+    }
+    if (heap.empty()) {
+        out.insert(out.end(), tok.begin(), tok.end());
+        store_cache(out_start);
+        return;
+    }
+    std::make_heap(heap.begin(), heap.end(), std::greater<uint64_t>{});
+
+    auto heap_pop = [&]() -> uint64_t {
+        std::pop_heap(heap.begin(), heap.end(), std::greater<uint64_t>{});
+        uint64_t top = heap.back();
+        heap.pop_back();
+        return top;
+    };
+    auto heap_push = [&](uint64_t item) {
+        heap.push_back(item);
+        std::push_heap(heap.begin(), heap.end(), std::greater<uint64_t>{});
+    };
+
+    auto& merged = scratch.merged;
+    auto& touched = scratch.touched;
+
+    while (!heap.empty()) {
+        uint64_t item = heap_pop();
+        int best_rank = static_cast<int>(static_cast<uint32_t>(item >> 32));
+        int32_t u0 = static_cast<int32_t>(static_cast<uint32_t>(item));
+        int32_t v0 = next[u0];
+        if (v0 < 0) continue;
+        int left_id = tok[u0];
+        int right_id = tok[v0];
+        if (find_merge_rank(make_pair_key(left_id, right_id)) != best_rank) continue;
+
         std::string_view sv_l = token_sv(left_id);
         std::string_view sv_r = token_sv(right_id);
         merged.clear();
         merged.append(sv_l.data(), sv_l.size());
         merged.append(sv_r.data(), sv_r.size());
         int merged_id = find_token_id(merged);
-        if (merged_id < 0) break;
+        if (merged_id < 0) continue;
 
-        // Merge all non-overlapping occurrences of the winning pair
-        next.clear();
-        for (size_t i = 0; i < ids.size();) {
-            if (i + 1 < ids.size() && ids[i] == left_id && ids[i + 1] == right_id) {
-                next.push_back(merged_id);
-                i += 2;
-            } else {
-                next.push_back(ids[i]);
-                i += 1;
-            }
+        touched.clear();
+        auto merge_at = [&](int32_t u) {
+            int32_t r = next[u];
+            if (r < 0 || tok[u] != left_id || tok[r] != right_id) return;
+            tok[u] = merged_id;
+            int32_t rn = next[r];
+            next[u] = rn;
+            if (rn >= 0) prev[rn] = u;
+            next[r] = -2; // mark consumed right node dead (handles X X X non-overlapping left-to-right!)
+            touched.push_back(u);
+        };
+        merge_at(u0);
+
+        // Drain all remaining equal-rank occurrences in left-to-right position order
+        while (!heap.empty() && static_cast<int>(static_cast<uint32_t>(heap.front() >> 32)) == best_rank) {
+            uint64_t eq = heap_pop();
+            int32_t u = static_cast<int32_t>(static_cast<uint32_t>(eq));
+            merge_at(u);
         }
-        ids.swap(next);
+
+        int32_t prev_touched = -1;
+        for (int32_t u : touched) {
+            if (next[u] == -2) continue;
+            int32_t p = prev[u];
+            if (p >= 0 && p != prev_touched) {
+                int rp = find_merge_rank(make_pair_key(tok[p], tok[u]));
+                if (rp >= 0) heap_push(make_heap_item(rp, p));
+            }
+            int32_t nx = next[u];
+            if (nx >= 0) {
+                int rn = find_merge_rank(make_pair_key(tok[u], tok[nx]));
+                if (rn >= 0) heap_push(make_heap_item(rn, u));
+            }
+            prev_touched = u;
+        }
     }
-    return ids;
+
+    for (int32_t cur = 0; cur >= 0; cur = next[cur]) {
+        out.push_back(tok[cur]);
+    }
+    store_cache(out_start);
+}
+
+std::vector<int> Tokenizer::bpe_encode_piece(const std::string& raw_bytes) const {
+    BpeScratch scratch;
+    std::vector<int> out;
+    out.reserve(raw_bytes.size());
+    bpe_encode_piece_into(raw_bytes, out, scratch);
+    return out;
 }
 
 static std::string nsstring_to_utf8(NSString* s) {
@@ -742,60 +946,127 @@ static size_t valid_utf8_seq_len(const unsigned char* p, size_t avail) {
     return need;
 }
 
-void Tokenizer::encode_ordinary(const std::string& text, std::vector<int>& out) const {
+void Tokenizer::encode_ordinary_with_scratch(std::string_view text, std::vector<int>& out, BpeScratch& scratch) const {
     if (text.empty()) return;
 
-    auto encode_ns = [&](NSString* ns) {
+    bool all_ascii = true;
+    for (unsigned char c : text) {
+        if (c >= 0x80u) {
+            all_ascii = false;
+            break;
+        }
+    }
+
+    if (all_ascii && !regex_handle_) {
+        bpe_encode_piece_into(text, out, scratch);
+        return;
+    }
+
+    std::vector<int>* out_p = &out;
+    BpeScratch* scratch_p = &scratch;
+    const Tokenizer* self = this;
+
+    auto encode_ns_general = [&](NSString* ns) {
         if (use_nfc_) {
             ns = [ns precomposedStringWithCanonicalMapping];
         }
         if (!regex_handle_) {
             std::string norm = nsstring_to_utf8(ns);
             if (!norm.empty()) {
-                auto piece_ids = bpe_encode_piece(norm);
-                out.insert(out.end(), piece_ids.begin(), piece_ids.end());
+                bpe_encode_piece_into(norm, out, scratch);
             }
             return;
         }
 
         NSRegularExpression* re = (__bridge NSRegularExpression*)regex_handle_;
-        NSArray<NSTextCheckingResult*>* matches = [re matchesInString:ns
-                                                              options:0
-                                                                range:NSMakeRange(0, ns.length)];
-        // Preserve Split(Isolated) unmatched gaps as well as matched pieces, with embedded NUL safety
-        NSUInteger cursor = 0;
-        for (NSTextCheckingResult* m in matches) {
-            if (m.range.location > cursor) {
-                std::string gap_u8 = nsstring_to_utf8([ns substringWithRange:NSMakeRange(cursor, m.range.location - cursor)]);
-                if (!gap_u8.empty()) {
-                    auto piece_ids = bpe_encode_piece(gap_u8);
-                    out.insert(out.end(), piece_ids.begin(), piece_ids.end());
+        auto encode_range = [ns, out_p, scratch_p, self](NSRange r) {
+            if (r.length == 0) return;
+            if (r.length <= 64) {
+                char stack_u8[256];
+                NSUInteger used = 0;
+                NSRange rem = NSMakeRange(0, 0);
+                if ([ns getBytes:stack_u8
+                       maxLength:sizeof(stack_u8)
+                      usedLength:&used
+                        encoding:NSUTF8StringEncoding
+                         options:0
+                           range:r
+                  remainingRange:&rem] &&
+                    rem.length == 0) {
+                    if (used > 0) {
+                        self->bpe_encode_piece_into(std::string_view(stack_u8, used), *out_p, *scratch_p);
+                    }
+                    return;
                 }
             }
-            if (m.range.length > 0) {
-                std::string sub_u8 = nsstring_to_utf8([ns substringWithRange:m.range]);
-                if (!sub_u8.empty()) {
-                    auto piece_ids = bpe_encode_piece(sub_u8);
-                    out.insert(out.end(), piece_ids.begin(), piece_ids.end());
-                }
+            std::string u8 = nsstring_to_utf8([ns substringWithRange:r]);
+            if (!u8.empty()) {
+                self->bpe_encode_piece_into(u8, *out_p, *scratch_p);
             }
-            cursor = m.range.location + m.range.length;
-        }
+        };
+
+        __block NSUInteger cursor = 0;
+        [re enumerateMatchesInString:ns
+                             options:0
+                               range:NSMakeRange(0, ns.length)
+                          usingBlock:^(NSTextCheckingResult* m, NSMatchingFlags flags, BOOL* stop) {
+            (void)flags;
+            (void)stop;
+            if (!m) return;
+            const NSRange mr = m.range;
+            if (mr.location > cursor) {
+                encode_range(NSMakeRange(cursor, mr.location - cursor));
+            }
+            if (mr.length > 0) {
+                encode_range(mr);
+            }
+            cursor = mr.location + mr.length;
+        }];
         if (cursor < ns.length) {
-            std::string tail_u8 = nsstring_to_utf8([ns substringWithRange:NSMakeRange(cursor, ns.length - cursor)]);
-            if (!tail_u8.empty()) {
-                auto piece_ids = bpe_encode_piece(tail_u8);
-                out.insert(out.end(), piece_ids.begin(), piece_ids.end());
-            }
+            encode_range(NSMakeRange(cursor, ns.length - cursor));
         }
     };
 
     @autoreleasepool {
+        if (all_ascii) {
+            // Pure ASCII is already NFC and maps 1:1 between UTF-8 byte offsets and UTF-16 code units.
+            // Slice `text` directly with zero NSString/NSData/std::string allocations per regex match!
+            NSString* ns = [[NSString alloc] initWithBytesNoCopy:const_cast<char*>(text.data())
+                                                          length:text.size()
+                                                        encoding:NSASCIIStringEncoding
+                                                    freeWhenDone:NO];
+            if (ns && ns.length == text.size()) {
+                NSRegularExpression* re = (__bridge NSRegularExpression*)regex_handle_;
+                const char* base = text.data();
+                __block NSUInteger cursor = 0;
+                [re enumerateMatchesInString:ns
+                                     options:0
+                                       range:NSMakeRange(0, ns.length)
+                                  usingBlock:^(NSTextCheckingResult* m, NSMatchingFlags flags, BOOL* stop) {
+                    (void)flags;
+                    (void)stop;
+                    if (!m) return;
+                    const NSRange mr = m.range;
+                    if (mr.location > cursor) {
+                        self->bpe_encode_piece_into(std::string_view(base + cursor, mr.location - cursor), *out_p, *scratch_p);
+                    }
+                    if (mr.length > 0) {
+                        self->bpe_encode_piece_into(std::string_view(base + mr.location, mr.length), *out_p, *scratch_p);
+                    }
+                    cursor = mr.location + mr.length;
+                }];
+                if (cursor < ns.length) {
+                    bpe_encode_piece_into(std::string_view(base + cursor, ns.length - cursor), out, scratch);
+                }
+                return;
+            }
+        }
+
         NSString* ns = [[NSString alloc] initWithBytes:text.data()
                                                 length:text.size()
                                               encoding:NSUTF8StringEncoding];
         if (ns) {
-            encode_ns(ns);
+            encode_ns_general(ns);
             return;
         }
 
@@ -815,10 +1086,13 @@ void Tokenizer::encode_ordinary(const std::string& text, std::vector<int>& out) 
                                                             length:i - run_start
                                                           encoding:NSUTF8StringEncoding];
                 if (sub_ns) {
-                    encode_ns(sub_ns);
+                    encode_ns_general(sub_ns);
                 } else {
-                    auto piece_ids = bpe_encode_piece(text.substr(run_start, i - run_start));
-                    out.insert(out.end(), piece_ids.begin(), piece_ids.end());
+                    constexpr size_t kMaxRawPieceBytes = 4096;
+                    for (size_t off = run_start; off < i; off += kMaxRawPieceBytes) {
+                        size_t chunk_len = std::min(kMaxRawPieceBytes, i - off);
+                        bpe_encode_piece_into(text.substr(off, chunk_len), out, scratch);
+                    }
                 }
             }
             size_t bad_start = i;
@@ -826,17 +1100,28 @@ void Tokenizer::encode_ordinary(const std::string& text, std::vector<int>& out) 
                 ++i;
             }
             if (i > bad_start) {
-                auto piece_ids = bpe_encode_piece(text.substr(bad_start, i - bad_start));
-                out.insert(out.end(), piece_ids.begin(), piece_ids.end());
+                constexpr size_t kMaxRawPieceBytes = 4096;
+                for (size_t off = bad_start; off < i; off += kMaxRawPieceBytes) {
+                    size_t chunk_len = std::min(kMaxRawPieceBytes, i - off);
+                    bpe_encode_piece_into(text.substr(off, chunk_len), out, scratch);
+                }
             }
         }
     }
 }
 
+void Tokenizer::encode_ordinary(const std::string& text, std::vector<int>& out) const {
+    if (text.empty()) return;
+    BpeScratch scratch;
+    encode_ordinary_with_scratch(text, out, scratch);
+}
+
 std::vector<int> Tokenizer::encode(const std::string& text, bool parse_special) const {
     std::vector<int> out;
+    out.reserve(text.size() / 4u + 8u);
+    BpeScratch scratch;
     if (!parse_special || added_tokens_sorted_.empty()) {
-        encode_ordinary(text, out);
+        encode_ordinary_with_scratch(text, out, scratch);
         return out;
     }
 
@@ -849,7 +1134,8 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool parse_special) 
                 if (pos + sp.size() <= text.size() &&
                     text.compare(pos, sp.size(), sp) == 0) {
                     if (pos > plain_start) {
-                        encode_ordinary(text.substr(plain_start, pos - plain_start), out);
+                        encode_ordinary_with_scratch(
+                            std::string_view(text.data() + plain_start, pos - plain_start), out, scratch);
                     }
                     out.push_back(added_to_id_.at(sp));
                     pos += sp.size();
@@ -862,7 +1148,8 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool parse_special) 
         if (!matched) ++pos;
     }
     if (plain_start < text.size()) {
-        encode_ordinary(text.substr(plain_start), out);
+        encode_ordinary_with_scratch(
+            std::string_view(text.data() + plain_start, text.size() - plain_start), out, scratch);
     }
     return out;
 }
@@ -873,11 +1160,9 @@ std::string Tokenizer::decode_token(int id, bool skip_special) const {
     if (special_ids_.find(id) != special_ids_.end()) {
         return skip_special ? "" : std::string(tok);
     }
-    if (!tok.empty() && added_first_byte_[static_cast<unsigned char>(tok[0])]) {
-        if (added_to_id_.find(std::string(tok)) != added_to_id_.end()) {
-            // Non-special added token (e.g. <think>, <tool_call>, <|fim_prefix|>): keep verbatim even when skip_special=true
-            return std::string(tok);
-        }
+    if (added_ids_.find(id) != added_ids_.end()) {
+        // Non-special added token (e.g. <think>, <tool_call>, <|fim_prefix|>): keep verbatim even when skip_special=true
+        return std::string(tok);
     }
 
     // Reverse ByteLevel UTF-8 chars back to raw bytes via O(1) cp_to_byte_ LUT
@@ -987,7 +1272,8 @@ std::string Tokenizer::apply_chat_template(
     const std::vector<ChatMessage>& messages,
     bool add_generation_prompt,
     const std::string& reasoning_effort,
-    const std::vector<std::string>& tools_json
+    const std::vector<std::string>& tools_json,
+    bool system_before_tools
 ) const {
     std::string out;
     if (arch_ == "inkling2") {
@@ -1071,7 +1357,7 @@ std::string Tokenizer::apply_chat_template(
                     std::string args_str = "{}";
                     if (!tc.arguments_json.empty()) {
                         try {
-                            args_str = parse_json(tc.arguments_json).dump();
+                            args_str = parse_json(tc.arguments_json).dump(/*sort_keys=*/true);
                         } catch (...) {
                             args_str = "{}";
                         }
@@ -1129,6 +1415,9 @@ std::string Tokenizer::apply_chat_template(
     if (!tools_json.empty()) {
         out += "<|im_start|>system\n";
         if (!reasoning_instr.empty()) out += reasoning_instr + "\n\n";
+        if (system_before_tools && !sys_lead.empty()) {
+            out += sys_lead + "\n\n";
+        }
         out += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
         for (const auto& tj : tools_json) {
             out += "\n" + tj;
@@ -1142,7 +1431,7 @@ std::string Tokenizer::apply_chat_template(
                "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
                "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
                "</IMPORTANT>";
-        if (!sys_lead.empty()) out += "\n\n" + sys_lead;
+        if (!system_before_tools && !sys_lead.empty()) out += "\n\n" + sys_lead;
         out += "<|im_end|>\n";
     } else if (has_sys0) {
         if (!sys_lead.empty()) {
@@ -1182,12 +1471,7 @@ std::string Tokenizer::apply_chat_template(
                         try {
                             Json args = parse_json(tc.arguments_json);
                             if (args.is_object()) {
-                                std::vector<std::string> keys;
-                                keys.reserve(args.as_object().size());
-                                for (const auto& [k, _] : args.as_object()) keys.push_back(k);
-                                std::sort(keys.begin(), keys.end());
-                                for (const auto& k : keys) {
-                                    const Json& v = args[k];
+                                for (const auto& [k, v] : args.as_object()) {
                                     out += "<parameter=" + k + ">\n";
                                     out += v.is_string() ? v.as_string() : v.dump();
                                     out += "\n</parameter>\n";
@@ -1224,18 +1508,249 @@ std::vector<int> Tokenizer::encode_chat_template(
     bool add_generation_prompt,
     const std::string& reasoning_effort,
     const std::vector<std::string>& tools_json,
-    size_t* out_system_prefix_len
+    size_t* out_system_prefix_len,
+    bool system_before_tools,
+    std::vector<size_t>* out_cache_breakpoints,
+    const std::vector<size_t>& tool_breakpoint_indices
+) const {
+    std::vector<PrefixCacheEntry> no_cache;
+    uint64_t no_tick = 0;
+    return encode_chat_template_cached(
+        messages, add_generation_prompt, reasoning_effort, tools_json,
+        out_system_prefix_len, system_before_tools, out_cache_breakpoints,
+        tool_breakpoint_indices, no_cache, no_tick, /*max_entries=*/0);
+}
+
+std::vector<int> Tokenizer::encode_chat_template_cached(
+    const std::vector<ChatMessage>& messages,
+    bool add_generation_prompt,
+    const std::string& reasoning_effort,
+    const std::vector<std::string>& tools_json,
+    size_t* out_system_prefix_len,
+    bool system_before_tools,
+    std::vector<size_t>* out_cache_breakpoints,
+    const std::vector<size_t>& tool_breakpoint_indices,
+    std::vector<PrefixCacheEntry>& cache_entries,
+    uint64_t& cache_tick,
+    size_t max_entries
 ) const {
     if (out_system_prefix_len) *out_system_prefix_len = 0;
+    if (out_cache_breakpoints) out_cache_breakpoints->clear();
+
+    constexpr size_t kMaxCachedTokens = 262144u;
+    const bool track_bps = (out_cache_breakpoints != nullptr);
+    const bool use_cache = (max_entries > 0 || !cache_entries.empty());
+    const bool is_inkling = (arch_ == "inkling2");
+
+    size_t lead_sys_end = 0;
+    while (lead_sys_end < messages.size() && messages[lead_sys_end].role == "system") {
+        ++lead_sys_end;
+    }
+    const size_t n_body = messages.size() - lead_sys_end;
+
+    auto resolve_inkling_role_suffix = [&](size_t idx) -> std::string {
+        const auto& m = messages[idx];
+        if (m.role == "tool") {
+            if (!m.name.empty()) return m.name;
+            if (!m.tool_call_id.empty()) {
+                for (const auto& prev : messages) {
+                    if (prev.role == "assistant") {
+                        for (const auto& tc : prev.tool_calls) {
+                            if (tc.id == m.tool_call_id && !tc.name.empty()) {
+                                return tc.name;
+                            }
+                        }
+                    }
+                }
+            }
+            return {};
+        }
+        if (m.role == "assistant" && !m.name.empty()) return m.name;
+        return {};
+    };
+
+    struct Hash128 {
+        uint64_t h1 = 0xcbf29ce484222325ull;
+        uint64_t h2 = 0x84222325cbf29ce4ull;
+        size_t bytes = 0;
+
+        void mix_u64(uint64_t v) {
+            h1 = hash_u64_mix(h1 ^ (v + 0x9e3779b97f4a7c15ull));
+            h2 = hash_u64_mix(h2 ^ ((v * 0xbf58476d1ce4e5b9ull) + 0x517cc1b727220a95ull));
+        }
+
+        void mix_bytes(std::string_view sv) {
+            mix_u64(static_cast<uint64_t>(sv.size()));
+            bytes += sv.size();
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(sv.data());
+            const size_t n = sv.size();
+            size_t i = 0;
+            while (i + 8 <= n) {
+                uint64_t w = 0;
+                std::memcpy(&w, p + i, 8);
+                h1 ^= w;
+                h1 *= 0x100000001b3ull;
+                h1 ^= h1 >> 29;
+                h2 ^= w + 0x9e3779b97f4a7c15ull;
+                h2 *= 0x94d049bb133111ebull;
+                h2 ^= h2 >> 31;
+                i += 8;
+            }
+            if (i < n) {
+                uint64_t tail = 0;
+                std::memcpy(&tail, p + i, n - i);
+                mix_u64(tail ^ (static_cast<uint64_t>(n - i) << 56));
+            }
+        }
+    };
+
+    auto hash_chat_message = [](Hash128& h, const ChatMessage& m) {
+        h.mix_bytes(m.role);
+        h.mix_bytes(m.content);
+        h.mix_bytes(m.reasoning_content);
+        h.mix_bytes(m.name);
+        h.mix_bytes(m.tool_call_id);
+        h.mix_u64(m.cache_breakpoint ? 1ull : 0ull);
+        h.mix_u64(static_cast<uint64_t>(m.tool_calls.size()));
+        for (const auto& tc : m.tool_calls) {
+            h.mix_bytes(tc.id);
+            h.mix_bytes(tc.name);
+            h.mix_bytes(tc.arguments_json);
+        }
+        h.mix_u64(static_cast<uint64_t>(m.parts.size()));
+        for (const auto& p : m.parts) {
+            uint64_t flags = (p.is_image ? 1ull : 0ull) |
+                             (p.cache_breakpoint ? 2ull : 0ull) |
+                             (static_cast<uint64_t>(static_cast<uint32_t>(p.image_tokens)) << 32);
+            h.mix_u64(flags);
+            h.mix_bytes(p.text);
+        }
+    };
+
+    Hash128 hdr_hash;
+    std::vector<uint64_t> msg_h1, msg_h2;
+    std::vector<size_t> msg_bytes;
+    int best_idx = -1;
+    size_t best_matched = 0;
+
+    if (use_cache) {
+        hdr_hash.mix_bytes(arch_);
+        hdr_hash.mix_bytes(reasoning_effort);
+        hdr_hash.mix_u64((system_before_tools ? 1ull : 0ull) | (track_bps ? 2ull : 0ull));
+        hdr_hash.mix_u64(static_cast<uint64_t>(tools_json.size()));
+        for (const auto& tj : tools_json) hdr_hash.mix_bytes(tj);
+        hdr_hash.mix_u64(static_cast<uint64_t>(tool_breakpoint_indices.size()));
+        for (size_t bi : tool_breakpoint_indices) hdr_hash.mix_u64(static_cast<uint64_t>(bi));
+        hdr_hash.mix_u64(static_cast<uint64_t>(lead_sys_end));
+        for (size_t i = 0; i < lead_sys_end; ++i) {
+            hash_chat_message(hdr_hash, messages[i]);
+        }
+
+        msg_h1.resize(n_body);
+        msg_h2.resize(n_body);
+        msg_bytes.resize(n_body);
+        Hash128 cum = hdr_hash;
+        for (size_t k = 0; k < n_body; ++k) {
+            const size_t i = lead_sys_end + k;
+            hash_chat_message(cum, messages[i]);
+            if (is_inkling) {
+                cum.mix_bytes(resolve_inkling_role_suffix(i));
+            } else {
+                const bool prev_is_tool = (i > lead_sys_end && messages[i - 1].role == "tool");
+                const bool next_is_tool = (i + 1 < messages.size() && messages[i + 1].role == "tool");
+                cum.mix_u64((prev_is_tool ? 1ull : 0ull) | (next_is_tool ? 2ull : 0ull));
+            }
+            msg_h1[k] = cum.h1;
+            msg_h2[k] = cum.h2;
+            msg_bytes[k] = cum.bytes;
+        }
+
+        size_t best_tok_end = 0;
+        uint64_t best_tick = 0;
+        for (size_t ei = 0; ei < cache_entries.size(); ++ei) {
+            const auto& e = cache_entries[ei];
+            if (e.header_h1 != hdr_hash.h1 || e.header_h2 != hdr_hash.h2 || e.header_bytes != hdr_hash.bytes) {
+                continue;
+            }
+            size_t m = 0;
+            const size_t lim = std::min(n_body, e.boundaries.size());
+            while (m < lim &&
+                   e.boundaries[m].cum_h1 == msg_h1[m] &&
+                   e.boundaries[m].cum_h2 == msg_h2[m] &&
+                   e.boundaries[m].cum_bytes == msg_bytes[m]) {
+                ++m;
+            }
+            const size_t tok_end = (m > 0) ? e.boundaries[m - 1].tok_end : e.header_tok_len;
+            if (best_idx < 0 ||
+                tok_end > best_tok_end ||
+                (tok_end == best_tok_end && m > best_matched) ||
+                (tok_end == best_tok_end && m == best_matched && e.lru_tick > best_tick)) {
+                best_idx = static_cast<int>(ei);
+                best_matched = m;
+                best_tok_end = tok_end;
+                best_tick = e.lru_tick;
+            }
+        }
+    }
 
     std::vector<int> out;
+    std::vector<size_t> bps;
+    std::vector<PrefixCacheEntry::MsgBoundary> boundaries;
+    std::vector<size_t> header_bps;
+    size_t header_tok_len = 0;
+    size_t sys_prefix_len = 0;
+    size_t start_body = 0;
+
+    if (best_idx >= 0) {
+        const auto& hit = cache_entries[static_cast<size_t>(best_idx)];
+        sys_prefix_len = hit.sys_prefix_len;
+        header_tok_len = hit.header_tok_len;
+        if (max_entries > 0 && track_bps) header_bps = hit.header_bps;
+        if (best_matched > 0) {
+            const auto& b = hit.boundaries[best_matched - 1];
+            out.reserve(b.tok_end + 64u);
+            out.assign(hit.tokens.begin(), hit.tokens.begin() + static_cast<std::ptrdiff_t>(b.tok_end));
+            if (track_bps) {
+                bps.assign(hit.breakpoints.begin(), hit.breakpoints.begin() + static_cast<std::ptrdiff_t>(b.bp_end));
+            }
+            if (max_entries > 0) {
+                boundaries.reserve(n_body);
+                boundaries.assign(hit.boundaries.begin(), hit.boundaries.begin() + static_cast<std::ptrdiff_t>(best_matched));
+            }
+        } else {
+            out.reserve(hit.header_tok_len + 64u);
+            out.assign(hit.tokens.begin(), hit.tokens.begin() + static_cast<std::ptrdiff_t>(hit.header_tok_len));
+            if (track_bps) bps = hit.header_bps;
+            if (max_entries > 0) boundaries.reserve(n_body);
+        }
+        start_body = best_matched;
+    } else if (max_entries > 0) {
+        boundaries.reserve(n_body);
+    }
+
+    // Shared tokenization helpers (BpeScratch reused across header + all uncached body messages + gen prompt)
+    BpeScratch scratch;
     std::string ord_buf;
 
     auto flush_ord = [&]() {
         if (!ord_buf.empty()) {
-            encode_ordinary(ord_buf, out);
+            encode_ordinary_with_scratch(ord_buf, out, scratch);
             ord_buf.clear();
         }
+    };
+    auto record_bp = [&]() {
+        if (!track_bps) return;
+        flush_ord();
+        if (!out.empty() && (bps.empty() || bps.back() != out.size())) {
+            bps.push_back(out.size());
+        }
+    };
+    auto msg_has_bp = [](const ChatMessage& m) -> bool {
+        if (m.cache_breakpoint) return true;
+        for (const auto& p : m.parts) {
+            if (p.cache_breakpoint) return true;
+        }
+        return false;
     };
     auto push_ord = [&](std::string_view sv) {
         if (!sv.empty()) ord_buf.append(sv.data(), sv.size());
@@ -1268,7 +1783,7 @@ std::vector<int> Tokenizer::encode_chat_template(
         }
     };
 
-    if (arch_ == "inkling2") {
+    if (is_inkling) {
         static const std::unordered_map<std::string, std::string> eff_map = {
             {"none", "0"}, {"off", "0"}, {"minimal", "0.1"}, {"low", "0.2"},
             {"medium", "0.7"}, {"high", "0.9"}, {"xhigh", "0.99"}, {"max", "0.99"}
@@ -1278,77 +1793,14 @@ std::vector<int> Tokenizer::encode_chat_template(
         if (eit != eff_map.end()) eff_val = eit->second;
         else if (!reasoning_effort.empty()) eff_val = reasoning_effort;
 
-        bool has_leading_sys = (!tools_json.empty() || (!messages.empty() && messages[0].role == "system"));
-        bool sys_has_img = false;
-
-        if (!tools_json.empty()) {
-            Json::Array specs;
-            for (const auto& tj : tools_json) {
-                try {
-                    Json t = parse_json(tj);
-                    const Json& fn = t.contains("function") ? t["function"] : t;
-                    Json::Object spec;
-                    spec["description"] = fn.contains("description") && fn["description"].is_string()
-                        ? fn["description"].as_string() : "";
-                    spec["name"] = fn.contains("name") ? fn["name"].as_string() : "";
-                    spec["parameters"] = fn.contains("parameters") ? fn["parameters"] : Json(Json::Object{});
-                    spec["type"] = t.contains("type") && t["type"].is_string() ? t["type"].as_string() : "function";
-                    specs.push_back(Json(std::move(spec)));
-                } catch (...) {}
-            }
-            push_added("<|message_system|>");
-            push_ord("tool_declare");
-            push_added("<|content_xml|>");
-            push_ord(Json(std::move(specs)).dump());
-            push_added("<|end_message|>");
-        }
-
-        auto emit_effort = [&]() {
-            push_added("<|message_system|>");
-            push_added("<|content_text|>");
-            push_ord("Thinking effort level: ");
-            push_ord(eff_val);
-            push_added("<|end_message|>");
-        };
-
-        bool effort_emitted = false;
-        for (size_t idx = 0; idx < messages.size(); ++idx) {
+        auto emit_inkling_msg = [&](size_t idx, bool is_leading_sys, bool& sys_has_img) {
             const auto& m = messages[idx];
-            if (!effort_emitted && m.role != "system") {
-                emit_effort();
-                effort_emitted = true;
-                if (out_system_prefix_len && has_leading_sys && !sys_has_img) {
-                    flush_ord();
-                    *out_system_prefix_len = out.size();
-                }
-            }
             const char* role_tok = "<|message_user|>";
             if (m.role == "system") role_tok = "<|message_system|>";
             else if (m.role == "assistant") role_tok = "<|message_model|>";
             else if (m.role == "tool") role_tok = "<|message_tool|>";
 
-            std::string role_suffix;
-            if (m.role == "tool") {
-                if (!m.name.empty()) {
-                    role_suffix = m.name;
-                } else if (!m.tool_call_id.empty()) {
-                    bool found_tc = false;
-                    for (const auto& prev : messages) {
-                        if (prev.role == "assistant") {
-                            for (const auto& tc : prev.tool_calls) {
-                                if (tc.id == m.tool_call_id && !tc.name.empty()) {
-                                    role_suffix = tc.name;
-                                    found_tc = true;
-                                    break;
-                                }
-                            }
-                            if (found_tc) break;
-                        }
-                    }
-                }
-            } else if (m.role == "assistant" && !m.name.empty()) {
-                role_suffix = m.name;
-            }
+            std::string role_suffix = resolve_inkling_role_suffix(idx);
 
             if (m.role == "assistant" && !m.reasoning_content.empty()) {
                 push_added(role_tok);
@@ -1366,7 +1818,7 @@ std::vector<int> Tokenizer::encode_chat_template(
                 if (!m.parts.empty()) {
                     for (const auto& p : m.parts) {
                         if (p.is_image) {
-                            if (!effort_emitted) sys_has_img = true;
+                            if (is_leading_sys) sys_has_img = true;
                             push_image(p.image_tokens);
                         } else {
                             push_ord(p.text);
@@ -1383,7 +1835,7 @@ std::vector<int> Tokenizer::encode_chat_template(
                     std::string args_str = "{}";
                     if (!tc.arguments_json.empty()) {
                         try {
-                            args_str = parse_json(tc.arguments_json).dump();
+                            args_str = parse_json(tc.arguments_json).dump(/*sort_keys=*/true);
                         } catch (...) {
                             args_str = "{}";
                         }
@@ -1401,86 +1853,189 @@ std::vector<int> Tokenizer::encode_chat_template(
             if (m.role == "assistant") {
                 push_added("<|content_model_end_sampling|>");
             }
+            if (msg_has_bp(m)) record_bp();
+        };
+
+        if (best_idx < 0) {
+            bool has_leading_sys = (!tools_json.empty() || lead_sys_end > 0);
+            bool sys_has_img = false;
+
+            if (!tools_json.empty()) {
+                Json::Array specs;
+                for (const auto& tj : tools_json) {
+                    try {
+                        Json t = parse_json(tj);
+                        const Json& fn = t.contains("function") ? t["function"] : t;
+                        Json::Object spec;
+                        spec["description"] = fn.contains("description") && fn["description"].is_string()
+                            ? fn["description"].as_string() : "";
+                        spec["name"] = fn.contains("name") ? fn["name"].as_string() : "";
+                        spec["parameters"] = fn.contains("parameters") ? fn["parameters"] : Json(Json::Object{});
+                        spec["type"] = t.contains("type") && t["type"].is_string() ? t["type"].as_string() : "function";
+                        specs.push_back(Json(std::move(spec)));
+                    } catch (...) {}
+                }
+                push_added("<|message_system|>");
+                push_ord("tool_declare");
+                push_added("<|content_xml|>");
+                push_ord(Json(std::move(specs)).dump());
+                push_added("<|end_message|>");
+            }
+
+            for (size_t idx = 0; idx < lead_sys_end; ++idx) {
+                emit_inkling_msg(idx, /*is_leading_sys=*/true, sys_has_img);
+            }
+
+            // Emit thinking effort block right after leading system messages (before first non-system message or EOF)
+            push_added("<|message_system|>");
+            push_added("<|content_text|>");
+            push_ord("Thinking effort level: ");
+            push_ord(eff_val);
+            push_added("<|end_message|>");
+            flush_ord();
+
+            if (has_leading_sys && !sys_has_img) {
+                sys_prefix_len = out.size();
+            }
+            header_tok_len = out.size();
+            if (max_entries > 0 && track_bps) header_bps = bps;
         }
-        if (!effort_emitted) {
-            emit_effort();
-            if (out_system_prefix_len && has_leading_sys && !sys_has_img) {
-                flush_ord();
-                *out_system_prefix_len = out.size();
+
+        bool dummy_sys_img = false;
+        for (size_t k = start_body; k < n_body; ++k) {
+            emit_inkling_msg(lead_sys_end + k, /*is_leading_sys=*/false, dummy_sys_img);
+            flush_ord();
+            if (max_entries > 0) {
+                boundaries.push_back(PrefixCacheEntry::MsgBoundary{
+                    msg_h1[k], msg_h2[k], msg_bytes[k], out.size(), bps.size()
+                });
             }
         }
+
+        if (max_entries > 0 && out.size() <= kMaxCachedTokens) {
+            const uint64_t tick = ++cache_tick;
+            if (best_idx >= 0) {
+                auto& existing = cache_entries[static_cast<size_t>(best_idx)];
+                existing.lru_tick = tick;
+                if (n_body > best_matched) {
+                    if (best_matched == existing.boundaries.size()) {
+                        existing.tokens = out;
+                        existing.breakpoints = bps;
+                        existing.boundaries = std::move(boundaries);
+                    } else {
+                        PrefixCacheEntry entry;
+                        entry.header_h1 = hdr_hash.h1;
+                        entry.header_h2 = hdr_hash.h2;
+                        entry.header_bytes = hdr_hash.bytes;
+                        entry.header_tok_len = header_tok_len;
+                        entry.sys_prefix_len = sys_prefix_len;
+                        entry.header_bps = std::move(header_bps);
+                        entry.boundaries = std::move(boundaries);
+                        entry.tokens = out;
+                        entry.breakpoints = bps;
+                        entry.lru_tick = tick;
+                        if (cache_entries.size() >= max_entries) {
+                            auto victim = std::min_element(cache_entries.begin(), cache_entries.end(),
+                                                           [](const PrefixCacheEntry& a, const PrefixCacheEntry& b) {
+                                                               return a.lru_tick < b.lru_tick;
+                                                           });
+                            *victim = std::move(entry);
+                        } else {
+                            cache_entries.push_back(std::move(entry));
+                        }
+                    }
+                }
+            } else {
+                PrefixCacheEntry entry;
+                entry.header_h1 = hdr_hash.h1;
+                entry.header_h2 = hdr_hash.h2;
+                entry.header_bytes = hdr_hash.bytes;
+                entry.header_tok_len = header_tok_len;
+                entry.sys_prefix_len = sys_prefix_len;
+                entry.header_bps = std::move(header_bps);
+                entry.boundaries = std::move(boundaries);
+                entry.tokens = out;
+                entry.breakpoints = bps;
+                entry.lru_tick = tick;
+                if (cache_entries.size() >= max_entries) {
+                    auto victim = std::min_element(cache_entries.begin(), cache_entries.end(),
+                                                   [](const PrefixCacheEntry& a, const PrefixCacheEntry& b) {
+                                                       return a.lru_tick < b.lru_tick;
+                                                   });
+                    *victim = std::move(entry);
+                } else {
+                    cache_entries.push_back(std::move(entry));
+                }
+            }
+        }
+
         if (add_generation_prompt) {
             push_added("<|message_model|>");
             push_added(eff_val == "0" ? "<|content_text|>" : "<|content_thinking|>");
         }
         flush_ord();
+        if (out_system_prefix_len) *out_system_prefix_len = sys_prefix_len;
+        if (out_cache_breakpoints) *out_cache_breakpoints = std::move(bps);
         return out;
     }
 
     // Qwen 3.5 / 3.8 ChatML piecewise tokenization
     bool enable_thinking = !(reasoning_effort == "none" || reasoning_effort == "off");
-    std::string reasoning_instr;
-    if (enable_thinking) {
-        if (reasoning_effort == "xhigh" || reasoning_effort == "high" || reasoning_effort == "max" || reasoning_effort.empty()) {
-            reasoning_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
-        } else if (reasoning_effort == "low" || reasoning_effort == "minimal") {
-            reasoning_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
-        }
-    }
 
-    size_t lead_sys_end = 0;
-    std::vector<ContentPart> sys_lead_parts;
-    bool sys_has_img = false;
-    while (lead_sys_end < messages.size() && messages[lead_sys_end].role == "system") {
-        auto mp = trimmed_message_parts(messages[lead_sys_end]);
-        if (!mp.empty()) {
-            if (!sys_lead_parts.empty()) sys_lead_parts.push_back(ContentPart{false, "\n\n", 0});
-            for (auto& p : mp) {
-                if (p.is_image) sys_has_img = true;
-                sys_lead_parts.push_back(std::move(p));
+    if (best_idx < 0) {
+        std::string reasoning_instr;
+        if (enable_thinking) {
+            if (reasoning_effort == "xhigh" || reasoning_effort == "high" || reasoning_effort == "max" || reasoning_effort.empty()) {
+                reasoning_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+            } else if (reasoning_effort == "low" || reasoning_effort == "minimal") {
+                reasoning_instr = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
             }
         }
-        ++lead_sys_end;
-    }
-    bool has_sys0 = (lead_sys_end > 0);
-    bool emitted_lead_sys = false;
 
-    if (!tools_json.empty()) {
-        emitted_lead_sys = true;
-        push_added("<|im_start|>");
-        push_ord("system\n");
-        if (!reasoning_instr.empty()) {
-            push_ord(reasoning_instr);
-            push_ord("\n\n");
+        struct SysSegment {
+            std::vector<ContentPart> parts;
+            bool has_bp = false;
+        };
+        std::vector<SysSegment> sys_segments;
+        bool sys_has_img = false;
+        for (size_t i = 0; i < lead_sys_end; ++i) {
+            auto mp = trimmed_message_parts(messages[i]);
+            if (!mp.empty()) {
+                SysSegment seg;
+                seg.has_bp = msg_has_bp(messages[i]);
+                for (auto& p : mp) {
+                    if (p.is_image) sys_has_img = true;
+                    seg.parts.push_back(std::move(p));
+                }
+                sys_segments.push_back(std::move(seg));
+            }
         }
-        push_ord("# Tools\n\nYou have access to the following functions:\n\n<tools>");
-        for (const auto& tj : tools_json) {
-            push_ord("\n");
-            push_ord(tj);
-        }
-        push_ord("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n");
-        push_added("<tool_call>");
-        push_ord("\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
-                 "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
-                 "</parameter>\n</function>\n");
-        push_added("</tool_call>");
-        push_ord("\n\n<IMPORTANT>\nReminder:\n"
-                 "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ");
-        push_added("<tool_call>");
-        push_added("</tool_call>");
-        push_ord(" XML tags\n"
-                 "- Required parameters MUST be specified\n"
-                 "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
-                 "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
-                 "</IMPORTANT>");
-        if (!sys_lead_parts.empty()) {
-            push_ord("\n\n");
-            push_parts(sys_lead_parts);
-        }
-        push_added("<|im_end|>");
-        push_ord("\n");
-    } else if (has_sys0) {
-        if (!sys_lead_parts.empty()) {
+        bool has_sys0 = (lead_sys_end > 0);
+        bool emitted_lead_sys = false;
+
+        auto emit_sys_lead = [&](bool followed_by_tools) {
+            for (size_t si = 0; si < sys_segments.size(); ++si) {
+                push_parts(sys_segments[si].parts);
+                const bool is_last_seg = (si + 1 == sys_segments.size());
+                if (!is_last_seg) {
+                    push_ord("\n\n");
+                    if (sys_segments[si].has_bp && !sys_has_img) record_bp();
+                } else if (followed_by_tools) {
+                    push_ord("\n\n");
+                    // Record static system prefix breakpoint right before "# Tools" (token-invariant after "\n\n" before '#')
+                    if (!sys_has_img) record_bp();
+                }
+            }
+        };
+
+        auto tool_has_bp = [&](size_t idx) -> bool {
+            for (size_t bi : tool_breakpoint_indices) {
+                if (bi == idx) return true;
+            }
+            return false;
+        };
+
+        if (!tools_json.empty()) {
             emitted_lead_sys = true;
             push_added("<|im_start|>");
             push_ord("system\n");
@@ -1488,9 +2043,59 @@ std::vector<int> Tokenizer::encode_chat_template(
                 push_ord(reasoning_instr);
                 push_ord("\n\n");
             }
-            push_parts(sys_lead_parts);
+            if (system_before_tools && !sys_segments.empty()) {
+                emit_sys_lead(/*followed_by_tools=*/true);
+            }
+            push_ord("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+            for (size_t ti = 0; ti < tools_json.size(); ++ti) {
+                push_ord(tools_json[ti]);
+                push_ord("\n");
+                // Explicit tool-level cache_control breakpoint (token-invariant after "\n" before '{' or '<')
+                if (ti + 1 < tools_json.size() && tool_has_bp(ti) && !sys_has_img) {
+                    record_bp();
+                }
+            }
+            push_ord("</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n");
+            push_added("<tool_call>");
+            push_ord("\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                     "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+                     "</parameter>\n</function>\n");
+            push_added("</tool_call>");
+            push_ord("\n\n<IMPORTANT>\nReminder:\n"
+                     "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ");
+            push_added("<tool_call>");
+            push_added("</tool_call>");
+            push_ord(" XML tags\n"
+                     "- Required parameters MUST be specified\n"
+                     "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                     "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                     "</IMPORTANT>");
+            if (!system_before_tools && !sys_segments.empty()) {
+                push_ord("\n\n");
+                emit_sys_lead(/*followed_by_tools=*/false);
+            }
             push_added("<|im_end|>");
             push_ord("\n");
+        } else if (has_sys0) {
+            if (!sys_segments.empty()) {
+                emitted_lead_sys = true;
+                push_added("<|im_start|>");
+                push_ord("system\n");
+                if (!reasoning_instr.empty()) {
+                    push_ord(reasoning_instr);
+                    push_ord("\n\n");
+                }
+                emit_sys_lead(/*followed_by_tools=*/false);
+                push_added("<|im_end|>");
+                push_ord("\n");
+            } else if (!reasoning_instr.empty()) {
+                emitted_lead_sys = true;
+                push_added("<|im_start|>");
+                push_ord("system\n");
+                push_ord(reasoning_instr);
+                push_added("<|im_end|>");
+                push_ord("\n");
+            }
         } else if (!reasoning_instr.empty()) {
             emitted_lead_sys = true;
             push_added("<|im_start|>");
@@ -1499,21 +2104,17 @@ std::vector<int> Tokenizer::encode_chat_template(
             push_added("<|im_end|>");
             push_ord("\n");
         }
-    } else if (!reasoning_instr.empty()) {
-        emitted_lead_sys = true;
-        push_added("<|im_start|>");
-        push_ord("system\n");
-        push_ord(reasoning_instr);
-        push_added("<|im_end|>");
-        push_ord("\n");
-    }
 
-    if (out_system_prefix_len && emitted_lead_sys && !sys_has_img) {
         flush_ord();
-        *out_system_prefix_len = out.size();
+        if (emitted_lead_sys && !sys_has_img) {
+            sys_prefix_len = out.size();
+        }
+        header_tok_len = out.size();
+        if (max_entries > 0 && track_bps) header_bps = bps;
     }
 
-    for (size_t i = lead_sys_end; i < messages.size(); ++i) {
+    for (size_t k = start_body; k < n_body; ++k) {
+        const size_t i = lead_sys_end + k;
         const auto& m = messages[i];
         auto parts = trimmed_message_parts(m);
         if (m.role == "system") {
@@ -1523,6 +2124,7 @@ std::vector<int> Tokenizer::encode_chat_template(
                 push_parts(parts);
                 push_added("<|im_end|>");
                 push_ord("\n");
+                if (msg_has_bp(m)) record_bp();
             }
         } else if (m.role == "user") {
             push_added("<|im_start|>");
@@ -1530,6 +2132,7 @@ std::vector<int> Tokenizer::encode_chat_template(
             push_parts(parts);
             push_added("<|im_end|>");
             push_ord("\n");
+            if (msg_has_bp(m)) record_bp();
         } else if (m.role == "assistant") {
             std::string rc = trim_ws(m.reasoning_content);
             push_added("<|im_start|>");
@@ -1561,16 +2164,11 @@ std::vector<int> Tokenizer::encode_chat_template(
                         try {
                             Json args = parse_json(tc.arguments_json);
                             if (args.is_object()) {
-                                std::vector<std::string> keys;
-                                keys.reserve(args.as_object().size());
-                                for (const auto& [k, _] : args.as_object()) keys.push_back(k);
-                                std::sort(keys.begin(), keys.end());
-                                for (const auto& k : keys) {
-                                    const Json& v = args[k];
+                                for (const auto& [ak, av] : args.as_object()) {
                                     push_ord("<parameter=");
-                                    push_ord(k);
+                                    push_ord(ak);
                                     push_ord(">\n");
-                                    push_ord(v.is_string() ? v.as_string() : v.dump());
+                                    push_ord(av.is_string() ? av.as_string() : av.dump());
                                     push_ord("\n</parameter>\n");
                                 }
                             }
@@ -1582,6 +2180,7 @@ std::vector<int> Tokenizer::encode_chat_template(
             }
             push_added("<|im_end|>");
             push_ord("\n");
+            if (msg_has_bp(m)) record_bp();
         } else if (m.role == "tool") {
             bool prev_is_tool = (i > lead_sys_end && messages[i - 1].role == "tool");
             bool next_is_tool = (i + 1 < messages.size() && messages[i + 1].role == "tool");
@@ -1598,6 +2197,72 @@ std::vector<int> Tokenizer::encode_chat_template(
             if (!next_is_tool) {
                 push_added("<|im_end|>");
                 push_ord("\n");
+                if (msg_has_bp(m)) record_bp();
+            } else if (msg_has_bp(m)) {
+                record_bp();
+            }
+        }
+        flush_ord();
+        if (max_entries > 0) {
+            boundaries.push_back(PrefixCacheEntry::MsgBoundary{
+                msg_h1[k], msg_h2[k], msg_bytes[k], out.size(), bps.size()
+            });
+        }
+    }
+
+    if (max_entries > 0 && out.size() <= kMaxCachedTokens) {
+        const uint64_t tick = ++cache_tick;
+        if (best_idx >= 0) {
+            auto& existing = cache_entries[static_cast<size_t>(best_idx)];
+            existing.lru_tick = tick;
+            if (n_body > best_matched) {
+                if (best_matched == existing.boundaries.size()) {
+                    existing.tokens = out;
+                    existing.breakpoints = bps;
+                    existing.boundaries = std::move(boundaries);
+                } else {
+                    PrefixCacheEntry entry;
+                    entry.header_h1 = hdr_hash.h1;
+                    entry.header_h2 = hdr_hash.h2;
+                    entry.header_bytes = hdr_hash.bytes;
+                    entry.header_tok_len = header_tok_len;
+                    entry.sys_prefix_len = sys_prefix_len;
+                    entry.header_bps = std::move(header_bps);
+                    entry.boundaries = std::move(boundaries);
+                    entry.tokens = out;
+                    entry.breakpoints = bps;
+                    entry.lru_tick = tick;
+                    if (cache_entries.size() >= max_entries) {
+                        auto victim = std::min_element(cache_entries.begin(), cache_entries.end(),
+                                                       [](const PrefixCacheEntry& a, const PrefixCacheEntry& b) {
+                                                           return a.lru_tick < b.lru_tick;
+                                                       });
+                        *victim = std::move(entry);
+                    } else {
+                        cache_entries.push_back(std::move(entry));
+                    }
+                }
+            }
+        } else {
+            PrefixCacheEntry entry;
+            entry.header_h1 = hdr_hash.h1;
+            entry.header_h2 = hdr_hash.h2;
+            entry.header_bytes = hdr_hash.bytes;
+            entry.header_tok_len = header_tok_len;
+            entry.sys_prefix_len = sys_prefix_len;
+            entry.header_bps = std::move(header_bps);
+            entry.boundaries = std::move(boundaries);
+            entry.tokens = out;
+            entry.breakpoints = bps;
+            entry.lru_tick = tick;
+            if (cache_entries.size() >= max_entries) {
+                auto victim = std::min_element(cache_entries.begin(), cache_entries.end(),
+                                               [](const PrefixCacheEntry& a, const PrefixCacheEntry& b) {
+                                                   return a.lru_tick < b.lru_tick;
+                                               });
+                *victim = std::move(entry);
+            } else {
+                cache_entries.push_back(std::move(entry));
             }
         }
     }
@@ -1616,6 +2281,8 @@ std::vector<int> Tokenizer::encode_chat_template(
     }
 
     flush_ord();
+    if (out_system_prefix_len) *out_system_prefix_len = sys_prefix_len;
+    if (out_cache_breakpoints) *out_cache_breakpoints = std::move(bps);
     return out;
 }
 

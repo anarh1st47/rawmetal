@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -23,6 +24,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace mi;
@@ -35,49 +37,78 @@ static void print_usage() {
         "  mometal chat      --model <dir> [options]\n"
         "  mometal bench     --model <dir> [--prompt-tokens N] [--gen-tokens N] [options]\n"
         "  mometal verify    --model <dir> --tokens 1,2,3 [--top 10]\n"
+        "  mometal eval-ppl  --model <dir> --tokens-file <path> [--prefix-len 256] [--save-ref <file> | --eval-ref <file>]\n"
         "  mometal serve     --model <dir> [--host 127.0.0.1] [--port 8089] [options]\n"
-        "  mometal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--layers all|0-63] [--workers N]\n\n"
+        "  mometal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows 64|256|32] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n\n"
         "Options:\n"
-        "  --max-tokens N       Max tokens to generate (default: 256)\n"
-        "  --max-seq N          KV cache capacity for full-attention layers (default: 8192)\n"
-        "  --kv-bits N          Full-attention KV cache precision: 16|8|4 (default: 8)\n"
-        "  --sparse-kv-budget N Optional Quest query-aware block-sparse decode budget (0 = exact dense, e.g. 8192 or 12288)\n"
-        "  --temp T             Sampling temperature, 0 = greedy (default: 0.0)\n"
-        "  --top-k K            Top-k cutoff (default: 20)\n"
-        "  --top-p P            Nucleus top-p (default: 0.95)\n"
-        "  --presence-penalty P Presence penalty (default: 0.0)\n"
-        "  --effort LEVEL       Reasoning effort: none|minimal|low|medium|high|xhigh (default: none)\n"
-        "  --system TEXT        System prompt\n"
-        "  --raw                Skip chat template, tokenize prompt directly\n"
-        "  --mtp MODE           MTP speculative decoding: auto|off|<path> (default: auto)\n"
-        "  --mtp-depth N        Number of speculative draft tokens per round (default: auto [5 Qwen, 3 Inkling])\n"
-        "  --dflash DIR         DFlash 2 block-diffusion speculative drafter directory (e.g. Qwen3.8-27B-DFlash2)\n"
-        "  --no-pld             Disable 4-gram prompt-lookup copy drafting\n"
-        "  --ane-models DIR     Single-copy ANE-Share MLP directory: auto|off|<dir> (default: auto; falls back to GPU-only)\n"
-        "  --ane-tag TAG        ANE model tag (e.g. hf4, lut4, nf4; default: auto per chip gen)\n"
-        "  --ane-share          Enable single-copy ANE-Share (auto-builds .mlmodelc natively in C++ if missing!)\n"
-        "  --cache-dir DIR      Enable disk-backed prefix/state cache in DIR\n"
-        "  --no-nvfp4-act       Inkling: skip NVFP4 activation rounding (faster, slight diff)\n"
+        "  --max-tokens N         Max tokens to generate (default: 256)\n"
+        "  --max-seq N            KV cache capacity for full-attention layers (default: 8192)\n"
+        "  --kv-bits N            Full-attention KV cache precision: 16|8|4 (default: 8)\n"
+        "  --sparse-kv-budget N   Optional Quest query-aware block-sparse decode budget (0 = exact dense, e.g. 8192 or 12288)\n"
+        "  --temp T               Sampling temperature, 0 = greedy (default: 0.0)\n"
+        "  --top-k K              Top-k cutoff (default: 20)\n"
+        "  --top-p P              Nucleus top-p (default: 0.95)\n"
+        "  --presence-penalty P   Presence penalty (default: 0.0)\n"
+        "  --seed N               RNG seed for stochastic sampling (default: 42)\n"
+        "  --effort LEVEL         Reasoning effort: none|minimal|low|medium|high|xhigh (default: none)\n"
+        "  --system TEXT          System prompt\n"
+        "  --raw                  Skip chat template, tokenize prompt directly\n"
+        "  --mtp MODE             MTP speculative decoding: auto|off|<path> (default: auto)\n"
+        "  --mtp-depth N          Number of speculative draft tokens per round (default: auto [5 Qwen, 3 Inkling])\n"
+        "  --dflash [DIR]         DFlash 2 speculative drafter: auto|off|<dir> (default: auto; falls back to MTP)\n"
+        "  --no-dflash            Disable DFlash 2 speculative drafter (use built-in MTP)\n"
+        "  --no-pld               Disable suffix-cache & Wide-DAG prompt-lookup speculative drafting\n"
+        "  --suffix-dir DIR       Index source/text directory into suffix cache for speculative drafting (repeatable)\n"
+        "  --ane-models DIR       ANE MLP directory: auto|off|<dir> (default: auto; falls back to GPU-only)\n"
+        "  --ane-tag TAG          ANE model tag (e.g. hf4, lut4, nf4; default: auto per chip gen)\n"
+        "  --ane-rows N           ANE MLP batch rows per dispatch: 64|256|32 (default: auto-prefer unified r64-c4d when present)\n"
+        "  --ane-layout MODE      ANE MLP tensor layout: conv4d|linear2d (default: conv4d for build-ane; alias: --ane-conv4d / --ane-linear2d)\n"
+        "  --ane-share            Enable single-copy ANE-Share (default: on; auto-builds .mlmodelc natively in C++ if missing)\n"
+        "  --no-ane-share         Disable single-copy ANE-Share (GPU-only fallback without /Library/Caches/com.apple.aned)\n"
+        "  --cache-dir DIR        Enable disk-backed prefix/state cache in DIR\n"
+        "  --max-disk-cache-gb N  Disk prefix cache size cap in GiB (default: 6; 0 = unlimited)\n"
+        "  --model-name ID        Model ID reported by HTTP server (default: basename of --model)\n"
+        "  --cors-origin ORIGIN   CORS Access-Control-Allow-Origin header in serve mode (default: '*'; empty to omit)\n"
+        "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
+        "  --no-nvfp4-act         Inkling: skip NVFP4 activation rounding (faster, slight diff)\n"
     );
+}
+
+static std::string default_model_id(const std::string& model_dir) {
+    namespace fs = std::filesystem;
+    std::string cleaned = model_dir;
+    while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();
+    fs::path p(cleaned);
+    std::string base = p.filename().string();
+    if (base.empty() || base == "." || base == "..") {
+        std::error_code ec;
+        fs::path canon = fs::weakly_canonical(p, ec);
+        if (!ec) {
+            std::string cbase = canon.filename().string();
+            if (!cbase.empty()) base = cbase;
+        }
+    }
+    return base.empty() ? cleaned : base;
 }
 
 static std::unique_ptr<Model> load_model(
     MetalContext& ctx, const std::string& dir, int max_seq, bool exact_nvfp4_act,
     const std::string& mtp_dir, int mtp_depth, bool enable_pld,
     const std::string& ane_models_dir, const std::string& ane_tag, int kv_bits, bool kv_bits_explicit,
-    int ane_share_layers, int sparse_kv_budget = 0, const std::string& dflash_dir = ""
+    int ane_share_layers, bool ane_share_explicit, int sparse_kv_budget = 0,
+    const std::string& dflash_dir = "", bool dflash_explicit = false, int ane_rows = 256
 ) {
     Json cfg = parse_json(read_file_to_string(dir + "/config.json"));
     std::string mtype = cfg["model_type"].as_string();
     if (mtype == "qwen3_5" || mtype == "qwen3_5_text") {
         int q_depth = (mtp_depth > 0) ? mtp_depth : 5;
-        return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag, kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir);
+        return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag, kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir, ane_rows);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
         if (kv_bits_explicit && kv_bits != 16) ignored.push_back("--kv-bits");
-        if (!dflash_dir.empty() && dflash_dir != "off" && dflash_dir != "none") ignored.push_back("--dflash");
-        if (ane_share_layers > 0) ignored.push_back("--ane-share");
+        if (dflash_explicit && !dflash_dir.empty() && dflash_dir != "off" && dflash_dir != "none") ignored.push_back("--dflash");
+        if (ane_share_explicit && ane_share_layers > 0) ignored.push_back("--ane-share");
         if (ane_models_dir != "auto" && ane_models_dir != "off" && ane_models_dir != "none") ignored.push_back("--ane-models");
         if (sparse_kv_budget > 0) ignored.push_back("--sparse-kv-budget");
         if (!ignored.empty()) {
@@ -127,16 +158,26 @@ int main(int argc, char** argv) {
     std::string save_ref_path;
     std::string eval_ref_path;
     std::string mtp_dir = "auto";
-    std::string dflash_dir;
+    std::string dflash_dir = "auto";
+    bool mtp_explicit = false;
+    bool dflash_explicit = false;
     std::string ane_models_dir = "auto";
     std::string ane_tag = "auto";
     std::string ane_out_dir;
     std::string ane_format = "auto";
     std::string ane_layers_spec = "all";
     float ane_alpha = 0.85f;
+    int ane_rows = 256;
+    bool ane_rows_explicit = false;
+    bool ane_conv4d = true;
+    bool ane_conv4d_explicit = false;
     int ane_workers = 0; // 0 = auto min(12, hardware_concurrency)
     bool ane_mse_clip = true;
     std::string cache_dir;
+    std::string model_name;
+    std::string cors_origin = "*";
+    bool enable_keep_warm = true;
+    int max_disk_cache_gb = 6;
     std::vector<std::string> suffix_dirs;
     int mtp_depth = 0; // 0 = auto per arch (5 Qwen, 3 Inkling)
     int port = 8089;
@@ -144,7 +185,8 @@ int main(int argc, char** argv) {
     int max_seq = 8192;
     int kv_bits = 8;
     bool kv_bits_explicit = false;
-    int ane_share_layers = 0;
+    int ane_share_layers = 64;
+    bool ane_share_explicit = false;
     int sparse_kv_budget = 0;
     int prompt_tokens_bench = 128;
     int gen_tokens_bench = 64;
@@ -184,25 +226,43 @@ int main(int argc, char** argv) {
             else if (a == "--top") top_verify = std::stoi(next());
             else if (a == "--prompt-tokens") prompt_tokens_bench = std::stoi(next());
             else if (a == "--gen-tokens") gen_tokens_bench = std::stoi(next());
-            else if (a == "--mtp") mtp_dir = next();
+            else if (a == "--mtp") { mtp_dir = next(); mtp_explicit = true; }
             else if (a == "--mtp-depth") mtp_depth = std::stoi(next());
-            else if (a == "--dflash") dflash_dir = next();
+            else if (a == "--dflash") {
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    dflash_dir = argv[++i];
+                } else {
+                    dflash_dir = "auto";
+                }
+                dflash_explicit = true;
+            }
+            else if (a == "--no-dflash") { dflash_dir = "off"; dflash_explicit = true; }
             else if (a == "--no-pld") enable_pld = false;
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-tag") ane_tag = next();
+            else if (a == "--ane-rows") { ane_rows = std::stoi(next()); ane_rows_explicit = true; }
+            else if (a == "--ane-layout") {
+                std::string lay = next();
+                if (lay == "conv4d" || lay == "4d") { ane_conv4d = true; ane_conv4d_explicit = true; }
+                else if (lay == "linear2d" || lay == "2d") { ane_conv4d = false; ane_conv4d_explicit = true; }
+                else throw std::runtime_error("Invalid --ane-layout (expected conv4d or linear2d): " + lay);
+            }
+            else if (a == "--ane-conv4d") { ane_conv4d = true; ane_conv4d_explicit = true; }
+            else if (a == "--ane-linear2d") { ane_conv4d = false; ane_conv4d_explicit = true; }
             else if (a == "--out") ane_out_dir = next();
             else if (a == "--format") ane_format = next();
             else if (a == "--layers") ane_layers_spec = next();
             else if (a == "--workers") ane_workers = std::stoi(next());
             else if (a == "--alpha") ane_alpha = std::stof(next());
             else if (a == "--no-mse-clip") ane_mse_clip = false;
-            else if (a == "--ane-share") ane_share_layers = 64;
-            else if (a == "--ane-share-layers") {
-                (void)next();
-                std::fprintf(stderr, "[mometal] Note: --ane-share-layers is deprecated; ANE uses strict all-layer single-copy sharing (else GPU-only fallback).\n");
-            }
+            else if (a == "--ane-share") { ane_share_layers = 64; ane_share_explicit = true; }
+            else if (a == "--no-ane-share") { ane_share_layers = 0; ane_share_explicit = true; }
             else if (a == "--sparse-kv-budget") sparse_kv_budget = std::stoi(next());
             else if (a == "--cache-dir") cache_dir = next();
+            else if (a == "--max-disk-cache-gb") max_disk_cache_gb = std::stoi(next());
+            else if (a == "--model-name") model_name = next();
+            else if (a == "--cors-origin") cors_origin = next();
+            else if (a == "--no-keep-warm") enable_keep_warm = false;
             else if (a == "--suffix-dir") suffix_dirs.push_back(next());
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
@@ -214,6 +274,10 @@ int main(int argc, char** argv) {
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Argument error: %s\n", ex.what());
         return 1;
+    }
+
+    if (mtp_explicit && !dflash_explicit) {
+        dflash_dir = "off";
     }
 
     if (model_dir.empty()) {
@@ -252,12 +316,26 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Error: --workers must be >= 0 (got %d).\n", ane_workers);
         return 1;
     }
+    if (ane_rows <= 0 || (ane_rows % 16) != 0 || ane_rows > 512) {
+        std::fprintf(stderr, "Error: --ane-rows must be a multiple of 16 in 16..512 (got %d).\n", ane_rows);
+        return 1;
+    }
     if (sparse_kv_budget < 0) {
         std::fprintf(stderr, "Error: --sparse-kv-budget must be >= 0 (got %d).\n", sparse_kv_budget);
         return 1;
     }
+    if (max_disk_cache_gb < 0) {
+        std::fprintf(stderr, "Error: --max-disk-cache-gb must be >= 0 (got %d).\n", max_disk_cache_gb);
+        return 1;
+    }
+    if (cors_origin.find('\r') != std::string::npos || cors_origin.find('\n') != std::string::npos) {
+        std::fprintf(stderr, "Error: --cors-origin must not contain CR or LF characters.\n");
+        return 1;
+    }
+    const uint64_t cache_max_bytes = static_cast<uint64_t>(max_disk_cache_gb) * 1024ull * 1024ull * 1024ull;
 
     if (cmd == "build-ane") {
+        if (!ane_rows_explicit) ane_rows = 64; // Unified r64-c4d default (explicit --ane-rows 256|64|32 still honored)
         @autoreleasepool {
             AneBuildOptions bopt;
             bopt.model_dir = model_dir;
@@ -267,6 +345,8 @@ int main(int argc, char** argv) {
             bopt.layers_spec = ane_layers_spec;
             bopt.alpha = ane_alpha;
             bopt.mse_clip = ane_mse_clip;
+            bopt.rows = ane_rows;
+            bopt.conv4d = ane_conv4d;
             bopt.workers = ane_workers;
             AneBuildResult r = build_ane_mlps_native(bopt);
             if (!r.ok) {
@@ -277,14 +357,98 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Unified r64-c4d auto-default:
+    // When --ane-rows is omitted and --ane-models is auto (and --ane-linear2d was not forced),
+    // automatically prefer the unified r64-c4d pack when present, or default fresh auto-builds
+    // to r64-c4d if no legacy r256 pack exists. Explicit --ane-rows 256|64|32 remains selectable.
+    if (!ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 &&
+        !(ane_conv4d_explicit && !ane_conv4d)) {
+        std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
+        std::string r64_c4d = default_ane_cache_dir(model_dir, want_fmt, 64, /*conv4d=*/true);
+        auto has_pack = [&](const std::string& dir) {
+            return std::filesystem::is_directory(dir) &&
+                   std::filesystem::is_directory(dir + "/L0_mlp_p0_" + want_fmt + ".mlmodelc");
+        };
+        if (has_pack(r64_c4d)) {
+            ane_rows = 64;
+            ane_models_dir = r64_c4d;
+        } else {
+            std::string r256_c4d = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/true);
+            std::string r256_2d  = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/false);
+            bool has_legacy_256 = std::filesystem::is_directory(model_dir + "/ane-models") ||
+                                  std::filesystem::is_directory(model_dir + "-ane") ||
+                                  has_pack(r256_c4d) || has_pack(r256_2d);
+            if (!has_legacy_256) ane_rows = 64;
+        }
+    }
+
+    // When --ane-conv4d / --ane-layout conv4d is requested with --ane-models auto, resolve (and auto-build if missing)
+    // the native 4D conv1x1 pack (-r<rows>-c4d) while leaving existing 2D packs untouched by default.
+    if (ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto" && ane_share_layers > 0) {
+        std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
+        std::string c4d_dir = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
+        if (!std::filesystem::is_directory(c4d_dir) ||
+            !std::filesystem::is_directory(c4d_dir + "/L0_mlp_p0_" + want_fmt + ".mlmodelc")) {
+            AneBuildOptions bopt;
+            bopt.model_dir = model_dir;
+            bopt.out_dir = c4d_dir;
+            bopt.format = want_fmt;
+            bopt.tag = want_fmt;
+            bopt.rows = ane_rows;
+            bopt.conv4d = true;
+            AneBuildResult br = build_ane_mlps_native(bopt);
+            if (br.ok) ane_models_dir = br.out_dir;
+        } else {
+            ane_models_dir = c4d_dir;
+        }
+    }
+
     try {
+        const bool need_tokenizer = (cmd == "serve" || cmd == "run" || cmd == "chat");
+        Tokenizer tok;
+        std::thread tok_thread;
+        std::exception_ptr tok_err;
+        double tok_load_ms = 0.0;
+        bool tok_started = false;
+        struct TokJoinGuard {
+            std::thread& t;
+            ~TokJoinGuard() { if (t.joinable()) t.join(); }
+        } tok_join_guard{tok_thread};
+
+        // Overlap CPU tokenizer loading with GPU/ANE model initialization for interactive/serving commands
+        if (need_tokenizer) {
+            std::string pre_arch;
+            try {
+                Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
+                std::string mtype = cfg["model_type"].as_string();
+                if (mtype == "qwen3_5" || mtype == "qwen3_5_text") pre_arch = "qwen38";
+                else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
+            } catch (...) {}
+            if (!pre_arch.empty()) {
+                tok_started = true;
+                tok_thread = std::thread([&tok, &tok_err, &tok_load_ms, model_dir, pre_arch]() {
+                    @autoreleasepool {
+                        try {
+                            auto t0 = std::chrono::steady_clock::now();
+                            tok.load(model_dir, pre_arch);
+                            tok_load_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t0).count();
+                        } catch (...) {
+                            tok_err = std::current_exception();
+                        }
+                    }
+                });
+            }
+        }
+
         // Bounded @autoreleasepool for model initialization so all transient shader/load Obj-C objects drain before serving!
         std::unique_ptr<MetalContext> ctx_ptr;
         std::unique_ptr<Model> model;
         @autoreleasepool {
             ctx_ptr = std::make_unique<MetalContext>();
             model = load_model(*ctx_ptr, model_dir, max_seq, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
-                               ane_models_dir, ane_tag, kv_bits, kv_bits_explicit, ane_share_layers, sparse_kv_budget, dflash_dir);
+                               ane_models_dir, ane_tag, kv_bits, kv_bits_explicit, ane_share_layers, ane_share_explicit,
+                               sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows);
         }
         malloc_zone_pressure_relief(nullptr, 0);
         MetalContext& ctx = *ctx_ptr;
@@ -500,17 +664,33 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (cmd == "profile") {
-            @autoreleasepool {
-                model->profile_ops();
-                return 0;
-            }
-        }
-
         if (cmd == "bench") {
             @autoreleasepool {
-                std::vector<int> fake_prompt(static_cast<size_t>(prompt_tokens_bench), 100);
-                model->forward_greedy(100);
+                // Deterministic non-repetitive token stream across a safe non-special vocab range
+                // so synthetic benchmarks do not artificially trigger SuffixCache/Wide-DAG copy mode.
+                const int img_tok = model->image_token_id();
+                int safe_lo = std::min(256, std::max(0, info.vocab_size - 1));
+                int safe_hi = std::min(std::max(safe_lo + 1, info.vocab_size - 256), 32768);
+                if (safe_hi <= safe_lo) {
+                    safe_lo = 0;
+                    safe_hi = std::max(1, info.vocab_size);
+                }
+                const uint32_t safe_span = static_cast<uint32_t>(safe_hi - safe_lo);
+                std::vector<int> fake_prompt(static_cast<size_t>(prompt_tokens_bench));
+                uint64_t rng = 0x9E3779B97F4A7C15ull;
+                for (int i = 0; i < prompt_tokens_bench; ++i) {
+                    int tid = safe_lo;
+                    for (int attempt = 0; attempt < 16; ++attempt) {
+                        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+                        int cand = safe_lo + static_cast<int>((rng >> 33) % safe_span);
+                        if (cand != img_tok && !is_eos_token(cand, info.eos_token_ids)) {
+                            tid = cand;
+                            break;
+                        }
+                    }
+                    fake_prompt[static_cast<size_t>(i)] = tid;
+                }
+                model->forward_greedy(fake_prompt[0]);
                 model->reset();
 
                 StepStats pf{};
@@ -551,7 +731,7 @@ int main(int argc, char** argv) {
 
                 std::printf(
                     "Benchmark (%s, %s)\n"
-                    "  Memory:  weights=%.2f GB (mmap) | cache+MTP=%.2f GB\n"
+                    "  Memory:  weights=%.2f GB (mmap) | cache+spec=%.2f GB\n"
                     "  Load:    %.1f ms\n"
                     "  Prefill: %d tok in %.1f ms (%.1f tok/s)\n"
                     "  Decode:  %d tok in %.1f ms (%.2f tok/s | avg %.2f ms/tok | min %.2f ms/rnd | max %.2f ms/rnd)\n",
@@ -564,14 +744,14 @@ int main(int argc, char** argv) {
                 );
                 if (total_dft > 0) {
                     std::printf(
-                        "  MTP:     accepted=%d/%d (%.1f%%) | %.2f tok/round (%d rounds)\n",
+                        "  Spec:    accepted=%d/%d (%.1f%%) | %.2f tok/round (%d rounds)\n",
                         total_acc, total_dft, 100.0 * total_acc / total_dft,
                         static_cast<double>(emitted) / rounds, rounds
                     );
                 }
 
                 if (!cache_dir.empty() && prompt_tokens_bench >= 2) {
-                    PrefixCacheManager pcm(cache_dir);
+                    PrefixCacheManager pcm(cache_dir, cache_max_bytes);
                     model->reset();
                     std::vector<int> prefix(fake_prompt.begin(), fake_prompt.end() - 1);
                     model->forward(prefix.data(), static_cast<int>(prefix.size()));
@@ -599,13 +779,21 @@ int main(int argc, char** argv) {
         }
 
         // Commands requiring tokenizer
-        Tokenizer tok;
         @autoreleasepool {
             auto tok_t0 = std::chrono::steady_clock::now();
-            tok.load(model_dir, info.arch);
-            auto tok_t1 = std::chrono::steady_clock::now();
-            std::fprintf(stderr, "[mometal] Tokenizer loaded (%d tokens) in %.1f ms\n",
-                         tok.vocab_size(), std::chrono::duration<double, std::milli>(tok_t1 - tok_t0).count());
+            if (tok_thread.joinable()) tok_thread.join();
+            if (tok_err) std::rethrow_exception(tok_err);
+            if (!tok_started) {
+                tok.load(model_dir, info.arch);
+                tok_load_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tok_t0).count();
+            }
+            model->init_suffix_delimiters(tok);
+            double wait_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tok_t0).count();
+            std::fprintf(stderr, "[mometal] Tokenizer loaded (%d tokens) in %.1f ms%s\n",
+                         tok.vocab_size(), tok_started ? wait_ms : tok_load_ms,
+                         tok_started ? " (overlapped)" : "");
 
             if (!suffix_dirs.empty()) {
                 auto st0 = std::chrono::steady_clock::now();
@@ -663,8 +851,11 @@ int main(int argc, char** argv) {
             ServerConfig srv_cfg;
             srv_cfg.host = host;
             srv_cfg.port = port;
-            srv_cfg.model_id = model_dir;
+            srv_cfg.model_id = model_name.empty() ? default_model_id(model_dir) : model_name;
             srv_cfg.cache_dir = cache_dir;
+            srv_cfg.cache_max_bytes = cache_max_bytes;
+            srv_cfg.enable_keep_warm = enable_keep_warm;
+            srv_cfg.cors_origin = cors_origin;
             run_http_server(*model, tok, srv_cfg);
             return 0;
         }
@@ -685,7 +876,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
 
-                PrefixCacheManager disk_cache(cache_dir);
+                PrefixCacheManager disk_cache(cache_dir, cache_max_bytes);
                 int start_idx = 0;
                 double restore_ms = 0.0;
                 if (disk_cache.enabled()) {
@@ -736,7 +927,10 @@ int main(int argc, char** argv) {
                 while (keep) {
                     if (model->position() >= info.max_seq_len) break;
                     sampler.observe(next_tok);
-                    if (sampler.is_greedy() && model->has_mtp()) {
+                    const int rem_toks = max_tokens - generated;
+                    const bool allow_spec = (rem_toks >= 2);
+                    if (allow_spec && sampler.is_greedy() && model->has_mtp()) {
+                        model->set_max_spec_tokens(rem_toks);
                         batch.clear();
                         StepStats ms{};
                         model->forward_mtp_greedy(next_tok, batch, &ms);
@@ -750,7 +944,8 @@ int main(int argc, char** argv) {
                             if (!keep) break;
                         }
                         next_tok = batch.back();
-                    } else if (!sampler.is_greedy() && model->supports_mtp_sampled()) {
+                    } else if (allow_spec && !sampler.is_greedy() && model->supports_mtp_sampled()) {
+                        model->set_max_spec_tokens(rem_toks);
                         batch.clear();
                         StepStats ms{};
                         model->forward_mtp_sampled(next_tok, sampler, batch, &ms);
@@ -772,6 +967,7 @@ int main(int argc, char** argv) {
                         keep = emit_tok(next_tok);
                     }
                 }
+                model->set_max_spec_tokens(0);
                 auto t_dec1 = std::chrono::steady_clock::now();
                 double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
                 std::printf("\n");
@@ -781,7 +977,7 @@ int main(int argc, char** argv) {
                     (pf.gpu_ms > 0.0) ? ((ids.size() - start_idx) / (pf.gpu_ms / 1000.0)) : 0.0,
                     generated, dec_s * 1000.0, (generated > 1 && dec_s > 0.0) ? ((generated - 1) / dec_s) : 0.0);
                 if (mtp_dft > 0) {
-                    std::fprintf(stderr, " | mtp: %d/%d (%.1f%%, %.2f tok/rnd, pld=%d)",
+                    std::fprintf(stderr, " | spec: %d/%d (%.1f%%, %.2f tok/rnd, pld=%d)",
                                  mtp_acc, mtp_dft, 100.0 * mtp_acc / mtp_dft,
                                  static_cast<double>(generated - 1) / std::max(1, mtp_rounds), pld_hits);
                 }
@@ -794,7 +990,7 @@ int main(int argc, char** argv) {
             std::vector<ChatMessage> history;
             if (!system_prompt.empty()) history.push_back(ChatMessage{"system", system_prompt, {}, {}, {}, {}, {}});
             std::vector<int> cached_ids;
-            PrefixCacheManager disk_cache(cache_dir);
+            PrefixCacheManager disk_cache(cache_dir, cache_max_bytes);
             Sampler sampler(sc);
 
             std::fprintf(stderr, "Interactive chat started. Type /reset to clear context, /quit to exit.\n");
@@ -866,12 +1062,15 @@ int main(int argc, char** argv) {
                     bool first_emitted = false;
                     bool keep = (max_tokens > 0) ? emit_chat(next_tok, first_emitted) : false;
                     std::vector<int> batch;
+                    const bool is_inkling = (info.arch == "inkling2");
                     const int spec_max_batch = std::max(8, model->mtp_depth() + 1);
                     while (keep) {
                         if (model->position() >= info.max_seq_len) break;
                         sampler.observe(next_tok);
-                        const bool allow_spec = (max_tokens - gen) >= spec_max_batch;
+                        const int rem_toks = max_tokens - gen;
+                        const bool allow_spec = is_inkling ? (rem_toks >= spec_max_batch) : (rem_toks >= 2);
                         if (allow_spec && sampler.is_greedy() && model->has_mtp()) {
+                            model->set_max_spec_tokens(rem_toks);
                             batch.clear();
                             StepStats ms{};
                             model->forward_mtp_greedy(next_tok, batch, &ms);
@@ -887,6 +1086,7 @@ int main(int argc, char** argv) {
                             }
                             next_tok = batch.back();
                         } else if (allow_spec && !sampler.is_greedy() && model->supports_mtp_sampled()) {
+                            model->set_max_spec_tokens(rem_toks);
                             batch.clear();
                             StepStats ms{};
                             model->forward_mtp_sampled(next_tok, sampler, batch, &ms);
@@ -913,6 +1113,7 @@ int main(int argc, char** argv) {
                             keep = emit_chat(next_tok, emitted_n);
                         }
                     }
+                    model->set_max_spec_tokens(0);
                     if (static_cast<int>(cached_ids.size()) != model->position()) {
                         cached_ids.clear();
                     }
@@ -927,7 +1128,7 @@ int main(int argc, char** argv) {
                                  static_cast<int>(ids.size()) - start_idx, pf.gpu_ms, gen,
                                  (gen > 1 && dt > 0) ? ((gen - 1) / dt) : 0.0);
                     if (mtp_dft > 0) {
-                        std::fprintf(stderr, " | mtp %d/%d", mtp_acc, mtp_dft);
+                        std::fprintf(stderr, " | spec %d/%d", mtp_acc, mtp_dft);
                     }
                     std::fprintf(stderr, "]\n");
                     history.push_back(ChatMessage{"assistant", reply, {}, {}, {}, {}, {}});

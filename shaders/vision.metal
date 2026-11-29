@@ -60,7 +60,7 @@ inline float gelu_exact_f32(float v) {
 }
 
 // ============================================================================
-// 1. Round 24: Native Apple M4 Hardware simdgroup_bfloat8x8 BF16 AMX GEMM!
+// 1. Native Apple9+ Hardware simdgroup_bfloat8x8 BF16 AMX GEMM!
 //    ZERO weight conversion, ZERO activation conversion (pure bfloat4 copies!)
 //    BM=64, BN=64, BK=32, 128 threads, sA[64][36]+sB[64][36]=9.2 KB (3 TGs/core!)
 //    - ACT=0: FP32 output (+ optional bias + optional residual add)
@@ -455,7 +455,7 @@ kernel void vis_bf16_gemm_gelu_exact_f16x(
 #endif
 
 // ============================================================================
-// 2. Round 25: Fused Bilinear 2D PosEmbed Add + Block-0 LayerNorm (FP32 -> BF16)
+// 2. Fused Bilinear 2D PosEmbed Add + Block-0 LayerNorm (FP32 -> BF16)
 // ============================================================================
 
 struct VisNormParams {
@@ -582,7 +582,7 @@ kernel void vis_add_pos_and_norm_f16(
 }
 
 // ============================================================================
-// 3. Round 25: Single-Pass Register-Cached LayerNorm (FP32 -> BF16)
+// 3. Single-Pass Register-Cached LayerNorm (FP32 -> BF16)
 // ============================================================================
 
 kernel void vis_layernorm_f16(
@@ -685,7 +685,7 @@ kernel void vis_layernorm_f16(
 }
 
 // ============================================================================
-// 4. Round 25: 16x-Fewer-Trig Split QKV + 2D Vision RoPE -> Q, K, V FP16
+// 4. 16x-Fewer-Trig Split QKV + 2D Vision RoPE -> Q, K, V FP16
 // ============================================================================
 
 struct VisAttnParams {
@@ -717,7 +717,7 @@ kernel void vis_qkv_rope_split(
     ulong hd = (ulong)p.H * p.Dh;
     ulong qkv_base = (ulong)t * (3u * hd);
 
-    // Round 25: Write Q, K, V in contiguous Head-Major [H, N, Dh] layout for 100% coalesced FlashAttention!
+    // Write Q, K, V in contiguous Head-Major [H, N, Dh] layout for 100% coalesced FlashAttention!
     for (uint h = 0; h < p.H; h++) {
         ulong h_off   = (ulong)h * p.Dh;
         ulong dst_off = ((ulong)h * p.N + t) * p.Dh;
@@ -738,7 +738,7 @@ kernel void vis_qkv_rope_split(
 }
 
 // ============================================================================
-// 5. Round 25: Exact-16KB Bank-Conflict-Free BQ=32, BK=32, D=72 Bidirectional AMX FA2!
+// 5. Exact-16KB Bank-Conflict-Free BQ=32, BK=32, D=72 Bidirectional AMX FA2!
 //    sQ[32][76] + sKV[32][76] + sS[32][32] + sP[32][36] + sAlpha/sInvL = 16,384 B exact!
 //    Outputs native BF16 directly for zero-conversion attn.proj bfloat8x8 GEMM!
 // ============================================================================

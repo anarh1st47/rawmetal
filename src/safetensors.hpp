@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -36,9 +37,15 @@ struct TensorView {
 
     bool valid() const { return buffer != nil; }
     int64_t numel() const {
-        int64_t n = 1;
-        for (int64_t s : shape) n *= s;
-        return shape.empty() ? 0 : n;
+        if (shape.empty()) return 0;
+        uint64_t n = 1;
+        for (int64_t s : shape) {
+            if (s < 0) return 0;
+            uint64_t su = static_cast<uint64_t>(s);
+            if (su != 0 && n > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / su) return 0;
+            n *= su;
+        }
+        return static_cast<int64_t>(n);
     }
 };
 

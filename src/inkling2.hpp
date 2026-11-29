@@ -191,8 +191,6 @@ private:
     id buf_msg_bank_ = nil;      // private f32[4, chunk_size, D]
     id buf_msg_out_ = nil;       // private f32[4, chunk_size, D]
     id buf_read_out_ = nil;      // private f32[3, chunk_size, D]
-    id buf_ctrl_mixed_ = nil;    // private f32[chunk_size, 2*D]
-    id buf_ctrl_state_ = nil;    // private f32[chunk_size, 64]
     id buf_q_in_ = nil;          // private f32[chunk_size, D]
     id buf_k_in_ = nil;          // private f32[chunk_size, D]
     id buf_v_in_ = nil;          // private f32[chunk_size, D]
@@ -291,8 +289,6 @@ private:
     id pso_ink_attn_res_ = nil;
     id pso_ink_attn_res_norm1_ = nil;
     id pso_ink_ctrl_fused_ = nil;
-    id pso_ink_ctrl_prep_ = nil;
-    id pso_ink_ctrl_apply_ = nil;
     id pso_ink_sconv_st_ = nil;
     id pso_ink_sconv_dy_ = nil;
     id pso_ink_q_rel_prep_ = nil;
@@ -329,7 +325,6 @@ private:
     void encode_bf16_mat(id enc, const TensorView& w, uint32_t out_dim, uint32_t in_dim, id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M, bool add_res = false);
     void encode_copy(id enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t count);
     void encode_rmsnorm(id enc, id x_buf, size_t x_off, const TensorView& w, id y_buf, size_t y_off, uint32_t M);
-    void encode_controller(id enc, const ControllerWeights& cw, id x_buf, size_t x_off, id msg_buf, size_t msg_off, id out_buf, size_t out_off, uint32_t M);
     void encode_chunk(id enc, int M, int start_pos, bool compute_logits, bool compute_argmax,
                       bool verify_all_logits = false, bool save_conv_tape = false, bool capture_mtp = false);
     void encode_mtp_observe(id enc, int M, int start_pos);

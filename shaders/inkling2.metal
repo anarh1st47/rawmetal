@@ -10,6 +10,12 @@ inline float sigmoid_f32(float x) {
     return 1.0f / (1.0f + exp(-x));
 }
 
+// Fast-math-safe tanh: Metal fast-math evaluates tanh(x) via (exp(2x)-1)/(exp(2x)+1),
+// which overflows to inf/inf -> NaN for |x| > ~44.36f. For |x| >= 15, tanh(x) == +-1.0f in FP32.
+inline float safe_tanh(float x) {
+    return tanh(clamp(x, -15.0f, 15.0f));
+}
+
 // Branchless bit-exact OCP FP4 E2M1 -> float (3 ALU ops, zero LUT loads!)
 inline float fp4_e2m1_to_f32(uint c) {
     uint mag = c & 7u;
@@ -408,7 +414,7 @@ kernel void inkling_controller_norm_fused(
             ga = fma(bf16_to_f32(gw[r + 0u]), st0, fma(bf16_to_f32(gw[r + 1u]), st1,
                  fma(bf16_to_f32(gw[r + 2u]), st2, fma(bf16_to_f32(gw[r + 3u]), st3, ga))));
         }
-        float v = fma(1.0f - tanh(fa), lx[cnt], tanh(ga) * lm[cnt]);
+        float v = fma(1.0f - safe_tanh(fa), lx[cnt], safe_tanh(ga) * lm[cnt]);
         lx[cnt] = v;
         out_sq = fma(v, v, out_sq);
         cnt++;
@@ -501,8 +507,8 @@ kernel void inkling_controller_apply(
         f_acc = fma(bf16_to_f32(fw[r]), sv, f_acc);
         g_acc = fma(bf16_to_f32(gw[r]), sv, g_acc);
     }
-    float fg = tanh(f_acc);
-    float gn = tanh(g_acc);
+    float fg = safe_tanh(f_acc);
+    float gn = safe_tanh(g_acc);
     ulong idx = (ulong)t * p.D + d;
     out[idx] = fma(1.0f - fg, x[idx], gn * msg[idx]);
 }
@@ -847,59 +853,6 @@ struct RouterParams {
     float route_scale; // 8.0
 };
 
-kernel void inkling_moe_router_topk(
-    const device float*  x         [[buffer(0)]],
-    const device ushort* gate_w    [[buffer(1)]], // bf16 [128, D]
-    const device float*  gate_bias [[buffer(2)]], // f32 [128]
-    device uint*         top_idx   [[buffer(3)]], // [M, 8]
-    device float*        top_w     [[buffer(4)]], // [M, 8]
-    constant RouterParams& p       [[buffer(5)]],
-    uint row                       [[threadgroup_position_in_grid]],
-    uint tid                       [[thread_position_in_threadgroup]]
-) {
-    // Threadgroup = 128 threads (1 thread per expert, or 4 simdgroups each computing 32 experts)
-    if (row >= p.M) return;
-
-    threadgroup float scores[128];
-    threadgroup float biased[128];
-
-    if (tid < p.E) {
-        const device float* xp = x + (ulong)row * p.D;
-        const device ushort* wp = gate_w + (ulong)tid * p.D;
-        float dot = 0.0f;
-        for (uint i = 0; i < p.D; i++) {
-            dot = fma(xp[i], bf16_to_f32(wp[i]), dot);
-        }
-        float sc = sigmoid_f32(dot);
-        scores[tid] = sc;
-        biased[tid] = sc + gate_bias[tid];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0u) {
-        float w_sum = 0.0f;
-        uint chosen[8];
-        float chosen_sc[8];
-        for (uint k = 0; k < p.K; k++) {
-            float best = -INFINITY;
-            uint best_e = 0u;
-            for (uint e = 0; e < p.E; e++) {
-                float b = biased[e];
-                if (b > best) { best = b; best_e = e; }
-            }
-            chosen[k] = best_e;
-            chosen_sc[k] = scores[best_e];
-            w_sum += chosen_sc[k];
-            biased[best_e] = -INFINITY;
-        }
-        float inv = p.route_scale / (w_sum + 1e-20f);
-        for (uint k = 0; k < p.K; k++) {
-            top_idx[(ulong)row * p.K + k] = chosen[k];
-            top_w[(ulong)row * p.K + k]   = chosen_sc[k] * inv;
-        }
-    }
-}
-
 // Fast top-8 selector given router_logits[M, 128] computed by parallel qmm_bf16_f32
 kernel void inkling_router_topk_select(
     const device float* router_logits [[buffer(0)]],
@@ -1151,8 +1104,8 @@ kernel void inkling_moe_nvfp4_w13_swiglu(
         float g = simd_sum(g_acc[jj]) * outer;
         float u = simd_sum(u_acc[jj]) * outer;
         if (lane == 0u) {
-            float act = (p.gate_cap * tanh(g / p.gate_cap)) * sigmoid_f32(g)
-                      * (p.up_cap   * tanh(u / p.up_cap));
+            float act = (p.gate_cap * safe_tanh(g / p.gate_cap)) * sigmoid_f32(g)
+                      * (p.up_cap   * safe_tanh(u / p.up_cap));
             mid_out[(ulong)slot * p.I + (j0 + jj)] = act;
         }
     }
@@ -1270,11 +1223,15 @@ kernel void inkling_mxfp8_quant_act(
     if (row >= p.rows) return;
     const device float* xr = x + (ulong)row * p.width;
     device float* qr = q_out + (ulong)row * p.width;
-    for (uint i = tid; i < p.width; i += tg_size) {
-        float v = xr[i];
+    const float min_normal = as_type<float>(0x00800000u); // 2^-126: prevents FTZ sc=0 -> 0/0 NaN
+    for (uint base = 0u; base < p.width; base += tg_size) {
+        uint i = base + tid;
+        float v = (i < p.width) ? xr[i] : 0.0f;
         float top = simd_max(abs(v));
-        float sc = (top > 0.0f) ? exp2(ceil(log2(top / 448.0f))) : 1.0f;
-        qr[i] = ink_e4m3_round(v / sc) * sc;
+        float sc = (top > 0.0f) ? max(exp2(ceil(log2(top / 448.0f))), min_normal) : 1.0f;
+        if (i < p.width) {
+            qr[i] = ink_e4m3_round(v / sc) * sc;
+        }
     }
 }
 
@@ -1355,8 +1312,8 @@ kernel void inkling_moe_mxfp8_w13_swiglu(
         float g = simd_sum(g_acc[jj]);
         float u = simd_sum(u_acc[jj]);
         if (lane == 0u) {
-            float act = (p.gate_cap * tanh(g / p.gate_cap)) * sigmoid_f32(g)
-                      * (p.up_cap   * tanh(u / p.up_cap));
+            float act = (p.gate_cap * safe_tanh(g / p.gate_cap)) * sigmoid_f32(g)
+                      * (p.up_cap   * safe_tanh(u / p.up_cap));
             mid_out[(ulong)slot * p.I + (j0 + jj)] = act;
         }
     }
@@ -1443,7 +1400,7 @@ kernel void inkling_logit_softcap(
     uint gid                        [[thread_position_in_grid]]
 ) {
     if (gid >= p.N) return;
-    logits[gid] = p.cap * tanh(logits[gid] / p.cap);
+    logits[gid] = p.cap * safe_tanh(logits[gid] / p.cap);
 }
 
 // ============================================================================
@@ -1536,8 +1493,8 @@ kernel void inkling_moe_nvfp4_w13_grouped(
     ulong e_s_base = (ulong)e * twoI * row_grps;
     float w_outer = w13_amax[e] / w13_denom[0];
 
-    threadgroup half  sA[8][36];
-    threadgroup half  sB[32][36];
+    alignas(16) threadgroup half  sA[8][36];
+    alignas(16) threadgroup half  sB[32][36];
     threadgroup float sOut[8][32];
     threadgroup uint  s_slots[8];
     threadgroup uint  s_rows[8];
@@ -1569,22 +1526,23 @@ kernel void inkling_moe_nvfp4_w13_grouped(
             }
 
             uint gn = n0 + r_loc;
+            threadgroup half4* sb_dst = (threadgroup half4*)(&sB[r_loc][c_blk]);
             if (gn < twoI) {
                 uint wi  = (k0 >> 3) + (tid & 3u);
                 uint grp = (k0 + c_blk) >> 4;
                 uint q   = w13_u32[e_w_base + (ulong)gn * row_words + wi];
                 float sc = fp8_e4m3_to_f32(w13_scale[e_s_base + (ulong)gn * row_grps + grp]);
-                sB[c_blk + 0u][r_loc] = half(fp4_e2m1_to_f32(q)        * sc);
-                sB[c_blk + 1u][r_loc] = half(fp4_e2m1_to_f32(q >> 4)   * sc);
-                sB[c_blk + 2u][r_loc] = half(fp4_e2m1_to_f32(q >> 8)   * sc);
-                sB[c_blk + 3u][r_loc] = half(fp4_e2m1_to_f32(q >> 12)  * sc);
-                sB[c_blk + 4u][r_loc] = half(fp4_e2m1_to_f32(q >> 16)  * sc);
-                sB[c_blk + 5u][r_loc] = half(fp4_e2m1_to_f32(q >> 20)  * sc);
-                sB[c_blk + 6u][r_loc] = half(fp4_e2m1_to_f32(q >> 24)  * sc);
-                sB[c_blk + 7u][r_loc] = half(fp4_e2m1_to_f32(q >> 28)  * sc);
+                sb_dst[0] = half4(half(fp4_e2m1_to_f32(q)        * sc),
+                                  half(fp4_e2m1_to_f32(q >> 4)   * sc),
+                                  half(fp4_e2m1_to_f32(q >> 8)   * sc),
+                                  half(fp4_e2m1_to_f32(q >> 12)  * sc));
+                sb_dst[1] = half4(half(fp4_e2m1_to_f32(q >> 16)  * sc),
+                                  half(fp4_e2m1_to_f32(q >> 20)  * sc),
+                                  half(fp4_e2m1_to_f32(q >> 24)  * sc),
+                                  half(fp4_e2m1_to_f32(q >> 28)  * sc));
             } else {
-                #pragma unroll
-                for (uint i = 0; i < 8u; i++) sB[c_blk + i][r_loc] = half(0.0h);
+                sb_dst[0] = half4(0.0h);
+                sb_dst[1] = half4(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1592,7 +1550,7 @@ kernel void inkling_moe_nvfp4_w13_grouped(
             for (uint kk = 0; kk < 32u; kk += 8u) {
                 simdgroup_half8x8 a, b;
                 simdgroup_load(a, &sA[0][kk], 36);
-                simdgroup_load(b, &sB[kk][sg * 8u], 36);
+                simdgroup_load(b, &sB[sg * 8u][kk], 36, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc, a, b, acc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1609,7 +1567,7 @@ kernel void inkling_moe_nvfp4_w13_grouped(
             float g = sOut[ab][2u * j_loc + 0u] * outer;
             float u = sOut[ab][2u * j_loc + 1u] * outer;
             mid_out[(ulong)s_slots[ab] * p.I + j_glob] =
-                (p.gate_cap * tanh(g / p.gate_cap)) * sigmoid_f32(g) * (p.up_cap * tanh(u / p.up_cap));
+                (p.gate_cap * safe_tanh(g / p.gate_cap)) * sigmoid_f32(g) * (p.up_cap * safe_tanh(u / p.up_cap));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1647,8 +1605,8 @@ kernel void inkling_moe_nvfp4_w2_grouped(
     ulong e_s_base = (ulong)e * p.D * row_grps;
     float w_outer = w2_amax[e] / w2_denom[0];
 
-    threadgroup half  sA[8][36];
-    threadgroup half  sB[32][36];
+    alignas(16) threadgroup half  sA[8][36];
+    alignas(16) threadgroup half  sB[32][36];
     threadgroup float sOut[8][32];
     threadgroup uint  s_slots[8];
 
@@ -1675,22 +1633,23 @@ kernel void inkling_moe_nvfp4_w2_grouped(
             }
 
             uint gn = n0 + r_loc;
+            threadgroup half4* sb_dst = (threadgroup half4*)(&sB[r_loc][c_blk]);
             if (gn < p.D) {
                 uint wi  = (k0 >> 3) + (tid & 3u);
                 uint grp = (k0 + c_blk) >> 4;
                 uint q   = w2_u32[e_w_base + (ulong)gn * row_words + wi];
                 float sc = fp8_e4m3_to_f32(w2_scale[e_s_base + (ulong)gn * row_grps + grp]);
-                sB[c_blk + 0u][r_loc] = half(fp4_e2m1_to_f32(q)        * sc);
-                sB[c_blk + 1u][r_loc] = half(fp4_e2m1_to_f32(q >> 4)   * sc);
-                sB[c_blk + 2u][r_loc] = half(fp4_e2m1_to_f32(q >> 8)   * sc);
-                sB[c_blk + 3u][r_loc] = half(fp4_e2m1_to_f32(q >> 12)  * sc);
-                sB[c_blk + 4u][r_loc] = half(fp4_e2m1_to_f32(q >> 16)  * sc);
-                sB[c_blk + 5u][r_loc] = half(fp4_e2m1_to_f32(q >> 20)  * sc);
-                sB[c_blk + 6u][r_loc] = half(fp4_e2m1_to_f32(q >> 24)  * sc);
-                sB[c_blk + 7u][r_loc] = half(fp4_e2m1_to_f32(q >> 28)  * sc);
+                sb_dst[0] = half4(half(fp4_e2m1_to_f32(q)        * sc),
+                                  half(fp4_e2m1_to_f32(q >> 4)   * sc),
+                                  half(fp4_e2m1_to_f32(q >> 8)   * sc),
+                                  half(fp4_e2m1_to_f32(q >> 12)  * sc));
+                sb_dst[1] = half4(half(fp4_e2m1_to_f32(q >> 16)  * sc),
+                                  half(fp4_e2m1_to_f32(q >> 20)  * sc),
+                                  half(fp4_e2m1_to_f32(q >> 24)  * sc),
+                                  half(fp4_e2m1_to_f32(q >> 28)  * sc));
             } else {
-                #pragma unroll
-                for (uint i = 0; i < 8u; i++) sB[c_blk + i][r_loc] = half(0.0h);
+                sb_dst[0] = half4(0.0h);
+                sb_dst[1] = half4(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1698,7 +1657,7 @@ kernel void inkling_moe_nvfp4_w2_grouped(
             for (uint kk = 0; kk < 32u; kk += 8u) {
                 simdgroup_half8x8 a, b;
                 simdgroup_load(a, &sA[0][kk], 36);
-                simdgroup_load(b, &sB[kk][sg * 8u], 36);
+                simdgroup_load(b, &sB[sg * 8u][kk], 36, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc, a, b, acc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1745,8 +1704,8 @@ kernel void inkling_moe_mxfp8_w13_grouped(
     ulong e_w_base = (ulong)e * twoI * row_words;
     ulong e_s_base = (ulong)e * twoI * row_grps;
 
-    threadgroup half  sA[8][36];
-    threadgroup half  sB[32][36];
+    alignas(16) threadgroup half  sA[8][36];
+    alignas(16) threadgroup half  sB[32][36];
     threadgroup float sOut[8][32];
     threadgroup uint  s_slots[8];
     threadgroup uint  s_rows[8];
@@ -1778,23 +1737,24 @@ kernel void inkling_moe_mxfp8_w13_grouped(
             }
 
             uint gn = n0 + r_loc;
+            threadgroup half4* sb_dst = (threadgroup half4*)(&sB[r_loc][c_blk]);
             if (gn < twoI) {
                 uint wi = (k0 >> 2) + (tid & 3u) * 2u;
                 uint grp = k0 >> 5;
                 const device uint* wp = w13_u32 + e_w_base + (ulong)gn * row_words + wi;
                 uint q0 = wp[0], q1 = wp[1];
                 float sc = e8m0_to_f32(w13_scale[e_s_base + (ulong)gn * row_grps + grp]);
-                sB[c_blk + 0u][r_loc] = half(fp8_e4m3_to_f32(uchar(q0))        * sc);
-                sB[c_blk + 1u][r_loc] = half(fp8_e4m3_to_f32(uchar(q0 >> 8))   * sc);
-                sB[c_blk + 2u][r_loc] = half(fp8_e4m3_to_f32(uchar(q0 >> 16))  * sc);
-                sB[c_blk + 3u][r_loc] = half(fp8_e4m3_to_f32(uchar(q0 >> 24))  * sc);
-                sB[c_blk + 4u][r_loc] = half(fp8_e4m3_to_f32(uchar(q1))        * sc);
-                sB[c_blk + 5u][r_loc] = half(fp8_e4m3_to_f32(uchar(q1 >> 8))   * sc);
-                sB[c_blk + 6u][r_loc] = half(fp8_e4m3_to_f32(uchar(q1 >> 16))  * sc);
-                sB[c_blk + 7u][r_loc] = half(fp8_e4m3_to_f32(uchar(q1 >> 24))  * sc);
+                sb_dst[0] = half4(half(fp8_e4m3_to_f32(uchar(q0))        * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q0 >> 8))   * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q0 >> 16))  * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q0 >> 24))  * sc));
+                sb_dst[1] = half4(half(fp8_e4m3_to_f32(uchar(q1))        * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q1 >> 8))   * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q1 >> 16))  * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q1 >> 24))  * sc));
             } else {
-                #pragma unroll
-                for (uint i = 0; i < 8u; i++) sB[c_blk + i][r_loc] = half(0.0h);
+                sb_dst[0] = half4(0.0h);
+                sb_dst[1] = half4(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1802,7 +1762,7 @@ kernel void inkling_moe_mxfp8_w13_grouped(
             for (uint kk = 0; kk < 32u; kk += 8u) {
                 simdgroup_half8x8 a, b;
                 simdgroup_load(a, &sA[0][kk], 36);
-                simdgroup_load(b, &sB[kk][sg * 8u], 36);
+                simdgroup_load(b, &sB[sg * 8u][kk], 36, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc, a, b, acc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1817,7 +1777,7 @@ kernel void inkling_moe_mxfp8_w13_grouped(
             float g = sOut[ab][2u * j_loc + 0u];
             float u = sOut[ab][2u * j_loc + 1u];
             mid_out[(ulong)s_slots[ab] * p.I + j_glob] =
-                (p.gate_cap * tanh(g / p.gate_cap)) * sigmoid_f32(g) * (p.up_cap * tanh(u / p.up_cap));
+                (p.gate_cap * safe_tanh(g / p.gate_cap)) * sigmoid_f32(g) * (p.up_cap * safe_tanh(u / p.up_cap));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1851,8 +1811,8 @@ kernel void inkling_moe_mxfp8_w2_grouped(
     ulong e_w_base = (ulong)e * p.D * row_words;
     ulong e_s_base = (ulong)e * p.D * row_grps;
 
-    threadgroup half  sA[8][36];
-    threadgroup half  sB[32][36];
+    alignas(16) threadgroup half  sA[8][36];
+    alignas(16) threadgroup half  sB[32][36];
     threadgroup float sOut[8][32];
     threadgroup uint  s_slots[8];
 
@@ -1879,23 +1839,24 @@ kernel void inkling_moe_mxfp8_w2_grouped(
             }
 
             uint gn = n0 + r_loc;
+            threadgroup half4* sb_dst = (threadgroup half4*)(&sB[r_loc][c_blk]);
             if (gn < p.D) {
                 uint wi = (k0 >> 2) + (tid & 3u) * 2u;
                 uint grp = k0 >> 5;
                 const device uint* wp = w2_u32 + e_w_base + (ulong)gn * row_words + wi;
                 uint q0 = wp[0], q1 = wp[1];
                 float sc = e8m0_to_f32(w2_scale[e_s_base + (ulong)gn * row_grps + grp]);
-                sB[c_blk + 0u][r_loc] = half(fp8_e4m3_to_f32(uchar(q0))        * sc);
-                sB[c_blk + 1u][r_loc] = half(fp8_e4m3_to_f32(uchar(q0 >> 8))   * sc);
-                sB[c_blk + 2u][r_loc] = half(fp8_e4m3_to_f32(uchar(q0 >> 16))  * sc);
-                sB[c_blk + 3u][r_loc] = half(fp8_e4m3_to_f32(uchar(q0 >> 24))  * sc);
-                sB[c_blk + 4u][r_loc] = half(fp8_e4m3_to_f32(uchar(q1))        * sc);
-                sB[c_blk + 5u][r_loc] = half(fp8_e4m3_to_f32(uchar(q1 >> 8))   * sc);
-                sB[c_blk + 6u][r_loc] = half(fp8_e4m3_to_f32(uchar(q1 >> 16))  * sc);
-                sB[c_blk + 7u][r_loc] = half(fp8_e4m3_to_f32(uchar(q1 >> 24))  * sc);
+                sb_dst[0] = half4(half(fp8_e4m3_to_f32(uchar(q0))        * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q0 >> 8))   * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q0 >> 16))  * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q0 >> 24))  * sc));
+                sb_dst[1] = half4(half(fp8_e4m3_to_f32(uchar(q1))        * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q1 >> 8))   * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q1 >> 16))  * sc),
+                                  half(fp8_e4m3_to_f32(uchar(q1 >> 24))  * sc));
             } else {
-                #pragma unroll
-                for (uint i = 0; i < 8u; i++) sB[c_blk + i][r_loc] = half(0.0h);
+                sb_dst[0] = half4(0.0h);
+                sb_dst[1] = half4(0.0h);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1903,7 +1864,7 @@ kernel void inkling_moe_mxfp8_w2_grouped(
             for (uint kk = 0; kk < 32u; kk += 8u) {
                 simdgroup_half8x8 a, b;
                 simdgroup_load(a, &sA[0][kk], 36);
-                simdgroup_load(b, &sB[kk][sg * 8u], 36);
+                simdgroup_load(b, &sB[sg * 8u][kk], 36, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(acc, a, b, acc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2279,6 +2240,7 @@ struct MarkovPrepParams {
     uint D;          // 2304
     uint step;       // 0..count-1
     uint prev_idx;   // index into draft_ids buffer (0 = anchor, 1 = draft[0], ...)
+    uint V;          // vocab size for bounds-checked token lookup
 };
 
 kernel void inkling_mtp_markov_prep(
@@ -2296,7 +2258,8 @@ kernel void inkling_mtp_markov_prep(
     if (gid < p.rank) {
         rnn_in[gid] = (p.step == 0u) ? 0.0f : state[gid];
     } else if (gid < 2u * p.rank) {
-        uint prev_tok = tok_ring[p.prev_idx];
+        uint raw_tok = tok_ring[p.prev_idx];
+        uint prev_tok = (raw_tok < p.V) ? raw_tok : 0u;
         rnn_in[gid] = bf16_to_f32(markov_w1[(ulong)prev_tok * p.rank + (gid - p.rank)]);
     } else if (gid < 2u * p.rank + p.D) {
         rnn_in[gid] = h_final[(ulong)(p.step + 1u) * p.D + (gid - 2u * p.rank)];
@@ -2316,8 +2279,8 @@ kernel void inkling_mtp_markov_gate(
 ) {
     if (i >= rank) return;
     float g = sigmoid_f32(rnn_out[i] + bf16_to_f32(rnn_bias[i]));
-    float c = tanh(rnn_out[rank + i] + bf16_to_f32(rnn_bias[rank + i]));
-    float o = tanh(rnn_out[2u * rank + i] + bf16_to_f32(rnn_bias[2u * rank + i]));
+    float c = safe_tanh(rnn_out[rank + i] + bf16_to_f32(rnn_bias[rank + i]));
+    float o = safe_tanh(rnn_out[2u * rank + i] + bf16_to_f32(rnn_bias[2u * rank + i]));
     float prev_s = (step == 0u) ? 0.0f : state[i];
     state[i]  = fma(g, prev_s, (1.0f - g) * c);
     signal[i] = o;

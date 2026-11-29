@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #if defined(__ARM_NEON)
@@ -10,7 +11,10 @@
 
 namespace mi {
 
-Sampler::Sampler(SamplerConfig cfg) : cfg_(cfg), rng_(cfg.seed) {
+Sampler::Sampler(SamplerConfig cfg)
+    : cfg_(cfg),
+      rng_(cfg.seed),
+      gumbel_seed_(cfg.seed) {
     if (!std::isfinite(cfg_.repeat_penalty) || cfg_.repeat_penalty <= 0.0f) cfg_.repeat_penalty = 1.0f;
     if (!std::isfinite(cfg_.presence_penalty)) cfg_.presence_penalty = 0.0f;
     if (!std::isfinite(cfg_.temperature) || cfg_.temperature < 0.0f) cfg_.temperature = 0.0f;
@@ -19,6 +23,7 @@ Sampler::Sampler(SamplerConfig cfg) : cfg_(cfg), rng_(cfg.seed) {
 
 void Sampler::reset(uint64_t seed) {
     rng_.seed(seed);
+    gumbel_seed_ = seed;
     for (int tok : seen_tokens_) {
         if (tok >= 0 && tok < static_cast<int>(seen_counts_.size())) {
             seen_counts_[tok] = 0;
@@ -28,7 +33,7 @@ void Sampler::reset(uint64_t seed) {
 }
 
 void Sampler::observe(int token) {
-    if (token < 0) return;
+    if (token < 0 || (cfg_.presence_penalty == 0.0f && cfg_.repeat_penalty == 1.0f)) return;
     if (token >= static_cast<int>(seen_counts_.size())) {
         seen_counts_.resize(static_cast<size_t>(token) + 1024, 0);
     }
@@ -124,15 +129,17 @@ size_t Sampler::build_distribution(const float* logits, int vocab_size) {
             }
             return finalize_candidates(max_v);
         }
-        // Conservative penalty margin for both positive and negative raw_max (and rp > 1 or 0 < rp < 1)
-        float rp_margin = 0.0f;
+        // Exact lossless lower bound on raw logits matching GPU logit_compact_scan across all rp/pp/T
+        const float margin = compact_margin();
+        float pre_cut;
         if (rp > 1.0f) {
-            rp_margin = std::fabs(raw_max) * std::max(1.0f - 1.0f / rp, rp - 1.0f);
-        } else if (rp < 1.0f) {
-            rp_margin = std::fabs(raw_max) * std::max(1.0f / rp - 1.0f, 1.0f - rp);
+            pre_cut = ((raw_max > 0.0f) ? (raw_max / rp) : (raw_max * rp)) - margin;
+        } else if (rp > 0.0f && rp < 1.0f) {
+            const float t = raw_max - margin;
+            pre_cut = (t > 0.0f) ? (t * rp) : (t / rp);
+        } else {
+            pre_cut = raw_max - margin;
         }
-        float pen_margin = std::fabs(cfg_.presence_penalty) + rp_margin + 2.0f;
-        float pre_cut = raw_max - std::max(18.5f * std::max(cfg_.temperature, 0.01f), 0.0f) - pen_margin;
         float32x4_t vcut = vdupq_n_f32(pre_cut);
         i = 0;
         for (; i + 16 <= vocab_size; i += 16) {
@@ -258,6 +265,42 @@ int Sampler::sample(const float* logits, int vocab_size) {
         int best = 0;
         float best_v = -std::numeric_limits<float>::infinity();
         bool found = false;
+#if defined(__ARM_NEON)
+        float32x4_t vm0 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+        float32x4_t vm1 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+        float32x4_t vm2 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+        float32x4_t vm3 = vdupq_n_f32(-std::numeric_limits<float>::infinity());
+        int i = 0;
+        for (; i + 16 <= vocab_size; i += 16) {
+            vm0 = vmaxnmq_f32(vm0, vld1q_f32(logits + i));
+            vm1 = vmaxnmq_f32(vm1, vld1q_f32(logits + i + 4));
+            vm2 = vmaxnmq_f32(vm2, vld1q_f32(logits + i + 8));
+            vm3 = vmaxnmq_f32(vm3, vld1q_f32(logits + i + 12));
+        }
+        float max_v = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(vm0, vm1), vmaxnmq_f32(vm2, vm3)));
+        for (; i < vocab_size; ++i) {
+            if (!std::isnan(logits[i]) && logits[i] > max_v) max_v = logits[i];
+        }
+        if (max_v > -std::numeric_limits<float>::infinity()) {
+            float32x4_t vmax = vdupq_n_f32(max_v);
+            i = 0;
+            for (; i + 16 <= vocab_size; i += 16) {
+                uint32x4_t m0 = vceqq_f32(vld1q_f32(logits + i), vmax);
+                uint32x4_t m1 = vceqq_f32(vld1q_f32(logits + i + 4), vmax);
+                uint32x4_t m2 = vceqq_f32(vld1q_f32(logits + i + 8), vmax);
+                uint32x4_t m3 = vceqq_f32(vld1q_f32(logits + i + 12), vmax);
+                uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+                if (vmaxvq_u32(any) != 0u) {
+                    for (int j = i; j < i + 16; ++j) {
+                        if (logits[j] == max_v) return j;
+                    }
+                }
+            }
+            for (; i < vocab_size; ++i) {
+                if (logits[i] == max_v) return i;
+            }
+        }
+#endif
         for (int i = 0; i < vocab_size; ++i) {
             float v = logits[i];
             if (std::isnan(v)) continue;
@@ -283,56 +326,18 @@ int Sampler::sample(const float* logits, int vocab_size) {
     return cands_[keep - 1].second;
 }
 
-int Sampler::sample_or_accept_draft(const float* logits, int vocab_size, int draft_tok, bool& accepted) {
-    size_t keep = build_distribution(logits, vocab_size);
-
-    float p_draft = 0.0f;
-    size_t draft_idx = keep;
-    for (size_t i = 0; i < keep; ++i) {
-        if (cands_[i].second == draft_tok) {
-            p_draft = probs_[i];
-            draft_idx = i;
-            break;
-        }
-    }
-
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    if (p_draft > 0.0f && (p_draft >= 1.0f || dist(rng_) < p_draft)) {
-        accepted = true;
-        return draft_tok;
-    }
-
-    // Rejected: sample from exact residual distribution p(x) / (1 - p(draft_tok)) for x != draft_tok
-    accepted = false;
-    float rem_sum = 0.0f;
-    for (size_t i = 0; i < keep; ++i) {
-        if (i != draft_idx) rem_sum += probs_[i];
-    }
-    if (rem_sum <= 1e-12f) {
-        accepted = (draft_idx < keep);
-        return accepted ? draft_tok : cands_[0].second;
-    }
-    float r = dist(rng_) * rem_sum;
-    float acc = 0.0f;
-    int last_tok = cands_[0].second;
-    for (size_t i = 0; i < keep; ++i) {
-        if (i == draft_idx) continue;
-        last_tok = cands_[i].second;
-        acc += probs_[i];
-        if (r <= acc) return last_tok;
-    }
-    return last_tok;
-}
-
 float Sampler::compact_margin() const {
-    // Multiplicative repeat_penalty shifts logits proportionally to |raw_max|, which cannot be
-    // bounded by a fixed constant margin without risking truncation of true post-penalty winners.
-    // Return 0.0f to disable GPU logit compaction and use the exact NEON full-logit pass instead!
-    if (cfg_.repeat_penalty != 1.0f) return 0.0f;
-    float t = std::max(cfg_.temperature, 0.01f);
+    // Base logit window passed to GPU logit_compact_scan, which applies exact raw_max scaling
+    // for repeat_penalty != 1.0f -> 100% lossless superset across all temperatures and penalties!
+    const float t = std::max(cfg_.temperature, 0.01f);
+    const float rp = (std::isfinite(cfg_.repeat_penalty) && cfg_.repeat_penalty > 0.0f)
+        ? cfg_.repeat_penalty : 1.0f;
+    const float rp_scale = (rp > 1.0f) ? rp : ((rp < 1.0f) ? (1.0f / rp) : 1.0f);
     float m = 18.5f * t;
     if (cfg_.presence_penalty != 0.0f) {
-        m += std::fabs(cfg_.presence_penalty) + 2.0f;
+        m += 2.0f * std::fabs(cfg_.presence_penalty) * rp_scale + 2.0f;
+    } else if (rp != 1.0f) {
+        m += 2.0f;
     }
     return m;
 }
@@ -344,8 +349,11 @@ size_t Sampler::finalize_candidates(float max_v) {
         return 1;
     }
     if (cfg_.temperature <= 0.0f) {
-        auto best_it = std::max_element(cands_.begin(), cands_.end(),
-                                        [](const auto& a, const auto& b) { return a.first < b.first; });
+        auto best_it = std::max_element(
+            cands_.begin(), cands_.end(),
+            [](const auto& a, const auto& b) {
+                return (a.first != b.first) ? (a.first < b.first) : (a.second > b.second);
+            });
         auto best = *best_it;
         cands_.clear();
         probs_.clear();
@@ -353,15 +361,16 @@ size_t Sampler::finalize_candidates(float max_v) {
         probs_.push_back(1.0f);
         return 1;
     }
+    auto cand_desc = [](const auto& a, const auto& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
     int k = (cfg_.top_k > 0 && cfg_.top_k < static_cast<int>(cands_.size()))
         ? cfg_.top_k : static_cast<int>(cands_.size());
     if (k < static_cast<int>(cands_.size())) {
-        std::nth_element(cands_.begin(), cands_.begin() + k, cands_.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::nth_element(cands_.begin(), cands_.begin() + k, cands_.end(), cand_desc);
         cands_.resize(static_cast<size_t>(k));
     }
-    std::sort(cands_.begin(), cands_.end(),
-              [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::sort(cands_.begin(), cands_.end(), cand_desc);
 
     probs_.resize(cands_.size());
     float sum = 0.0f;
@@ -439,7 +448,7 @@ size_t Sampler::build_distribution_from_cands(const LogitCand* gpu_cands, uint32
 int Sampler::sample_from_cands(const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
                                const float* full_logits, int vocab_size) {
     size_t keep = 0;
-    if (cfg_.repeat_penalty == 1.0f && gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
+    if (gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
         keep = build_distribution_from_cands(gpu_cands, cand_cnt);
     }
     if (keep == 0) {
@@ -462,7 +471,7 @@ int Sampler::sample_or_accept_draft_dist(
     int draft_tok, const DraftDist* draft_dist, bool& accepted
 ) {
     size_t keep = 0;
-    if (cfg_.repeat_penalty == 1.0f && gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
+    if (gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
         keep = build_distribution_from_cands(gpu_cands, cand_cnt);
     }
     if (keep == 0) {
@@ -536,7 +545,7 @@ int Sampler::verify_tree_node_dist(
 ) {
     chosen_child = -1;
     size_t keep = 0;
-    if (cfg_.repeat_penalty == 1.0f && gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
+    if (gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
         keep = build_distribution_from_cands(gpu_cands, cand_cnt);
     }
     if (keep == 0) {
@@ -632,6 +641,329 @@ int Sampler::verify_tree_node_dist(
         if (probs_[i] <= 0.0f) continue;
         last_tok = cands_[i].second;
         acc += probs_[i];
+        if (r <= acc) return last_tok;
+    }
+    return last_tok;
+}
+
+int Sampler::sample_gumbel_clock(
+    const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
+    const float* full_logits, int vocab_size,
+    uint64_t seq_pos
+) {
+    size_t keep = 0;
+    if (gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
+        keep = build_distribution_from_cands(gpu_cands, cand_cnt);
+    }
+    if (keep == 0) {
+        keep = build_distribution(full_logits, vocab_size);
+    }
+    if (keep <= 1) return cands_[0].second;
+
+    const bool use_direct_logit = (cfg_.temperature > 0.0f && std::isfinite(cands_[0].first));
+    const double inv_t = use_direct_logit ? (1.0 / static_cast<double>(cfg_.temperature)) : 1.0;
+    const double max_l = use_direct_logit ? static_cast<double>(cands_[0].first) : 0.0;
+
+    int best_tok = cands_[0].second;
+    double best_score = -std::numeric_limits<double>::infinity();
+    bool found = false;
+    for (size_t i = 0; i < keep; ++i) {
+        const double p = static_cast<double>(probs_[i]);
+        if (!(p > 0.0)) continue;
+        const int tok = cands_[i].second;
+        const double log_p_shift = (use_direct_logit && std::isfinite(cands_[i].first))
+            ? ((static_cast<double>(cands_[i].first) - max_l) * inv_t)
+            : std::log(p);
+        const double score = log_p_shift +
+            philox_gumbel_clock(static_cast<uint32_t>(tok), seq_pos, gumbel_seed_);
+        if (!found || score > best_score) {
+            best_score = score;
+            best_tok = tok;
+            found = true;
+        }
+    }
+    return best_tok;
+}
+
+int Sampler::sample_draft_conditional(
+    const DraftDist& q,
+    const int* excluded, int num_excluded,
+    float& out_q_cond,
+    bool reuse_sampled_if_disjoint
+) {
+    out_q_cond = 0.0f;
+    const uint32_t n = (q.count <= 256u) ? q.count : 256u;
+    if (n == 0u) return -1;
+
+    auto is_excluded = [&](int tok) -> bool {
+        if (!excluded || num_excluded <= 0) return false;
+        for (int i = 0; i < num_excluded; ++i) {
+            if (excluded[i] == tok) return true;
+        }
+        return false;
+    };
+
+    double rem_mass = 0.0;
+    double sampled_raw = 0.0;
+    const int sampled_id = static_cast<int>(q.sampled_id);
+    for (uint32_t j = 0; j < n; ++j) {
+        const int tok = static_cast<int>(q.cands[j].id);
+        const double w = static_cast<double>(q.cands[j].val);
+        if (!(w > 0.0) || is_excluded(tok)) continue;
+        rem_mass += w;
+        if (tok == sampled_id) sampled_raw += w;
+    }
+
+    if (rem_mass <= 1e-6) return -1;
+
+    if (reuse_sampled_if_disjoint && sampled_raw > 0.0 && !is_excluded(sampled_id)) {
+        out_q_cond = static_cast<float>(sampled_raw / rem_mass);
+        return sampled_id;
+    }
+
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    const double r = dist(rng_) * rem_mass;
+    double acc = 0.0;
+    int last_tok = -1;
+    double last_w = 0.0;
+    for (uint32_t j = 0; j < n; ++j) {
+        const int tok = static_cast<int>(q.cands[j].id);
+        const double w = static_cast<double>(q.cands[j].val);
+        if (!(w > 0.0) || is_excluded(tok)) continue;
+        last_tok = tok;
+        last_w = w;
+        acc += w;
+        if (r <= acc) {
+            out_q_cond = static_cast<float>(w / rem_mass);
+            return tok;
+        }
+    }
+    if (last_tok >= 0) {
+        out_q_cond = static_cast<float>(last_w / rem_mass);
+    }
+    return last_tok;
+}
+
+void Sampler::prepare_kh_proposals(
+    const DraftDist& q,
+    int width_k,
+    const int* extra_det_toks, int num_extra_det,
+    int* out_det_toks, int& out_num_det,
+    int& out_stoch_tok, float& out_stoch_q,
+    bool& out_stoch_reused_sampled
+) {
+    out_num_det = 0;
+    out_stoch_tok = -1;
+    out_stoch_q = 0.0f;
+    out_stoch_reused_sampled = false;
+
+    const uint32_t qn = (q.count <= 256u) ? q.count : 256u;
+    if (width_k <= 0) return;
+
+    // 1. Single-proposal case with no external deterministic sibling -> pure Leviathan on q.sampled_id
+    if (width_k == 1 && (!extra_det_toks || num_extra_det <= 0)) {
+        if (qn > 0u) {
+            out_stoch_tok = static_cast<int>(q.sampled_id);
+            out_stoch_q = q.sampled_q;
+            out_stoch_reused_sampled = true;
+        }
+        return;
+    }
+
+    // 2. Collect up to (width_k - 1) deterministic modes S (or all extra_det_toks if larger):
+    //    external deterministic siblings first (e.g., SuffixCache), then top-prob modes of q.
+    const int max_det = std::max(width_k - 1, (extra_det_toks && num_extra_det > 0) ? num_extra_det : 0);
+    auto already_in_det = [&](int tok) -> bool {
+        for (int i = 0; i < out_num_det; ++i) {
+            if (out_det_toks[i] == tok) return true;
+        }
+        return false;
+    };
+
+    if (extra_det_toks && num_extra_det > 0) {
+        for (int i = 0; i < num_extra_det && out_num_det < max_det; ++i) {
+            const int t = extra_det_toks[i];
+            if (t < 0 || already_in_det(t)) continue;
+            out_det_toks[out_num_det++] = t;
+        }
+    }
+
+    // Fill remaining deterministic slots up to (width_k - 1) with highest-probability modes of q!
+    const int target_det = std::max(out_num_det, width_k - 1);
+    while (out_num_det < target_det && qn > 0u) {
+        int best_tok = -1;
+        float best_val = -1.0f;
+        for (uint32_t j = 0; j < qn; ++j) {
+            const int t = static_cast<int>(q.cands[j].id);
+            const float v = q.cands[j].val;
+            if (!(v > 0.0f) || already_in_det(t)) continue;
+            if (best_tok < 0 || v > best_val) {
+                best_val = v;
+                best_tok = t;
+            }
+        }
+        if (best_tok < 0) break;
+        out_det_toks[out_num_det++] = best_tok;
+    }
+
+    // 3. Draw residual stochastic proposal X_K ~ q(. | not in S), reusing q.sampled_id iff disjoint!
+    if (qn > 0u) {
+        const int sampled_id = static_cast<int>(q.sampled_id);
+        const bool sampled_disjoint = !already_in_det(sampled_id);
+        out_stoch_tok = sample_draft_conditional(
+            q, out_det_toks, out_num_det, out_stoch_q, /*reuse_sampled_if_disjoint=*/true);
+        out_stoch_reused_sampled = (out_stoch_tok >= 0 && sampled_disjoint && out_stoch_tok == sampled_id);
+    }
+}
+
+int Sampler::verify_tree_node_kantorovich(
+    const LogitCand* gpu_cands, uint32_t cand_cnt, uint32_t max_cands,
+    const float* full_logits, int vocab_size,
+    const int* child_toks, int num_children,
+    const DraftDist* draft_dist, int& chosen_child
+) {
+    chosen_child = -1;
+    const bool has_q = (draft_dist != nullptr && draft_dist->count > 0 && draft_dist->count <= 256);
+    if (!has_q || num_children <= 1) {
+        return verify_tree_node_dist(
+            gpu_cands, cand_cnt, max_cands, full_logits, vocab_size,
+            child_toks, num_children, has_q ? draft_dist : nullptr, chosen_child);
+    }
+
+    size_t keep = 0;
+    if (gpu_cands != nullptr && cand_cnt > 0 && cand_cnt <= max_cands) {
+        keep = build_distribution_from_cands(gpu_cands, cand_cnt);
+    }
+    if (keep == 0) {
+        keep = build_distribution(full_logits, vocab_size);
+    }
+
+    const int c0 = child_toks[0];
+    // Deterministic excluded sibling set S = {child_toks[1..num_children-1]}
+    auto in_det_set = [&](int tok) -> bool {
+        for (int b = 1; b < num_children; ++b) {
+            if (child_toks[b] == tok) return true;
+        }
+        return false;
+    };
+
+    const uint32_t qn = draft_dist->count;
+    struct QEntry { int id; double w; };
+    QEntry q_ns[256];
+    uint32_t q_ns_n = 0u;
+    double q_rem = 0.0;
+    double q0_raw = 0.0;
+    for (uint32_t j = 0; j < qn; ++j) {
+        const double w = static_cast<double>(draft_dist->cands[j].val);
+        if (!(w > 0.0)) continue;
+        const int tok = static_cast<int>(draft_dist->cands[j].id);
+        if (in_det_set(tok)) continue;
+        q_rem += w;
+        if (tok == c0) q0_raw += w;
+        q_ns[q_ns_n++] = QEntry{tok, w};
+    }
+
+    // If c0 collided with S or q_1 had zero mass outside S, fall back cleanly to exact deterministic test on S!
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    double rem_sum = 0.0;
+    for (size_t i = 0; i < keep; ++i) rem_sum += static_cast<double>(probs_[i]);
+    if (rem_sum <= 1e-12) return cands_[0].second;
+
+    if (!in_det_set(c0) && q_rem > 1e-12) {
+        const double inv_qrem = 1.0 / q_rem;
+        size_t idx0 = keep;
+        double p0 = 0.0;
+        for (size_t i = 0; i < keep; ++i) {
+            if (cands_[i].second == c0) { idx0 = i; p0 = static_cast<double>(probs_[i]); break; }
+        }
+        double q0 = q0_raw * inv_qrem;
+        if (q0 <= 0.0) q0 = 1e-30;
+        const double acc0 = (p0 >= q0) ? 1.0 : (p0 / q0);
+        if (p0 > 0.0 && (acc0 >= 1.0 || dist(rng_) < acc0)) {
+            chosen_child = 0;
+            return c0;
+        }
+
+        // Exact residual w_1(v) = max(0, p(v) - q_{\setminus S}(v)) using O(log q_ns_n) sorted lookup!
+        std::sort(q_ns, q_ns + q_ns_n, [](const QEntry& a, const QEntry& b) { return a.id < b.id; });
+        uint32_t q_merged = 0u;
+        for (uint32_t j = 0; j < q_ns_n; ++j) {
+            if (q_merged > 0u && q_ns[q_merged - 1u].id == q_ns[j].id) {
+                q_ns[q_merged - 1u].w += q_ns[j].w;
+            } else {
+                q_ns[q_merged++] = q_ns[j];
+            }
+        }
+        const int q_min_id = (q_merged > 0u) ? q_ns[0].id : 1;
+        const int q_max_id = (q_merged > 0u) ? q_ns[q_merged - 1u].id : 0;
+
+        auto lookup_q_ns = [&](int tok) -> double {
+            if (q_merged == 0u || tok < q_min_id || tok > q_max_id) return 0.0;
+            uint32_t lo = 0u, hi = q_merged;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (q_ns[mid].id < tok) lo = mid + 1u;
+                else hi = mid;
+            }
+            if (lo < q_merged && q_ns[lo].id == tok) {
+                return q_ns[lo].w * inv_qrem;
+            }
+            return 0.0;
+        };
+
+        double next_rem = 0.0;
+        for (size_t i = 0; i < keep; ++i) {
+            const double pv = static_cast<double>(probs_[i]);
+            const double qv = lookup_q_ns(cands_[i].second);
+            const double w = (pv > qv) ? (pv - qv) : 0.0;
+            probs_[i] = static_cast<float>(w);
+            next_rem += w;
+        }
+        rem_sum = next_rem;
+        if (rem_sum <= 1e-12) {
+            if (idx0 < keep) { chosen_child = 0; return c0; }
+            return cands_[0].second;
+        }
+    }
+
+    // Step 2: Test every distinct deterministic sibling s in S sequentially without replacement!
+    for (int b = 1; b < num_children; ++b) {
+        const int cb = child_toks[b];
+        bool dup = false;
+        for (int prev = 1; prev < b; ++prev) {
+            if (child_toks[prev] == cb) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        size_t idxb = keep;
+        double wb = 0.0;
+        for (size_t i = 0; i < keep; ++i) {
+            if (cands_[i].second == cb) { idxb = i; wb = static_cast<double>(probs_[i]); break; }
+        }
+        if (wb > 0.0) {
+            const double pb = wb / rem_sum;
+            if (pb >= 1.0 || dist(rng_) < pb) {
+                chosen_child = b;
+                return cb;
+            }
+            probs_[idxb] = 0.0f;
+            rem_sum -= wb;
+            if (rem_sum <= 1e-12) {
+                chosen_child = b;
+                return cb;
+            }
+        }
+    }
+
+    // Step 3: All children rejected: sample exact bonus token from final residual!
+    const double r = dist(rng_) * rem_sum;
+    double acc = 0.0;
+    int last_tok = cands_[0].second;
+    for (size_t i = 0; i < keep; ++i) {
+        const double w = static_cast<double>(probs_[i]);
+        if (w <= 0.0) continue;
+        last_tok = cands_[i].second;
+        acc += w;
         if (r <= acc) return last_tok;
     }
     return last_tok;

@@ -141,10 +141,11 @@ void pb_bytes_field(std::vector<uint8_t>& out, uint32_t field_num, const void* d
     out.insert(out.end(), p, p + len);
 }
 
-std::vector<uint8_t> pb_feature_fp16_2d(const std::string& name, int64_t d0, int64_t d1) {
+std::vector<uint8_t> pb_feature_fp16_dims(const std::string& name, const std::vector<int64_t>& dims) {
     std::vector<uint8_t> shape_packed;
-    pb_varint(shape_packed, static_cast<uint64_t>(d0));
-    pb_varint(shape_packed, static_cast<uint64_t>(d1));
+    for (int64_t d : dims) {
+        pb_varint(shape_packed, static_cast<uint64_t>(d));
+    }
 
     std::vector<uint8_t> arr;
     pb_bytes_field(arr, 1u, shape_packed.data(), shape_packed.size());
@@ -160,10 +161,14 @@ std::vector<uint8_t> pb_feature_fp16_2d(const std::string& name, int64_t d0, int
     return fdesc;
 }
 
-std::vector<uint8_t> make_coremldata_bin(int rows, int pw, int hid) {
+std::vector<uint8_t> make_coremldata_bin(int rows, int pw, int hid, bool conv4d = false) {
     std::vector<uint8_t> proto;
-    auto in_fd = pb_feature_fp16_2d("x", rows, pw);
-    auto out_fd = pb_feature_fp16_2d("down_proj", rows, hid);
+    auto in_fd = conv4d
+        ? pb_feature_fp16_dims("x", {1, pw, 1, rows})
+        : pb_feature_fp16_dims("x", {rows, pw});
+    auto out_fd = conv4d
+        ? pb_feature_fp16_dims("down_proj", {1, hid, 1, rows})
+        : pb_feature_fp16_dims("down_proj", {rows, hid});
     pb_bytes_field(proto, 1u, in_fd.data(), in_fd.size());
     pb_bytes_field(proto, 10u, out_fd.data(), out_fd.size());
 
@@ -316,6 +321,33 @@ struct ShardPool {
         std::vector<std::string> files(files_set.begin(), files_set.end());
         if (files.empty()) return false;
 
+        std::error_code ec_base;
+        fs::path base_canon = fs::weakly_canonical(fs::path(model_dir), ec_base);
+        if (ec_base) return false;
+        std::vector<std::string> safe_paths(files.size());
+        for (size_t i = 0; i < files.size(); ++i) {
+            const std::string& rel = files[i];
+            if (rel.empty() || rel.front() == '/' || rel.back() == '/' ||
+                rel.find('\\') != std::string::npos || rel.find('\0') != std::string::npos) {
+                return false;
+            }
+            fs::path rel_p(rel);
+            if (rel_p.is_absolute()) return false;
+            for (const auto& part : rel_p) {
+                if (part == "..") return false;
+            }
+            // Keep lexical confinement without dereferencing the leaf shard file so
+            // HuggingFace Hub snapshot symlinks (snapshots/<rev>/*.safetensors -> ../../blobs/<sha>)
+            // continue to load cleanly.
+            fs::path cand = (base_canon / rel_p).lexically_normal();
+            fs::path rel_chk = cand.lexically_relative(base_canon);
+            if (rel_chk.empty() || rel_chk == "." || *rel_chk.begin() == ".." ||
+                cand.filename().empty() || cand.filename() == ".") {
+                return false;
+            }
+            safe_paths[i] = cand.string();
+        }
+
         std::vector<std::unique_ptr<RawShard>> opened(files.size());
         std::atomic<size_t> next_i{0};
         std::atomic<bool> ok{true};
@@ -327,7 +359,7 @@ struct ShardPool {
                     size_t i = next_i.fetch_add(1);
                     if (i >= files.size()) break;
                     auto sh = std::make_unique<RawShard>();
-                    if (!sh->open_file(model_dir + "/" + files[i])) {
+                    if (!sh->open_file(safe_paths[i])) {
                         ok.store(false);
                         break;
                     }
@@ -1520,7 +1552,7 @@ bool build_one_layer(const ShardPool& pool,
                      const std::string& tag,
                      int L,
                      uint32_t HID, uint32_t INTER, uint32_t n_sb,
-                     int rows, float alpha, float max_sq_scale, bool mse_clip) {
+                     int rows, bool conv4d, float alpha, float max_sq_scale, bool mse_clip) {
     const uint32_t PW  = ((HID + 64u) / 64u) * 64u;
     const uint32_t SUB = INTER / n_sb;
     const uint32_t DK  = SUB / 2u;
@@ -1592,32 +1624,60 @@ bool build_one_layer(const ShardPool& pool,
     for (int i = 0; i < 16; ++i) lut_i4[i] = f32_to_f16_bits(static_cast<float>(i < 8 ? i : i - 16));
     const uint16_t* active_lut = is_nf4 ? nf4_tables().lut_f16 : lut_i4;
 
+    auto act_shape = [&](uint32_t C) -> std::string {
+        if (conv4d) return "[1, " + std::to_string(C) + ", 1, " + std::to_string(rows) + "]";
+        return "[" + std::to_string(rows) + ", " + std::to_string(C) + "]";
+    };
+
     mil << "program(1.3)\n"
         << "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3600.16.1\"}, {\"coremlc-version\", \"3600.25.2\"}})]\n"
         << "{\n"
-        << "    func main<ios18>(tensor<fp16, [" << rows << ", " << PW << "]> x) {\n"
-        << "            tensor<int32, [2]> slice_by_size_0_begin_0 = const()[name = string(\"slice_by_size_0_begin_0\"), val = tensor<int32, [2]>([0, 0])];\n"
-        << "            tensor<int32, [2]> slice_by_size_0_size_0 = const()[name = string(\"slice_by_size_0_size_0\"), val = tensor<int32, [2]>([" << rows << ", " << HID << "])];\n"
-        << "            tensor<fp16, [" << rows << ", " << HID << "]> slice_by_size_0 = slice_by_size(begin = slice_by_size_0_begin_0, size = slice_by_size_0_size_0, x = x)[name = string(\"slice_by_size_0\")];\n"
-        << "            tensor<int32, [2]> slice_by_size_1_begin_0 = const()[name = string(\"slice_by_size_1_begin_0\"), val = tensor<int32, [2]>([0, " << HID << "])];\n"
-        << "            tensor<int32, [2]> slice_by_size_1_size_0 = const()[name = string(\"slice_by_size_1_size_0\"), val = tensor<int32, [2]>([" << rows << ", 1])];\n"
-        << "            tensor<fp16, [" << rows << ", 1]> slice_by_size_1 = slice_by_size(begin = slice_by_size_1_begin_0, size = slice_by_size_1_size_0, x = x)[name = string(\"slice_by_size_1\")];\n"
-        << "            fp16 q8_scale = const()[name = string(\"q8_scale\"), val = fp16(0x1.02p-7)];\n"
+        << "    func main<ios18>(tensor<fp16, " << act_shape(PW) << "> x) {\n";
+    if (conv4d) {
+        mil << "            tensor<int32, [4]> slice_by_size_0_begin_0 = const()[name = string(\"slice_by_size_0_begin_0\"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n"
+            << "            tensor<int32, [4]> slice_by_size_0_size_0 = const()[name = string(\"slice_by_size_0_size_0\"), val = tensor<int32, [4]>([1, " << HID << ", 1, " << rows << "])];\n"
+            << "            tensor<fp16, " << act_shape(HID) << "> slice_by_size_0 = slice_by_size(begin = slice_by_size_0_begin_0, size = slice_by_size_0_size_0, x = x)[name = string(\"slice_by_size_0\")];\n"
+            << "            tensor<int32, [4]> slice_by_size_1_begin_0 = const()[name = string(\"slice_by_size_1_begin_0\"), val = tensor<int32, [4]>([0, " << HID << ", 0, 0])];\n"
+            << "            tensor<int32, [4]> slice_by_size_1_size_0 = const()[name = string(\"slice_by_size_1_size_0\"), val = tensor<int32, [4]>([1, 1, 1, " << rows << "])];\n"
+            << "            tensor<fp16, " << act_shape(1u) << "> slice_by_size_1 = slice_by_size(begin = slice_by_size_1_begin_0, size = slice_by_size_1_size_0, x = x)[name = string(\"slice_by_size_1\")];\n"
+            << "            tensor<int32, [2]> conv_strides = const()[name = string(\"conv_strides\"), val = tensor<int32, [2]>([1, 1])];\n"
+            << "            tensor<int32, [2]> conv_dilations = const()[name = string(\"conv_dilations\"), val = tensor<int32, [2]>([1, 1])];\n"
+            << "            tensor<int32, [4]> conv_pad = const()[name = string(\"conv_pad\"), val = tensor<int32, [4]>([0, 0, 0, 0])];\n"
+            << "            string conv_pad_type = const()[name = string(\"conv_pad_type\"), val = string(\"valid\")];\n"
+            << "            int32 conv_groups = const()[name = string(\"conv_groups\"), val = int32(1)];\n"
+            << "            tensor<int32, [1]> rmax_axes = const()[name = string(\"rmax_axes\"), val = tensor<int32, [1]>([1])];\n"
+            << "            int32 split_axis = const()[name = string(\"split_axis\"), val = int32(1)];\n";
+    } else {
+        mil << "            tensor<int32, [2]> slice_by_size_0_begin_0 = const()[name = string(\"slice_by_size_0_begin_0\"), val = tensor<int32, [2]>([0, 0])];\n"
+            << "            tensor<int32, [2]> slice_by_size_0_size_0 = const()[name = string(\"slice_by_size_0_size_0\"), val = tensor<int32, [2]>([" << rows << ", " << HID << "])];\n"
+            << "            tensor<fp16, " << act_shape(HID) << "> slice_by_size_0 = slice_by_size(begin = slice_by_size_0_begin_0, size = slice_by_size_0_size_0, x = x)[name = string(\"slice_by_size_0\")];\n"
+            << "            tensor<int32, [2]> slice_by_size_1_begin_0 = const()[name = string(\"slice_by_size_1_begin_0\"), val = tensor<int32, [2]>([0, " << HID << "])];\n"
+            << "            tensor<int32, [2]> slice_by_size_1_size_0 = const()[name = string(\"slice_by_size_1_size_0\"), val = tensor<int32, [2]>([" << rows << ", 1])];\n"
+            << "            tensor<fp16, " << act_shape(1u) << "> slice_by_size_1 = slice_by_size(begin = slice_by_size_1_begin_0, size = slice_by_size_1_size_0, x = x)[name = string(\"slice_by_size_1\")];\n"
+            << "            tensor<int32, [1]> rmax_axes = const()[name = string(\"rmax_axes\"), val = tensor<int32, [1]>([-1])];\n"
+            << "            int32 split_axis = const()[name = string(\"split_axis\"), val = int32(-1)];\n";
+    }
+    mil << "            fp16 q8_scale = const()[name = string(\"q8_scale\"), val = fp16(0x1.02p-7)];\n"
         << "            string q8_dtype = const()[name = string(\"q8_dtype\"), val = string(\"int8\")];\n"
         << "            fp16 eps_c = const()[name = string(\"eps_c\"), val = fp16(0x1.a38p-14)];\n"
-        << "            tensor<int32, [1]> rmax_axes = const()[name = string(\"rmax_axes\"), val = tensor<int32, [1]>([-1])];\n"
         << "            bool rmax_kd = const()[name = string(\"rmax_kd\"), val = bool(true)];\n"
         << "            tensor<int32, [2]> split_sizes = const()[name = string(\"split_sizes\"), val = tensor<int32, [2]>([" << DK << ", " << DK << "])];\n"
-        << "            int32 split_axis = const()[name = string(\"split_axis\"), val = int32(-1)];\n"
         << "            tensor<fp16, [" << SUB << "]> bias_sub = const()[name = string(\"bias_sub\"), val = tensor<fp16, [" << SUB << "]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << bias_sub_off << ")))];\n"
         << "            tensor<fp16, [" << HID << "]> bias_hid = const()[name = string(\"bias_hid\"), val = tensor<fp16, [" << HID << "]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << bias_hid_off << ")))];\n"
-        << "            tensor<int8, [" << rows << ", " << HID << "]> x_q8 = quantize(input = slice_by_size_0, output_dtype = q8_dtype, scale = q8_scale)[name = string(\"x_q8\")];\n"
-        << "            tensor<fp16, [" << rows << ", " << HID << "]> x_dq = dequantize(input = x_q8, scale = q8_scale)[name = string(\"x_dq\")];\n";
+        << "            tensor<int8, " << act_shape(HID) << "> x_q8 = quantize(input = slice_by_size_0, output_dtype = q8_dtype, scale = q8_scale)[name = string(\"x_q8\")];\n"
+        << "            tensor<fp16, " << act_shape(HID) << "> x_dq = dequantize(input = x_q8, scale = q8_scale)[name = string(\"x_dq\")];\n";
 
     auto emit_linear = [&](uint32_t li, const RawWeightRef& wref, uint32_t r0, uint32_t O,
                            uint32_t c0, uint32_t K, const float* col_sc, const float* inv_row_sc,
                            const std::string& x_var, const std::string& r_var,
                            const std::string& bias_var, const std::string& out_var) {
+        const std::string w_sh  = conv4d ? ("[" + std::to_string(O) + ", " + std::to_string(K) + ", 1, 1]")
+                                         : ("[" + std::to_string(O) + ", " + std::to_string(K) + "]");
+        const std::string p_sh  = conv4d ? ("[" + std::to_string(O) + ", 1, 1, 1]")
+                                         : ("[" + std::to_string(O) + ", 1]");
+        const std::string sc_sh = conv4d ? ("[1, " + std::to_string(O) + ", 1, 1]")
+                                         : ("[1, " + std::to_string(O) + "]");
+        const std::string y_sh  = act_shape(O);
         if (is_lut4) {
             if (is_nf4) {
                 quantize_slice_nf4(wref, r0, O, c0, K, col_sc, inv_row_sc, mse_clip, ws);
@@ -1627,29 +1687,40 @@ bool build_one_layer(const ShardPool& pool,
             uint64_t ioff = ws.bw.add_blob(BlobWriter::kDTypeUInt4, ws.d_i4.data(), ws.d_i4.size());
             uint64_t loff = ws.bw.add_blob(BlobWriter::kDTypeFP16, active_lut, 32u);
             uint64_t soff = ws.bw.add_blob(BlobWriter::kDTypeFP16, ws.s_f16.data(), ws.s_f16.size() * 2u);
-            mil << "            tensor<fp16, [" << O << ", " << K << "]> linear_" << li << "_weight_lut4 = constexpr_lut_to_dense("
-                << "indices = tensor<uint4, [" << O << ", " << K << "]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << ioff << "))), "
-                << "lut = tensor<fp16, [1, 1, 16, 1]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << loff << "))))"
+            const std::string lut_sh = conv4d ? "[1, 1, 1, 1, 16, 1]" : "[1, 1, 16, 1]";
+            mil << "            tensor<fp16, " << w_sh << "> linear_" << li << "_weight_lut4 = constexpr_lut_to_dense("
+                << "indices = tensor<uint4, " << w_sh << ">(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << ioff << "))), "
+                << "lut = tensor<fp16, " << lut_sh << ">(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << loff << "))))"
                 << "[name = string(\"linear_" << li << "_weight_lut4\")];\n";
-            mil << "            tensor<fp16, [1, " << O << "]> linear_" << li << "_scale = const()"
-                << "[name = string(\"linear_" << li << "_scale\"), val = tensor<fp16, [1, " << O << "]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << soff << ")))];\n";
-            mil << "            tensor<fp16, [" << rows << ", " << O << "]> linear_" << li
-                << " = linear(bias = " << bias_var << ", weight = linear_" << li << "_weight_lut4, x = " << x_var << ")[name = string(\"linear_" << li << "\")];\n";
-            mil << "            tensor<fp16, [" << rows << ", " << O << "]> linear_" << li << "_sc = mul(x = linear_" << li << ", y = linear_" << li << "_scale)[name = string(\"linear_" << li << "_sc\")];\n";
-            mil << "            tensor<fp16, [" << rows << ", " << O << "]> " << out_var << " = mul(x = linear_" << li << "_sc, y = " << r_var << ")[name = string(\"" << out_var << "\")];\n";
+            mil << "            tensor<fp16, " << sc_sh << "> linear_" << li << "_scale = const()"
+                << "[name = string(\"linear_" << li << "_scale\"), val = tensor<fp16, " << sc_sh << ">(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << soff << ")))];\n";
+            if (conv4d) {
+                mil << "            tensor<fp16, " << y_sh << "> linear_" << li
+                    << " = conv(bias = " << bias_var << ", dilations = conv_dilations, groups = conv_groups, pad = conv_pad, pad_type = conv_pad_type, strides = conv_strides, weight = linear_" << li << "_weight_lut4, x = " << x_var << ")[name = string(\"linear_" << li << "\")];\n";
+            } else {
+                mil << "            tensor<fp16, " << y_sh << "> linear_" << li
+                    << " = linear(bias = " << bias_var << ", weight = linear_" << li << "_weight_lut4, x = " << x_var << ")[name = string(\"linear_" << li << "\")];\n";
+            }
+            mil << "            tensor<fp16, " << y_sh << "> linear_" << li << "_sc = mul(x = linear_" << li << ", y = linear_" << li << "_scale)[name = string(\"linear_" << li << "_sc\")];\n";
+            mil << "            tensor<fp16, " << y_sh << "> " << out_var << " = mul(x = linear_" << li << "_sc, y = " << r_var << ")[name = string(\"" << out_var << "\")];\n";
         } else {
             quantize_slice_hf4_asym(wref, r0, O, c0, K, col_sc, inv_row_sc, mse_clip, ws);
             uint64_t doff = ws.bw.add_blob(BlobWriter::kDTypeInt4, ws.d_i4.data(), ws.d_i4.size());
             uint64_t soff = ws.bw.add_blob(BlobWriter::kDTypeFP16, ws.s_f16.data(), ws.s_f16.size() * 2u);
             uint64_t ooff = ws.bw.add_blob(BlobWriter::kDTypeInt4, ws.o_i4.data(), ws.o_i4.size());
-            mil << "            tensor<fp16, [" << O << ", " << K << "]> linear_" << li << "_weight_0_quantized = constexpr_blockwise_shift_scale("
-                << "data = tensor<int4, [" << O << ", " << K << "]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << doff << "))), "
-                << "offset = tensor<int4, [" << O << ", 1]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << ooff << "))), "
-                << "scale = tensor<fp16, [" << O << ", 1]>(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << soff << "))))"
+            mil << "            tensor<fp16, " << w_sh << "> linear_" << li << "_weight_0_quantized = constexpr_blockwise_shift_scale("
+                << "data = tensor<int4, " << w_sh << ">(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << doff << "))), "
+                << "offset = tensor<int4, " << p_sh << ">(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << ooff << "))), "
+                << "scale = tensor<fp16, " << p_sh << ">(BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(" << soff << "))))"
                 << "[name = string(\"linear_" << li << "_weight_0_quantized\")];\n";
-            mil << "            tensor<fp16, [" << rows << ", " << O << "]> linear_" << li
-                << " = linear(bias = " << bias_var << ", weight = linear_" << li << "_weight_0_quantized, x = " << x_var << ")[name = string(\"linear_" << li << "\")];\n";
-            mil << "            tensor<fp16, [" << rows << ", " << O << "]> " << out_var << " = mul(x = linear_" << li << ", y = " << r_var << ")[name = string(\"" << out_var << "\")];\n";
+            if (conv4d) {
+                mil << "            tensor<fp16, " << y_sh << "> linear_" << li
+                    << " = conv(bias = " << bias_var << ", dilations = conv_dilations, groups = conv_groups, pad = conv_pad, pad_type = conv_pad_type, strides = conv_strides, weight = linear_" << li << "_weight_0_quantized, x = " << x_var << ")[name = string(\"linear_" << li << "\")];\n";
+            } else {
+                mil << "            tensor<fp16, " << y_sh << "> linear_" << li
+                    << " = linear(bias = " << bias_var << ", weight = linear_" << li << "_weight_0_quantized, x = " << x_var << ")[name = string(\"linear_" << li << "\")];\n";
+            }
+            mil << "            tensor<fp16, " << y_sh << "> " << out_var << " = mul(x = linear_" << li << ", y = " << r_var << ")[name = string(\"" << out_var << "\")];\n";
         }
     };
 
@@ -1662,35 +1733,35 @@ bool build_one_layer(const ShardPool& pool,
         emit_linear(sb * 4u + 0u, ref_g, o, SUB, 0u, HID, s1_ptr, nullptr,    "x_dq", "slice_by_size_1", "bias_sub", g_var);
         emit_linear(sb * 4u + 1u, ref_u, o, SUB, 0u, HID, s1_ptr, inv_s2_ptr, "x_dq", "slice_by_size_1", "bias_sub", u_var);
 
-        mil << "            tensor<fp16, [" << rows << ", " << SUB << "]> silu_" << sbs << " = silu(x = " << g_var << ")[name = string(\"silu_" << sbs << "\")];\n"
-            << "            tensor<fp16, [" << rows << ", " << SUB << "]> act_" << sbs << " = mul(x = silu_" << sbs << ", y = " << u_var << ")[name = string(\"act_" << sbs << "\")];\n"
-            << "            tensor<fp16, [" << rows << ", " << DK << "]> sp_" << sbs << "_0, tensor<fp16, [" << rows << ", " << DK << "]> sp_" << sbs << "_1 = split(axis = split_axis, split_sizes = split_sizes, x = act_" << sbs << ")[name = string(\"split_" << sbs << "\")];\n";
+        mil << "            tensor<fp16, " << act_shape(SUB) << "> silu_" << sbs << " = silu(x = " << g_var << ")[name = string(\"silu_" << sbs << "\")];\n"
+            << "            tensor<fp16, " << act_shape(SUB) << "> act_" << sbs << " = mul(x = silu_" << sbs << ", y = " << u_var << ")[name = string(\"act_" << sbs << "\")];\n"
+            << "            tensor<fp16, " << act_shape(DK) << "> sp_" << sbs << "_0, tensor<fp16, " << act_shape(DK) << "> sp_" << sbs << "_1 = split(axis = split_axis, split_sizes = split_sizes, x = act_" << sbs << ")[name = string(\"split_" << sbs << "\")];\n";
 
         std::string y_part[2];
         for (uint32_t k = 0; k < 2u; ++k) {
             std::string sk = sbs + "_" + std::to_string(k);
             std::string sp = "sp_" + sk;
-            mil << "            tensor<fp16, [" << rows << ", " << DK << "]> abs_" << sk << " = abs(x = " << sp << ")[name = string(\"abs_" << sk << "\")];\n"
-                << "            tensor<fp16, [" << rows << ", 1]> rmax_" << sk << " = reduce_max(axes = rmax_axes, keep_dims = rmax_kd, x = abs_" << sk << ")[name = string(\"rmax_" << sk << "\")];\n"
-                << "            tensor<fp16, [" << rows << ", 1]> r_" << sk << " = add(x = rmax_" << sk << ", y = eps_c)[name = string(\"r_" << sk << "\")];\n"
-                << "            tensor<fp16, [" << rows << ", " << DK << "]> n_" << sk << " = real_div(x = " << sp << ", y = r_" << sk << ")[name = string(\"n_" << sk << "\")];\n"
-                << "            tensor<int8, [" << rows << ", " << DK << "]> pq_" << sk << " = quantize(input = n_" << sk << ", output_dtype = q8_dtype, scale = q8_scale)[name = string(\"pq_" << sk << "\")];\n"
-                << "            tensor<fp16, [" << rows << ", " << DK << "]> pdq_" << sk << " = dequantize(input = pq_" << sk << ", scale = q8_scale)[name = string(\"pdq_" << sk << "\")];\n";
+            mil << "            tensor<fp16, " << act_shape(DK) << "> abs_" << sk << " = abs(x = " << sp << ")[name = string(\"abs_" << sk << "\")];\n"
+                << "            tensor<fp16, " << act_shape(1u) << "> rmax_" << sk << " = reduce_max(axes = rmax_axes, keep_dims = rmax_kd, x = abs_" << sk << ")[name = string(\"rmax_" << sk << "\")];\n"
+                << "            tensor<fp16, " << act_shape(1u) << "> r_" << sk << " = add(x = rmax_" << sk << ", y = eps_c)[name = string(\"r_" << sk << "\")];\n"
+                << "            tensor<fp16, " << act_shape(DK) << "> n_" << sk << " = real_div(x = " << sp << ", y = r_" << sk << ")[name = string(\"n_" << sk << "\")];\n"
+                << "            tensor<int8, " << act_shape(DK) << "> pq_" << sk << " = quantize(input = n_" << sk << ", output_dtype = q8_dtype, scale = q8_scale)[name = string(\"pq_" << sk << "\")];\n"
+                << "            tensor<fp16, " << act_shape(DK) << "> pdq_" << sk << " = dequantize(input = pq_" << sk << ", scale = q8_scale)[name = string(\"pdq_" << sk << "\")];\n";
             y_part[k] = "yk_" + sk;
             emit_linear(sb * 4u + 2u + k, ref_d, 0u, HID, o + k * DK, DK, s2_ptr, nullptr, "pdq_" + sk, "r_" + sk, "bias_hid", y_part[k]);
         }
         std::string sb_sum = "sbsum_" + sbs;
-        mil << "            tensor<fp16, [" << rows << ", " << HID << "]> " << sb_sum << " = add(x = " << y_part[0] << ", y = " << y_part[1] << ")[name = string(\"" << sb_sum << "\")];\n";
+        mil << "            tensor<fp16, " << act_shape(HID) << "> " << sb_sum << " = add(x = " << y_part[0] << ", y = " << y_part[1] << ")[name = string(\"" << sb_sum << "\")];\n";
         if (acc_var.empty()) {
             acc_var = sb_sum;
         } else {
             std::string next_acc = "acc_" + sbs;
-            mil << "            tensor<fp16, [" << rows << ", " << HID << "]> " << next_acc << " = add(x = " << acc_var << ", y = " << sb_sum << ")[name = string(\"" << next_acc << "\")];\n";
+            mil << "            tensor<fp16, " << act_shape(HID) << "> " << next_acc << " = add(x = " << acc_var << ", y = " << sb_sum << ")[name = string(\"" << next_acc << "\")];\n";
             acc_var = next_acc;
         }
     }
 
-    mil << "            tensor<fp16, [" << rows << ", " << HID << "]> down_proj = identity(x = " << acc_var << ")[name = string(\"down_proj\")];\n"
+    mil << "            tensor<fp16, " << act_shape(HID) << "> down_proj = identity(x = " << acc_var << ")[name = string(\"down_proj\")];\n"
         << "        } -> (down_proj);\n"
         << "}\n";
 
@@ -1745,13 +1816,32 @@ std::string resolve_ane_build_format(const std::string& format) {
     return "hf4";
 }
 
-std::string default_ane_cache_dir(const std::string& model_dir, const std::string& fmt) {
+std::string default_ane_cache_dir(const std::string& model_dir, const std::string& fmt, int rows, bool conv4d) {
     fs::path mp = fs::weakly_canonical(fs::path(model_dir));
     std::string base = mp.filename().string();
     if (base.empty()) base = "model";
     const char* home = std::getenv("HOME");
-    std::string root = home ? (std::string(home) + "/.cache/mometal/ane") : "/tmp/mometal-ane";
-    return root + "/" + base + "-" + fmt;
+    std::string root;
+    if (home && home[0] != '\0') {
+        root = std::string(home) + "/.cache/mometal/ane";
+    } else {
+        const char* tmpdir = std::getenv("TMPDIR");
+        if (tmpdir && tmpdir[0] != '\0') {
+            std::string t(tmpdir);
+            while (t.size() > 1 && t.back() == '/') t.pop_back();
+            root = t + "/mometal-ane";
+        } else {
+            root = "/tmp/mometal-" + std::to_string(static_cast<unsigned long>(::geteuid())) + "-ane";
+            ::mkdir(root.c_str(), 0700);
+        }
+    }
+    std::string dir = root + "/" + base + "-" + fmt;
+    if (conv4d) {
+        dir += "-r" + std::to_string(rows > 0 ? rows : 256) + "-c4d";
+    } else if (rows != 256 && rows > 0) {
+        dir += "-r" + std::to_string(rows);
+    }
+    return dir;
 }
 
 AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
@@ -1763,14 +1853,14 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             res.error = "Model directory not found: " + opts.model_dir;
             return res;
         }
-        if (opts.rows <= 0) {
-            res.error = "Invalid ANE rows: " + std::to_string(opts.rows);
+        if (opts.rows <= 0 || (opts.rows % 16) != 0 || opts.rows > 512) {
+            res.error = "Invalid ANE rows (expected multiple of 16 in 16..512, e.g. 32 or 256): " + std::to_string(opts.rows);
             return res;
         }
 
         std::string fmt = resolve_ane_build_format(opts.format);
         std::string tag = (opts.tag.empty() || opts.tag == "auto") ? fmt : opts.tag;
-        std::string out_dir = opts.out_dir.empty() ? default_ane_cache_dir(opts.model_dir, fmt) : opts.out_dir;
+        std::string out_dir = opts.out_dir.empty() ? default_ane_cache_dir(opts.model_dir, fmt, opts.rows, opts.conv4d) : opts.out_dir;
 
         res.format = fmt;
         res.tag = tag;
@@ -1872,7 +1962,7 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         }
 
         const uint32_t PW = ((HID + 64u) / 64u) * 64u;
-        const std::vector<uint8_t> coremldata_bytes = make_coremldata_bin(opts.rows, static_cast<int>(PW), static_cast<int>(HID));
+        const std::vector<uint8_t> coremldata_bytes = make_coremldata_bin(opts.rows, static_cast<int>(PW), static_cast<int>(HID), opts.conv4d);
 
         int hw_thr = static_cast<int>(std::thread::hardware_concurrency());
         int req_workers = (opts.workers > 0) ? opts.workers : std::min<int>(12, std::max<int>(4, hw_thr));
@@ -1880,8 +1970,9 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
 
         std::string arch = AneMlpEngine::detect_ane_arch();
         std::fprintf(stderr,
-                     "[ane-build] Native C++ NEON streaming builder | ANE=%s | format=%s | tag=%s | dims=(%ux%u, %u sb) | workers=%d | building %zu/%d layers -> %s\n",
+                     "[ane-build] Native C++ NEON streaming builder | ANE=%s | format=%s | tag=%s | layout=%s | rows=%d | dims=(%ux%u, %u sb) | workers=%d | building %zu/%d layers -> %s\n",
                      arch.empty() ? "unknown" : arch.c_str(), fmt.c_str(), tag.c_str(),
+                     opts.conv4d ? "conv4d" : "linear2d", opts.rows,
                      HID, INTER, n_sb, n_workers, todo.size(), res.total_layers, out_dir.c_str());
 
         // Dynamic work-stealing queue (eliminates per-worker tail stragglers!)
@@ -1903,7 +1994,7 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
                     int L = todo[ti];
                     bool ok = build_one_layer(
                         pool, wmap, pfx, coremldata_bytes, ws, out_dir, fmt, tag,
-                        L, HID, INTER, n_sb, opts.rows, opts.alpha, opts.max_sq_scale, opts.mse_clip
+                        L, HID, INTER, n_sb, opts.rows, opts.conv4d, opts.alpha, opts.max_sq_scale, opts.mse_clip
                     );
                     if (!ok) {
                         failed.store(true);

@@ -48,14 +48,16 @@ public:
     // Get or create compute pipeline state (falls back to empty MTLFunctionConstantValues when needed)
     id pipeline(const std::string& tag, const std::string& func_name);
 
-    // Get or create specialized compute pipeline state with uint32 [[function_constant(index)]] values
+    // Get or create specialized compute pipeline state with uint32 (and optional bool) [[function_constant(index)]] values
     id pipeline_u32_constants(const std::string& tag, const std::string& func_name,
                               const std::string& cache_key,
-                              const std::vector<std::pair<uint32_t, uint32_t>>& consts);
+                              const std::vector<std::pair<uint32_t, uint32_t>>& consts,
+                              const std::vector<std::pair<uint32_t, bool>>& bool_consts = {});
 
     // Allocate GPU buffers
     id alloc_private(size_t bytes);
     id alloc_shared(size_t bytes);
+    id alloc_shared_uninit(size_t bytes);
     id alloc_shared_copy(const void* data, size_t bytes);
 
 private:

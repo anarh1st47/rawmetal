@@ -227,8 +227,49 @@ struct SrcLinear {
     bool is_lut4 = false;
     bool is_nonuniform_lut = false;
     std::array<uint16_t, 16> lut_f16{}; // exact 16-entry FP16 LUT bits when is_lut4
-    std::array<uint32_t, 8> fp0{};      // first 8 k-words of group 0 (rows 0..7)
+    std::array<uint8_t, 32> fp0_g8{};   // G=8:  rows 0..7,  k=0..7 (32 B)
+    std::array<uint8_t, 32> fp0_g32{};  // G=32: rows 0..31, k=0..1 (32 B)
 };
+
+int detect_mil_block_rows(const std::string& mlmodelc_dir) {
+    std::ifstream mfs(mlmodelc_dir + "/model.mil", std::ios::binary);
+    if (!mfs) return 256;
+    std::string line;
+    for (int i = 0; i < 32 && std::getline(mfs, line); ++i) {
+        size_t fm = line.find("func main<");
+        if (fm == std::string::npos) continue;
+        size_t tp = line.find("tensor<fp16, [", fm);
+        if (tp == std::string::npos) continue;
+        size_t p = tp + 14u;
+        size_t rb = line.find(']', p);
+        if (rb == std::string::npos) continue;
+        std::vector<int> dims;
+        while (p < rb) {
+            while (p < rb && (line[p] == ' ' || line[p] == ',')) ++p;
+            if (p >= rb) break;
+            int val = 0;
+            bool any = false;
+            while (p < rb && std::isdigit(static_cast<unsigned char>(line[p]))) {
+                val = val * 10 + (line[p] - '0');
+                any = true;
+                ++p;
+                if (val > 1000000) return 256;
+            }
+            if (!any) return 256;
+            dims.push_back(val);
+        }
+        // 4D conv1x1: [1, PW, 1, S] -> S; 2D linear: [R, PW] -> R
+        if (dims.size() == 4 && dims[0] == 1 && dims[2] == 1 &&
+            dims[3] >= 16 && dims[3] <= 512 && (dims[3] % 16) == 0) {
+            return dims[3];
+        }
+        if (dims.size() == 2 &&
+            dims[0] >= 16 && dims[0] <= 512 && (dims[0] % 16) == 0) {
+            return dims[0];
+        }
+    }
+    return 256;
+}
 
 bool read_blob_data_offset(std::ifstream& wf, uint64_t meta_off, uint64_t& out_data_off) {
     uint8_t hdr[24];
@@ -239,32 +280,41 @@ bool read_blob_data_offset(std::ifstream& wf, uint64_t meta_off, uint64_t& out_d
     return true;
 }
 
-bool pack_group_words(std::ifstream& wf, uint64_t w_data_off, uint32_t K,
-                      uint32_t gi, uint32_t k0, uint32_t* out_words, uint32_t n_words) {
-    uint32_t row_bytes = K >> 1;
-    uint32_t byte_k0 = k0 >> 1;
-    uint32_t n_bytes = (n_words + 1u) >> 1;
-    uint8_t rbuf_stack[8 * 8];
+// Pack `nrows` contiguous output rows starting at `row0` across `nk` input columns starting at `k0`
+// into ANE 4-bit layout: for each k in [0..nk), nrows/2 bytes with lo nibble = even row, hi nibble = odd row.
+// Identical to uint32 words when nrows == 8; handles G=8, G=16 (tail), and G=32 seamlessly!
+bool pack_rows_nibbles(std::ifstream& wf, uint64_t w_data_off, uint32_t K,
+                       uint32_t row0, uint32_t nrows, uint32_t k0, uint32_t nk,
+                       uint8_t* out_bytes) {
+    if ((nrows & 1u) != 0u || (k0 & 1u) != 0u || nk == 0u) return false;
+    const uint32_t row_bytes = K >> 1;
+    const uint32_t byte_k0 = k0 >> 1;
+    const uint32_t n_bytes = (nk + 1u) >> 1;
+    uint8_t rbuf_stack[32 * 8];
     std::vector<uint8_t> rbuf_heap;
     uint8_t* rbuf = rbuf_stack;
-    if (8u * n_bytes > sizeof(rbuf_stack)) {
-        rbuf_heap.resize(8u * n_bytes);
+    if (static_cast<size_t>(nrows) * n_bytes > sizeof(rbuf_stack)) {
+        rbuf_heap.resize(static_cast<size_t>(nrows) * n_bytes);
         rbuf = rbuf_heap.data();
     }
-    for (uint32_t j = 0; j < 8u; ++j) {
-        uint64_t pos = w_data_off + static_cast<uint64_t>(gi * 8u + j) * row_bytes + byte_k0;
+    for (uint32_t r = 0; r < nrows; ++r) {
+        uint64_t pos = w_data_off + static_cast<uint64_t>(row0 + r) * row_bytes + byte_k0;
         wf.seekg(static_cast<std::streamoff>(pos));
-        wf.read(reinterpret_cast<char*>(rbuf + j * n_bytes), n_bytes);
+        wf.read(reinterpret_cast<char*>(rbuf + static_cast<size_t>(r) * n_bytes), n_bytes);
         if (!wf.good()) return false;
     }
-    for (uint32_t k = 0; k < n_words; ++k) {
-        uint32_t w = 0u;
-        for (uint32_t j = 0; j < 8u; ++j) {
-            uint8_t b = rbuf[j * n_bytes + (k >> 1)];
-            uint32_t nib = ((k & 1u) == 0u) ? (b & 0xFu) : ((b >> 4) & 0xFu);
-            w |= (nib << (4u * j));
+    const uint32_t stride_k = nrows >> 1;
+    for (uint32_t k = 0; k < nk; ++k) {
+        const uint32_t bk = k >> 1;
+        const bool hi_k = (k & 1u) != 0u;
+        uint8_t* dst = out_bytes + static_cast<size_t>(k) * stride_k;
+        for (uint32_t r = 0; r < nrows; r += 2u) {
+            uint8_t b0 = rbuf[static_cast<size_t>(r) * n_bytes + bk];
+            uint8_t b1 = rbuf[static_cast<size_t>(r + 1u) * n_bytes + bk];
+            uint8_t n0 = hi_k ? ((b0 >> 4) & 0xFu) : (b0 & 0xFu);
+            uint8_t n1 = hi_k ? ((b1 >> 4) & 0xFu) : (b1 & 0xFu);
+            dst[r >> 1] = static_cast<uint8_t>(n0 | (n1 << 4));
         }
-        out_words[k] = w;
     }
     return true;
 }
@@ -497,7 +547,10 @@ bool parse_source_4bit(const std::string& mlmodelc_dir,
             if (sl.is_nonuniform_lut) out.is_nonuniform_lut = true;
         }
 
-        if (!pack_group_words(wf, sl.w_off, sl.K, 0u, 0u, sl.fp0.data(), 8u)) return false;
+        if (!pack_rows_nibbles(wf, sl.w_off, sl.K, 0u, 8u, 0u, 8u, sl.fp0_g8.data())) return false;
+        if (sl.O >= 32u) {
+            if (!pack_rows_nibbles(wf, sl.w_off, sl.K, 0u, 32u, 0u, 2u, sl.fp0_g32.data())) return false;
+        }
 
         uint32_t sb = li >> 2;
         uint32_t role = li & 3u;
@@ -533,16 +586,19 @@ bool parse_source_4bit(const std::string& mlmodelc_dir,
     return wf.good();
 }
 
-uint64_t expected_chunk_bytes(uint32_t O, uint32_t K, uint32_t hdr_bytes) {
-    uint64_t raw = LUT4_BYTES + static_cast<uint64_t>(O / 128u) * (hdr_bytes + 4ull * K);
+uint64_t expected_chunk_bytes_hpr(uint32_t O, uint32_t K, uint32_t hdr_per_row) {
+    // Identical across G=8 and G=32 (+ tail G=16): O/16 rows per chunk, each row has hdr_per_row + K/2 bytes.
+    uint64_t raw = LUT4_BYTES + static_cast<uint64_t>(O / 16u) * (static_cast<uint64_t>(hdr_per_row) + (K >> 1));
     return ((raw + 63ull) / 64ull) * 64ull;
 }
 
-// Verify ALL N/N linears bit-exact (group 0 + mid + last group + 32B LUT check for NF4) and bind zero-copy MTLBuffer
+// Verify ALL N/N linears bit-exact (group 0 + mid + last/tail group + 32B LUT check for NF4) and bind zero-copy MTLBuffer.
+// Supports both G=8 (rows=256) and G=32 with optional tail G=16 (rows=32)!
 bool verify_and_bind_hwx(id<MTLDevice> device, MetalContext& ctx, size_t page_sz,
                          const std::string& mdir, const ParsedMlpSource& src,
                          const std::string& hwx_path, const std::vector<KernelTensorInfo>& kts,
-                         AneShareLayer& dst) {
+                         uint32_t want_group_rows, AneShareLayer& dst) {
+    if (want_group_rows != 8u && want_group_rows != 32u) return false;
     int fd = open(hwx_path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     struct stat st{};
@@ -563,20 +619,37 @@ bool verify_and_bind_hwx(id<MTLDevice> device, MetalContext& ctx, size_t page_sz
         return false;
     }
 
-    const std::array<uint32_t, 3> cand_hdrs = src.is_lut4
-        ? std::array<uint32_t, 3>{16u, 0u, 24u}
-        : (src.is_asym ? std::array<uint32_t, 3>{24u, 16u, 0u}
-                       : std::array<uint32_t, 3>{16u, 0u, 24u});
+    const std::array<uint32_t, 3> cand_hprs = src.is_lut4
+        ? std::array<uint32_t, 3>{2u, 0u, 3u}
+        : (src.is_asym ? std::array<uint32_t, 3>{3u, 2u, 0u}
+                       : std::array<uint32_t, 3>{2u, 0u, 3u});
 
+    const uint32_t G = want_group_rows;
     for (uint32_t li = 0; li < src.n_linears; ++li) {
         const SrcLinear& sl = src.lins[li];
+        const uint32_t full_slots = sl.O / (16u * G);
+        const uint32_t rem_rows   = sl.O % (16u * G);
+        const uint32_t tail_g     = rem_rows / 16u;
+        if (full_slots == 0u || (rem_rows % 16u) != 0u || (tail_g % 8u) != 0u) {
+            all_ok = false;
+            break;
+        }
+        const uint8_t* fp0_ref = (G == 32u) ? sl.fp0_g32.data() : sl.fp0_g8.data();
+
         bool lin_ok = false;
         for (const auto& kt : kts) {
-            for (uint32_t hb : cand_hdrs) {
-                if (kt.chunk_bytes != expected_chunk_bytes(sl.O, sl.K, hb)) continue;
+            for (uint32_t hpr : cand_hprs) {
+                if (kt.chunk_bytes != expected_chunk_bytes_hpr(sl.O, sl.K, hpr)) continue;
+                if ((kt.chunk_bytes & 15u) != 0u) continue;
+                bool align_ok = true;
+                for (int ch = 0; ch < 16; ++ch) {
+                    if ((kt.chunk_off[ch] & 15u) != 0u) { align_ok = false; break; }
+                }
+                if (!align_ok) continue;
+                const uint32_t hb = G * hpr;
                 uint64_t w0_off = kt.chunk_off[0] + LUT4_BYTES + hb;
                 if (w0_off + 32 > fsz) continue;
-                if (std::memcmp(hbytes + w0_off, sl.fp0.data(), 32) != 0) continue;
+                if (std::memcmp(hbytes + w0_off, fp0_ref, 32) != 0) continue;
 
                 // For non-uniform LUT4 (e.g. NF4), require bit-exact 32B FP16 LUT match on ALL 16 chunks!
                 if (sl.is_lut4 && sl.is_nonuniform_lut) {
@@ -591,26 +664,62 @@ bool verify_and_bind_hwx(id<MTLDevice> device, MetalContext& ctx, size_t page_sz
                     if (!lut_ok) continue;
                 }
 
-                // Bit-exact spot verification on mid-group & last-group!
-                uint32_t g_bytes = hb + 4u * sl.K;
-                uint32_t n_groups = sl.O / 8u;
-                uint32_t check_gis[2] = { (n_groups / 2u), (n_groups - 1u) };
+                // Bit-exact spot verification on mid-group & last/tail group!
+                const uint64_t g_bytes = static_cast<uint64_t>(hb) + static_cast<uint64_t>(G >> 1) * sl.K;
+                const uint32_t nk_full = (G == 32u) ? 2u : 8u; // 32 bytes
                 bool spot_ok = true;
-                for (uint32_t cgi : check_gis) {
-                    uint32_t ch = cgi & 15u;
-                    uint32_t slot = cgi >> 4;
-                    uint32_t ref_w[8];
-                    if (!pack_group_words(wf, sl.w_off, sl.K, cgi, sl.K - 8u, ref_w, 8u)) {
+
+                // 1) Mid-group (full slot, ch=7)
+                {
+                    const uint32_t mid_slot = full_slots / 2u;
+                    const uint32_t mid_ch   = 7u;
+                    const uint32_t mid_row0 = mid_slot * 16u * G + mid_ch * G;
+                    uint8_t ref_b[32];
+                    if (!pack_rows_nibbles(wf, sl.w_off, sl.K, mid_row0, G, sl.K - nk_full, nk_full, ref_b)) {
                         spot_ok = false;
-                        break;
-                    }
-                    uint64_t hoff = kt.chunk_off[ch] + LUT4_BYTES + static_cast<uint64_t>(slot) * g_bytes
-                                    + hb + static_cast<uint64_t>(sl.K - 8u) * 4u;
-                    if (hoff + 32 > fsz || std::memcmp(hbytes + hoff, ref_w, 32) != 0) {
-                        spot_ok = false;
-                        break;
+                    } else {
+                        uint64_t hoff = kt.chunk_off[mid_ch] + LUT4_BYTES + static_cast<uint64_t>(mid_slot) * g_bytes
+                                        + hb + static_cast<uint64_t>(sl.K - nk_full) * (G >> 1);
+                        if (hoff + 32 > fsz || std::memcmp(hbytes + hoff, ref_b, 32) != 0) {
+                            spot_ok = false;
+                        }
                     }
                 }
+
+                // 2) Last group (tail group when O % (16*G) != 0, else last full slot, ch=15)
+                if (spot_ok) {
+                    const uint32_t last_ch = 15u;
+                    if (tail_g > 0u) {
+                        const uint32_t tail_hb = tail_g * hpr;
+                        const uint32_t nk_tail = (tail_g >= 16u) ? 2u : 4u; // 16 bytes
+                        const uint32_t cmp_len = nk_tail * (tail_g >> 1);
+                        const uint32_t last_row0 = full_slots * 16u * G + last_ch * tail_g;
+                        uint8_t ref_b[32];
+                        if (!pack_rows_nibbles(wf, sl.w_off, sl.K, last_row0, tail_g, sl.K - nk_tail, nk_tail, ref_b)) {
+                            spot_ok = false;
+                        } else {
+                            uint64_t hoff = kt.chunk_off[last_ch] + LUT4_BYTES + static_cast<uint64_t>(full_slots) * g_bytes
+                                            + tail_hb + static_cast<uint64_t>(sl.K - nk_tail) * (tail_g >> 1);
+                            if (hoff + cmp_len > fsz || std::memcmp(hbytes + hoff, ref_b, cmp_len) != 0) {
+                                spot_ok = false;
+                            }
+                        }
+                    } else {
+                        const uint32_t last_slot = full_slots - 1u;
+                        const uint32_t last_row0 = last_slot * 16u * G + last_ch * G;
+                        uint8_t ref_b[32];
+                        if (!pack_rows_nibbles(wf, sl.w_off, sl.K, last_row0, G, sl.K - nk_full, nk_full, ref_b)) {
+                            spot_ok = false;
+                        } else {
+                            uint64_t hoff = kt.chunk_off[last_ch] + LUT4_BYTES + static_cast<uint64_t>(last_slot) * g_bytes
+                                            + hb + static_cast<uint64_t>(sl.K - nk_full) * (G >> 1);
+                            if (hoff + 32 > fsz || std::memcmp(hbytes + hoff, ref_b, 32) != 0) {
+                                spot_ok = false;
+                            }
+                        }
+                    }
+                }
+
                 if (spot_ok) {
                     base_w[li]  = static_cast<uint32_t>(kt.chunk_off[0] / 4u);
                     chunk_w[li] = static_cast<uint32_t>(kt.chunk_bytes / 4u);
@@ -667,6 +776,7 @@ bool verify_and_bind_hwx(id<MTLDevice> device, MetalContext& ctx, size_t page_sz
     dst.sub_size = src.sub_size;
     dst.dk_size = src.dk_size;
     dst.n_subblocks = src.n_subblocks;
+    dst.group_rows = G;
     std::memcpy(dst.lin_base_w, base_w, sizeof(base_w));
     std::memcpy(dst.lin_chunk_w, chunk_w, sizeof(chunk_w));
     std::memcpy(dst.lin_hdr_w, hdr_w, sizeof(hdr_w));
@@ -680,6 +790,12 @@ void scan_hwx_under_dir(const fs::path& dir, uint64_t min_hwx_sz, uint64_t max_h
                         std::vector<std::string>& out_paths,
                         std::vector<uint64_t>& out_sizes,
                         bool& saw_double_size) {
+    struct HwxFound {
+        std::string path;
+        uint64_t size = 0;
+        fs::file_time_type mtime{};
+    };
+    std::vector<HwxFound> found;
     std::error_code ec_rec;
     for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec_rec);
          it != fs::recursive_directory_iterator(); it.increment(ec_rec)) {
@@ -692,12 +808,22 @@ void scan_hwx_under_dir(const fs::path& dir, uint64_t min_hwx_sz, uint64_t max_h
         if (sz >= min_hwx_sz && sz <= max_hwx_sz) {
             std::string p = it->path().string();
             if (seen_paths.insert(p).second) {
-                out_paths.push_back(std::move(p));
-                out_sizes.push_back(static_cast<uint64_t>(sz));
+                std::error_code ec_t;
+                auto mt = it->last_write_time(ec_t);
+                if (ec_t) mt = fs::file_time_type::min();
+                found.push_back(HwxFound{std::move(p), static_cast<uint64_t>(sz), mt});
             }
         } else if (sz >= min_i8_sz && sz <= max_i8_sz) {
             saw_double_size = true;
         }
+    }
+    // Prefer newest-compiled model.hwx first so freshly warmed S=32 vs S=256 packs bind their own physical pages!
+    std::sort(found.begin(), found.end(), [](const HwxFound& a, const HwxFound& b) {
+        return a.mtime > b.mtime;
+    });
+    for (auto& f : found) {
+        out_paths.push_back(std::move(f.path));
+        out_sizes.push_back(f.size);
     }
 }
 
@@ -721,6 +847,9 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     }
     is_lut4_ = l0_probe.is_lut4;
     is_nonuniform_lut_ = l0_probe.is_nonuniform_lut;
+    const int mil_block_rows = detect_mil_block_rows(l0_dir);
+    // Hardware-verified M4 ANE NE tile cliff: S <= 64 compiles G=32 (+ tail G=16); S >= 96 compiles G=8!
+    group_rows_ = (mil_block_rows <= 64) ? 32u : 8u;
     format_name_ = l0_probe.is_lut4
         ? (l0_probe.is_nonuniform_lut ? "nf4-lut4" : "lut4")
         : (l0_probe.is_asym ? "hf4-asym" : "hf4-sym");
@@ -773,12 +902,20 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
             std::string hdr_line;
             if (std::getline(mf, hdr_line)) {
                 std::string magic, mfmt;
-                uint32_t mhid = 0, minter = 0;
+                uint32_t mhid = 0, minter = 0, mgrp = 8u;
                 int mnl = 0;
                 std::istringstream iss(hdr_line);
+                bool hdr_ok = false;
                 if ((iss >> magic >> mhid >> minter >> mnl >> mfmt) &&
-                    magic == "MIHWX1" && mhid == hidden_size && minter == intermediate_size &&
+                    mhid == hidden_size && minter == intermediate_size &&
                     mnl == num_layers && mfmt == format_name_) {
+                    if (magic == "MIHWX2") {
+                        if ((iss >> mgrp) && mgrp == group_rows_) hdr_ok = true;
+                    } else if (magic == "MIHWX1" && group_rows_ == 8u) {
+                        hdr_ok = true;
+                    }
+                }
+                if (hdr_ok) {
                     std::vector<bool> seen_hint(static_cast<size_t>(num_layers), false);
                     std::string line;
                     while (std::getline(mf, line)) {
@@ -794,7 +931,19 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                         }
                         int L = static_cast<int>(L_u);
                         std::string hp = line.substr(t2 + 1);
-                        if (!hp.empty() && !seen_hint[static_cast<size_t>(L)]) {
+                        // Constrain manifest paths strictly to Apple's ANE compiled-model cache root
+                        bool path_ok = false;
+                        if (!hp.empty() && hp.rfind("/Library/Caches/com.apple.aned/", 0) == 0 &&
+                            hp.find("..") == std::string::npos) {
+                            std::error_code ec1, ec2;
+                            fs::path root_c = fs::weakly_canonical(fs::path("/Library/Caches/com.apple.aned"), ec1);
+                            fs::path cand_c = fs::weakly_canonical(fs::path(hp), ec2);
+                            if (!ec1 && !ec2) {
+                                fs::path rel_c = cand_c.lexically_relative(root_c);
+                                path_ok = !rel_c.empty() && rel_c != "." && *rel_c.begin() != "..";
+                            }
+                        }
+                        if (path_ok && !seen_hint[static_cast<size_t>(L)]) {
                             seen_hint[static_cast<size_t>(L)] = true;
                             hints.emplace_back(L, std::move(hp));
                         }
@@ -825,7 +974,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                             std::vector<KernelTensorInfo> kts;
                             if (!parse_hwx_kernel_tensors(f, fsz, kts) || kts.size() < min_kts) continue;
                             std::string mdir = ane_models_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
-                            if (verify_and_bind_hwx(device, ctx, page_sz, mdir, parsed_srcs[L], hp, kts, layers_[L])) {
+                            if (verify_and_bind_hwx(device, ctx, page_sz, mdir, parsed_srcs[L], hp, kts, group_rows_, layers_[L])) {
                                 matched_hwx_paths[L] = hp;
                                 matched_hwx_sizes[L] = fsz;
                                 ok_cnt.fetch_add(1);
@@ -887,13 +1036,15 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
 
                             std::vector<uint64_t> keys;
                             for (const auto& kt : hwx_entries[idx].kts) {
-                                // Check all valid header sizes without breaking early (handles sub=256 where 16B & 24B align identically)
-                                for (uint32_t hdr_b : {24u, 16u, 0u}) {
-                                    if (kt.chunk_bytes == expected_chunk_bytes(probe_sub, probe_hid, hdr_b)) {
+                                // Check all valid per-row header sizes without breaking early
+                                for (uint32_t hpr : {3u, 2u, 0u}) {
+                                    if (kt.chunk_bytes == expected_chunk_bytes_hpr(probe_sub, probe_hid, hpr)) {
+                                        const uint32_t hdr_b = group_rows_ * hpr;
                                         uint64_t fp64 = 0;
                                         f.seekg(static_cast<std::streamoff>(kt.chunk_off[0] + LUT4_BYTES + hdr_b));
                                         f.read(reinterpret_cast<char*>(&fp64), 8);
                                         if (f.good()) keys.push_back(fp64);
+                                        else f.clear();
                                     }
                                 }
                             }
@@ -903,6 +1054,10 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                     });
                 }
                 for (auto& th : ths) th.join();
+            }
+            // Restore deterministic newest-mtime-first ordering after parallel indexing
+            for (auto& kv : fp_to_hwx) {
+                std::sort(kv.second.begin(), kv.second.end());
             }
 
             std::vector<int> unmatched;
@@ -925,14 +1080,15 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                             const ParsedMlpSource& src = parsed_srcs[L];
 
                             uint64_t fp0_key = 0;
-                            std::memcpy(&fp0_key, src.lins[0].fp0.data(), 8);
+                            const uint8_t* fp0_ptr = (group_rows_ == 32u) ? src.lins[0].fp0_g32.data() : src.lins[0].fp0_g8.data();
+                            std::memcpy(&fp0_key, fp0_ptr, 8);
                             auto it_cands = fp_to_hwx.find(fp0_key);
                             if (it_cands == fp_to_hwx.end()) continue;
 
                             std::string mdir = ane_models_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
                             for (size_t hi : it_cands->second) {
                                 const auto& entry = hwx_entries[hi];
-                                if (verify_and_bind_hwx(device, ctx, page_sz, mdir, src, entry.path, entry.kts, layers_[L])) {
+                                if (verify_and_bind_hwx(device, ctx, page_sz, mdir, src, entry.path, entry.kts, group_rows_, layers_[L])) {
                                     matched_hwx_paths[L] = entry.path;
                                     matched_hwx_sizes[L] = entry.size;
                                     newly_matched.fetch_add(1);
@@ -1032,8 +1188,8 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
             std::string tmp_mf = manifest_path + ".tmp." + std::to_string(getpid());
             std::ofstream ofs(tmp_mf, std::ios::binary | std::ios::trunc);
             if (ofs) {
-                ofs << "MIHWX1 " << hidden_size << " " << intermediate_size << " "
-                    << num_layers << " " << format_name_ << "\n";
+                ofs << "MIHWX2 " << hidden_size << " " << intermediate_size << " "
+                    << num_layers << " " << format_name_ << " " << group_rows_ << "\n";
                 for (int L = 0; L < num_layers; ++L) {
                     ofs << L << "\t" << matched_hwx_sizes[L] << "\t" << matched_hwx_paths[L] << "\n";
                 }
@@ -1054,8 +1210,8 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     }
 
     load_time_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[ane-share] Verified %d/%d %s MLP layers (single-copy model.hwx%s) in %.1f ms\n",
-                 shared_count_, num_layers, format_name_.c_str(),
+    std::fprintf(stderr, "[ane-share] Verified %d/%d %s MLP layers (single-copy model.hwx, G=%u%s) in %.1f ms\n",
+                 shared_count_, num_layers, format_name_.c_str(), group_rows_,
                  manifest_hit_all ? ", manifest" : "", load_time_ms_);
 }
 

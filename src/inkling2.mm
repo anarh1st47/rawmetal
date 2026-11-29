@@ -46,7 +46,7 @@ struct MtpAttnParams {
     float eps, rope_theta, scale;
 };
 struct MtpAddNormParams { uint32_t M, D, has_res, write_sum; float eps; };
-struct MarkovPrepParams { uint32_t rank, D, step, prev_idx; };
+struct MarkovPrepParams { uint32_t rank, D, step, prev_idx, V; };
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
@@ -121,8 +121,6 @@ Inkling2Model::Inkling2Model(
     pso_ink_attn_res_        = ctx_.pipeline("inkling2", "inkling_attn_res");
     pso_ink_attn_res_norm1_  = ctx_.pipeline("inkling2", "inkling_attn_res_norm1");
     pso_ink_ctrl_fused_      = ctx_.pipeline("inkling2", "inkling_controller_norm_fused");
-    pso_ink_ctrl_prep_       = ctx_.pipeline("inkling2", "inkling_controller_prep");
-    pso_ink_ctrl_apply_      = ctx_.pipeline("inkling2", "inkling_controller_apply");
     pso_ink_sconv_st_        = ctx_.pipeline("inkling2", "inkling_sconv_static");
     pso_ink_sconv_dy_        = ctx_.pipeline("inkling2", "inkling_sconv_dynamic");
     pso_ink_q_rel_prep_      = ctx_.pipeline("inkling2", "inkling_q_rel_prep");
@@ -187,6 +185,54 @@ Inkling2Model::Inkling2Model(
     num_passes_ = static_cast<int>(lc["num_passes"].as_int(3));
     gate_rank_  = static_cast<int>(lc["gate_rank"].as_int(64));
 
+    // Validate model hyperparameters against fixed Metal threadgroup & scratch buffer bounds
+    if (hidden_size_ <= 0 || hidden_size_ > 2304 || (hidden_size_ % 32) != 0) {
+        throw std::runtime_error("Inkling2Model: unsupported hidden_size " + std::to_string(hidden_size_) +
+                                 " (expected multiple of 32 in 1..2304)");
+    }
+    if (num_layers_ <= 0) {
+        throw std::runtime_error("Inkling2Model: num_hidden_layers must be > 0");
+    }
+    if (vocab_size_ <= 0 || unpadded_vocab_size_ <= 0 || unpadded_vocab_size_ > vocab_size_) {
+        throw std::runtime_error("Inkling2Model: invalid vocab_size / unpadded_vocab_size");
+    }
+    if (num_heads_ <= 0 || num_kv_heads_ <= 0 || (num_heads_ % num_kv_heads_) != 0) {
+        throw std::runtime_error("Inkling2Model: invalid attention head counts");
+    }
+    if (head_dim_ != 128) {
+        throw std::runtime_error("Inkling2Model: unsupported head_dim " + std::to_string(head_dim_) + " (expected 128)");
+    }
+    if (d_rel_ <= 0 || rel_extent_ <= 0 || sliding_window_ <= 0) {
+        throw std::runtime_error("Inkling2Model: d_rel, rel_extent, and sliding_window_size must be > 0");
+    }
+    if (attn_res_block_ <= 0) {
+        throw std::runtime_error("Inkling2Model: n_layers_per_attn_res_block must be > 0");
+    }
+    if (num_experts_ <= 0 || num_experts_ > 128) {
+        throw std::runtime_error("Inkling2Model: n_routed_experts out of supported range 1..128");
+    }
+    if (top_k_ <= 0 || top_k_ > 8 || top_k_ > num_experts_) {
+        throw std::runtime_error("Inkling2Model: num_experts_per_tok out of supported range 1..8");
+    }
+    if (moe_inter_ <= 0) {
+        throw std::runtime_error("Inkling2Model: intermediate_size must be > 0");
+    }
+    if (core_start_ < 0 || core_end_ < core_start_ || core_end_ > num_layers_ || num_passes_ < 1) {
+        throw std::runtime_error("Inkling2Model: invalid loop_config core_start/core_end/num_passes");
+    }
+    if (gate_rank_ <= 0 || gate_rank_ > 64) {
+        throw std::runtime_error("Inkling2Model: gate_rank out of supported range 1..64");
+    }
+    {
+        int entry_bnd = 0, core_bnd = 0, post_bnd = 0;
+        for (int i = 0; i < core_start_; ++i) if ((i % attn_res_block_) == 0) ++entry_bnd;
+        for (int i = core_start_; i < core_end_; ++i) if ((i % attn_res_block_) == 0) ++core_bnd;
+        for (int i = core_end_; i < num_layers_; ++i) if ((i % attn_res_block_) == 0) ++post_bnd;
+        if (entry_bnd > 4 || (entry_bnd + core_bnd + post_bnd) > 6 || std::max(1, core_bnd) > 4) {
+            throw std::runtime_error("Inkling2Model: AttnRes boundary count exceeds scratch buffer capacity");
+        }
+    }
+
     std::set<int> local_ids;
     for (const auto& lid : tc["local_layer_ids"].as_array()) {
         local_ids.insert(static_cast<int>(lid.as_int()));
@@ -206,6 +252,9 @@ Inkling2Model::Inkling2Model(
 
     const std::string pfx = "model.llm.";
     embed_        = load_linear(pfx + "embed.weight", quant_bits);
+    if (embed_.kind != LinKind::BF16 && embed_.kind != LinKind::Q4_G64) {
+        throw std::runtime_error("Inkling2Model: unsupported embed.weight quantization (expected BF16 or Q4_G64)");
+    }
     embed_norm_   = store_.get(pfx + "embed_norm.weight");
     final_norm_   = store_.get(pfx + "norm.weight");
     output_query_ = store_.get(pfx + "attn_res.output_query");
@@ -213,19 +262,27 @@ Inkling2Model::Inkling2Model(
 
     // Assemble cross-pass message queries [core_size, 4, D] from main [core_size*2, D] and kv [core_size*2, D]
     int core_size = core_end_ - core_start_;
-    const TensorView& mq_main = store_.get(pfx + "middle_cycle_cross_pass_queries");
-    const TensorView& mq_kv   = store_.get(pfx + "middle_cycle_cross_pass_kv_queries");
-    const float* main_p = reinterpret_cast<const float*>(mq_main.host_ptr);
-    const float* kv_p   = reinterpret_cast<const float*>(mq_kv.host_ptr);
-    msg_queries_buf_.resize(core_size);
-    for (int i = 0; i < core_size; ++i) {
-        std::vector<float> q4(static_cast<size_t>(4) * hidden_size_);
-        // [main[i,0], kv[i,0], kv[i,1], main[i,1]]
-        std::memcpy(q4.data() + 0 * hidden_size_, main_p + (2 * i + 0) * hidden_size_, hidden_size_ * sizeof(float));
-        std::memcpy(q4.data() + 1 * hidden_size_, kv_p   + (2 * i + 0) * hidden_size_, hidden_size_ * sizeof(float));
-        std::memcpy(q4.data() + 2 * hidden_size_, kv_p   + (2 * i + 1) * hidden_size_, hidden_size_ * sizeof(float));
-        std::memcpy(q4.data() + 3 * hidden_size_, main_p + (2 * i + 1) * hidden_size_, hidden_size_ * sizeof(float));
-        msg_queries_buf_[i] = ctx_.alloc_shared_copy(q4.data(), q4.size() * sizeof(float));
+    if (core_size > 0) {
+        const TensorView& mq_main = store_.get(pfx + "middle_cycle_cross_pass_queries");
+        const TensorView& mq_kv   = store_.get(pfx + "middle_cycle_cross_pass_kv_queries");
+        const size_t need_mq_bytes = static_cast<size_t>(core_size) * 2ull * static_cast<size_t>(hidden_size_) * sizeof(float);
+        if (mq_main.dtype != DType::F32 || mq_kv.dtype != DType::F32 ||
+            !mq_main.host_ptr || !mq_kv.host_ptr ||
+            mq_main.nbytes < need_mq_bytes || mq_kv.nbytes < need_mq_bytes) {
+            throw std::runtime_error("Inkling2Model: invalid middle_cycle_cross_pass_queries tensor dtype/size");
+        }
+        const float* main_p = reinterpret_cast<const float*>(mq_main.host_ptr);
+        const float* kv_p   = reinterpret_cast<const float*>(mq_kv.host_ptr);
+        msg_queries_buf_.resize(core_size);
+        for (int i = 0; i < core_size; ++i) {
+            std::vector<float> q4(static_cast<size_t>(4) * hidden_size_);
+            // [main[i,0], kv[i,0], kv[i,1], main[i,1]]
+            std::memcpy(q4.data() + 0 * hidden_size_, main_p + (2 * i + 0) * hidden_size_, hidden_size_ * sizeof(float));
+            std::memcpy(q4.data() + 1 * hidden_size_, kv_p   + (2 * i + 0) * hidden_size_, hidden_size_ * sizeof(float));
+            std::memcpy(q4.data() + 2 * hidden_size_, kv_p   + (2 * i + 1) * hidden_size_, hidden_size_ * sizeof(float));
+            std::memcpy(q4.data() + 3 * hidden_size_, main_p + (2 * i + 1) * hidden_size_, hidden_size_ * sizeof(float));
+            msg_queries_buf_[i] = ctx_.alloc_shared_copy(q4.data(), q4.size() * sizeof(float));
+        }
     }
 
     // Load 24 physical layers
@@ -296,6 +353,14 @@ Inkling2Model::Inkling2Model(
             }
         }
     }
+    if (num_passes_ > 1) {
+        for (int i = core_start_; i < core_end_; ++i) {
+            if (!layers_[i].has_controllers) {
+                throw std::runtime_error("Inkling2Model: core layer " + std::to_string(i) +
+                                         " missing required loop controller weights");
+            }
+        }
+    }
 
     // Build 48-visit execution schedule: [0..5, (6..17) x 3, 18..23]
     for (int i = 0; i < core_start_; ++i) visit_order_.push_back(i);
@@ -359,8 +424,26 @@ Inkling2Model::Inkling2Model(
             }
         }
 
+        if (mtp_num_layers_ <= 0 || mtp_num_layers_ > 3) {
+            throw std::runtime_error("Inkling2Model: mtp num_hidden_layers out of supported range 1..3");
+        }
+        if (mtp_block_size_ < 2 || mtp_block_size_ > 8) {
+            throw std::runtime_error("Inkling2Model: mtp block_size out of supported range 2..8");
+        }
+        if (mtp_inter_ <= 0 || mtp_markov_rank_ <= 0) {
+            throw std::runtime_error("Inkling2Model: mtp intermediate_size and markov_rank must be > 0");
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (target_capture_ids_[c] < 0 || target_capture_ids_[c] >= static_cast<int>(visit_order_.size())) {
+                throw std::runtime_error("Inkling2Model: mtp target_layer_ids out of visit range");
+            }
+        }
+
         // Compute softmax(fuse_weight [4, 4], axis=-1) once on CPU
         TensorView fw = mtp_store_.get("fuse_weight");
+        if (fw.dtype != DType::BF16 || !fw.host_ptr || fw.nbytes < 16u * sizeof(uint16_t)) {
+            throw std::runtime_error("Inkling2Model: invalid MTP fuse_weight tensor dtype/size (expected BF16 [4, 4])");
+        }
         const uint16_t* fw_ptr = reinterpret_cast<const uint16_t*>(fw.host_ptr);
         for (int r = 0; r < 4; ++r) {
             float vals[4];
@@ -458,8 +541,6 @@ Inkling2Model::Inkling2Model(
     buf_msg_bank_      = ctx_.alloc_private(4ull * C * D * sizeof(float));
     buf_msg_out_       = ctx_.alloc_private(4ull * C * D * sizeof(float));
     buf_read_out_      = ctx_.alloc_private(3ull * C * D * sizeof(float));
-    buf_ctrl_mixed_    = ctx_.alloc_private(C * 2 * D * sizeof(float));
-    buf_ctrl_state_    = ctx_.alloc_private(C * gate_rank_ * sizeof(float));
     buf_q_in_          = ctx_.alloc_private(C * D * sizeof(float));
     buf_k_in_          = ctx_.alloc_private(C * D * sizeof(float));
     buf_v_in_          = ctx_.alloc_private(C * D * sizeof(float));
@@ -541,9 +622,17 @@ void Inkling2Model::reset() {
             [blit fillBuffer:ca range:NSMakeRange(0, ca.length) value:0];
             [blit fillBuffer:cm range:NSMakeRange(0, cm.length) value:0];
         }
+        if (buf_mtp_markov_ctx_ != nil) {
+            id<MTLBuffer> mc = buf_mtp_markov_ctx_;
+            [blit fillBuffer:mc range:NSMakeRange(0, mc.length) value:0];
+        }
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.error) {
+            throw std::runtime_error(std::string("Metal Inkling reset error: ") +
+                                     [[cb.error localizedDescription] UTF8String]);
+        }
     }
     pos_ = 0;
     mtp_pos_ = 0;
@@ -689,37 +778,6 @@ void Inkling2Model::encode_rmsnorm(id enc_id, id x_buf, size_t x_off, const Tens
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-void Inkling2Model::encode_controller(
-    id enc_id, const ControllerWeights& cw,
-    id x_buf, size_t x_off, id msg_buf, size_t msg_off, id out_buf, size_t out_off, uint32_t M
-) {
-    id<MTLComputeCommandEncoder> enc = enc_id;
-    CtrlParams cp{M, static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(gate_rank_), rms_eps_};
-
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_ctrl_prep_];
-    [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)msg_buf offset:msg_off atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)buf_ctrl_mixed_ offset:0 atIndex:2];
-    [enc setBytes:&cp length:sizeof(cp) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-    encode_bf16_mat(enc, cw.down, static_cast<uint32_t>(gate_rank_), static_cast<uint32_t>(2 * hidden_size_),
-                    buf_ctrl_mixed_, 0, buf_ctrl_state_, 0, M);
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_ctrl_apply_];
-    [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:0];
-    [enc setBuffer:(id<MTLBuffer>)msg_buf offset:msg_off atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)buf_ctrl_state_ offset:0 atIndex:2];
-    [enc setBuffer:(id<MTLBuffer>)cw.forget.buffer offset:cw.forget.offset atIndex:3];
-    [enc setBuffer:(id<MTLBuffer>)cw.gain.buffer offset:cw.gain.offset atIndex:4];
-    [enc setBuffer:(id<MTLBuffer>)out_buf offset:out_off atIndex:5];
-    [enc setBytes:&cp length:sizeof(cp) atIndex:6];
-    [enc dispatchThreads:MTLSizeMake(hidden_size_, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-}
-
 void Inkling2Model::encode_chunk(
     id enc_id, int M_int, int start_pos, bool compute_logits, bool compute_argmax,
     bool verify_all_logits, bool save_conv_tape, bool capture_mtp
@@ -746,7 +804,7 @@ void Inkling2Model::encode_chunk(
         [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:3];
         [enc setBytes:&ep length:sizeof(ep) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    } else {
+    } else if (embed_.kind == LinKind::Q4_G64) {
         EmbedParams ep{M, D, static_cast<uint32_t>(vocab_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_embed_q4_];
         [enc setBuffer:(id<MTLBuffer>)embed_.w.buffer offset:embed_.w.offset atIndex:0];
@@ -758,6 +816,8 @@ void Inkling2Model::encode_chunk(
         [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
         encode_rmsnorm(enc, buf_q_in_, 0, embed_norm_, buf_x_, 0, M);
+    } else {
+        throw std::runtime_error("Inkling2Model: unsupported embed.weight quantization (expected BF16 or Q4_G64)");
     }
     barrier();
 
@@ -1334,6 +1394,16 @@ void Inkling2Model::encode_chunk(
             barrier();
 
             uint32_t V = static_cast<uint32_t>(unpadded_vocab_size_);
+            if (logit_softcap_ > 0.0f) {
+                uint32_t total_logits = M * V;
+                SoftcapParams sc{total_logits, logit_softcap_};
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_softcap_];
+                [enc setBuffer:(id<MTLBuffer>)buf_mtp_verify_logits_ offset:0 atIndex:0];
+                [enc setBytes:&sc length:sizeof(sc) atIndex:1];
+                [enc dispatchThreads:MTLSizeMake(total_logits, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier();
+            }
+
             uint32_t n_tg = 128u;
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax1_];
             [enc setBuffer:(id<MTLBuffer>)buf_mtp_verify_logits_ offset:0 atIndex:0];
@@ -1462,7 +1532,7 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
         [enc setBuffer:(id<MTLBuffer>)buf_mtp_h_ offset:0 atIndex:3];
         [enc setBytes:&ep length:sizeof(ep) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    } else {
+    } else if (embed_.kind == LinKind::Q4_G64) {
         EmbedParams ep{1u, D, static_cast<uint32_t>(vocab_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_embed_q4_];
         [enc setBuffer:(id<MTLBuffer>)embed_.w.buffer offset:embed_.w.offset atIndex:0];
@@ -1474,6 +1544,8 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
         [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
         encode_rmsnorm(enc, buf_q_in_, 0, embed_norm_, buf_mtp_h_, 0, 1u);
+    } else {
+        throw std::runtime_error("Inkling2Model: unsupported embed.weight quantization (expected BF16 or Q4_G64)");
     }
 
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_fill_masks_];
@@ -1584,9 +1656,12 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
     LinearWeight unembed_unpadded = unembed_;
     unembed_unpadded.out_dim = V;
 
+    uint32_t markov_V = mtp_markov_w1_.shape.empty()
+        ? V : std::min<uint32_t>(static_cast<uint32_t>(vocab_size_), static_cast<uint32_t>(mtp_markov_w1_.shape[0]));
+
     for (int s = 0; s < count; ++s) {
         uint32_t step_u = static_cast<uint32_t>(s);
-        MarkovPrepParams mpp{rank, D, step_u, step_u};
+        MarkovPrepParams mpp{rank, D, step_u, step_u, markov_V};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_markov_prep_];
         [enc setBuffer:(id<MTLBuffer>)buf_mtp_rnn_state_ offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)mtp_markov_w1_.buffer offset:mtp_markov_w1_.offset atIndex:1];
@@ -1628,6 +1703,15 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
         encode_linear(enc, unembed_unpadded, buf_mtp_eff_h_, 0, buf_logits_, 0, 1u);
         barrier();
 
+        if (logit_softcap_ > 0.0f) {
+            SoftcapParams sc{V, logit_softcap_};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_softcap_];
+            [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
+            [enc setBytes:&sc length:sizeof(sc) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(V, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+        }
+
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_argmax1_];
         [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:1];
@@ -1662,12 +1746,16 @@ void Inkling2Model::rollback_conv_tapes(int kept_minus_one) {
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.error) {
+            throw std::runtime_error(std::string("Metal Inkling conv rollback error: ") +
+                                     [[cb.error localizedDescription] UTF8String]);
+        }
     }
 }
 
 const float* Inkling2Model::forward(const int* tokens, int n_tokens, int* out_argmax, StepStats* stats) {
     if (n_tokens <= 0) return reinterpret_cast<const float*>([(id<MTLBuffer>)buf_logits_ contents]);
-    if (pos_ + n_tokens > max_seq_len_) {
+    if (n_tokens > max_seq_len_ - pos_) {
         throw std::runtime_error("Sequence length exceeds max_seq_len (" + std::to_string(max_seq_len_) + ")");
     }
 
@@ -1721,7 +1809,7 @@ int Inkling2Model::forward_greedy(int token, StepStats* stats) {
 }
 
 void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats) {
-    if (!mtp_loaded_ || pos_ + mtp_depth_ + 1 > max_seq_len_) {
+    if (!mtp_loaded_ || mtp_depth_ + 1 > max_seq_len_ - pos_) {
         int nxt = forward_greedy(anchor_token, stats);
         out_tokens.push_back(nxt);
         return;
@@ -1791,6 +1879,10 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.error) {
+            throw std::runtime_error(std::string("Metal Inkling MTP observe error: ") +
+                                     [[cb.error localizedDescription] UTF8String]);
+        }
     }
 
     pos_ = pre_pos + kept;
@@ -1904,7 +1996,7 @@ bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<in
     const bool has_mtp_payload = (hdr.reserved & 0x80000000u) != 0u;
     const uint32_t saved_mtp_pos_u = hdr.reserved & 0x7FFFFFFFu;
     if (has_mtp_payload != mtp_loaded_) return false;
-    if (has_mtp_payload && saved_mtp_pos_u > static_cast<uint32_t>(max_seq_len_)) return false;
+    if (has_mtp_payload && saved_mtp_pos_u != hdr.pos) return false;
     const int saved_mtp_pos = static_cast<int>(saved_mtp_pos_u);
 
     size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;

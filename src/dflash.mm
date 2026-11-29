@@ -269,6 +269,15 @@ void convert_tensor_to_f16(const uint8_t* src, DType dtype, size_t numel, uint16
     throw std::runtime_error("DFlash: unsupported source dtype for FP16 conversion");
 }
 
+inline float splitmix64_next_f32(uint64_t& state) {
+    state += 0x9E3779B97F4A7C15ull;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z = z ^ (z >> 31);
+    return static_cast<float>(z >> 40) * 0x1.0p-24f;
+}
+
 // Fast ARM64 NEON CandidateSelector helper (shared by FP16/FP32 sel_h and greedy/sampled paths)
 void run_candidate_selector(
     const DFlashConfig& cfg,
@@ -284,7 +293,13 @@ void run_candidate_selector(
     int* out_draft_ids,
     DraftDist* out_draft_dists,
     int top_k = 0,
-    float top_p = 1.0f
+    float top_p = 1.0f,
+    float repeat_penalty = 1.0f,
+    float presence_penalty = 0.0f,
+    const uint8_t* seen_mask = nullptr,
+    size_t seen_mask_len = 0,
+    uint32_t fixed_mask = 0u,
+    const int* fixed_tokens = nullptr
 ) {
     const int n_pos = cfg.block_size - 1;
     const int K = cfg.selector_top_k;
@@ -306,11 +321,37 @@ void run_candidate_selector(
     const int K_clamped = std::min(K, 256);
     const size_t row_bytes = static_cast<size_t>(R) * sizeof(uint16_t);
 
-    std::mt19937_64 rng(seed);
-    std::uniform_real_distribution<float> udist(0.0f, 1.0f);
+    const float rp = (std::isfinite(repeat_penalty) && repeat_penalty > 0.0f) ? repeat_penalty : 1.0f;
+    const float pp = std::isfinite(presence_penalty) ? presence_penalty : 0.0f;
+    const bool has_pen = (pp != 0.0f || rp != 1.0f);
+    uint64_t rng_state = seed;
 
     int pred = anchor_token;
     for (int p = 0; p < n_pos; ++p) {
+        // Bidirectional Inpainting: pass clamped block positions unchanged with q=1.0 point-mass DraftDist
+        const int blk_pos = p + 1;
+        if (fixed_mask != 0u && fixed_tokens != nullptr && blk_pos < 32 &&
+            ((fixed_mask >> static_cast<uint32_t>(blk_pos)) & 1u) != 0u) {
+            const int raw_ft = fixed_tokens[blk_pos];
+            const uint32_t clamped_id = (raw_ft >= 0 && static_cast<uint32_t>(raw_ft) < V)
+                ? static_cast<uint32_t>(raw_ft) : 0u;
+            pred = static_cast<int>(clamped_id);
+            out_draft_ids[p] = pred;
+            if (out_draft_dists != nullptr) {
+                DraftDist& dd = out_draft_dists[p];
+                dd.count = 1u;
+                dd.sampled_id = clamped_id;
+                dd.sampled_q = 1.0f;
+                dd.q_top1 = 1.0f;
+                dd.alt_id[0] = 0u;
+                dd.alt_id[1] = 0u;
+                dd.alt_id[2] = 0u;
+                dd.alt_count = 0u;
+                dd.cands[0] = LogitCand{1.0f, clamped_id};
+            }
+            continue;
+        }
+
         const uint32_t pred_u = (pred >= 0 && static_cast<uint32_t>(pred) < V)
             ? static_cast<uint32_t>(pred) : 0u;
         const uint8_t* pred_row = pred_cb_bytes + static_cast<size_t>(pred_u) * row_bytes;
@@ -384,7 +425,21 @@ void run_candidate_selector(
             for (; j < R; ++j) {
                 dot += v_buf[j] * bf16_bits_to_f32(load_u16_unaligned(succ_row + static_cast<size_t>(j) * 2u));
             }
-            scores[k] = row_cands[k].val + dot;
+            float sc = row_cands[k].val + dot;
+            if (has_pen) {
+                bool is_seen = (seen_mask != nullptr && raw_id < seen_mask_len && seen_mask[raw_id] != 0u) ||
+                               (anchor_token >= 0 && raw_id == static_cast<uint32_t>(anchor_token));
+                for (int prev = 0; !is_seen && prev < p; ++prev) {
+                    if (out_draft_ids[prev] >= 0 && raw_id == static_cast<uint32_t>(out_draft_ids[prev])) {
+                        is_seen = true;
+                    }
+                }
+                if (is_seen) {
+                    if (pp != 0.0f) sc -= pp;
+                    if (rp != 1.0f) sc = (sc > 0.0f) ? (sc / rp) : (sc * rp);
+                }
+            }
+            scores[k] = sc;
         }
 
         // 3. NaN/Inf/sentinel-safe selection of greedy or top_k/top_p/0.85xT-sharpened sampled token & exact DraftDist q(x)
@@ -483,7 +538,7 @@ void run_candidate_selector(
                 }
             }
 
-            const float u = udist(rng);
+            const float u = splitmix64_next_f32(rng_state);
             float acc = 0.0f;
             int chosen_i = keep - 1;
             for (int i = 0; i < keep; ++i) {
@@ -546,7 +601,16 @@ std::string dflash_q4_cache_dir() {
     const char* env_dir = std::getenv("MOMETAL_DFLASH_CACHE_DIR");
     if (env_dir && env_dir[0] != '\0') return std::string(env_dir);
     const char* home = std::getenv("HOME");
-    return home ? (std::string(home) + "/.cache/mometal/dflash") : "/tmp/mometal-dflash";
+    if (home && home[0] != '\0') return std::string(home) + "/.cache/mometal/dflash";
+    const char* tmpdir = std::getenv("TMPDIR");
+    if (tmpdir && tmpdir[0] != '\0') {
+        std::string t(tmpdir);
+        while (t.size() > 1 && t.back() == '/') t.pop_back();
+        return t + "/mometal-dflash";
+    }
+    std::string fallback = "/tmp/mometal-" + std::to_string(static_cast<unsigned long>(::geteuid())) + "-dflash";
+    ::mkdir(fallback.c_str(), 0700);
+    return fallback;
 }
 
 std::string dflash_q4_cache_path(uint64_t fp) {
@@ -797,16 +861,72 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
         }
 
         // Kick off kernel sequential read-ahead on both BF16 codebooks (~242.5 MiB) IMMEDIATELY!
-        // (Zero Metal wired RAM: pages stay clean file-backed OS page cache!)
+        // Bind page-aligned zero-copy MAP_SHARED Metal sub-buffers (0 B dirty phys_footprint!)
+        // so both GPU 1-CB dflash_candidate_select and CPU NEON share the exact same OS file pages.
         const size_t pred_pg_lo = align_down_ps(m_pred.byte_offset);
-        const size_t pred_pg_hi = std::min(mmap_file_size_, align_up_ps(m_pred.byte_offset + m_pred.nbytes));
+        const size_t pred_pg_hi = std::min(mmap_size_, align_up_ps(m_pred.byte_offset + m_pred.nbytes));
         const size_t succ_pg_lo = align_down_ps(m_succ.byte_offset);
-        const size_t succ_pg_hi = std::min(mmap_file_size_, align_up_ps(m_succ.byte_offset + m_succ.nbytes));
+        const size_t succ_pg_hi = std::min(mmap_size_, align_up_ps(m_succ.byte_offset + m_succ.nbytes));
         if (pred_pg_hi > pred_pg_lo) {
             ::madvise(const_cast<uint8_t*>(base + pred_pg_lo), pred_pg_hi - pred_pg_lo, MADV_WILLNEED);
         }
         if (succ_pg_hi > succ_pg_lo) {
             ::madvise(const_cast<uint8_t*>(base + succ_pg_lo), succ_pg_hi - succ_pg_lo, MADV_WILLNEED);
+        }
+        {
+            std::vector<std::pair<size_t, size_t>> cb_ranges_v;
+            if (pred_pg_hi > pred_pg_lo) cb_ranges_v.emplace_back(pred_pg_lo, pred_pg_hi);
+            if (succ_pg_hi > succ_pg_lo) cb_ranges_v.emplace_back(succ_pg_lo, succ_pg_hi);
+            std::sort(cb_ranges_v.begin(), cb_ranges_v.end());
+            std::vector<std::pair<size_t, size_t>> cb_merged;
+            for (const auto& r : cb_ranges_v) {
+                if (cb_merged.empty() || r.first > cb_merged.back().second) {
+                    cb_merged.push_back(r);
+                } else if (r.second > cb_merged.back().second) {
+                    cb_merged.back().second = r.second;
+                }
+            }
+            id<MTLDevice> cb_dev = (id<MTLDevice>)ctx.device();
+            bool cb_ok = (cb_dev != nil) && !cb_merged.empty();
+            cb_sub_bufs_.reserve(cb_merged.size());
+            for (const auto& [r_lo, r_hi] : cb_merged) {
+                if (!cb_ok) break;
+                const size_t r_len = r_hi - r_lo;
+                void* r_ptr = const_cast<uint8_t*>(base + r_lo);
+                id<MTLBuffer> sub_buf = [cb_dev newBufferWithBytesNoCopy:r_ptr
+                                                                  length:r_len
+                                                                 options:MTLResourceStorageModeShared
+                                                             deallocator:nil];
+                if (!sub_buf) {
+                    cb_ok = false;
+                    break;
+                }
+                cb_sub_bufs_.push_back(sub_buf);
+            }
+            if (cb_ok) {
+                auto bind_cb_tv = [&](const RawTensorMeta& rm, TensorView& tv) {
+                    size_t idx = 0;
+                    for (size_t i = 0; i < cb_merged.size(); ++i) {
+                        if (rm.byte_offset >= cb_merged[i].first &&
+                            rm.byte_offset + rm.nbytes <= cb_merged[i].second) {
+                            idx = i;
+                            break;
+                        }
+                    }
+                    tv.buffer   = cb_sub_bufs_[idx];
+                    tv.offset   = rm.byte_offset - cb_merged[idx].first;
+                    tv.nbytes   = rm.nbytes;
+                    tv.host_ptr = base + rm.byte_offset;
+                    tv.dtype    = rm.dtype;
+                    tv.shape    = rm.shape;
+                };
+                bind_cb_tv(m_pred, pred_cb_tv_);
+                bind_cb_tv(m_succ, succ_cb_tv_);
+            } else {
+                cb_sub_bufs_.clear();
+                pred_cb_tv_ = TensorView{};
+                succ_cb_tv_ = TensorView{};
+            }
         }
 
         // 4. Plan small FP16 arena (~3.1 MiB) and Q4 weights (either native MLX Q4 MAP_SHARED or disk-cached .q4bin!)
@@ -865,6 +985,7 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
         }
 
         buf_f16_arena_ = ctx.alloc_shared(std::max<size_t>(f16_cursor, 256u));
+        buf_dummy_ = ctx.alloc_private(sizeof(DraftDist));
         uint8_t* f16_base = reinterpret_cast<uint8_t*>([(id<MTLBuffer>)buf_f16_arena_ contents]);
         for (const auto& j : f16_jobs) {
             uint16_t* dst_ptr = reinterpret_cast<uint16_t*>(f16_base + j.dst_off);
@@ -1341,15 +1462,26 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
         load_time_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr,
             "[dflash] Loaded %d-layer DFlash2 drafter (block=%d, win=%d, H=%d, Hq=%d/%d, D=%d, rank=%d, topk=%d) | "
-            "Q4=%.1f MiB (%s) + F16=%.1f MiB (codebooks CPU-mmap 0B Metal) in %.1f ms (%u threads)\n",
+            "Q4=%.1f MiB (%s) + F16=%.1f MiB (codebooks %s) in %.1f ms (%u threads)\n",
             cfg_.num_layers, cfg_.block_size, cfg_.sliding_window, cfg_.hidden_size,
             cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.selector_rank, cfg_.selector_top_k,
-            q4_total_bytes / (1024.0 * 1024.0), q4_mode_label, f16_cursor / (1024.0 * 1024.0), load_time_ms_, n_thr);
+            q4_total_bytes / (1024.0 * 1024.0), q4_mode_label, f16_cursor / (1024.0 * 1024.0),
+            has_gpu_codebooks() ? "MAP_SHARED GPU+CPU 0B dirty" : "CPU-mmap 0B Metal",
+            load_time_ms_, n_thr);
     } catch (...) {
         // Release ALL Metal buffers BEFORE unmapping backing mmaps!
+        layers_.clear();
+        fc_ = DFlashQ4Weight{};
+        hidden_norm_ = TensorView{};
+        norm_ = TensorView{};
+        sel_hidden_proj_ = TensorView{};
+        pred_cb_tv_ = TensorView{};
+        succ_cb_tv_ = TensorView{};
+        cb_sub_bufs_.clear();
         buf_q4_arena_ = nil;
         q4_sub_bufs_.clear();
         buf_f16_arena_ = nil;
+        buf_dummy_ = nil;
         if (q4_mmap_ptr_ && q4_mmap_ptr_ != MAP_FAILED) {
             ::munmap(q4_mmap_ptr_, q4_mmap_size_);
         }
@@ -1370,9 +1502,18 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
 
 DFlashEngine::~DFlashEngine() {
     // Release ALL Metal buffers BEFORE unmapping backing mmaps!
+    layers_.clear();
+    fc_ = DFlashQ4Weight{};
+    hidden_norm_ = TensorView{};
+    norm_ = TensorView{};
+    sel_hidden_proj_ = TensorView{};
+    pred_cb_tv_ = TensorView{};
+    succ_cb_tv_ = TensorView{};
+    cb_sub_bufs_.clear();
     buf_q4_arena_ = nil;
     q4_sub_bufs_.clear();
     buf_f16_arena_ = nil;
+    buf_dummy_ = nil;
     if (q4_mmap_ptr_ && q4_mmap_ptr_ != MAP_FAILED) {
         ::munmap(q4_mmap_ptr_, q4_mmap_size_);
     }
@@ -1398,10 +1539,18 @@ int DFlashEngine::target_capture_slot(int target_layer_idx) const {
 void DFlashEngine::select_greedy(int anchor_token,
                                  const LogitCand* topk_cands,
                                  const uint16_t* sel_h_f16,
-                                 int* out_draft_ids) const {
+                                 int* out_draft_ids,
+                                 float repeat_penalty,
+                                 float presence_penalty,
+                                 const uint8_t* seen_mask,
+                                 size_t seen_mask_len,
+                                 uint32_t fixed_mask,
+                                 const int* fixed_tokens) const {
     run_candidate_selector(cfg_, pred_cb_bytes_, succ_cb_bytes_, anchor_token,
                            topk_cands, sel_h_f16, nullptr, false, 0.0f, 0ull,
-                           out_draft_ids, nullptr, 0, 1.0f);
+                           out_draft_ids, nullptr, 0, 1.0f,
+                           repeat_penalty, presence_penalty, seen_mask, seen_mask_len,
+                           fixed_mask, fixed_tokens);
 }
 
 void DFlashEngine::select_sampled(int anchor_token,
@@ -1412,19 +1561,35 @@ void DFlashEngine::select_sampled(int anchor_token,
                                   int* out_draft_ids,
                                   DraftDist* out_draft_dists,
                                   int top_k,
-                                  float top_p) const {
+                                  float top_p,
+                                  float repeat_penalty,
+                                  float presence_penalty,
+                                  const uint8_t* seen_mask,
+                                  size_t seen_mask_len,
+                                  uint32_t fixed_mask,
+                                  const int* fixed_tokens) const {
     run_candidate_selector(cfg_, pred_cb_bytes_, succ_cb_bytes_, anchor_token,
                            topk_cands, sel_h_f16, nullptr, true, temperature, seed,
-                           out_draft_ids, out_draft_dists, top_k, top_p);
+                           out_draft_ids, out_draft_dists, top_k, top_p,
+                           repeat_penalty, presence_penalty, seen_mask, seen_mask_len,
+                           fixed_mask, fixed_tokens);
 }
 
 void DFlashEngine::select_greedy_f32(int anchor_token,
                                      const LogitCand* topk_cands,
                                      const float* sel_h_f32,
-                                     int* out_draft_ids) const {
+                                     int* out_draft_ids,
+                                     float repeat_penalty,
+                                     float presence_penalty,
+                                     const uint8_t* seen_mask,
+                                     size_t seen_mask_len,
+                                     uint32_t fixed_mask,
+                                     const int* fixed_tokens) const {
     run_candidate_selector(cfg_, pred_cb_bytes_, succ_cb_bytes_, anchor_token,
                            topk_cands, nullptr, sel_h_f32, false, 0.0f, 0ull,
-                           out_draft_ids, nullptr, 0, 1.0f);
+                           out_draft_ids, nullptr, 0, 1.0f,
+                           repeat_penalty, presence_penalty, seen_mask, seen_mask_len,
+                           fixed_mask, fixed_tokens);
 }
 
 void DFlashEngine::select_sampled_f32(int anchor_token,
@@ -1435,10 +1600,374 @@ void DFlashEngine::select_sampled_f32(int anchor_token,
                                       int* out_draft_ids,
                                       DraftDist* out_draft_dists,
                                       int top_k,
-                                      float top_p) const {
+                                      float top_p,
+                                      float repeat_penalty,
+                                      float presence_penalty,
+                                      const uint8_t* seen_mask,
+                                      size_t seen_mask_len,
+                                      uint32_t fixed_mask,
+                                      const int* fixed_tokens) const {
     run_candidate_selector(cfg_, pred_cb_bytes_, succ_cb_bytes_, anchor_token,
                            topk_cands, nullptr, sel_h_f32, true, temperature, seed,
-                           out_draft_ids, out_draft_dists, top_k, top_p);
+                           out_draft_ids, out_draft_dists, top_k, top_p,
+                           repeat_penalty, presence_penalty, seen_mask, seen_mask_len,
+                           fixed_mask, fixed_tokens);
+}
+
+namespace {
+
+struct DFlashTopKParamsHost {
+    uint32_t M;
+    uint32_t V;
+    uint32_t K;
+    uint32_t num_chunks;
+};
+
+struct DFlashLmHeadQ4ParamsHost {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K_in;
+    uint32_t use_row_map;
+    uint32_t vocab_size;
+    uint32_t _pad;
+};
+
+struct DFlashTopKIndexedParamsHost {
+    uint32_t M;
+    uint32_t V;
+    uint32_t K;
+    uint32_t num_chunks;
+    uint32_t use_row_map;
+    uint32_t vocab_size;
+};
+
+struct DFlashLmHeadTopKParamsHost {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K_in;
+    uint32_t top_k;
+    uint32_t num_tgs;
+    uint32_t use_row_map;
+    uint32_t vocab_size;
+    uint32_t _pad;
+};
+
+struct DFlashShortlistTopKParamsHost {
+    uint32_t M;
+    uint32_t stride;
+    uint32_t K;
+    uint32_t vocab_size;
+    uint32_t has_cand_cnt;
+    uint32_t _pad;
+};
+
+struct DFlashSelectorParamsHost {
+    uint32_t P;
+    uint32_t K;
+    uint32_t R;
+    uint32_t V;
+    int32_t  anchor_token;
+    uint32_t flags;
+    float    temperature;
+    uint32_t top_k;
+    float    top_p;
+    float    repeat_penalty;
+    float    presence_penalty;
+    uint32_t seen_mask_len;
+    uint32_t seed_lo;
+    uint32_t seed_hi;
+    uint32_t fixed_mask;
+    uint32_t _pad_fixed;
+    int32_t  fixed_tokens[32];
+};
+
+struct DFlashInpaintIdsParamsHost {
+    uint32_t B;
+    uint32_t D;
+    uint32_t V;
+    int32_t  anchor_token;
+    int32_t  mask_token_id;
+    uint32_t fixed_mask;
+    uint32_t write_ids;
+    uint32_t _pad0;
+    int32_t  fixed_tokens[32];
+};
+
+static_assert(sizeof(LogitCand) == 8u, "LogitCand must be 8 bytes (ABI match with DFlashLogitCand)");
+static_assert(sizeof(DraftDist) == 2080u, "DraftDist must be 2080 bytes (ABI match with DFlashDraftDist)");
+static_assert(offsetof(DraftDist, count) == 0u, "DraftDist::count ABI mismatch");
+static_assert(offsetof(DraftDist, sampled_id) == 4u, "DraftDist::sampled_id ABI mismatch");
+static_assert(offsetof(DraftDist, sampled_q) == 8u, "DraftDist::sampled_q ABI mismatch");
+static_assert(offsetof(DraftDist, q_top1) == 12u, "DraftDist::q_top1 ABI mismatch");
+static_assert(offsetof(DraftDist, alt_id) == 16u, "DraftDist::alt_id ABI mismatch");
+static_assert(offsetof(DraftDist, alt_count) == 28u, "DraftDist::alt_count ABI mismatch");
+static_assert(offsetof(DraftDist, cands) == 32u, "DraftDist::cands ABI mismatch");
+
+} // namespace
+
+uint32_t DFlashEngine::recommended_lmhead_tgs(uint32_t v_eff, uint32_t top_k,
+                                              uint32_t max_part_chunks, int gpu_cores) {
+    if (v_eff == 0u || top_k == 0u) return 1u;
+    const uint32_t total_tiles = (v_eff + 31u) >> 5;
+    const uint32_t p2_cap = std::max(1u, 4096u / top_k);
+    const uint32_t hard_cap = std::min(p2_cap, std::max(1u, max_part_chunks));
+    // Target up to 6 waves of GPU cores (capped by p2_cap = 256 for K=16) so fused zero-scratch
+    // dflash_lmhead_q4_topk16_p1 hides DRAM latency and saturates full Apple Silicon bandwidth!
+    const uint32_t cores = static_cast<uint32_t>(std::max(1, gpu_cores));
+    const uint32_t wave = cores * 2u;
+    uint32_t target = (hard_cap >= wave)  ? ((hard_cap / wave) * wave)
+                    : ((hard_cap >= cores) ? ((hard_cap / cores) * cores) : hard_cap);
+    return std::max(1u, std::min(target, total_tiles));
+}
+
+void DFlashEngine::encode_lmhead_topk_fast(id enc_id,
+                                           id pso_lmhead_q4,
+                                           id pso_topk_p1_indexed,
+                                           id pso_topk_p2,
+                                           const TensorView& lm_w,
+                                           const TensorView& lm_s,
+                                           const TensorView& lm_b,
+                                           const DFlashGpuLmHeadArgs& args) const {
+    if (!enc_id || !pso_lmhead_q4 || !pso_topk_p1_indexed || !pso_topk_p2 || !args.logits_buf) {
+        throw std::runtime_error("DFlashEngine::encode_lmhead_topk_fast: null encoder, pipeline, or logits_buf");
+    }
+    const uint32_t M = args.num_rows ? args.num_rows : static_cast<uint32_t>(cfg_.block_size - 1);
+    const uint32_t V_full = static_cast<uint32_t>(cfg_.vocab_size);
+    const uint32_t V_eff = args.v_eff ? std::min(args.v_eff, V_full) : V_full;
+    const uint32_t K = args.top_k ? args.top_k : static_cast<uint32_t>(cfg_.selector_top_k);
+    const uint32_t num_chunks = (V_eff + 2047u) >> 11;
+    if (M == 0u || M > 8u || K == 0u || K > 32u || V_eff == 0u || num_chunks * K > 4096u ||
+        num_chunks > std::max(1u, args.max_part_chunks)) {
+        throw std::runtime_error("DFlashEngine::encode_lmhead_topk_fast: invalid M/K/V_eff/part_chunks");
+    }
+
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    id<MTLBuffer> rmap_buf = (id<MTLBuffer>)(args.row_map_buf ? args.row_map_buf : buf_dummy_);
+    const size_t  rmap_off = args.row_map_buf ? args.row_map_off : 0u;
+
+    const uint32_t aligned_q4 =
+        ((lm_w.offset & 7u) == 0u && (lm_s.offset & 1u) == 0u && (lm_b.offset & 1u) == 0u) ? 1u : 0u;
+    DFlashLmHeadQ4ParamsHost qp{
+        M, V_eff, static_cast<uint32_t>(cfg_.hidden_size),
+        args.row_map_buf ? 1u : 0u, V_full, aligned_q4
+    };
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_lmhead_q4];
+    [enc setBuffer:(id<MTLBuffer>)lm_w.buffer offset:lm_w.offset atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)lm_s.buffer offset:lm_s.offset atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)lm_b.buffer offset:lm_b.offset atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)args.x_f16_buf offset:args.x_f16_off atIndex:3];
+    [enc setBuffer:rmap_buf offset:rmap_off atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)args.logits_buf offset:args.logits_off atIndex:5];
+    [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake((V_eff + 31u) >> 5, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    DFlashTopKIndexedParamsHost p1{ M, V_eff, K, num_chunks, args.row_map_buf ? 1u : 0u, V_full };
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_topk_p1_indexed];
+    [enc setBuffer:(id<MTLBuffer>)args.logits_buf offset:args.logits_off atIndex:0];
+    [enc setBuffer:rmap_buf offset:rmap_off atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)args.part_cands_buf offset:args.part_cands_off atIndex:2];
+    [enc setBytes:&p1 length:sizeof(p1) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(num_chunks, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    DFlashTopKParamsHost p2{ M, V_eff, K, num_chunks };
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_topk_p2];
+    [enc setBuffer:(id<MTLBuffer>)args.part_cands_buf offset:args.part_cands_off atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)args.out_cands_buf offset:args.out_cands_off atIndex:1];
+    [enc setBytes:&p2 length:sizeof(p2) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+void DFlashEngine::encode_lmhead_topk(id enc_id,
+                                      id pso_q4_topk_p1,
+                                      id pso_topk_p2,
+                                      const TensorView& lm_w,
+                                      const TensorView& lm_s,
+                                      const TensorView& lm_b,
+                                      const DFlashGpuLmHeadArgs& args,
+                                      int gpu_cores) const {
+    if (!enc_id || !pso_q4_topk_p1 || !pso_topk_p2) {
+        throw std::runtime_error("DFlashEngine::encode_lmhead_topk: null encoder or pipeline");
+    }
+    const uint32_t M = args.num_rows ? args.num_rows : static_cast<uint32_t>(cfg_.block_size - 1);
+    const uint32_t V_full = static_cast<uint32_t>(cfg_.vocab_size);
+    const uint32_t V_eff = args.v_eff ? std::min(args.v_eff, V_full) : V_full;
+    const uint32_t K = args.top_k ? args.top_k : static_cast<uint32_t>(cfg_.selector_top_k);
+    if (M == 0u || M > 8u || K == 0u || K > 32u || V_eff == 0u) {
+        throw std::runtime_error("DFlashEngine::encode_lmhead_topk: invalid M/K/V_eff");
+    }
+    const uint32_t num_tgs = recommended_lmhead_tgs(V_eff, K, args.max_part_chunks, gpu_cores);
+
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    const uint32_t aligned_q4 =
+        ((lm_w.offset & 7u) == 0u && (lm_s.offset & 1u) == 0u && (lm_b.offset & 1u) == 0u) ? 1u : 0u;
+    DFlashLmHeadTopKParamsHost p1{
+        M, V_eff, static_cast<uint32_t>(cfg_.hidden_size), K,
+        num_tgs, args.row_map_buf ? 1u : 0u, V_full, aligned_q4
+    };
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_q4_topk_p1];
+    [enc setBuffer:(id<MTLBuffer>)lm_w.buffer offset:lm_w.offset atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)lm_s.buffer offset:lm_s.offset atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)lm_b.buffer offset:lm_b.offset atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)args.x_f16_buf offset:args.x_f16_off atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)(args.row_map_buf ? args.row_map_buf : buf_dummy_)
+            offset:args.row_map_buf ? args.row_map_off : 0u atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)args.part_cands_buf offset:args.part_cands_off atIndex:5];
+    [enc setBytes:&p1 length:sizeof(p1) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    DFlashTopKParamsHost p2{ M, V_eff, K, num_tgs };
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_topk_p2];
+    [enc setBuffer:(id<MTLBuffer>)args.part_cands_buf offset:args.part_cands_off atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)args.out_cands_buf offset:args.out_cands_off atIndex:1];
+    [enc setBytes:&p2 length:sizeof(p2) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+void DFlashEngine::encode_shortlist_topk(id enc_id,
+                                         id pso_shortlist_topk,
+                                         const DFlashGpuShortlistArgs& args) const {
+    if (!enc_id || !pso_shortlist_topk) {
+        throw std::runtime_error("DFlashEngine::encode_shortlist_topk: null encoder or pipeline");
+    }
+    const uint32_t M = args.num_rows ? args.num_rows : static_cast<uint32_t>(cfg_.block_size - 1);
+    const uint32_t K = args.top_k ? args.top_k : static_cast<uint32_t>(cfg_.selector_top_k);
+    if (M == 0u || K == 0u || K > 32u || args.stride == 0u || args.stride > 2048u) {
+        throw std::runtime_error("DFlashEngine::encode_shortlist_topk: invalid M/K/stride");
+    }
+
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    DFlashShortlistTopKParamsHost sp{
+        M, args.stride, K, static_cast<uint32_t>(cfg_.vocab_size),
+        args.cand_cnt_buf ? 1u : 0u, 0u
+    };
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_shortlist_topk];
+    [enc setBuffer:(id<MTLBuffer>)args.logits_buf offset:args.logits_off atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)args.cand_ids_buf offset:args.cand_ids_off atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)(args.cand_cnt_buf ? args.cand_cnt_buf : buf_dummy_)
+            offset:args.cand_cnt_buf ? args.cand_cnt_off : 0u atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)args.out_cands_buf offset:args.out_cands_off atIndex:3];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+void DFlashEngine::build_inpaint_block_ids(int anchor_token,
+                                           int mask_token_id,
+                                           int block_size,
+                                           int vocab_size,
+                                           uint32_t fixed_mask,
+                                           const int* fixed_tokens,
+                                           int* out_ids) {
+    if (!out_ids || block_size <= 0) return;
+    const uint32_t V = (vocab_size > 0) ? static_cast<uint32_t>(vocab_size) : 0x10000000u;
+    const int B = std::min(block_size, 32);
+    for (int b = 0; b < B; ++b) {
+        int raw = (b == 0) ? anchor_token
+                : ((fixed_tokens != nullptr && ((fixed_mask >> static_cast<uint32_t>(b)) & 1u) != 0u)
+                   ? fixed_tokens[b] : mask_token_id);
+        out_ids[b] = (raw >= 0 && static_cast<uint32_t>(raw) < V) ? raw : 0;
+    }
+}
+
+void DFlashEngine::encode_embed_inpaint_q4(id enc_id,
+                                           id pso_embed_inpaint_q4,
+                                           const TensorView& emb_w,
+                                           const TensorView& emb_s,
+                                           const TensorView& emb_b,
+                                           const DFlashInpaintArgs& args) const {
+    if (!enc_id || !pso_embed_inpaint_q4 || !args.out_h_f32_buf) {
+        throw std::runtime_error("DFlashEngine::encode_embed_inpaint_q4: null encoder, pipeline, or out_h_f32_buf");
+    }
+    const uint32_t B = std::min<uint32_t>(args.block_size ? args.block_size : static_cast<uint32_t>(cfg_.block_size), 32u);
+    const uint32_t H = static_cast<uint32_t>(cfg_.hidden_size);
+    DFlashInpaintIdsParamsHost ip{};
+    ip.B             = B;
+    ip.D             = H;
+    ip.V             = static_cast<uint32_t>(cfg_.vocab_size);
+    ip.anchor_token  = static_cast<int32_t>(args.anchor_token);
+    ip.mask_token_id = static_cast<int32_t>(cfg_.mask_token_id);
+    ip.fixed_mask    = args.fixed_mask;
+    ip.write_ids     = args.out_ids_buf ? 1u : 0u;
+    for (int i = 0; i < 32; ++i) ip.fixed_tokens[i] = static_cast<int32_t>(args.fixed_tokens[i]);
+
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_embed_inpaint_q4];
+    [enc setBuffer:(id<MTLBuffer>)emb_w.buffer offset:emb_w.offset atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)emb_s.buffer offset:emb_s.offset atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)emb_b.buffer offset:emb_b.offset atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)args.out_h_f32_buf offset:args.out_h_f32_off atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)(args.out_ids_buf ? args.out_ids_buf : buf_dummy_)
+            offset:args.out_ids_buf ? args.out_ids_off : 0u atIndex:4];
+    [enc setBytes:&ip length:sizeof(ip) atIndex:5];
+    [enc dispatchThreads:MTLSizeMake(H, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+void DFlashEngine::encode_candidate_select(id enc_id,
+                                           id pso_select,
+                                           const DFlashGpuSelectArgs& args) const {
+    if (!enc_id || !pso_select) {
+        throw std::runtime_error("DFlashEngine::encode_candidate_select: null encoder or pipeline");
+    }
+    if (!has_gpu_codebooks()) {
+        throw std::runtime_error("DFlashEngine::encode_candidate_select: GPU codebook buffers unavailable");
+    }
+
+    const uint32_t P = static_cast<uint32_t>(cfg_.block_size - 1);
+    const uint32_t K = static_cast<uint32_t>(cfg_.selector_top_k);
+    const uint32_t R = static_cast<uint32_t>(cfg_.selector_rank);
+    const uint32_t V = static_cast<uint32_t>(cfg_.vocab_size);
+
+    uint32_t flags = 0u;
+    if (args.sampled && args.temperature > 0.0f) flags |= 1u;
+    if (args.write_anchor_at_0)                  flags |= 2u;
+    if (args.out_draft_dists_buf != nil)         flags |= 4u;
+    if (args.seen_mask_buf != nil && args.seen_mask_len > 0u) flags |= 8u;
+    if (args.fixed_mask != 0u)                   flags |= 16u;
+
+    DFlashSelectorParamsHost sp{};
+    sp.P                = P;
+    sp.K                = K;
+    sp.R                = R;
+    sp.V                = V;
+    sp.anchor_token     = static_cast<int32_t>(args.anchor_token);
+    sp.flags            = flags;
+    sp.temperature      = args.temperature;
+    sp.top_k            = (args.top_k > 0) ? static_cast<uint32_t>(args.top_k) : 0u;
+    sp.top_p            = args.top_p;
+    sp.repeat_penalty   = args.repeat_penalty;
+    sp.presence_penalty = args.presence_penalty;
+    sp.seen_mask_len    = args.seen_mask_buf ? args.seen_mask_len : 0u;
+    sp.seed_lo          = static_cast<uint32_t>(args.seed & 0xFFFFFFFFull);
+    sp.seed_hi          = static_cast<uint32_t>(args.seed >> 32);
+    sp.fixed_mask       = args.fixed_mask;
+    sp._pad_fixed       = 0u;
+    for (int i = 0; i < 32; ++i) sp.fixed_tokens[i] = static_cast<int32_t>(args.fixed_tokens[i]);
+
+    id<MTLComputePipelineState> pso = (id<MTLComputePipelineState>)pso_select;
+    const uint32_t max_tg = static_cast<uint32_t>([pso maxTotalThreadsPerThreadgroup]);
+    const uint32_t want_tg = std::min<uint32_t>(512u, max_tg & ~31u);
+    const uint32_t tg_threads = std::max<uint32_t>(32u, want_tg);
+
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(id<MTLBuffer>)pred_cb_tv_.buffer offset:pred_cb_tv_.offset atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)succ_cb_tv_.buffer offset:succ_cb_tv_.offset atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)args.topk_cands_buf offset:args.topk_cands_off atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)args.sel_h_f16_buf offset:args.sel_h_f16_off atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)(args.seen_mask_buf ? args.seen_mask_buf : buf_dummy_)
+            offset:args.seen_mask_buf ? args.seen_mask_off : 0u atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)args.out_token_ids_buf offset:args.out_token_ids_off atIndex:5];
+    [enc setBuffer:(id<MTLBuffer>)(args.out_draft_dists_buf ? args.out_draft_dists_buf : buf_dummy_)
+            offset:args.out_draft_dists_buf ? args.out_draft_dists_off : 0u atIndex:6];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 } // namespace mi

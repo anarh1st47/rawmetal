@@ -3,6 +3,7 @@
 #include "model.hpp"
 #include "tokenizer.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace mi {
@@ -12,6 +13,9 @@ struct ServerConfig {
     int port = 8089;
     std::string model_id;
     std::string cache_dir;
+    uint64_t cache_max_bytes = 6ull * 1024 * 1024 * 1024;
+    bool enable_keep_warm = true;
+    std::string cors_origin = "*";
 };
 
 void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg);

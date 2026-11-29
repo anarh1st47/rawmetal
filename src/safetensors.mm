@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -71,10 +72,81 @@ bool is_unaligned_q4_key(const std::string& key, DType dt) {
     return false;
 }
 
-void parse_checked_offsets(const Json& info, size_t data_base, size_t file_size,
-                           const std::string& path, size_t& out_raw_off, size_t& out_nbytes) {
+size_t safetensors_dtype_nbytes(const std::string& s) {
+    if (s == "F64" || s == "I64" || s == "U64") return 8u;
+    if (s == "F32" || s == "I32" || s == "U32") return 4u;
+    if (s == "F16" || s == "BF16" || s == "I16" || s == "U16") return 2u;
+    if (s == "U8" || s == "I8" || s == "BOOL" || s == "F8_E4M3" || s == "F8_E5M2") return 1u;
+    return 0u;
+}
+
+std::string resolve_safe_shard_path(const std::string& model_dir, const std::string& rel) {
+    if (rel.empty() || rel.front() == '/' || rel.back() == '/' ||
+        rel.find('\\') != std::string::npos || rel.find('\0') != std::string::npos) {
+        throw std::runtime_error("Unsafe shard path in safetensors index: " + rel);
+    }
+    fs::path rel_p(rel);
+    if (rel_p.is_absolute()) {
+        throw std::runtime_error("Absolute shard path in safetensors index: " + rel);
+    }
+    for (const auto& part : rel_p) {
+        if (part == "..") {
+            throw std::runtime_error("Path traversal in safetensors index: " + rel);
+        }
+    }
+    std::error_code ec;
+    fs::path base_canon = fs::weakly_canonical(fs::path(model_dir), ec);
+    if (ec) {
+        throw std::runtime_error("Cannot canonicalize model directory: " + model_dir);
+    }
+    // Keep lexical confinement without dereferencing the leaf shard file so
+    // HuggingFace Hub snapshot symlinks (snapshots/<rev>/*.safetensors -> ../../blobs/<sha>)
+    // continue to work identically to directory_iterator shard discovery.
+    fs::path cand = (base_canon / rel_p).lexically_normal();
+    fs::path rel_check = cand.lexically_relative(base_canon);
+    if (rel_check.empty() || rel_check == "." || *rel_check.begin() == ".." ||
+        cand.filename().empty() || cand.filename() == ".") {
+        throw std::runtime_error("Shard path escapes model directory: " + rel);
+    }
+    return cand.string();
+}
+
+void parse_checked_tensor_meta(const Json& info, size_t data_base, size_t file_size,
+                               const std::string& path,
+                               DType& out_dtype, std::vector<int64_t>& out_shape,
+                               size_t& out_raw_off, size_t& out_nbytes) {
+    if (!info.is_object()) {
+        throw std::runtime_error("Corrupt safetensors tensor entry in " + path);
+    }
+    const std::string& dt_str = info["dtype"].as_string();
+    size_t elem_sz = safetensors_dtype_nbytes(dt_str);
+    if (elem_sz == 0u) {
+        throw std::runtime_error("Unsupported safetensors dtype '" + dt_str + "' in " + path);
+    }
+    out_dtype = parse_dtype(dt_str);
+
+    const auto& sh_arr = info["shape"].as_array();
+    out_shape.clear();
+    out_shape.reserve(sh_arr.size());
+    uint64_t numel = 1u;
+    for (const auto& dim : sh_arr) {
+        if (!dim.is_int()) {
+            throw std::runtime_error("Non-integer tensor dimension in " + path);
+        }
+        int64_t d = dim.as_int();
+        if (d < 0) {
+            throw std::runtime_error("Negative tensor dimension in " + path);
+        }
+        uint64_t du = static_cast<uint64_t>(d);
+        if (du != 0u && numel > std::numeric_limits<uint64_t>::max() / du) {
+            throw std::runtime_error("Tensor shape element-count overflow in " + path);
+        }
+        numel *= du;
+        out_shape.push_back(d);
+    }
+
     const auto& offs = info["data_offsets"].as_array();
-    if (offs.size() != 2) {
+    if (offs.size() != 2 || !offs[0].is_int() || !offs[1].is_int()) {
         throw std::runtime_error("Corrupt safetensors data_offsets in " + path);
     }
     int64_t s64 = offs[0].as_int();
@@ -87,8 +159,13 @@ void parse_checked_offsets(const Json& info, size_t data_base, size_t file_size,
     if (e > file_size - data_base) {
         throw std::runtime_error("Corrupt safetensors data_offsets out of bounds in " + path);
     }
+    size_t nbytes = e - s;
+    if (numel > std::numeric_limits<uint64_t>::max() / elem_sz ||
+        numel * elem_sz != static_cast<uint64_t>(nbytes)) {
+        throw std::runtime_error("Corrupt safetensors tensor byte size mismatch in " + path);
+    }
     out_raw_off = data_base + s;
-    out_nbytes = e - s;
+    out_nbytes = nbytes;
 }
 
 struct PackedCopyItem {
@@ -207,15 +284,9 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
             std::string full_key = key_prefix.empty() ? k : (key_prefix + k);
             if (!keep_key(full_key)) continue;
             size_t raw_off = 0, nbytes = 0;
-            parse_checked_offsets(info, data_base, file_size, path, raw_off, nbytes);
             PendingTensor pt;
             pt.full_key = std::move(full_key);
-            pt.dtype = parse_dtype(info["dtype"].as_string());
-            for (const auto& dim : info["shape"].as_array()) {
-                int64_t d = dim.as_int();
-                if (d < 0) throw std::runtime_error("Negative tensor dimension in " + path);
-                pt.shape.push_back(d);
-            }
+            parse_checked_tensor_meta(info, data_base, file_size, path, pt.dtype, pt.shape, raw_off, nbytes);
             pt.raw_off = raw_off;
             pt.nbytes = nbytes;
             kept.push_back(std::move(pt));
@@ -338,14 +409,8 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
         if (k == "__metadata__") continue;
         std::string full_key = key_prefix.empty() ? k : (key_prefix + k);
         TensorView tv;
-        tv.dtype = parse_dtype(info["dtype"].as_string());
-        for (const auto& dim : info["shape"].as_array()) {
-            int64_t d = dim.as_int();
-            if (d < 0) throw std::runtime_error("Negative tensor dimension in " + path);
-            tv.shape.push_back(d);
-        }
         size_t raw_off = 0, nbytes = 0;
-        parse_checked_offsets(info, data_base, file_size, path, raw_off, nbytes);
+        parse_checked_tensor_meta(info, data_base, file_size, path, tv.dtype, tv.shape, raw_off, nbytes);
         tv.offset = raw_off;
         tv.nbytes = nbytes;
         tv.host_ptr = reinterpret_cast<const uint8_t*>(ptr) + tv.offset;
@@ -391,12 +456,22 @@ inline float read_scalar_raw(const uint8_t* p, DType dt, size_t idx) {
 } // namespace
 
 std::string read_file_to_string(const std::string& path) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        throw std::runtime_error("Not a regular file: " + path);
+    }
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error("Cannot open file: " + path);
     auto sz = ifs.tellg();
+    if (sz < 0) throw std::runtime_error("Cannot determine size of file: " + path);
     std::string out(static_cast<size_t>(sz), '\0');
     ifs.seekg(0);
-    ifs.read(out.data(), sz);
+    if (sz > 0) {
+        ifs.read(out.data(), sz);
+        if (ifs.gcount() != sz) {
+            throw std::runtime_error("Short read on file: " + path);
+        }
+    }
     return out;
 }
 
@@ -425,13 +500,20 @@ size_t dtype_size(DType d) {
 }
 
 SafetensorsStore::~SafetensorsStore() {
-    aligned_copies_.clear();
+    // Release ALL Metal NoCopy buffers inside @autoreleasepool BEFORE unmapping backing mmaps!
+    @autoreleasepool {
+        tensors_.clear();
+        aligned_copies_.clear();
+        for (auto& sh : shards_) {
+            sh.mtl_buffer = nil;
+            for (auto& sr : sh.sub_ranges) sr.mtl_buffer = nil;
+            sh.sub_ranges.clear();
+        }
+    }
     for (auto& sh : shards_) {
-        sh.mtl_buffer = nil;
-        for (auto& sr : sh.sub_ranges) sr.mtl_buffer = nil;
-        sh.sub_ranges.clear();
         if (sh.mmap_ptr && sh.mmap_ptr != MAP_FAILED) {
             munmap(sh.mmap_ptr, sh.mapped_size);
+            sh.mmap_ptr = nullptr;
         }
     }
     shards_.clear();
@@ -457,7 +539,7 @@ void SafetensorsStore::load_dir(id device_id, const std::string& dir, const std:
         Json idx = parse_json(read_file_to_string(index_path));
         for (const auto& [k, v] : idx["weight_map"].as_object()) {
             if (!matches_any_prefix(k, skip_prefixes)) {
-                shard_files.insert(dir + "/" + v.as_string());
+                shard_files.insert(resolve_safe_shard_path(dir, v.as_string()));
             }
         }
     } else {
@@ -510,13 +592,22 @@ void SafetensorsStore::load_dir(id device_id, const std::string& dir, const std:
     for (auto& th : threads) th.join();
 
     if (first_exc) {
-        for (auto& r : results) {
-            if (r.has_shard) {
-                r.shard.mtl_buffer = nil;
-                for (auto& sr : r.shard.sub_ranges) sr.mtl_buffer = nil;
-                if (r.shard.mmap_ptr && r.shard.mmap_ptr != MAP_FAILED) {
-                    munmap(r.shard.mmap_ptr, r.shard.mapped_size);
+        // Release ALL Metal NoCopy buffers BEFORE unmapping backing mmaps!
+        @autoreleasepool {
+            for (auto& r : results) {
+                r.tensors.clear();
+                r.aligned_copies.clear();
+                if (r.has_shard) {
+                    r.shard.mtl_buffer = nil;
+                    for (auto& sr : r.shard.sub_ranges) sr.mtl_buffer = nil;
+                    r.shard.sub_ranges.clear();
                 }
+            }
+        }
+        for (auto& r : results) {
+            if (r.has_shard && r.shard.mmap_ptr && r.shard.mmap_ptr != MAP_FAILED) {
+                munmap(r.shard.mmap_ptr, r.shard.mapped_size);
+                r.shard.mmap_ptr = nullptr;
             }
         }
         std::rethrow_exception(first_exc);
@@ -542,7 +633,7 @@ void SafetensorsStore::load_dir_only(id device_id, const std::string& dir,
         Json idx = parse_json(read_file_to_string(index_path));
         for (const auto& [k, v] : idx["weight_map"].as_object()) {
             if (matches_any_prefix(k, include_prefixes)) {
-                shard_files.insert(dir + "/" + v.as_string());
+                shard_files.insert(resolve_safe_shard_path(dir, v.as_string()));
             }
         }
     } else {
@@ -675,71 +766,64 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
     std::string fw, fs_p, fb;
     std::string index_path = model_dir + "/model.safetensors.index.json";
     if (fs::is_regular_file(index_path)) {
-        Json idx = parse_json(read_file_to_string(index_path));
-        const auto& wm = idx["weight_map"].as_object();
-        auto iw = wm.find(kw), is = wm.find(ks), ib = wm.find(kb);
-        if (iw == wm.end() || is == wm.end() || ib == wm.end()) return false;
-        fw   = model_dir + "/" + iw->second.as_string();
-        fs_p = model_dir + "/" + is->second.as_string();
-        fb   = model_dir + "/" + ib->second.as_string();
+        try {
+            Json idx = parse_json(read_file_to_string(index_path));
+            const auto& wm = idx["weight_map"].as_object();
+            auto iw = wm.find(kw), is = wm.find(ks), ib = wm.find(kb);
+            if (iw == wm.end() || is == wm.end() || ib == wm.end()) return false;
+            fw   = resolve_safe_shard_path(model_dir, iw->second.as_string());
+            fs_p = resolve_safe_shard_path(model_dir, is->second.as_string());
+            fb   = resolve_safe_shard_path(model_dir, ib->second.as_string());
+        } catch (...) {
+            return false;
+        }
     } else {
         std::string single = model_dir + "/model.safetensors";
         if (!fs::is_regular_file(single)) return false;
         fw = fs_p = fb = single;
     }
 
-    auto get_map = [&](const std::string& p) -> const RawMap* {
-        for (const auto& m : maps_) if (m.path == p) return &m;
+    maps_.reserve(3);
+    auto get_map_idx = [&](const std::string& p) -> ssize_t {
+        for (size_t i = 0; i < maps_.size(); ++i) {
+            if (maps_[i].path == p) return static_cast<ssize_t>(i);
+        }
         int fd = ::open(p.c_str(), O_RDONLY);
-        if (fd < 0) return nullptr;
+        if (fd < 0) return -1;
         struct stat st{};
-        if (fstat(fd, &st) != 0 || st.st_size < 16) { ::close(fd); return nullptr; }
+        if (fstat(fd, &st) != 0 || st.st_size < 16) { ::close(fd); return -1; }
         size_t sz = static_cast<size_t>(st.st_size);
         void* ptr = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
         if (ptr == MAP_FAILED) ptr = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
-        if (ptr == MAP_FAILED) return nullptr;
+        if (ptr == MAP_FAILED) return -1;
         maps_.push_back(RawMap{p, ptr, sz});
-        return &maps_.back();
+        return static_cast<ssize_t>(maps_.size() - 1u);
     };
 
-    const RawMap* mw = get_map(fw);
-    const RawMap* ms = get_map(fs_p);
-    const RawMap* mb = get_map(fb);
-    if (!mw || !ms || !mb) { close(); return false; }
+    const ssize_t iw_idx = get_map_idx(fw);
+    const ssize_t is_idx = get_map_idx(fs_p);
+    const ssize_t ib_idx = get_map_idx(fb);
+    if (iw_idx < 0 || is_idx < 0 || ib_idx < 0) { close(); return false; }
 
-    auto locate = [](const RawMap* rm, const std::string& key,
+    auto locate = [](const RawMap& rm, const std::string& key,
                      DType& dt, std::vector<int64_t>& shape,
                      const uint8_t*& ptr, size_t& nbytes) -> bool {
         try {
-            const uint8_t* base = reinterpret_cast<const uint8_t*>(rm->ptr);
-            if (rm->size < 8u) return false;
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(rm.ptr);
+            if (rm.size < 8u) return false;
             uint64_t hlen = 0;
             std::memcpy(&hlen, base, 8);
-            if (hlen > rm->size - 8u) return false;
+            if (hlen > rm.size - 8u) return false;
             size_t data_base = 8u + static_cast<size_t>(hlen);
             Json hdr = parse_json(std::string_view(reinterpret_cast<const char*>(base + 8), static_cast<size_t>(hlen)));
             if (!hdr.is_object()) return false;
             const auto& obj = hdr.as_object();
             auto it = obj.find(key);
             if (it == obj.end()) return false;
-            dt = parse_dtype(it->second["dtype"].as_string());
-            shape.clear();
-            for (const auto& d : it->second["shape"].as_array()) {
-                int64_t dv = d.as_int();
-                if (dv < 0) return false;
-                shape.push_back(dv);
-            }
-            const auto& offs = it->second["data_offsets"].as_array();
-            if (offs.size() != 2) return false;
-            int64_t s64 = offs[0].as_int();
-            int64_t e64 = offs[1].as_int();
-            if (s64 < 0 || e64 < s64) return false;
-            size_t off0 = static_cast<size_t>(s64);
-            size_t off1 = static_cast<size_t>(e64);
-            if (off1 > rm->size - data_base) return false;
-            ptr = base + data_base + off0;
-            nbytes = off1 - off0;
+            size_t raw_off = 0;
+            parse_checked_tensor_meta(it->second, data_base, rm.size, rm.path, dt, shape, raw_off, nbytes);
+            ptr = base + raw_off;
             return true;
         } catch (...) {
             return false;
@@ -754,32 +838,35 @@ bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& pref
     std::vector<int64_t> wsh, ssh, bsh;
     const uint8_t* wp = nullptr;
     size_t w_nbytes = 0, s_nbytes = 0, b_nbytes = 0;
-    if (!locate(mw, kw, wdt, wsh, wp, w_nbytes) || wdt != DType::U32 || wsh.size() != 2 ||
-        !locate(ms, ks, s_dtype_, ssh, s_ptr_, s_nbytes) || ssh.size() != 2 ||
-        !locate(mb, kb, b_dtype_, bsh, b_ptr_, b_nbytes) || bsh.size() != 2 ||
+    if (!locate(maps_[static_cast<size_t>(iw_idx)], kw, wdt, wsh, wp, w_nbytes) || wdt != DType::U32 || wsh.size() != 2 ||
+        !locate(maps_[static_cast<size_t>(is_idx)], ks, s_dtype_, ssh, s_ptr_, s_nbytes) || ssh.size() != 2 ||
+        !locate(maps_[static_cast<size_t>(ib_idx)], kb, b_dtype_, bsh, b_ptr_, b_nbytes) || bsh.size() != 2 ||
         !is_float_dt(s_dtype_) || !is_float_dt(b_dtype_)) {
         close();
         return false;
     }
 
-    if (wsh[0] <= 0 || wsh[1] <= 0 || ssh[0] != wsh[0] || ssh[1] <= 0 || bsh != ssh) {
+    if (wsh[0] <= 0 || wsh[1] <= 0 || ssh[0] != wsh[0] || ssh[1] <= 0 || bsh != ssh ||
+        wsh[0] > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+        wsh[1] > static_cast<int64_t>(std::numeric_limits<uint32_t>::max() / 8u) ||
+        ssh[1] > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
         close();
         return false;
     }
 
     w_ptr_ = wp;
     out_dim_ = static_cast<uint32_t>(wsh[0]);
-    in_dim_ = static_cast<uint32_t>(wsh[1] * 8);
+    in_dim_ = static_cast<uint32_t>(wsh[1]) * 8u;
     groups_per_row_ = static_cast<uint32_t>(ssh[1]);
     if (groups_per_row_ == 0 || (in_dim_ % groups_per_row_) != 0 || ((in_dim_ / groups_per_row_) & 7u) != 0u) {
         close();
         return false;
     }
-    const size_t exp_w_bytes = static_cast<size_t>(out_dim_) * static_cast<size_t>(wsh[1]) * 4u;
-    const size_t n_groups = static_cast<size_t>(out_dim_) * groups_per_row_;
+    const uint64_t exp_w_bytes = static_cast<uint64_t>(out_dim_) * static_cast<uint64_t>(wsh[1]) * 4ull;
+    const uint64_t n_groups    = static_cast<uint64_t>(out_dim_) * static_cast<uint64_t>(groups_per_row_);
     if (w_nbytes < exp_w_bytes ||
-        s_nbytes < n_groups * dtype_size(s_dtype_) ||
-        b_nbytes < n_groups * dtype_size(b_dtype_)) {
+        s_nbytes < n_groups * static_cast<uint64_t>(dtype_size(s_dtype_)) ||
+        b_nbytes < n_groups * static_cast<uint64_t>(dtype_size(b_dtype_))) {
         close();
         return false;
     }

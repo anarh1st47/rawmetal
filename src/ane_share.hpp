@@ -23,9 +23,10 @@ struct AneShareLayer {
     uint32_t sub_size = 0;
     uint32_t dk_size = 0;
     uint32_t n_subblocks = 4u;
+    uint32_t group_rows = 8u;     // ANE output-channel tile per NE chunk: 8 (rows=256) or 32 (rows=32, tail 16)
     uint32_t lin_base_w[16] = {};
     uint32_t lin_chunk_w[16] = {};
-    uint32_t lin_hdr_w[16] = {}; // per-linear group header words: 6 (24B asym), 4 (16B sym/lut4/nf4), 0 (unfused)
+    uint32_t lin_hdr_w[16] = {}; // per-linear group header words: 6/4/0 for G=8; 24/16/0 for G=32
 };
 
 // Native C++/Obj-C++ single-copy ANE 4-bit weight sharer (supports M4+ hf4, universal M1-M5 lut4, and NF4 lut4).
@@ -53,6 +54,7 @@ public:
     const std::string& format_name() const { return format_name_; }
     bool is_lut4() const { return is_lut4_; }
     bool is_nonuniform_lut() const { return is_nonuniform_lut_; }
+    uint32_t group_rows() const { return group_rows_; }
 
 private:
     std::vector<AneShareLayer> layers_;
@@ -61,6 +63,7 @@ private:
     std::string format_name_;
     bool is_lut4_ = false;
     bool is_nonuniform_lut_ = false;
+    uint32_t group_rows_ = 8u;
 };
 
 } // namespace mi

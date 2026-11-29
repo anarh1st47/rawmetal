@@ -97,3 +97,10 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
 else()
     message(STATUS "mometal: Metal offline toolchain unavailable (install via 'xcodebuild -downloadComponent MetalToolchain' to enable .metallib precompile); using runtime Metal shader cache")
 endif()
+
+install(TARGETS mometal RUNTIME DESTINATION bin)
+# Install .metal sources BEFORE precompiled .metallib files so installed .metallib mtime >= .metal mtime
+install(DIRECTORY shaders/ DESTINATION share/mometal/shaders FILES_MATCHING PATTERN "*.metal")
+if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
+    install(FILES ${MOMETAL_METALLIBS} DESTINATION share/mometal/shaders)
+endif()

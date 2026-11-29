@@ -30,8 +30,25 @@ struct VisAttnParams { uint32_t N, H, Dh, seq_start, seq_len; float scale; };
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
-// Decode standard Base64 string (ignores whitespace)
-std::vector<uint8_t> decode_base64(const std::string& in) {
+constexpr size_t  kMaxImageBytes  = 64ull * 1024ull * 1024ull;
+constexpr int     kMaxImageDim    = 32768;
+constexpr int64_t kMaxAspectRatio = 200;
+
+template <typename T>
+struct CFGuard {
+    T ref = nullptr;
+    explicit CFGuard(T r = nullptr) : ref(r) {}
+    ~CFGuard() { if (ref) CFRelease(ref); }
+    CFGuard(const CFGuard&) = delete;
+    CFGuard& operator=(const CFGuard&) = delete;
+    void reset(T r = nullptr) {
+        if (ref) CFRelease(ref);
+        ref = r;
+    }
+};
+
+// Decode standard Base64 buffer with strict decoded-byte limit (ignores whitespace)
+std::vector<uint8_t> decode_base64(const char* data, size_t len, size_t max_out_bytes) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -51,14 +68,17 @@ std::vector<uint8_t> decode_base64(const std::string& in) {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
     };
     std::vector<uint8_t> out;
-    out.reserve(in.size() * 3 / 4);
+    out.reserve(std::min<size_t>((len / 4u) * 3u + 3u, max_out_bytes));
     int val = 0, valb = -8;
-    for (unsigned char c : in) {
-        int8_t d = T[c];
+    for (size_t i = 0; i < len; ++i) {
+        int8_t d = T[static_cast<unsigned char>(data[i])];
         if (d == -1) continue;
         val = (val << 6) + d;
         valb += 6;
         if (valb >= 0) {
+            if (out.size() >= max_out_bytes) {
+                throw std::runtime_error("Base64 image exceeds 64 MiB decoded size limit");
+            }
             out.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
             valb -= 8;
         }
@@ -66,9 +86,27 @@ std::vector<uint8_t> decode_base64(const std::string& in) {
     return out;
 }
 
-// Exact Qwen3-VL smart_resize with long-edge cap (keeps screenshots crisp in <= 1,024 tokens!)
+void validate_image_dims(int64_t width, int64_t height) {
+    if (width <= 0 || height <= 0 || width > kMaxImageDim || height > kMaxImageDim) {
+        throw std::runtime_error(
+            "Image dimensions out of bounds (" + std::to_string(width) + "x" + std::to_string(height) +
+            "; allowed 1.." + std::to_string(kMaxImageDim) + ")");
+    }
+    int64_t lo = std::min(width, height);
+    int64_t hi = std::max(width, height);
+    if (hi > kMaxAspectRatio * lo) {
+        throw std::runtime_error(
+            "Image aspect ratio exceeds " + std::to_string(kMaxAspectRatio) + ":1 limit (" +
+            std::to_string(width) + "x" + std::to_string(height) + ")");
+    }
+}
+
+// Exact Qwen3-VL smart_resize with long-edge cap and hard max_pixels upper bound
 std::pair<int, int> smart_resize_qwen(int height, int width, int factor, int min_pixels, int max_pixels, int max_edge) {
-    if (height <= 0 || width <= 0) throw std::runtime_error("Invalid image dimensions");
+    validate_image_dims(width, height);
+    if (factor <= 0 || max_pixels < static_cast<int64_t>(factor) * factor) {
+        throw std::runtime_error("Invalid smart_resize_qwen configuration");
+    }
     double h = static_cast<double>(height);
     double w = static_cast<double>(width);
     if (max_edge > 0 && std::max(h, w) > static_cast<double>(max_edge)) {
@@ -84,8 +122,23 @@ std::pair<int, int> smart_resize_qwen(int height, int width, int factor, int min
         w_bar = std::max(factor, static_cast<int>(std::floor(w / beta / factor)) * factor);
     } else if (static_cast<int64_t>(h_bar) * w_bar < min_pixels) {
         double beta = std::sqrt(static_cast<double>(min_pixels) / (h * w));
-        h_bar = std::max(factor, static_cast<int>(std::ceil(h * beta / factor)) * factor);
-        w_bar = std::max(factor, static_cast<int>(std::ceil(w * beta / factor)) * factor);
+        double cap_dim = static_cast<double>(max_pixels / factor);
+        double hb_d = std::ceil(h * beta / factor) * factor;
+        double wb_d = std::ceil(w * beta / factor) * factor;
+        h_bar = std::max(factor, static_cast<int>(std::min(hb_d, cap_dim)));
+        w_bar = std::max(factor, static_cast<int>(std::min(wb_d, cap_dim)));
+    }
+    // Enforce hard max_pixels cap even after upscale on high-aspect-ratio inputs
+    if (static_cast<int64_t>(h_bar) * w_bar > max_pixels) {
+        double beta = std::sqrt((static_cast<double>(h_bar) * static_cast<double>(w_bar)) /
+                                static_cast<double>(max_pixels));
+        h_bar = std::max(factor, static_cast<int>(std::floor(static_cast<double>(h_bar) / beta / factor)) * factor);
+        w_bar = std::max(factor, static_cast<int>(std::floor(static_cast<double>(w_bar) / beta / factor)) * factor);
+        while (static_cast<int64_t>(h_bar) * w_bar > max_pixels) {
+            if (h_bar >= w_bar && h_bar > factor) h_bar -= factor;
+            else if (w_bar > factor) w_bar -= factor;
+            else break;
+        }
     }
     return {h_bar, w_bar};
 }
@@ -134,18 +187,33 @@ void QwenVisionTower::parse_vision_config(const std::string& model_dir) {
         temporal_patch_size_ = static_cast<int>(vc["temporal_patch_size"].as_int(2));
         spatial_merge_size_  = static_cast<int>(vc["spatial_merge_size"].as_int(2));
         num_pos_embed_       = static_cast<int>(vc["num_position_embeddings"].as_int(2304));
-        num_grid_per_side_   = static_cast<int>(std::round(std::sqrt(static_cast<double>(num_pos_embed_))));
+        if (num_pos_embed_ <= 0) {
+            throw std::runtime_error("Invalid vision_config.num_position_embeddings: " + std::to_string(num_pos_embed_));
+        }
+        int s = static_cast<int>(std::sqrt(static_cast<double>(num_pos_embed_)));
+        while (static_cast<int64_t>(s + 1) * (s + 1) <= num_pos_embed_) ++s;
+        while (static_cast<int64_t>(s) * s > num_pos_embed_) --s;
+        num_grid_per_side_   = s;
     }
 }
 
 void QwenVisionTower::init_pipelines_and_weights(const SafetensorsStore& store, const std::string& pfx) {
     if (depth_ <= 0 || num_heads_ <= 0 || head_dim_ != 72 || hidden_size_ != num_heads_ * head_dim_ ||
-        patch_size_ <= 0 || spatial_merge_size_ <= 0 || temporal_patch_size_ <= 0) {
+        intermediate_size_ <= 0 || out_hidden_size_ <= 0 ||
+        (hidden_size_ % 2) != 0 || (intermediate_size_ % 2) != 0 || (out_hidden_size_ % 2) != 0 ||
+        patch_size_ <= 0 || spatial_merge_size_ != 2 || temporal_patch_size_ != 2 ||
+        num_pos_embed_ <= 0 || num_grid_per_side_ <= 0 ||
+        static_cast<int64_t>(num_grid_per_side_) * num_grid_per_side_ > num_pos_embed_) {
         throw std::runtime_error(
             "Unsupported vision tower config (depth=" + std::to_string(depth_) +
             ", hidden_size=" + std::to_string(hidden_size_) +
+            ", intermediate_size=" + std::to_string(intermediate_size_) +
+            ", out_hidden_size=" + std::to_string(out_hidden_size_) +
             ", num_heads=" + std::to_string(num_heads_) +
-            ", head_dim=" + std::to_string(head_dim_) + "; expected head_dim=72)");
+            ", head_dim=" + std::to_string(head_dim_) +
+            ", temporal_patch_size=" + std::to_string(temporal_patch_size_) +
+            ", spatial_merge_size=" + std::to_string(spatial_merge_size_) +
+            "; expected head_dim=72, temporal_patch_size=2, spatial_merge_size=2, and even dims)");
     }
 
     std::string shader_dir = MOMETAL_SHADER_DIR;
@@ -169,6 +237,11 @@ void QwenVisionTower::init_pipelines_and_weights(const SafetensorsStore& store, 
     patch_w_     = store.get(pfx + "patch_embed.proj.weight");
     patch_b_     = store.get(pfx + "patch_embed.proj.bias");
     pos_embed_w_ = store.get(pfx + "pos_embed.weight");
+    if (pos_embed_w_.shape.size() < 2 ||
+        pos_embed_w_.shape[0] < static_cast<int64_t>(num_grid_per_side_) * num_grid_per_side_ ||
+        pos_embed_w_.shape[1] != hidden_size_) {
+        throw std::runtime_error("Vision pos_embed.weight shape incompatible with num_grid_per_side");
+    }
 
     blocks_.resize(static_cast<size_t>(depth_));
     for (int i = 0; i < depth_; ++i) {
@@ -252,7 +325,13 @@ EncodedImage QwenVisionTower::encode_url(const std::string& url, int max_edge) {
     if (url.rfind("data:", 0) == 0) {
         size_t comma = url.find(',');
         if (comma == std::string::npos) throw std::runtime_error("Malformed data: image URL");
-        std::vector<uint8_t> raw = decode_base64(url.substr(comma + 1));
+        const size_t b64_len = url.size() - (comma + 1);
+        constexpr size_t kMaxBase64Chars = (kMaxImageBytes / 3u) * 4u + (1024ull * 1024ull);
+        if (b64_len == 0) throw std::runtime_error("Empty base64 image data");
+        if (b64_len > kMaxBase64Chars) {
+            throw std::runtime_error("Base64 data: image URL exceeds 64 MiB limit");
+        }
+        std::vector<uint8_t> raw = decode_base64(url.data() + comma + 1, b64_len, kMaxImageBytes);
         if (raw.empty()) throw std::runtime_error("Empty base64 image data");
         return encode_bytes(raw.data(), raw.size(), max_edge);
     }
@@ -269,7 +348,6 @@ EncodedImage QwenVisionTower::encode_url(const std::string& url, int max_edge) {
     if (!fs::is_regular_file(path, ec) || ec) {
         throw std::runtime_error("Image path is not a regular file: " + path);
     }
-    constexpr uintmax_t kMaxImageBytes = 64ull * 1024ull * 1024ull;
     uintmax_t fsz = fs::file_size(path, ec);
     if (ec || fsz == 0 || fsz > kMaxImageBytes) {
         throw std::runtime_error("Image file empty or exceeds 64 MiB limit: " + path);
@@ -287,6 +365,7 @@ EncodedImage QwenVisionTower::encode_url(const std::string& url, int max_edge) {
 EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int max_edge) {
     if (!ready_) throw std::runtime_error("Vision tower not loaded for this model");
     if (!data || len == 0) throw std::runtime_error("Empty image data");
+    if (len > kMaxImageBytes) throw std::runtime_error("Encoded image exceeds 64 MiB limit");
     ensure_loaded();
 
     uint64_t h = fnv1a_64(data, len);
@@ -306,41 +385,110 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
     int res_h = 0, res_w = 0;
     std::vector<uint8_t> rgba;
     @autoreleasepool {
-        CFDataRef cf_data = CFDataCreateWithBytesNoCopy(
-            kCFAllocatorDefault, data, static_cast<CFIndex>(len), kCFAllocatorNull);
-        if (!cf_data) throw std::runtime_error("CFDataCreate failed for image");
-        CGImageSourceRef src = CGImageSourceCreateWithData(cf_data, nullptr);
-        CFRelease(cf_data);
-        if (!src) throw std::runtime_error("CGImageSourceCreateWithData failed");
-        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
-        CFRelease(src);
-        if (!img) throw std::runtime_error("CGImageSourceCreateImageAtIndex failed");
+        CFGuard<CFDataRef> cf_data(CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault, data, static_cast<CFIndex>(len), kCFAllocatorNull));
+        if (!cf_data.ref) throw std::runtime_error("CFDataCreate failed for image");
+        CFGuard<CGImageSourceRef> src(CGImageSourceCreateWithData(cf_data.ref, nullptr));
+        cf_data.reset();
+        if (!src.ref) throw std::runtime_error("CGImageSourceCreateWithData failed");
+        int exif_orient = 1;
+        {
+            CFGuard<CFDictionaryRef> props(CGImageSourceCopyPropertiesAtIndex(src.ref, 0, nullptr));
+            if (props.ref) {
+                CFTypeRef orient_val = CFDictionaryGetValue(props.ref, kCGImagePropertyOrientation);
+                if (orient_val && CFGetTypeID(orient_val) == CFNumberGetTypeID()) {
+                    int parsed_orient = 1;
+                    if (CFNumberGetValue(static_cast<CFNumberRef>(orient_val), kCFNumberIntType, &parsed_orient) &&
+                        parsed_orient >= 1 && parsed_orient <= 8) {
+                        exif_orient = parsed_orient;
+                    }
+                }
+                // Check header dimensions BEFORE decoding pixels to block PNG/decompression bombs
+                int64_t prop_w = 0, prop_h = 0;
+                bool has_w = false, has_h = false;
+                CFTypeRef w_val = CFDictionaryGetValue(props.ref, kCGImagePropertyPixelWidth);
+                CFTypeRef h_val = CFDictionaryGetValue(props.ref, kCGImagePropertyPixelHeight);
+                if (w_val && CFGetTypeID(w_val) == CFNumberGetTypeID()) {
+                    has_w = CFNumberGetValue(static_cast<CFNumberRef>(w_val), kCFNumberSInt64Type, &prop_w);
+                }
+                if (h_val && CFGetTypeID(h_val) == CFNumberGetTypeID()) {
+                    has_h = CFNumberGetValue(static_cast<CFNumberRef>(h_val), kCFNumberSInt64Type, &prop_h);
+                }
+                if (has_w && has_h) {
+                    validate_image_dims(prop_w, prop_h);
+                }
+            }
+        }
+        CFGuard<CGImageRef> img(CGImageSourceCreateImageAtIndex(src.ref, 0, nullptr));
+        src.reset();
+        if (!img.ref) throw std::runtime_error("CGImageSourceCreateImageAtIndex failed");
 
-        int orig_w = static_cast<int>(CGImageGetWidth(img));
-        int orig_h = static_cast<int>(CGImageGetHeight(img));
+        int64_t raw_w64 = static_cast<int64_t>(CGImageGetWidth(img.ref));
+        int64_t raw_h64 = static_cast<int64_t>(CGImageGetHeight(img.ref));
+        validate_image_dims(raw_w64, raw_h64);
+        int raw_w = static_cast<int>(raw_w64);
+        int raw_h = static_cast<int>(raw_h64);
+        const bool swap_wh = (exif_orient >= 5 && exif_orient <= 8);
+        int orig_w = swap_wh ? raw_h : raw_w;
+        int orig_h = swap_wh ? raw_w : raw_h;
         int factor = patch_size_ * spatial_merge_size_; // 32
         auto [th, tw] = smart_resize_qwen(orig_h, orig_w, factor, 65536, 1280 * 1280, max_edge);
         res_h = th;
         res_w = tw;
 
         rgba.resize(static_cast<size_t>(res_h) * res_w * 4u);
-        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGContextRef cg = CGBitmapContextCreate(
-            rgba.data(), res_w, res_h, 8, static_cast<size_t>(res_w) * 4u, cs,
+        CFGuard<CGColorSpaceRef> cs(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+        CFGuard<CGContextRef> cg(CGBitmapContextCreate(
+            rgba.data(), res_w, res_h, 8, static_cast<size_t>(res_w) * 4u, cs.ref,
             static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big)
-        );
-        CGColorSpaceRelease(cs);
-        if (!cg) {
-            CGImageRelease(img);
+        ));
+        cs.reset();
+        if (!cg.ref) {
             throw std::runtime_error("CGBitmapContextCreate failed");
         }
-        // Fill white background for transparent PNGs, then draw high-quality resized image
-        CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
-        CGContextFillRect(cg, CGRectMake(0, 0, res_w, res_h));
-        CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
-        CGContextDrawImage(cg, CGRectMake(0, 0, res_w, res_h), img);
-        CGContextRelease(cg);
-        CGImageRelease(img);
+        // Fill white background for transparent PNGs, apply EXIF orientation CTM, then draw high-quality resized image
+        CGContextSetRGBFillColor(cg.ref, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(cg.ref, CGRectMake(0, 0, res_w, res_h));
+        CGContextSetInterpolationQuality(cg.ref, kCGInterpolationHigh);
+        CGContextSaveGState(cg.ref);
+        const CGFloat fw = static_cast<CGFloat>(res_w);
+        const CGFloat fh = static_cast<CGFloat>(res_h);
+        switch (exif_orient) {
+            case 2: // Flip horizontal
+                CGContextTranslateCTM(cg.ref, fw, 0.0);
+                CGContextScaleCTM(cg.ref, -1.0, 1.0);
+                break;
+            case 3: // Rotate 180
+                CGContextTranslateCTM(cg.ref, fw, fh);
+                CGContextRotateCTM(cg.ref, M_PI);
+                break;
+            case 4: // Flip vertical
+                CGContextTranslateCTM(cg.ref, 0.0, fh);
+                CGContextScaleCTM(cg.ref, 1.0, -1.0);
+                break;
+            case 5: // Transpose (stored row 0 = Left, col 0 = Top)
+                CGContextTranslateCTM(cg.ref, fw, fh);
+                CGContextRotateCTM(cg.ref, -M_PI_2);
+                CGContextScaleCTM(cg.ref, 1.0, -1.0);
+                break;
+            case 6: // Rotate 90 CW (stored row 0 = Right, col 0 = Top)
+                CGContextTranslateCTM(cg.ref, 0.0, fh);
+                CGContextRotateCTM(cg.ref, -M_PI_2);
+                break;
+            case 7: // Transverse (stored row 0 = Right, col 0 = Bottom)
+                CGContextRotateCTM(cg.ref, M_PI_2);
+                CGContextScaleCTM(cg.ref, 1.0, -1.0);
+                break;
+            case 8: // Rotate 90 CCW (stored row 0 = Left, col 0 = Bottom)
+                CGContextTranslateCTM(cg.ref, fw, 0.0);
+                CGContextRotateCTM(cg.ref, M_PI_2);
+                break;
+            default:
+                break;
+        }
+        CGRect draw_rect = swap_wh ? CGRectMake(0, 0, fh, fw) : CGRectMake(0, 0, fw, fh);
+        CGContextDrawImage(cg.ref, draw_rect, img.ref);
+        CGContextRestoreGState(cg.ref);
     }
 
     // Patchify directly into [N_patches, tps=2, ps=16, ps=16, C=3] FP16 matching proj.weight [1152, 2, 16, 16, 3]!
@@ -456,6 +604,10 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
     }
 
     const int S = num_grid_per_side_; // 48
+    if (S <= 0 || static_cast<int64_t>(S) * S > num_pos_embed_ ||
+        pos_embed_w_.shape.size() < 2 || pos_embed_w_.shape[0] < static_cast<int64_t>(S) * S) {
+        throw std::runtime_error("Invalid vision pos_embed grid dimensions");
+    }
     int p_idx = 0;
     for (int bh = 0; bh < gh / ms; ++bh) {
         for (int bw = 0; bw < gw / ms; ++bw) {
@@ -466,8 +618,8 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
 
                     float fh = (gh > 1) ? (static_cast<float>(r) * static_cast<float>(S - 1) / static_cast<float>(gh - 1)) : 0.0f;
                     float fw = (gw > 1) ? (static_cast<float>(c) * static_cast<float>(S - 1) / static_cast<float>(gw - 1)) : 0.0f;
-                    int h0 = static_cast<int>(std::floor(fh));
-                    int w0 = static_cast<int>(std::floor(fw));
+                    int h0 = std::clamp(static_cast<int>(std::floor(fh)), 0, S - 1);
+                    int w0 = std::clamp(static_cast<int>(std::floor(fw)), 0, S - 1);
                     int h1 = std::min(h0 + 1, S - 1);
                     int w1 = std::min(w0 + 1, S - 1);
                     float dh = fh - static_cast<float>(h0);

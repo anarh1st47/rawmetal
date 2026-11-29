@@ -183,19 +183,46 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
         }
     }
 
+    // Resolve shader source file with executable-relative fallbacks for installed/relocated binaries
+    const std::string exe_d = executable_dir();
+    const std::string base_name = fs::path(path).filename().string();
+    std::string resolved_src = path;
+    std::error_code ec_src;
+    bool has_src = fs::is_regular_file(resolved_src, ec_src) && !ec_src;
+    if (!has_src && !exe_d.empty() && !base_name.empty()) {
+        const std::string src_cands[] = {
+            exe_d + "/../share/mometal/shaders/" + base_name,
+            exe_d + "/shaders/" + base_name,
+            exe_d + "/" + base_name,
+        };
+        for (const auto& cand : src_cands) {
+            std::error_code ec_c;
+            if (fs::is_regular_file(cand, ec_c) && !ec_c) {
+                resolved_src = cand;
+                has_src = true;
+                break;
+            }
+        }
+    }
+
     // Fast path: load precompiled .metallib.
     // When source .metal exists, require .metallib mtime >= source mtime so edits take effect;
-    // when source .metal is absent (relocated/installed binary), load adjacent .metallib directly.
+    // when source .metal is absent (relocated/installed binary), load adjacent/installed .metallib directly.
     id<MTLLibrary> lib = nil;
     {
-        std::error_code ec_src;
-        auto src_mtime = fs::last_write_time(path, ec_src);
-        const bool has_src = !ec_src;
+        fs::file_time_type src_mtime{};
+        if (has_src) {
+            src_mtime = fs::last_write_time(resolved_src, ec_src);
+            if (ec_src) has_src = false;
+        }
 
         std::string lib_name = tag + (use_m31 ? "_m31.metallib" : "_m30.metallib");
         std::vector<std::string> cands;
-        std::string exe_d = executable_dir();
-        if (!exe_d.empty()) cands.push_back(exe_d + "/" + lib_name);
+        if (!exe_d.empty()) {
+            cands.push_back(exe_d + "/" + lib_name);
+            cands.push_back(exe_d + "/../share/mometal/shaders/" + lib_name);
+            cands.push_back(exe_d + "/shaders/" + lib_name);
+        }
 #ifdef MOMETAL_METALLIB_DIR
         std::string build_d = MOMETAL_METALLIB_DIR;
         if (!build_d.empty() && build_d != exe_d) {
@@ -209,41 +236,57 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
                 auto lib_mtime = fs::last_write_time(cand, ec_c);
                 if (ec_c || lib_mtime < src_mtime) continue; // Never load stale .metallib!
             }
-            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:cand.c_str()]];
-            NSError* lerr = nil;
-            lib = [dev newLibraryWithURL:url error:&lerr];
+            @autoreleasepool {
+                NSString* ns_cand = [[NSString alloc] initWithBytes:cand.data()
+                                                             length:cand.size()
+                                                           encoding:NSUTF8StringEncoding];
+                if (!ns_cand) continue;
+                NSURL* url = [NSURL fileURLWithPath:ns_cand];
+                NSError* lerr = nil;
+                lib = [dev newLibraryWithURL:url error:&lerr];
+            }
             if (lib) break;
         }
     }
 
     if (!lib) {
-        std::string src = read_file_to_string(path);
-        NSString* ns_src = [NSString stringWithUTF8String:src.c_str()];
-        MTLCompileOptions* opts = [MTLCompileOptions new];
-        if (@available(macOS 15.0, *)) {
-            opts.mathMode = MTLMathModeFast;
-        } else {
+        if (!has_src) {
+            throw std::runtime_error("Metal shader not found (tried '" + path + "' and executable-relative paths)");
+        }
+        std::string src = read_file_to_string(resolved_src);
+        @autoreleasepool {
+            NSString* ns_src = [[NSString alloc] initWithBytes:src.data()
+                                                        length:src.size()
+                                                      encoding:NSUTF8StringEncoding];
+            if (!ns_src) {
+                throw std::runtime_error("Metal shader source is not valid UTF-8: " + resolved_src);
+            }
+            MTLCompileOptions* opts = [MTLCompileOptions new];
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeFast;
+            } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled = YES;
+                opts.fastMathEnabled = YES;
 #pragma clang diagnostic pop
-        }
-        // Metal 3.0 across M1-M5 for all LLM kernels; Metal 3.1 bfloat8x8 for vision on Apple9+ (M3/M4/M5)
-        if (use_m31) {
-            if (@available(macOS 14.0, *)) {
-                opts.languageVersion = MTLLanguageVersion3_1;
+            }
+            // Metal 3.0 across M1-M5 for all LLM kernels; Metal 3.1 bfloat8x8 for vision on Apple9+ (M3/M4/M5)
+            if (use_m31) {
+                if (@available(macOS 14.0, *)) {
+                    opts.languageVersion = MTLLanguageVersion3_1;
+                } else {
+                    opts.languageVersion = MTLLanguageVersion3_0;
+                }
             } else {
                 opts.languageVersion = MTLLanguageVersion3_0;
             }
-        } else {
-            opts.languageVersion = MTLLanguageVersion3_0;
-        }
 
-        NSError* err = nil;
-        lib = [dev newLibraryWithSource:ns_src options:opts error:&err];
-        if (!lib) {
-            std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
-            throw std::runtime_error("Metal shader compile failed (" + path + "): " + msg);
+            NSError* err = nil;
+            lib = [dev newLibraryWithSource:ns_src options:opts error:&err];
+            if (!lib) {
+                std::string msg = err ? std::string([[err localizedDescription] UTF8String]) : "unknown error";
+                throw std::runtime_error("Metal shader compile failed (" + resolved_src + "): " + msg);
+            }
         }
     }
 
@@ -293,7 +336,8 @@ id MetalContext::pipeline(const std::string& tag, const std::string& func_name) 
 
 id MetalContext::pipeline_u32_constants(const std::string& tag, const std::string& func_name,
                                         const std::string& cache_key,
-                                        const std::vector<std::pair<uint32_t, uint32_t>>& consts) {
+                                        const std::vector<std::pair<uint32_t, uint32_t>>& consts,
+                                        const std::vector<std::pair<uint32_t, bool>>& bool_consts) {
     std::string key = tag + "::" + func_name + "#" + cache_key;
     id<MTLLibrary> lib = nil;
     {
@@ -312,6 +356,10 @@ id MetalContext::pipeline_u32_constants(const std::string& tag, const std::strin
     for (const auto& kv : consts) {
         uint32_t val = kv.second;
         [fc setConstantValue:&val type:MTLDataTypeUInt atIndex:kv.first];
+    }
+    for (const auto& kv : bool_consts) {
+        bool val = kv.second;
+        [fc setConstantValue:&val type:MTLDataTypeBool atIndex:kv.first];
     }
     NSError* ferr = nil;
     id<MTLFunction> fn = [lib newFunctionWithName:ns_name constantValues:fc error:&ferr];
@@ -346,11 +394,27 @@ id MetalContext::alloc_shared(size_t bytes) {
     return buf;
 }
 
-id MetalContext::alloc_shared_copy(const void* data, size_t bytes) {
+id MetalContext::alloc_shared_uninit(size_t bytes) {
     size_t sz = std::max<size_t>(bytes, 16);
     id<MTLBuffer> buf = [(id<MTLDevice>)device_ newBufferWithLength:sz options:MTLResourceStorageModeShared];
     if (!buf) throw std::runtime_error("Failed to alloc shared MTLBuffer of " + std::to_string(sz) + " bytes");
-    std::memcpy([buf contents], data, bytes);
+    return buf;
+}
+
+id MetalContext::alloc_shared_copy(const void* data, size_t bytes) {
+    if (bytes > 0 && !data) {
+        throw std::invalid_argument("alloc_shared_copy called with null data and non-zero byte count");
+    }
+    size_t sz = std::max<size_t>(bytes, 16);
+    id<MTLBuffer> buf = [(id<MTLDevice>)device_ newBufferWithLength:sz options:MTLResourceStorageModeShared];
+    if (!buf) throw std::runtime_error("Failed to alloc shared MTLBuffer of " + std::to_string(sz) + " bytes");
+    uint8_t* dst = static_cast<uint8_t*>([buf contents]);
+    if (bytes > 0) {
+        std::memcpy(dst, data, bytes);
+    }
+    if (sz > bytes) {
+        std::memset(dst + bytes, 0, sz - bytes);
+    }
     return buf;
 }
 

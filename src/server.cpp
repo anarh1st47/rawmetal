@@ -9,9 +9,12 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
@@ -50,6 +53,28 @@ ssize_t recv_some(int fd, char* buf, size_t cap) {
     }
 }
 
+bool is_client_disconnected(int fd) {
+    if (fd < 0) return true;
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLPRI;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 0);
+    if (pr < 0) {
+        return (errno != EINTR && errno != EAGAIN);
+    }
+    if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        return true;
+    }
+    char probe = 0;
+    ssize_t r = recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (r == 0) return true;
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        return true;
+    }
+    return false;
+}
+
 bool send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -68,15 +93,18 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
-void send_json_response(int fd, int status, const std::string& status_text, const std::string& body) {
+bool send_json_response(int fd, int status, const std::string& status_text, const std::string& body,
+                        const std::string& cors_origin = "*") {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-        << "Content-Type: application/json\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Content-Length: " << body.size() << "\r\n"
+        << "Content-Type: application/json\r\n";
+    if (!cors_origin.empty()) {
+        oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n";
+    }
+    oss << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << body;
-    send_str(fd, oss.str());
+    return send_str(fd, oss.str());
 }
 
 std::string trim_ows(std::string_view sv) {
@@ -90,21 +118,6 @@ std::string trim_ows(std::string_view sv) {
 std::string to_lower_ascii(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
-}
-
-bool header_has_token_ci(const std::string& val, const char* needle) {
-    std::string lo = to_lower_ascii(val);
-    size_t pos = 0;
-    while (pos < lo.size()) {
-        size_t comma = lo.find(',', pos);
-        std::string_view part = (comma == std::string::npos)
-            ? std::string_view(lo).substr(pos)
-            : std::string_view(lo).substr(pos, comma - pos);
-        if (trim_ows(part) == needle) return true;
-        if (comma == std::string::npos) break;
-        pos = comma + 1;
-    }
-    return false;
 }
 
 bool parse_strict_u64_dec(const std::string& s, size_t& out) {
@@ -147,12 +160,12 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
     body.clear();
 
     std::string buf;
-    char tmp[8192];
+    std::vector<char> tmp(65536);
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
-        ssize_t n = recv_some(fd, tmp, sizeof(tmp));
+        ssize_t n = recv_some(fd, tmp.data(), tmp.size());
         if (n <= 0) return false;
-        buf.append(tmp, static_cast<size_t>(n));
+        buf.append(tmp.data(), static_cast<size_t>(n));
         hdr_end = buf.find("\r\n\r\n");
         if (hdr_end == std::string::npos && buf.size() > MAX_HEADER_BYTES) {
             err_status = 431;
@@ -180,6 +193,7 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
     }
 
     bool has_content_len = false;
+    bool has_transfer_enc = false;
     size_t content_len = 0;
     bool chunked = false;
     bool expect_100 = false;
@@ -214,9 +228,13 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                     has_content_len = true;
                     content_len = parsed_cl;
                 } else if (name == "transfer-encoding") {
-                    if (header_has_token_ci(val, "chunked")) {
-                        chunked = true;
+                    if (has_transfer_enc || to_lower_ascii(val) != "chunked") {
+                        err_status = 400;
+                        err_msg = "Unsupported or invalid Transfer-Encoding header";
+                        return false;
                     }
+                    has_transfer_enc = true;
+                    chunked = true;
                 } else if (name == "expect") {
                     if (to_lower_ascii(val) == "100-continue") {
                         expect_100 = true;
@@ -226,15 +244,22 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
             if (nl == std::string_view::npos) break;
             pos = nl + 2;
         }
+        if (has_transfer_enc && has_content_len) {
+            err_status = 400;
+            err_msg = "Conflicting Transfer-Encoding and Content-Length headers";
+            return false;
+        }
     }
 
     if (expect_100) {
         if (!send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
     }
 
-    body = buf.substr(hdr_end + 4);
+    const size_t body_start = hdr_end + 4;
+    const size_t initial_body = buf.size() - body_start;
     if (chunked) {
-        std::string raw = std::move(body);
+        std::string raw(buf.data() + body_start, initial_body);
+        buf.clear();
         body.clear();
         size_t pos = 0;
         while (true) {
@@ -245,9 +270,9 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                     err_msg = "Malformed chunk header";
                     return false;
                 }
-                ssize_t n = recv_some(fd, tmp, sizeof(tmp));
+                ssize_t n = recv_some(fd, tmp.data(), tmp.size());
                 if (n <= 0) return false;
-                raw.append(tmp, static_cast<size_t>(n));
+                raw.append(tmp.data(), static_cast<size_t>(n));
             }
             size_t chunk_sz = 0;
             if (!parse_strict_chunk_hex(std::string_view(raw.data() + pos, line_end - pos), chunk_sz)) {
@@ -267,9 +292,9 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                             err_msg = "Chunked trailer too large";
                             return false;
                         }
-                        ssize_t n = recv_some(fd, tmp, sizeof(tmp));
+                        ssize_t n = recv_some(fd, tmp.data(), tmp.size());
                         if (n <= 0) return false;
-                        raw.append(tmp, static_cast<size_t>(n));
+                        raw.append(tmp.data(), static_cast<size_t>(n));
                     }
                     if (tl_end == pos) {
                         pos += 2; // Final empty line "\r\n"
@@ -292,9 +317,9 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
             }
             const size_t need = chunk_sz + 2;
             while (raw.size() - pos < need) {
-                ssize_t n = recv_some(fd, tmp, sizeof(tmp));
+                ssize_t n = recv_some(fd, tmp.data(), tmp.size());
                 if (n <= 0) return false;
-                raw.append(tmp, static_cast<size_t>(n));
+                raw.append(tmp.data(), static_cast<size_t>(n));
             }
             if (raw[pos + chunk_sz] != '\r' || raw[pos + chunk_sz + 1] != '\n') {
                 err_status = 400;
@@ -315,15 +340,17 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
         err_msg = "Request body too large";
         return false;
     }
+    if (content_len > 0) {
+        body.reserve(content_len);
+        const size_t copy_n = std::min(initial_body, content_len);
+        body.assign(buf.data() + body_start, copy_n);
+    }
+    buf.clear();
     while (body.size() < content_len) {
-        ssize_t n = recv_some(fd, tmp, sizeof(tmp));
+        const size_t want = std::min(tmp.size(), content_len - body.size());
+        ssize_t n = recv_some(fd, tmp.data(), want);
         if (n <= 0) return false;
-        body.append(tmp, static_cast<size_t>(n));
-        if (body.size() > MAX_BODY_BYTES) {
-            err_status = 413;
-            err_msg = "Request body too large";
-            return false;
-        }
+        body.append(tmp.data(), static_cast<size_t>(n));
     }
     if (body.size() > content_len) body.resize(content_len);
     return true;
@@ -341,12 +368,13 @@ ToolSchemaMap extract_tool_schemas(const Json& req) {
     ToolSchemaMap out;
     if (!req.contains("tools") || !req["tools"].is_array()) return out;
     for (const auto& t : req["tools"].as_array()) {
-        const Json& fn = t.contains("function") ? t["function"] : t;
+        const Json& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
         if (!fn.contains("name") || !fn["name"].is_string()) continue;
         std::string name = fn["name"].as_string();
-        if (fn.contains("parameters") && fn["parameters"].is_object() &&
-            fn["parameters"].contains("properties") && fn["parameters"]["properties"].is_object()) {
-            for (const auto& [pk, pv] : fn["parameters"]["properties"].as_object()) {
+        const Json& params = fn.contains("parameters") ? fn["parameters"]
+                           : (fn.contains("input_schema") ? fn["input_schema"] : fn);
+        if (params.is_object() && params.contains("properties") && params["properties"].is_object()) {
+            for (const auto& [pk, pv] : params["properties"].as_object()) {
                 if (pv.is_object() && pv.contains("type") && pv["type"].is_string()) {
                     out[name][pk] = pv["type"].as_string();
                 }
@@ -534,27 +562,1028 @@ struct ServerState {
     std::string model_id;
     PrefixCacheManager disk_cache;
     std::mutex infer_mtx;
+    std::mutex tok_cache_mtx;
+    std::vector<Tokenizer::PrefixCacheEntry> tok_cache;
+    uint64_t tok_cache_tick = 0;
     std::vector<int> state_tokens;
     std::vector<uint64_t> state_image_hashes;
     std::atomic<int> active_conns{0};
+    std::atomic<int> urgent_requests{0};
     std::atomic<int> cached_position{0};
     std::atomic<int64_t> last_req_ns{0};
+    std::atomic<int64_t> last_req_end_ns{0};
     std::atomic<uint64_t> req_seq{0};
     uint64_t server_epoch = 0;
 
     ServerState(Model& m, const Tokenizer& t, const ServerConfig& c, std::string mid)
-        : model(m), tok(t), cfg(c), model_id(std::move(mid)), disk_cache(c.cache_dir) {
+        : model(m), tok(t), cfg(c), model_id(std::move(mid)), disk_cache(c.cache_dir, c.cache_max_bytes) {
         int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
         last_req_ns.store(now_ns, std::memory_order_relaxed);
+        last_req_end_ns.store(now_ns, std::memory_order_relaxed);
         server_epoch = static_cast<uint64_t>(now_ns) & 0xFFFFFu;
     }
 };
+
+std::vector<int> encode_chat_cached(
+    ServerState& st,
+    const std::vector<ChatMessage>& msgs,
+    bool add_gen_prompt,
+    const std::string& effort,
+    const std::vector<std::string>& tools_json,
+    size_t* out_sys_prefix_len,
+    bool system_before_tools,
+    std::vector<size_t>* out_cache_breakpoints,
+    const std::vector<size_t>& tool_breakpoint_indices
+) {
+    std::lock_guard<std::mutex> lk(st.tok_cache_mtx);
+    return st.tok.encode_chat_template_cached(
+        msgs, add_gen_prompt, effort, tools_json,
+        out_sys_prefix_len, system_before_tools,
+        out_cache_breakpoints, tool_breakpoint_indices,
+        st.tok_cache, st.tok_cache_tick);
+}
 
 struct PendingImageRef {
     size_t msg_idx = 0;
     size_t part_idx = 0;
     std::string url;
 };
+
+enum class ApiMode { OPENAI_CHAT, OPENAI_COMPLETION, ANTHROPIC_MESSAGES };
+
+std::string extract_image_url_from_block(const Json& part) {
+    if (!part.is_object()) return "";
+    std::string ptype = (part.contains("type") && part["type"].is_string())
+        ? part["type"].as_string() : "";
+    if (ptype == "image_url" && part.contains("image_url")) {
+        if (part["image_url"].is_string()) return part["image_url"].as_string();
+        if (part["image_url"].is_object() &&
+            part["image_url"].contains("url") &&
+            part["image_url"]["url"].is_string()) {
+            return part["image_url"]["url"].as_string();
+        }
+    } else if (ptype == "image") {
+        if (part.contains("source") && part["source"].is_object()) {
+            const auto& src = part["source"];
+            if (src.contains("type") && src["type"].is_string() &&
+                src["type"].as_string() == "base64" &&
+                src.contains("data") && src["data"].is_string()) {
+                std::string mt = (src.contains("media_type") && src["media_type"].is_string())
+                    ? src["media_type"].as_string() : "image/png";
+                return "data:" + mt + ";base64," + src["data"].as_string();
+            }
+            if (src.contains("url") && src["url"].is_string()) {
+                return src["url"].as_string();
+            }
+        } else if (part.contains("data") && part["data"].is_string()) {
+            std::string mt = (part.contains("mimeType") && part["mimeType"].is_string())
+                ? part["mimeType"].as_string() : "image/png";
+            return "data:" + mt + ";base64," + part["data"].as_string();
+        } else if (part.contains("image_url") && part["image_url"].is_string()) {
+            return part["image_url"].as_string();
+        }
+    }
+    return "";
+}
+
+bool has_cache_control_field(const Json& obj) {
+    return obj.is_object() && obj.contains("cache_control") && !obj["cache_control"].is_null();
+}
+
+// Parse Anthropic /v1/messages (and /v1/messages/count_tokens, /v1/messages/prewarm) request body into canonical ChatMessages + tools.
+bool parse_anthropic_messages_payload(
+    const Json& req,
+    std::vector<ChatMessage>& msgs,
+    std::vector<PendingImageRef>& pending_images,
+    std::vector<std::string>& tools_json,
+    std::vector<size_t>& tool_breakpoint_indices,
+    std::string& effort,
+    bool& suppress_tools,
+    std::string& err_msg,
+    bool allow_empty_messages = false
+) {
+    msgs.clear();
+    pending_images.clear();
+    tools_json.clear();
+    tool_breakpoint_indices.clear();
+    effort = "none";
+    suppress_tools = false;
+
+    // Thinking / effort config
+    bool thinking_explicitly_disabled = false;
+    if (req.contains("thinking") && req["thinking"].is_object()) {
+        const auto& th = req["thinking"];
+        std::string ttype = (th.contains("type") && th["type"].is_string()) ? th["type"].as_string() : "";
+        if (ttype == "disabled") {
+            effort = "none";
+            thinking_explicitly_disabled = true;
+        } else if (ttype == "enabled") {
+            effort = "medium";
+            if (th.contains("budget_tokens") && th["budget_tokens"].is_number()) {
+                int64_t bt = th["budget_tokens"].as_int(4096);
+                if (bt < 2048) effort = "low";
+                else if (bt > 8192) effort = "high";
+            }
+        } else if (ttype == "adaptive") {
+            effort = "medium";
+        }
+    }
+    if (!thinking_explicitly_disabled) {
+        if (req.contains("output_config") && req["output_config"].is_object() &&
+            req["output_config"].contains("effort") && req["output_config"]["effort"].is_string()) {
+            effort = req["output_config"]["effort"].as_string();
+        } else if (req.contains("effort") && req["effort"].is_string()) {
+            effort = req["effort"].as_string();
+        } else if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            effort = req["reasoning_effort"].as_string();
+        }
+    }
+
+    // System prompt (string or array of content blocks with optional cache_control)
+    if (req.contains("system") && !req["system"].is_null()) {
+        const auto& sys = req["system"];
+        if (sys.is_string()) {
+            if (!sys.as_string().empty()) {
+                ChatMessage sm;
+                sm.role = "system";
+                sm.content = sys.as_string();
+                msgs.push_back(std::move(sm));
+            }
+        } else if (sys.is_array()) {
+            for (const auto& blk : sys.as_array()) {
+                if (blk.is_string()) {
+                    if (!blk.as_string().empty()) {
+                        ChatMessage sm;
+                        sm.role = "system";
+                        sm.content = blk.as_string();
+                        msgs.push_back(std::move(sm));
+                    }
+                } else if (blk.is_object()) {
+                    std::string btype = (blk.contains("type") && blk["type"].is_string())
+                        ? blk["type"].as_string() : "text";
+                    if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
+                        ChatMessage sm;
+                        sm.role = "system";
+                        sm.content = blk["text"].as_string();
+                        sm.cache_breakpoint = has_cache_control_field(blk);
+                        msgs.push_back(std::move(sm));
+                    }
+                }
+            }
+        } else {
+            err_msg = "system must be a string or array of content blocks";
+            return false;
+        }
+    }
+
+    // tool_choice
+    if (req.contains("tool_choice") && req["tool_choice"].is_object()) {
+        const auto& tc = req["tool_choice"];
+        if (tc.contains("type") && tc["type"].is_string() && tc["type"].as_string() == "none") {
+            suppress_tools = true;
+        }
+    }
+
+    // Tools (preserve wire key insertion order inside input_schema; strip cache_control from serialized JSON)
+    if (!suppress_tools && req.contains("tools") && req["tools"].is_array()) {
+        for (const auto& t : req["tools"].as_array()) {
+            if (!t.is_object()) continue;
+            bool t_cc = has_cache_control_field(t);
+            if (t.contains("function") && t["function"].is_object()) {
+                Json::Object cleaned;
+                for (const auto& [k, v] : t.as_object()) {
+                    if (k != "cache_control") cleaned[k] = v;
+                }
+                tools_json.push_back(Json(std::move(cleaned)).dump());
+            } else if (t.contains("name") && t["name"].is_string()) {
+                Json::Object fn;
+                fn["name"] = t["name"].as_string();
+                if (t.contains("description") && t["description"].is_string()) {
+                    fn["description"] = t["description"].as_string();
+                }
+                if (t.contains("input_schema")) {
+                    fn["parameters"] = t["input_schema"];
+                } else if (t.contains("parameters")) {
+                    fn["parameters"] = t["parameters"];
+                } else {
+                    fn["parameters"] = Json::Object{};
+                }
+                Json::Object wrapped;
+                wrapped["type"] = "function";
+                wrapped["function"] = std::move(fn);
+                tools_json.push_back(Json(std::move(wrapped)).dump());
+            } else {
+                continue;
+            }
+            if (t_cc) tool_breakpoint_indices.push_back(tools_json.size() - 1);
+        }
+    }
+
+    // Messages
+    if (!req.contains("messages") || req["messages"].is_null()) {
+        if (allow_empty_messages && (!msgs.empty() || !tools_json.empty())) {
+            return true;
+        }
+        err_msg = "messages must be a non-empty array";
+        return false;
+    }
+    if (!req["messages"].is_array()) {
+        err_msg = "messages must be a non-empty array";
+        return false;
+    }
+    if (req["messages"].as_array().empty()) {
+        if (allow_empty_messages && (!msgs.empty() || !tools_json.empty())) {
+            return true;
+        }
+        err_msg = "messages must be a non-empty array";
+        return false;
+    }
+
+    for (const auto& jm : req["messages"].as_array()) {
+        if (!jm.is_object() || !jm.contains("role") || !jm["role"].is_string()) {
+            err_msg = "each message must be an object with string role";
+            return false;
+        }
+        std::string role = jm["role"].as_string();
+        if (role == "developer") role = "system";
+        const bool msg_cc = has_cache_control_field(jm);
+
+        if (!jm.contains("content") || jm["content"].is_null()) {
+            ChatMessage cm;
+            cm.role = role;
+            cm.cache_breakpoint = msg_cc;
+            msgs.push_back(std::move(cm));
+            continue;
+        }
+        if (jm["content"].is_string()) {
+            ChatMessage cm;
+            cm.role = role;
+            cm.content = jm["content"].as_string();
+            cm.cache_breakpoint = msg_cc;
+            msgs.push_back(std::move(cm));
+            continue;
+        }
+        if (!jm["content"].is_array()) {
+            err_msg = "message content must be a string or array of content blocks";
+            return false;
+        }
+
+        if (role == "assistant") {
+            ChatMessage cm;
+            cm.role = "assistant";
+            cm.cache_breakpoint = msg_cc;
+            for (const auto& blk : jm["content"].as_array()) {
+                if (blk.is_string()) {
+                    cm.parts.push_back(ContentPart{false, blk.as_string(), 0, false});
+                    continue;
+                }
+                if (!blk.is_object()) continue;
+                const bool b_cc = has_cache_control_field(blk);
+                if (b_cc) cm.cache_breakpoint = true;
+                std::string btype = (blk.contains("type") && blk["type"].is_string())
+                    ? blk["type"].as_string() : "";
+                if (btype == "thinking") {
+                    std::string th_txt;
+                    if (blk.contains("thinking") && blk["thinking"].is_string()) {
+                        th_txt = blk["thinking"].as_string();
+                    } else if (blk.contains("text") && blk["text"].is_string()) {
+                        th_txt = blk["text"].as_string();
+                    }
+                    if (!th_txt.empty()) {
+                        if (!cm.reasoning_content.empty()) cm.reasoning_content += "\n\n";
+                        cm.reasoning_content += th_txt;
+                    }
+                } else if (btype == "redacted_thinking") {
+                    continue;
+                } else if (btype == "tool_use") {
+                    ToolCall tc;
+                    if (blk.contains("id") && blk["id"].is_string()) tc.id = blk["id"].as_string();
+                    if (blk.contains("name") && blk["name"].is_string()) tc.name = blk["name"].as_string();
+                    if (blk.contains("input")) {
+                        tc.arguments_json = blk["input"].is_string()
+                            ? blk["input"].as_string() : blk["input"].dump();
+                    } else {
+                        tc.arguments_json = "{}";
+                    }
+                    cm.tool_calls.push_back(std::move(tc));
+                } else if (btype == "text" && blk.contains("text") && blk["text"].is_string()) {
+                    cm.parts.push_back(ContentPart{false, blk["text"].as_string(), 0, b_cc});
+                } else {
+                    std::string img_url = extract_image_url_from_block(blk);
+                    if (!img_url.empty()) {
+                        size_t pidx = cm.parts.size();
+                        cm.parts.push_back(ContentPart{true, {}, 0, b_cc});
+                        pending_images.push_back(PendingImageRef{msgs.size(), pidx, std::move(img_url)});
+                    }
+                }
+            }
+            msgs.push_back(std::move(cm));
+        } else {
+            // User (or mid-conversation system) message: may contain tool_result blocks AND text/image blocks
+            ChatMessage user_cm;
+            user_cm.role = role;
+            user_cm.cache_breakpoint = msg_cc;
+            std::vector<std::pair<size_t, std::string>> user_imgs;
+            bool emitted_tool_result = false;
+
+            for (const auto& blk : jm["content"].as_array()) {
+                if (blk.is_string()) {
+                    user_cm.parts.push_back(ContentPart{false, blk.as_string(), 0, false});
+                    continue;
+                }
+                if (!blk.is_object()) continue;
+                const bool b_cc = has_cache_control_field(blk);
+                std::string btype = (blk.contains("type") && blk["type"].is_string())
+                    ? blk["type"].as_string() : "";
+                if (btype == "tool_result") {
+                    emitted_tool_result = true;
+                    ChatMessage tm;
+                    tm.role = "tool";
+                    tm.cache_breakpoint = b_cc;
+                    if (blk.contains("tool_use_id") && blk["tool_use_id"].is_string()) {
+                        tm.tool_call_id = blk["tool_use_id"].as_string();
+                    }
+                    const size_t tm_idx = msgs.size();
+                    if (blk.contains("content")) {
+                        const auto& rc = blk["content"];
+                        if (rc.is_string()) {
+                            tm.content = rc.as_string();
+                        } else if (rc.is_array()) {
+                            for (const auto& sub : rc.as_array()) {
+                                if (sub.is_string()) {
+                                    tm.parts.push_back(ContentPart{false, sub.as_string(), 0, false});
+                                } else if (sub.is_object()) {
+                                    const bool sub_cc = has_cache_control_field(sub);
+                                    if (sub_cc) tm.cache_breakpoint = true;
+                                    std::string img_url = extract_image_url_from_block(sub);
+                                    if (!img_url.empty()) {
+                                        size_t pidx = tm.parts.size();
+                                        tm.parts.push_back(ContentPart{true, {}, 0, sub_cc});
+                                        pending_images.push_back(PendingImageRef{tm_idx, pidx, std::move(img_url)});
+                                    } else if (sub.contains("text") && sub["text"].is_string()) {
+                                        if (!tm.parts.empty() && !tm.parts.back().is_image) {
+                                            tm.parts.push_back(ContentPart{false, "\n", 0, false});
+                                        }
+                                        tm.parts.push_back(ContentPart{false, sub["text"].as_string(), 0, sub_cc});
+                                    }
+                                }
+                            }
+                        } else if (!rc.is_null()) {
+                            tm.content = rc.dump();
+                        }
+                    }
+                    msgs.push_back(std::move(tm));
+                } else {
+                    if (b_cc) user_cm.cache_breakpoint = true;
+                    std::string img_url = extract_image_url_from_block(blk);
+                    if (!img_url.empty()) {
+                        size_t pidx = user_cm.parts.size();
+                        user_cm.parts.push_back(ContentPart{true, {}, 0, b_cc});
+                        user_imgs.emplace_back(pidx, std::move(img_url));
+                    } else if (blk.contains("text") && blk["text"].is_string()) {
+                        if (!user_cm.parts.empty() && !user_cm.parts.back().is_image) {
+                            user_cm.parts.push_back(ContentPart{false, "\n", 0, false});
+                        }
+                        user_cm.parts.push_back(ContentPart{false, blk["text"].as_string(), 0, b_cc});
+                    }
+                }
+            }
+            if (!user_cm.parts.empty() || !emitted_tool_result) {
+                const size_t u_idx = msgs.size();
+                msgs.push_back(std::move(user_cm));
+                for (auto& [pidx, url] : user_imgs) {
+                    pending_images.push_back(PendingImageRef{u_idx, pidx, std::move(url)});
+                }
+            } else if (msg_cc && !msgs.empty()) {
+                msgs.back().cache_breakpoint = true;
+            }
+        }
+    }
+    return true;
+}
+
+// Parse OpenAI /v1/chat/completions (and /v1/prewarm) request body into canonical ChatMessages + tools.
+bool parse_openai_chat_payload(
+    const Json& req,
+    std::vector<ChatMessage>& msgs,
+    std::vector<PendingImageRef>& pending_images,
+    std::vector<std::string>& tools_json,
+    std::vector<size_t>& tool_breakpoint_indices,
+    std::string& effort,
+    bool& system_before_tools,
+    std::string& err_msg,
+    bool allow_empty_messages = false
+) {
+    msgs.clear();
+    pending_images.clear();
+    tools_json.clear();
+    tool_breakpoint_indices.clear();
+    effort = "none";
+    system_before_tools = false;
+    if (req.contains("system_before_tools") && req["system_before_tools"].is_bool()) {
+        system_before_tools = req["system_before_tools"].as_bool();
+    }
+
+    // Resolve reasoning / thinking configuration across OpenAI / Qwen / OpenRouter / Baseten formats
+    if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+        effort = req["reasoning_effort"].as_string();
+    } else if (req.contains("reasoning") && req["reasoning"].is_object() &&
+               req["reasoning"].contains("effort") && req["reasoning"]["effort"].is_string()) {
+        effort = req["reasoning"]["effort"].as_string();
+    }
+    if (req.contains("enable_thinking") && req["enable_thinking"].is_bool()) {
+        bool et = req["enable_thinking"].as_bool();
+        if (!et) effort = "none";
+        else if (effort == "none") effort = "medium";
+    }
+    if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+        const auto& ctk = req["chat_template_kwargs"];
+        if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_bool()) {
+            if (!ctk["enable_thinking"].as_bool()) effort = "none";
+            else if (effort == "none") effort = "medium";
+        }
+        if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+            effort = ctk["reasoning_effort"].as_string();
+        }
+    }
+
+    // Keep system/tool layout stable even when OpenAI clients toggle cache_control between turns
+    if (req.contains("tools") && req["tools"].is_array()) {
+        for (const auto& t : req["tools"].as_array()) {
+            bool t_cc = has_cache_control_field(t);
+            if (t_cc) {
+                Json::Object cleaned;
+                for (const auto& [k, v] : t.as_object()) {
+                    if (k != "cache_control") cleaned[k] = v;
+                }
+                tools_json.push_back(Json(std::move(cleaned)).dump());
+                tool_breakpoint_indices.push_back(tools_json.size() - 1);
+            } else {
+                tools_json.push_back(t.dump());
+            }
+        }
+    }
+
+    if (!req.contains("messages") || req["messages"].is_null()) {
+        if (allow_empty_messages && !tools_json.empty()) return true;
+        err_msg = "messages must be a non-empty array";
+        return false;
+    }
+    if (!req["messages"].is_array()) {
+        err_msg = "messages must be a non-empty array";
+        return false;
+    }
+    if (req["messages"].as_array().empty()) {
+        if (allow_empty_messages && !tools_json.empty()) return true;
+        err_msg = "messages must be a non-empty array";
+        return false;
+    }
+    for (const auto& jm : req["messages"].as_array()) {
+        if (!jm.is_object() || !jm.contains("role") || !jm["role"].is_string()) {
+            err_msg = "each message must be an object with string role";
+            return false;
+        }
+        ChatMessage cm;
+        cm.role = jm["role"].as_string();
+        if (cm.role == "developer") cm.role = "system";
+        if (has_cache_control_field(jm)) {
+            cm.cache_breakpoint = true;
+        }
+        if (jm.contains("name") && jm["name"].is_string()) cm.name = jm["name"].as_string();
+        if (jm.contains("tool_call_id") && jm["tool_call_id"].is_string()) cm.tool_call_id = jm["tool_call_id"].as_string();
+        if (jm.contains("reasoning_content") && jm["reasoning_content"].is_string()) {
+            cm.reasoning_content = jm["reasoning_content"].as_string();
+        } else if (jm.contains("reasoning") && jm["reasoning"].is_string()) {
+            cm.reasoning_content = jm["reasoning"].as_string();
+        }
+        if (jm.contains("content") && jm["content"].is_string()) {
+            cm.content = jm["content"].as_string();
+        } else if (jm.contains("content") && jm["content"].is_array()) {
+            for (const auto& part : jm["content"].as_array()) {
+                if (part.is_string()) {
+                    cm.parts.push_back(ContentPart{false, part.as_string(), 0, false});
+                } else if (part.is_object()) {
+                    const bool p_cc = has_cache_control_field(part);
+                    if (p_cc) {
+                        cm.cache_breakpoint = true;
+                    }
+                    std::string img_url = extract_image_url_from_block(part);
+                    if (!img_url.empty()) {
+                        size_t pidx = cm.parts.size();
+                        cm.parts.push_back(ContentPart{true, {}, 0, p_cc});
+                        pending_images.push_back(PendingImageRef{msgs.size(), pidx, std::move(img_url)});
+                    } else if (part.contains("text") && part["text"].is_string()) {
+                        cm.parts.push_back(ContentPart{false, part["text"].as_string(), 0, p_cc});
+                    }
+                }
+            }
+        }
+        if (jm.contains("tool_calls") && jm["tool_calls"].is_array()) {
+            for (const auto& jtc : jm["tool_calls"].as_array()) {
+                ToolCall tc;
+                if (jtc.contains("id") && jtc["id"].is_string()) tc.id = jtc["id"].as_string();
+                const Json& fn = jtc.contains("function") ? jtc["function"] : jtc;
+                if (fn.contains("name") && fn["name"].is_string()) tc.name = fn["name"].as_string();
+                if (fn.contains("arguments")) {
+                    tc.arguments_json = fn["arguments"].is_string()
+                        ? fn["arguments"].as_string()
+                        : fn["arguments"].dump();
+                }
+                cm.tool_calls.push_back(std::move(tc));
+            }
+        }
+        msgs.push_back(std::move(cm));
+    }
+    return true;
+}
+
+struct PrefixRestoreResult {
+    int start_idx = 0;
+    size_t reused_images = 0;
+    double restore_ms = 0.0;
+    const char* src = "none";
+    bool exact_live = false;
+};
+
+// Shared helper: encode pending multimodal images (supports optional preemption cancel check for /prewarm).
+bool encode_pending_images(
+    ServerState& st,
+    const std::vector<PendingImageRef>& pending_images,
+    std::vector<ChatMessage>& msgs,
+    std::vector<EncodedImage>& req_images,
+    std::vector<uint64_t>& req_image_hashes,
+    double& vis_ms,
+    std::string& err_msg,
+    const std::function<bool()>& cancel_fn = nullptr,
+    bool* was_cancelled = nullptr
+) {
+    if (was_cancelled) *was_cancelled = false;
+    if (pending_images.empty()) return true;
+    if (!st.model.has_vision()) {
+        err_msg = "Model does not support image inputs";
+        return false;
+    }
+    req_images.reserve(pending_images.size());
+    req_image_hashes.reserve(pending_images.size());
+    for (const auto& ref : pending_images) {
+        if (cancel_fn && cancel_fn()) {
+            if (was_cancelled) *was_cancelled = true;
+            return false;
+        }
+        try {
+            auto tv0 = std::chrono::steady_clock::now();
+            EncodedImage enc_img = st.model.encode_image_url(ref.url, 1280);
+            vis_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tv0).count();
+            msgs[ref.msg_idx].parts[ref.part_idx].image_tokens = enc_img.num_tokens();
+            req_image_hashes.push_back(enc_img.content_hash);
+            req_images.push_back(std::move(enc_img));
+        } catch (const std::exception& ex) {
+            err_msg = std::string("Invalid image input: ") + ex.what();
+            return false;
+        }
+    }
+    return true;
+}
+
+// Shared helper: restore longest matching prefix from live GPU state -> RAM snapshot ring -> SSD prefix cache.
+// When `allow_exact_match` is true (/prewarm), exact length-N matches are reused directly.
+PrefixRestoreResult restore_prefix_state(
+    ServerState& st,
+    const std::vector<int>& prompt_ids,
+    const std::vector<uint64_t>& req_image_hashes,
+    bool allow_exact_match,
+    bool& model_dirty
+) {
+    PrefixRestoreResult out{};
+    const bool live_synced = !st.state_tokens.empty() &&
+                             st.state_tokens.size() == static_cast<size_t>(st.model.position());
+
+    if (allow_exact_match && live_synced &&
+        st.state_tokens.size() == prompt_ids.size() &&
+        std::equal(st.state_tokens.begin(), st.state_tokens.end(), prompt_ids.begin()) &&
+        req_image_hashes == st.state_image_hashes) {
+        out.start_idx = static_cast<int>(prompt_ids.size());
+        out.reused_images = st.state_image_hashes.size();
+        out.src = "live";
+        out.exact_live = true;
+        return out;
+    }
+
+    const bool can_reuse = live_synced &&
+                           prompt_ids.size() > st.state_tokens.size() &&
+                           std::equal(st.state_tokens.begin(), st.state_tokens.end(), prompt_ids.begin()) &&
+                           req_image_hashes.size() >= st.state_image_hashes.size() &&
+                           std::equal(st.state_image_hashes.begin(), st.state_image_hashes.end(),
+                                      req_image_hashes.begin());
+
+    model_dirty = true;
+    if (can_reuse) {
+        out.start_idx = static_cast<int>(st.state_tokens.size());
+        out.reused_images = st.state_image_hashes.size();
+        out.src = "live";
+        return out;
+    }
+
+    // Append -1 sentinel when exact-length snapshots should also match (restore APIs match strictly `< probe.size()`)
+    std::vector<int> sentinel_probe;
+    const std::vector<int>* probe_ids = &prompt_ids;
+    if (allow_exact_match) {
+        sentinel_probe = prompt_ids;
+        sentinel_probe.push_back(-1);
+        probe_ids = &sentinel_probe;
+    }
+
+    // 1) Try fast in-RAM GDN snapshot ring BEFORE reset + SSD (sub-ms rollback/fork)
+    bool ram_hit = false;
+    if (probe_ids->size() >= 2) {
+        auto tr0 = std::chrono::steady_clock::now();
+        std::vector<int> restored;
+        std::vector<uint64_t> restored_imgs;
+        int n_ram = st.model.restore_best_ram_snapshot(*probe_ids, restored,
+                                                       req_image_hashes, &restored_imgs);
+        const bool len_ok = allow_exact_match
+            ? (static_cast<size_t>(n_ram) <= prompt_ids.size())
+            : (static_cast<size_t>(n_ram) < prompt_ids.size());
+        if (n_ram > 0 && len_ok &&
+            restored.size() == static_cast<size_t>(n_ram) &&
+            static_cast<int>(restored.size()) == st.model.position()) {
+            out.restore_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tr0).count();
+            st.state_tokens = std::move(restored);
+            st.state_image_hashes = std::move(restored_imgs);
+            out.reused_images = st.state_image_hashes.size();
+            out.start_idx = n_ram;
+            out.src = "ram";
+            ram_hit = true;
+            st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+        }
+    }
+
+    // 2) Fallback: reset + optional SSD disk prefix cache
+    if (!ram_hit) {
+        st.model.reset();
+        st.state_tokens.clear();
+        st.state_image_hashes.clear();
+        st.cached_position.store(0, std::memory_order_relaxed);
+        if (st.disk_cache.enabled()) {
+            auto td0 = std::chrono::steady_clock::now();
+            std::vector<int> restored;
+            std::vector<uint64_t> restored_imgs;
+            int n_rest = st.disk_cache.try_restore(st.model, *probe_ids, restored,
+                                                   req_image_hashes, &restored_imgs);
+            const bool len_ok = allow_exact_match
+                ? (static_cast<size_t>(n_rest) <= prompt_ids.size())
+                : (static_cast<size_t>(n_rest) < prompt_ids.size());
+            if (n_rest > 0 && len_ok) {
+                out.restore_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - td0).count();
+                st.state_tokens = std::move(restored);
+                st.state_image_hashes = std::move(restored_imgs);
+                out.reused_images = st.state_image_hashes.size();
+                out.start_idx = n_rest;
+                out.src = "disk";
+                st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+            }
+        }
+    }
+    return out;
+}
+
+bool is_mid_image_cut(const std::vector<int>& prompt_ids, int img_tok, int pos) {
+    return img_tok >= 0 && pos > 0 && pos < static_cast<int>(prompt_ids.size()) &&
+           prompt_ids[static_cast<size_t>(pos - 1)] == img_tok &&
+           prompt_ids[static_cast<size_t>(pos)] == img_tok;
+}
+
+size_t count_images_in_span(const std::vector<int>& prompt_ids,
+                            const std::vector<uint64_t>& req_image_hashes,
+                            int img_tok, int from, int to) {
+    if (req_image_hashes.empty() || img_tok < 0) return 0;
+    size_t cnt = 0;
+    for (int k = from; k < to; ++k) {
+        if (prompt_ids[static_cast<size_t>(k)] == img_tok &&
+            (k == from || prompt_ids[static_cast<size_t>(k - 1)] != img_tok)) {
+            ++cnt;
+        }
+    }
+    return cnt;
+}
+
+const float* run_prefill_segment(Model& model, const int* toks, int n,
+                                 std::vector<EncodedImage>& new_images,
+                                 size_t img_off, size_t img_cnt,
+                                 int* out_am, StepStats* stats) {
+    if (img_cnt > 0 && img_off < new_images.size()) {
+        size_t avail = std::min(img_cnt, new_images.size() - img_off);
+        std::vector<EncodedImage> seg_imgs;
+        seg_imgs.reserve(avail);
+        for (size_t k = 0; k < avail; ++k) seg_imgs.push_back(std::move(new_images[img_off + k]));
+        return model.forward_multimodal(toks, n, seg_imgs, out_am, stats);
+    }
+    return model.forward(toks, n, out_am, stats);
+}
+
+// Preemptible shadow pre-prefill handler for POST /v1/messages/prewarm (Anthropic) and POST /v1/prewarm (OpenAI).
+// Prefills in preemptible 256-token chunks while yielding immediately to any urgent inference request or disconnect,
+// saving the resulting (full or partial) prefix into the 6-slot RAM snapshot ring (pin_priority=2).
+void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bool is_anthropic) {
+    auto send_err = [&](int status, const char* status_text, const char* anth_type, const std::string& msg) {
+        if (is_anthropic) {
+            Json::Object eo;
+            eo["type"] = anth_type;
+            eo["message"] = msg;
+            Json::Object wrap;
+            wrap["type"] = "error";
+            wrap["error"] = std::move(eo);
+            send_json_response(fd, status, status_text, Json(std::move(wrap)).dump(), st.cfg.cors_origin);
+        } else {
+            Json::Object eo;
+            eo["error"] = msg;
+            send_json_response(fd, status, status_text, Json(std::move(eo)).dump(), st.cfg.cors_origin);
+        }
+    };
+
+    Json req;
+    try {
+        req = parse_json(body);
+    } catch (const std::exception& ex) {
+        send_err(400, "Bad Request", "invalid_request_error", std::string("Invalid JSON: ") + ex.what());
+        return;
+    }
+    if (!req.is_object()) {
+        send_err(400, "Bad Request", "invalid_request_error", "JSON body must be an object");
+        return;
+    }
+
+    std::vector<ChatMessage> msgs;
+    std::vector<PendingImageRef> pending_images;
+    std::vector<std::string> tools_json;
+    std::vector<size_t> tool_breakpoint_indices;
+    std::string effort = "none";
+    bool system_before_tools = is_anthropic;
+    bool suppress_tools = false;
+    std::string parse_err;
+
+    if (is_anthropic) {
+        if (!parse_anthropic_messages_payload(req, msgs, pending_images, tools_json, tool_breakpoint_indices,
+                                              effort, suppress_tools, parse_err, /*allow_empty_messages=*/true)) {
+            send_err(400, "Bad Request", "invalid_request_error", parse_err);
+            return;
+        }
+    } else {
+        if (!parse_openai_chat_payload(req, msgs, pending_images, tools_json, tool_breakpoint_indices,
+                                       effort, system_before_tools, parse_err, /*allow_empty_messages=*/true)) {
+            send_err(400, "Bad Request", "invalid_request_error", parse_err);
+            return;
+        }
+    }
+
+    // Default add_generation_prompt=false so the prewarmed KV/GDN prefix is a strict prefix of both
+    // the immediate generation request AND any appended follow-up/tool-result messages.
+    bool add_gen_prompt = false;
+    if (req.contains("add_generation_prompt") && req["add_generation_prompt"].is_bool()) {
+        add_gen_prompt = req["add_generation_prompt"].as_bool();
+    }
+
+    auto send_prewarm_ok = [&](const char* status, int prefilled_tokens, int cached_tokens, int position) {
+        Json::Object resp;
+        resp["status"] = status;
+        resp["prefilled_tokens"] = static_cast<int64_t>(prefilled_tokens);
+        resp["cached_tokens"] = static_cast<int64_t>(cached_tokens);
+        resp["position"] = static_cast<int64_t>(position);
+        send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), st.cfg.cors_origin);
+    };
+
+    auto should_cancel = [&]() -> bool {
+        return st.urgent_requests.load(std::memory_order_acquire) > 0 ||
+               is_client_disconnected(fd) ||
+               g_shutdown_requested.load(std::memory_order_relaxed);
+    };
+
+    // Yield immediately BEFORE taking infer_mtx if an urgent request is already waiting
+    if (should_cancel()) {
+        send_prewarm_ok("preempted", 0, 0, st.cached_position.load(std::memory_order_relaxed));
+        return;
+    }
+
+    // Tokenize text-only prewarm payloads outside infer_mtx so tokenization never blocks GPU inference
+    size_t pre_sys_prefix_len = 0;
+    std::vector<size_t> pre_cache_breakpoints;
+    std::vector<int> pre_prompt_ids;
+    const bool pre_tokenized = pending_images.empty();
+    if (pre_tokenized) {
+        pre_prompt_ids = encode_chat_cached(
+            st, msgs, add_gen_prompt, effort, tools_json, &pre_sys_prefix_len,
+            system_before_tools, &pre_cache_breakpoints, tool_breakpoint_indices);
+        if (pre_prompt_ids.empty()) {
+            send_err(400, "Bad Request", "invalid_request_error", "empty prewarm prompt");
+            return;
+        }
+        if (pre_prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
+            send_err(400, "Bad Request", "invalid_request_error",
+                     "Prompt length (" + std::to_string(pre_prompt_ids.size()) +
+                     ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
+            return;
+        }
+        if (should_cancel()) {
+            send_prewarm_ok("preempted", 0, 0, st.cached_position.load(std::memory_order_relaxed));
+            return;
+        }
+    }
+
+    std::lock_guard<std::mutex> infer_lk(st.infer_mtx);
+    struct PrewarmGuards {
+        ServerState& st;
+        ~PrewarmGuards() {
+            st.model.set_prefill_cancel_check({});
+            st.last_req_end_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                     std::memory_order_relaxed);
+        }
+    } guards{st};
+
+    // Re-check immediately after acquiring lock so an urgent request waiting on infer_mtx never waits on us
+    if (should_cancel()) {
+        send_prewarm_ok("preempted", 0, 0, st.model.position());
+        return;
+    }
+
+    bool model_dirty = false;
+    try {
+        std::vector<EncodedImage> req_images;
+        std::vector<uint64_t> req_image_hashes;
+        double vis_ms = 0.0;
+        std::string img_err;
+        bool img_cancelled = false;
+        if (!encode_pending_images(st, pending_images, msgs, req_images, req_image_hashes,
+                                   vis_ms, img_err, should_cancel, &img_cancelled)) {
+            if (img_cancelled) send_prewarm_ok("preempted", 0, 0, st.model.position());
+            else send_err(400, "Bad Request", "invalid_request_error", img_err);
+            return;
+        }
+
+        size_t sys_prefix_len = pre_sys_prefix_len;
+        std::vector<size_t> cache_breakpoints = std::move(pre_cache_breakpoints);
+        std::vector<int> prompt_ids;
+        if (pre_tokenized) {
+            prompt_ids = std::move(pre_prompt_ids);
+        } else {
+            prompt_ids = encode_chat_cached(
+                st, msgs, add_gen_prompt, effort, tools_json, &sys_prefix_len,
+                system_before_tools, &cache_breakpoints, tool_breakpoint_indices);
+            if (prompt_ids.empty()) {
+                send_err(400, "Bad Request", "invalid_request_error", "empty prewarm prompt");
+                return;
+            }
+            if (prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
+                send_err(400, "Bad Request", "invalid_request_error",
+                         "Prompt length (" + std::to_string(prompt_ids.size()) +
+                         ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
+                return;
+            }
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        PrefixRestoreResult pr = restore_prefix_state(st, prompt_ids, req_image_hashes,
+                                                      /*allow_exact_match=*/true, model_dirty);
+        const int start_idx = pr.start_idx;
+        const size_t reused_images = pr.reused_images;
+        const char* restore_src = pr.src;
+
+        // Exact match already live or restored from RAM/disk snapshot -> nothing new to prefill
+        if (start_idx == static_cast<int>(prompt_ids.size())) {
+            if (st.state_tokens.size() >= 16 &&
+                static_cast<int>(st.state_tokens.size()) == st.model.position()) {
+                st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/2);
+            }
+            model_dirty = false;
+            send_prewarm_ok("prewarmed", 0, start_idx, start_idx);
+            return;
+        }
+
+        std::vector<EncodedImage> new_images;
+        if (reused_images < req_images.size()) {
+            new_images.reserve(req_images.size() - reused_images);
+            for (size_t i = reused_images; i < req_images.size(); ++i) {
+                new_images.push_back(std::move(req_images[i]));
+            }
+        }
+        const int img_tok = st.model.image_token_id();
+
+        // Build snapshot cut targets (system+tools & cache_control breakpoints)
+        std::vector<int> cut_positions;
+        if (sys_prefix_len >= 128 && sys_prefix_len < prompt_ids.size() &&
+            static_cast<int>(sys_prefix_len) > start_idx) {
+            cut_positions.push_back(static_cast<int>(sys_prefix_len));
+        }
+        for (size_t bp : cache_breakpoints) {
+            if (bp >= 16 && bp < prompt_ids.size() && static_cast<int>(bp) > start_idx) {
+                cut_positions.push_back(static_cast<int>(bp));
+            }
+        }
+        std::sort(cut_positions.begin(), cut_positions.end());
+        cut_positions.erase(std::unique(cut_positions.begin(), cut_positions.end()), cut_positions.end());
+
+        // Install preemptible cancel hook into Model + chunk at 256-token cadence so preemption responds in ~10-20 ms
+        st.model.set_prefill_cancel_check(should_cancel);
+
+        constexpr int PREWARM_CHUNK_TOKS = 256;
+        const int target_end = static_cast<int>(prompt_ids.size());
+        int cur_pos = start_idx;
+        size_t img_cursor = 0;
+        size_t next_cut_idx = 0;
+        bool preempted = false;
+
+        while (cur_pos < target_end) {
+            if (should_cancel()) {
+                preempted = true;
+                break;
+            }
+            while (next_cut_idx < cut_positions.size() && cut_positions[next_cut_idx] <= cur_pos) {
+                ++next_cut_idx;
+            }
+            int seg_limit = (next_cut_idx < cut_positions.size()) ? cut_positions[next_cut_idx] : target_end;
+            int chunk_end = std::min(seg_limit, cur_pos + PREWARM_CHUNK_TOKS);
+            // Never split inside a contiguous multimodal image token span
+            if (img_tok >= 0 && chunk_end < target_end &&
+                prompt_ids[static_cast<size_t>(chunk_end)] == img_tok &&
+                prompt_ids[static_cast<size_t>(chunk_end - 1)] == img_tok) {
+                while (chunk_end < target_end && prompt_ids[static_cast<size_t>(chunk_end)] == img_tok) {
+                    ++chunk_end;
+                }
+            }
+
+            StepStats seg_stats{};
+            const size_t chunk_imgs = count_images_in_span(prompt_ids, req_image_hashes, img_tok, cur_pos, chunk_end);
+            run_prefill_segment(st.model, prompt_ids.data() + cur_pos, chunk_end - cur_pos,
+                                new_images, img_cursor, chunk_imgs, nullptr, &seg_stats);
+
+            const int actual_pos = std::clamp(st.model.position(), cur_pos, chunk_end);
+            if (st.model.was_prefill_cancelled() || actual_pos < chunk_end) {
+                cur_pos = actual_pos;
+                preempted = true;
+                break;
+            }
+            cur_pos = chunk_end;
+            img_cursor += chunk_imgs;
+
+            // Pin intermediate explicit breakpoint / system prefix snapshot
+            if (next_cut_idx < cut_positions.size() && cur_pos == cut_positions[next_cut_idx]) {
+                std::vector<int> seg_toks(prompt_ids.begin(), prompt_ids.begin() + cur_pos);
+                const size_t n_hashes = std::min(req_image_hashes.size(),
+                                                 reused_images + count_images_in_span(prompt_ids, req_image_hashes, img_tok, start_idx, cur_pos));
+                std::vector<uint64_t> seg_hashes(req_image_hashes.begin(), req_image_hashes.begin() + n_hashes);
+                if (cur_pos == st.model.position()) {
+                    st.model.save_ram_snapshot(seg_toks, seg_hashes, /*pin_priority=*/2);
+                }
+                ++next_cut_idx;
+            }
+        }
+
+        // Salvage full or partial prewarmed prefix into live state + pin in 6-slot RAM snapshot ring (pin_priority=2).
+        // Never pin or keep a mid-image cut (rope_delta/image count would be misaligned); reset live state instead.
+        const int final_pos = std::clamp(cur_pos, 0, target_end);
+        int saved_pos = 0;
+        if (is_mid_image_cut(prompt_ids, img_tok, final_pos)) {
+            st.model.reset();
+            st.state_tokens.clear();
+            st.state_image_hashes.clear();
+            st.cached_position.store(0, std::memory_order_relaxed);
+            model_dirty = false;
+        } else {
+            const size_t final_imgs = std::min(req_image_hashes.size(),
+                                               reused_images + count_images_in_span(prompt_ids, req_image_hashes, img_tok, start_idx, final_pos));
+            st.state_tokens.assign(prompt_ids.begin(), prompt_ids.begin() + final_pos);
+            st.state_image_hashes.assign(req_image_hashes.begin(), req_image_hashes.begin() + final_imgs);
+            st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+            if (final_pos >= 16 && final_pos == st.model.position()) {
+                st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/2);
+            }
+            model_dirty = false;
+            saved_pos = final_pos;
+        }
+
+        const int prefilled = std::max(0, saved_pos - start_idx);
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[prewarm] %s prompt=%zu (cached=%d[%s], prefilled=%d, pos=%d, api=%s, %.1f ms)\n",
+                     preempted ? "preempted" : "prewarmed",
+                     prompt_ids.size(), start_idx, restore_src, prefilled, saved_pos,
+                     is_anthropic ? "anthropic" : "openai", ms);
+        std::fflush(stderr);
+
+        send_prewarm_ok(preempted ? "preempted" : "prewarmed", prefilled, start_idx, saved_pos);
+    } catch (const std::exception& ex) {
+        if (model_dirty) {
+            st.model.reset();
+            st.model.clear_ram_snapshots();
+            st.state_tokens.clear();
+            st.state_image_hashes.clear();
+            st.cached_position.store(0, std::memory_order_relaxed);
+        }
+        send_err(500, "Internal Server Error", "api_error", std::string(ex.what()));
+    }
+}
 
 void handle_connection(ServerState& st, int fd) {
     struct ConnGuard {
@@ -578,7 +1607,7 @@ void handle_connection(ServerState& st, int fd) {
             const char* stxt = (err_status == 413) ? "Payload Too Large"
                              : (err_status == 431) ? "Request Header Fields Too Large"
                              : "Bad Request";
-            send_json_response(fd, err_status, stxt, Json(std::move(eo)).dump());
+            send_json_response(fd, err_status, stxt, Json(std::move(eo)).dump(), st.cfg.cors_origin);
         }
         return;
     }
@@ -592,12 +1621,13 @@ void handle_connection(ServerState& st, int fd) {
     if (qm != std::string::npos) route.resize(qm);
 
     if (method == "OPTIONS") {
-        std::string resp =
-            "HTTP/1.1 204 No Content\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Accept, HTTP-Referer, X-Title\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Connection: close\r\n\r\n";
+        std::string resp = "HTTP/1.1 204 No Content\r\n";
+        if (!st.cfg.cors_origin.empty()) {
+            resp += "Access-Control-Allow-Origin: " + st.cfg.cors_origin + "\r\n";
+            resp += "Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, anthropic-version, anthropic-beta, Accept, HTTP-Referer, X-Title\r\n";
+            resp += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+        }
+        resp += "Connection: close\r\n\r\n";
         send_str(fd, resp);
         return;
     }
@@ -608,7 +1638,7 @@ void handle_connection(ServerState& st, int fd) {
         obj["arch"] = st.model.info().arch;
         obj["model"] = st.model_id;
         obj["position"] = st.cached_position.load(std::memory_order_relaxed);
-        send_json_response(fd, 200, "OK", Json(std::move(obj)).dump());
+        send_json_response(fd, 200, "OK", Json(std::move(obj)).dump(), st.cfg.cors_origin);
         return;
     }
 
@@ -622,31 +1652,113 @@ void handle_connection(ServerState& st, int fd) {
         Json::Object resp;
         resp["object"] = "list";
         resp["data"] = std::move(data);
-        send_json_response(fd, 200, "OK", Json(std::move(resp)).dump());
+        send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), st.cfg.cors_origin);
         return;
     }
 
-    if (method != "POST" || (route != "/v1/chat/completions" && route != "/v1/completions")) {
-        send_json_response(fd, 404, "Not Found", "{\"error\":\"not found\"}");
+    // Exact Anthropic token counting endpoint (no GPU lock needed for text-only payloads)
+    if (method == "POST" && route == "/v1/messages/count_tokens") {
+        Json req;
+        try {
+            req = parse_json(body);
+        } catch (const std::exception& ex) {
+            Json::Object eo; eo["type"] = "invalid_request_error"; eo["message"] = std::string("Invalid JSON: ") + ex.what();
+            Json::Object wrap; wrap["type"] = "error"; wrap["error"] = std::move(eo);
+            send_json_response(fd, 400, "Bad Request", Json(std::move(wrap)).dump(), st.cfg.cors_origin);
+            return;
+        }
+        if (!req.is_object()) {
+            send_json_response(fd, 400, "Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"JSON body must be an object\"}}", st.cfg.cors_origin);
+            return;
+        }
+        std::vector<ChatMessage> cnt_msgs;
+        std::vector<PendingImageRef> cnt_imgs;
+        std::vector<std::string> cnt_tools;
+        std::vector<size_t> cnt_tool_bps;
+        std::string cnt_effort;
+        bool cnt_suppress_tools = false;
+        std::string cnt_err;
+        if (!parse_anthropic_messages_payload(req, cnt_msgs, cnt_imgs, cnt_tools, cnt_tool_bps, cnt_effort, cnt_suppress_tools, cnt_err)) {
+            Json::Object eo; eo["type"] = "invalid_request_error"; eo["message"] = cnt_err;
+            Json::Object wrap; wrap["type"] = "error"; wrap["error"] = std::move(eo);
+            send_json_response(fd, 400, "Bad Request", Json(std::move(wrap)).dump(), st.cfg.cors_origin);
+            return;
+        }
+        if (!cnt_imgs.empty()) {
+            if (!st.model.has_vision()) {
+                send_json_response(fd, 400, "Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Model does not support image inputs\"}}", st.cfg.cors_origin);
+                return;
+            }
+            std::lock_guard<std::mutex> infer_lk(st.infer_mtx);
+            for (const auto& ref : cnt_imgs) {
+                try {
+                    EncodedImage enc_img = st.model.encode_image_url(ref.url, 1280);
+                    cnt_msgs[ref.msg_idx].parts[ref.part_idx].image_tokens = enc_img.num_tokens();
+                } catch (const std::exception& ex) {
+                    Json::Object eo; eo["type"] = "invalid_request_error"; eo["message"] = std::string("Invalid image input: ") + ex.what();
+                    Json::Object wrap; wrap["type"] = "error"; wrap["error"] = std::move(eo);
+                    send_json_response(fd, 400, "Bad Request", Json(std::move(wrap)).dump(), st.cfg.cors_origin);
+                    return;
+                }
+            }
+        }
+        std::vector<size_t> cnt_bps;
+        auto ids = encode_chat_cached(st, cnt_msgs, true, cnt_effort, cnt_tools, nullptr,
+                                      /*system_before_tools=*/true, &cnt_bps, cnt_tool_bps);
+        Json::Object resp;
+        resp["input_tokens"] = static_cast<int64_t>(ids.size());
+        send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), st.cfg.cors_origin);
         return;
     }
+
+    // Preemptible shadow pre-prefill endpoints (Anthropic + OpenAI schemas)
+    if (method == "POST" && (route == "/v1/messages/prewarm" || route == "/v1/prewarm")) {
+        handle_prewarm_request(st, fd, body, route == "/v1/messages/prewarm");
+        return;
+    }
+
+    if (method != "POST" || (route != "/v1/chat/completions" && route != "/v1/completions" && route != "/v1/messages")) {
+        send_json_response(fd, 404, "Not Found", "{\"error\":\"not found\"}", st.cfg.cors_origin);
+        return;
+    }
+
+    const ApiMode api_mode = (route == "/v1/messages") ? ApiMode::ANTHROPIC_MESSAGES
+                           : ((route == "/v1/chat/completions") ? ApiMode::OPENAI_CHAT
+                                                                : ApiMode::OPENAI_COMPLETION);
+    const bool is_chat = (api_mode != ApiMode::OPENAI_COMPLETION);
+    const bool is_anthropic = (api_mode == ApiMode::ANTHROPIC_MESSAGES);
+
+    auto send_api_error = [&](int status, const char* status_text, const char* anth_type, const std::string& msg) {
+        if (is_anthropic) {
+            Json::Object eo;
+            eo["type"] = anth_type;
+            eo["message"] = msg;
+            Json::Object wrap;
+            wrap["type"] = "error";
+            wrap["error"] = std::move(eo);
+            send_json_response(fd, status, status_text, Json(std::move(wrap)).dump(), st.cfg.cors_origin);
+        } else {
+            Json::Object eo;
+            eo["error"] = msg;
+            send_json_response(fd, status, status_text, Json(std::move(eo)).dump(), st.cfg.cors_origin);
+        }
+    };
 
     // Parse and validate request JSON OUTSIDE infer_mtx so malformed requests fail fast with 400
     Json req;
     try {
         req = parse_json(body);
     } catch (const std::exception& ex) {
-        Json::Object err;
-        err["error"] = std::string("Invalid JSON: ") + ex.what();
-        send_json_response(fd, 400, "Bad Request", Json(std::move(err)).dump());
+        send_api_error(400, "Bad Request", "invalid_request_error", std::string("Invalid JSON: ") + ex.what());
         return;
     }
     if (!req.is_object()) {
-        send_json_response(fd, 400, "Bad Request", "{\"error\":\"JSON body must be an object\"}");
+        send_api_error(400, "Bad Request", "invalid_request_error", "JSON body must be an object");
         return;
     }
 
-    const bool is_chat = (route == "/v1/chat/completions");
+    const std::string resp_model_id = (is_anthropic && req.contains("model") && req["model"].is_string() && !req["model"].as_string().empty())
+        ? req["model"].as_string() : st.model_id;
     const bool stream = req["stream"].as_bool(false);
     bool include_usage = false;
     if (req.contains("stream_options") && req["stream_options"].is_object() &&
@@ -654,16 +1766,17 @@ void handle_connection(ServerState& st, int fd) {
         include_usage = req["stream_options"]["include_usage"].as_bool(false);
     }
 
-    int max_tokens = 4096;
+    int64_t raw_max_tokens = 4096;
     if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
-        max_tokens = static_cast<int>(req["max_tokens"].as_int(4096));
+        raw_max_tokens = req["max_tokens"].as_int(4096);
     } else if (req.contains("max_completion_tokens") && req["max_completion_tokens"].is_number()) {
-        max_tokens = static_cast<int>(req["max_completion_tokens"].as_int(4096));
+        raw_max_tokens = req["max_completion_tokens"].as_int(4096);
     }
-    if (max_tokens < 0) {
-        send_json_response(fd, 400, "Bad Request", "{\"error\":\"max_tokens must be >= 0\"}");
+    if (raw_max_tokens < 0) {
+        send_api_error(400, "Bad Request", "invalid_request_error", "max_tokens must be >= 0");
         return;
     }
+    const int max_tokens = static_cast<int>(std::min<int64_t>(raw_max_tokens, std::numeric_limits<int>::max()));
 
     SamplerConfig sc;
     sc.temperature      = static_cast<float>(req["temperature"].as_double(0.7));
@@ -677,151 +1790,62 @@ void handle_connection(ServerState& st, int fd) {
         sc.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     }
 
-    // Parse OpenAI `stop` sequences (string or array of strings)
+    // Parse stop sequences (`stop_sequences` for Anthropic, `stop` for OpenAI)
     std::vector<std::string> stop_seqs;
-    if (req.contains("stop") && !req["stop"].is_null()) {
-        if (req["stop"].is_string()) {
-            const auto& s = req["stop"].as_string();
+    const char* stop_key = is_anthropic ? "stop_sequences" : "stop";
+    if (req.contains(stop_key) && !req[stop_key].is_null()) {
+        const Json& sv_root = req[stop_key];
+        if (!is_anthropic && sv_root.is_string()) {
+            const auto& s = sv_root.as_string();
             if (!s.empty()) stop_seqs.push_back(s);
-        } else if (req["stop"].is_array()) {
-            for (const auto& sv : req["stop"].as_array()) {
+        } else if (sv_root.is_array()) {
+            for (const auto& sv : sv_root.as_array()) {
                 if (!sv.is_string()) {
-                    send_json_response(fd, 400, "Bad Request", "{\"error\":\"stop array elements must be strings\"}");
+                    send_api_error(400, "Bad Request", "invalid_request_error",
+                                   std::string(stop_key) + " array elements must be strings");
                     return;
                 }
-                if (!sv.as_string().empty() && stop_seqs.size() < 16) {
+                if (!sv.as_string().empty() && stop_seqs.size() < 32) {
                     stop_seqs.push_back(sv.as_string());
                 }
             }
         } else {
-            send_json_response(fd, 400, "Bad Request", "{\"error\":\"stop must be a string or array of strings\"}");
+            send_api_error(400, "Bad Request", "invalid_request_error",
+                           is_anthropic ? "stop_sequences must be an array of strings"
+                                        : "stop must be a string or array of strings");
             return;
         }
     }
 
-    // Resolve reasoning / thinking configuration across OpenAI / Qwen / OpenRouter / Baseten formats
     std::string effort = "none";
-    if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
-        effort = req["reasoning_effort"].as_string();
-    } else if (req.contains("reasoning") && req["reasoning"].is_object() &&
-               req["reasoning"].contains("effort") && req["reasoning"]["effort"].is_string()) {
-        effort = req["reasoning"]["effort"].as_string();
-    }
-    if (req.contains("enable_thinking") && req["enable_thinking"].is_bool()) {
-        bool et = req["enable_thinking"].as_bool();
-        if (!et) effort = "none";
-        else if (effort == "none") effort = "medium";
-    }
-    if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
-        const auto& ctk = req["chat_template_kwargs"];
-        if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_bool()) {
-            if (!ctk["enable_thinking"].as_bool()) effort = "none";
-            else if (effort == "none") effort = "medium";
-        }
-        if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
-            effort = ctk["reasoning_effort"].as_string();
-        }
-    }
-    const bool thinking_enabled = !(effort == "none" || effort == "off");
-
     std::vector<std::string> tools_json;
-    if (req.contains("tools") && req["tools"].is_array()) {
-        for (const auto& t : req["tools"].as_array()) {
-            tools_json.push_back(t.dump());
-        }
-    }
+    std::vector<size_t> tool_breakpoint_indices;
+    bool system_before_tools = is_anthropic;
+    bool suppress_tools = false;
     ToolSchemaMap tool_schemas = extract_tool_schemas(req);
 
     std::vector<ChatMessage> msgs;
     std::vector<PendingImageRef> pending_images;
     std::vector<int> completion_prompt_ids;
 
-    if (is_chat) {
-        if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].as_array().empty()) {
-            send_json_response(fd, 400, "Bad Request", "{\"error\":\"messages must be a non-empty array\"}");
+    if (is_anthropic) {
+        std::string parse_err;
+        if (!parse_anthropic_messages_payload(req, msgs, pending_images, tools_json, tool_breakpoint_indices,
+                                              effort, suppress_tools, parse_err)) {
+            send_api_error(400, "Bad Request", "invalid_request_error", parse_err);
             return;
         }
-        for (const auto& jm : req["messages"].as_array()) {
-            if (!jm.is_object() || !jm.contains("role") || !jm["role"].is_string()) {
-                send_json_response(fd, 400, "Bad Request", "{\"error\":\"each message must be an object with string role\"}");
-                return;
-            }
-            ChatMessage cm;
-            cm.role = jm["role"].as_string();
-            if (cm.role == "developer") cm.role = "system";
-            if (jm.contains("name") && jm["name"].is_string()) cm.name = jm["name"].as_string();
-            if (jm.contains("tool_call_id") && jm["tool_call_id"].is_string()) cm.tool_call_id = jm["tool_call_id"].as_string();
-            if (jm.contains("reasoning_content") && jm["reasoning_content"].is_string()) {
-                cm.reasoning_content = jm["reasoning_content"].as_string();
-            }
-            if (jm["content"].is_string()) {
-                cm.content = jm["content"].as_string();
-            } else if (jm["content"].is_array()) {
-                for (const auto& part : jm["content"].as_array()) {
-                    if (part.is_string()) {
-                        cm.parts.push_back(ContentPart{false, part.as_string(), 0});
-                    } else if (part.is_object()) {
-                        std::string ptype = (part.contains("type") && part["type"].is_string())
-                            ? part["type"].as_string() : "";
-                        std::string img_url;
-                        if (ptype == "image_url" && part.contains("image_url")) {
-                            if (part["image_url"].is_string()) {
-                                img_url = part["image_url"].as_string();
-                            } else if (part["image_url"].is_object() &&
-                                       part["image_url"].contains("url") &&
-                                       part["image_url"]["url"].is_string()) {
-                                img_url = part["image_url"]["url"].as_string();
-                            }
-                        } else if (ptype == "image") {
-                            if (part.contains("source") && part["source"].is_object()) {
-                                const auto& src = part["source"];
-                                if (src.contains("type") && src["type"].is_string() &&
-                                    src["type"].as_string() == "base64" &&
-                                    src.contains("data") && src["data"].is_string()) {
-                                    std::string mt = (src.contains("media_type") && src["media_type"].is_string())
-                                        ? src["media_type"].as_string() : "image/png";
-                                    img_url = "data:" + mt + ";base64," + src["data"].as_string();
-                                } else if (src.contains("url") && src["url"].is_string()) {
-                                    img_url = src["url"].as_string();
-                                }
-                            } else if (part.contains("data") && part["data"].is_string()) {
-                                std::string mt = (part.contains("mimeType") && part["mimeType"].is_string())
-                                    ? part["mimeType"].as_string() : "image/png";
-                                img_url = "data:" + mt + ";base64," + part["data"].as_string();
-                            } else if (part.contains("image_url") && part["image_url"].is_string()) {
-                                img_url = part["image_url"].as_string();
-                            }
-                        }
-
-                        if (!img_url.empty()) {
-                            size_t pidx = cm.parts.size();
-                            cm.parts.push_back(ContentPart{true, {}, 0});
-                            pending_images.push_back(PendingImageRef{msgs.size(), pidx, std::move(img_url)});
-                        } else if (part.contains("text") && part["text"].is_string()) {
-                            cm.parts.push_back(ContentPart{false, part["text"].as_string(), 0});
-                        }
-                    }
-                }
-            }
-            if (jm.contains("tool_calls") && jm["tool_calls"].is_array()) {
-                for (const auto& jtc : jm["tool_calls"].as_array()) {
-                    ToolCall tc;
-                    if (jtc.contains("id") && jtc["id"].is_string()) tc.id = jtc["id"].as_string();
-                    const Json& fn = jtc.contains("function") ? jtc["function"] : jtc;
-                    if (fn.contains("name") && fn["name"].is_string()) tc.name = fn["name"].as_string();
-                    if (fn.contains("arguments")) {
-                        tc.arguments_json = fn["arguments"].is_string()
-                            ? fn["arguments"].as_string()
-                            : fn["arguments"].dump();
-                    }
-                    cm.tool_calls.push_back(std::move(tc));
-                }
-            }
-            msgs.push_back(std::move(cm));
+        if (suppress_tools) tool_schemas.clear();
+    } else if (is_chat) {
+        std::string parse_err;
+        if (!parse_openai_chat_payload(req, msgs, pending_images, tools_json, tool_breakpoint_indices,
+                                       effort, system_before_tools, parse_err)) {
+            send_api_error(400, "Bad Request", "invalid_request_error", parse_err);
+            return;
         }
     } else {
         if (!req.contains("prompt")) {
-            send_json_response(fd, 400, "Bad Request", "{\"error\":\"prompt is required\"}");
+            send_api_error(400, "Bad Request", "invalid_request_error", "prompt is required");
             return;
         }
         const Json& jp = req["prompt"];
@@ -833,7 +1857,7 @@ void handle_connection(ServerState& st, int fd) {
                 std::string joined;
                 for (const auto& el : arr) {
                     if (!el.is_string()) {
-                        send_json_response(fd, 400, "Bad Request", "{\"error\":\"prompt array must be homogeneous strings or token IDs\"}");
+                        send_api_error(400, "Bad Request", "invalid_request_error", "prompt array must be homogeneous strings or token IDs");
                         return;
                     }
                     joined += el.as_string();
@@ -844,122 +1868,133 @@ void handle_connection(ServerState& st, int fd) {
                 completion_prompt_ids.reserve(arr.size());
                 for (const auto& el : arr) {
                     if (!el.is_int()) {
-                        send_json_response(fd, 400, "Bad Request", "{\"error\":\"prompt array must be homogeneous strings or token IDs\"}");
+                        send_api_error(400, "Bad Request", "invalid_request_error", "prompt array must be homogeneous strings or token IDs");
                         return;
                     }
                     int64_t tid = el.as_int();
                     if (tid < 0 || tid >= V) {
-                        send_json_response(fd, 400, "Bad Request", "{\"error\":\"prompt token ID out of range\"}");
+                        send_api_error(400, "Bad Request", "invalid_request_error", "prompt token ID out of range");
                         return;
                     }
                     completion_prompt_ids.push_back(static_cast<int>(tid));
                 }
             } else {
-                send_json_response(fd, 400, "Bad Request", "{\"error\":\"prompt must be a string or array\"}");
+                send_api_error(400, "Bad Request", "invalid_request_error", "prompt must be a string or array");
                 return;
             }
         } else {
-            send_json_response(fd, 400, "Bad Request", "{\"error\":\"prompt must be a non-empty string or array\"}");
+            send_api_error(400, "Bad Request", "invalid_request_error", "prompt must be a non-empty string or array");
             return;
         }
         if (completion_prompt_ids.empty()) {
-            send_json_response(fd, 400, "Bad Request", "{\"error\":\"empty prompt\"}");
+            send_api_error(400, "Bad Request", "invalid_request_error", "empty prompt");
+            return;
+        }
+    }
+    const bool thinking_enabled = !(effort == "none" || effort == "off");
+
+    // Tokenize text-only chat/completion prompts OUTSIDE infer_mtx so tokenization overlaps with
+    // in-flight GPU work and invalid/overlong requests fail fast without contending on infer_mtx.
+    size_t pre_sys_prefix_len = 0;
+    std::vector<size_t> pre_cache_breakpoints;
+    std::vector<int> pre_prompt_ids;
+    const bool pre_tokenized = (!is_chat || pending_images.empty());
+    if (pre_tokenized) {
+        if (is_chat) {
+            pre_prompt_ids = encode_chat_cached(
+                st, msgs, true, effort, tools_json, &pre_sys_prefix_len,
+                system_before_tools, &pre_cache_breakpoints, tool_breakpoint_indices);
+        } else {
+            pre_prompt_ids = std::move(completion_prompt_ids);
+        }
+        if (pre_prompt_ids.empty()) {
+            send_api_error(400, "Bad Request", "invalid_request_error", "empty prompt");
+            return;
+        }
+        if (pre_prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
+            send_api_error(400, "Bad Request", "invalid_request_error",
+                           "Prompt length (" + std::to_string(pre_prompt_ids.size()) +
+                           ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
             return;
         }
     }
 
+    // Signal waiting urgent request BEFORE acquiring infer_mtx so any active background /prewarm yields immediately
+    struct UrgentWaitGuard {
+        std::atomic<int>& counter;
+        bool active = true;
+        explicit UrgentWaitGuard(std::atomic<int>& c) : counter(c) {
+            counter.fetch_add(1, std::memory_order_acq_rel);
+        }
+        void release() {
+            if (active) {
+                counter.fetch_sub(1, std::memory_order_acq_rel);
+                active = false;
+            }
+        }
+        ~UrgentWaitGuard() { release(); }
+    } urgent_guard(st.urgent_requests);
+
     // Serialize all GPU/Metal/vision/state access across concurrent HTTP connections
     std::lock_guard<std::mutex> infer_lk(st.infer_mtx);
+    urgent_guard.release();
+    struct ReqEndGuard {
+        ServerState& st;
+        ~ReqEndGuard() {
+            st.model.set_prefill_cancel_check({});
+            st.model.set_max_spec_tokens(0);
+            st.last_req_end_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(),
+                                     std::memory_order_relaxed);
+        }
+    } req_end_guard{st};
+    if (is_client_disconnected(fd) || g_shutdown_requested.load(std::memory_order_relaxed)) {
+        return;
+    }
     bool headers_sent = false;
     bool model_dirty = false;
+    bool conn_ok = true;
 
     try {
         std::vector<EncodedImage> req_images;
         std::vector<uint64_t> req_image_hashes;
         double vis_ms = 0.0;
-
-        if (!pending_images.empty()) {
-            if (!st.model.has_vision()) {
-                send_json_response(fd, 400, "Bad Request", "{\"error\":\"Model does not support image inputs\"}");
+        {
+            std::string img_err;
+            if (!encode_pending_images(st, pending_images, msgs, req_images, req_image_hashes, vis_ms, img_err)) {
+                send_api_error(400, "Bad Request", "invalid_request_error", img_err);
                 return;
-            }
-            req_images.reserve(pending_images.size());
-            req_image_hashes.reserve(pending_images.size());
-            for (const auto& ref : pending_images) {
-                try {
-                    auto tv0 = std::chrono::steady_clock::now();
-                    EncodedImage enc_img = st.model.encode_image_url(ref.url, 1280);
-                    vis_ms += std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - tv0).count();
-                    msgs[ref.msg_idx].parts[ref.part_idx].image_tokens = enc_img.num_tokens();
-                    req_image_hashes.push_back(enc_img.content_hash);
-                    req_images.push_back(std::move(enc_img));
-                } catch (const std::exception& ex) {
-                    Json::Object eo;
-                    eo["error"] = std::string("Invalid image input: ") + ex.what();
-                    send_json_response(fd, 400, "Bad Request", Json(std::move(eo)).dump());
-                    return;
-                }
             }
         }
         const size_t total_req_images = req_images.size();
 
-        size_t sys_prefix_len = 0;
+        size_t sys_prefix_len = pre_sys_prefix_len;
+        std::vector<size_t> cache_breakpoints = std::move(pre_cache_breakpoints);
         std::vector<int> prompt_ids;
-        if (is_chat) {
-            prompt_ids = st.tok.encode_chat_template(msgs, true, effort, tools_json, &sys_prefix_len);
+        if (pre_tokenized) {
+            prompt_ids = std::move(pre_prompt_ids);
         } else {
-            prompt_ids = std::move(completion_prompt_ids);
-        }
-        if (prompt_ids.empty()) {
-            send_json_response(fd, 400, "Bad Request", "{\"error\":\"empty prompt\"}");
-            return;
-        }
-        if (prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
-            Json::Object eo;
-            eo["error"] = "Prompt length (" + std::to_string(prompt_ids.size()) +
-                          ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")";
-            send_json_response(fd, 400, "Bad Request", Json(std::move(eo)).dump());
-            return;
-        }
-
-        // Append-only prefix reuse check (require exact sync between state_tokens and model.position()!)
-        bool can_reuse = !st.state_tokens.empty() &&
-                         st.state_tokens.size() == static_cast<size_t>(st.model.position()) &&
-                         prompt_ids.size() > st.state_tokens.size() &&
-                         std::equal(st.state_tokens.begin(), st.state_tokens.end(), prompt_ids.begin()) &&
-                         req_image_hashes.size() >= st.state_image_hashes.size() &&
-                         std::equal(st.state_image_hashes.begin(), st.state_image_hashes.end(), req_image_hashes.begin());
-        int start_idx = 0;
-        size_t reused_images = 0;
-        double restore_ms = 0.0;
-
-        model_dirty = true;
-        if (can_reuse) {
-            start_idx = static_cast<int>(st.state_tokens.size());
-            reused_images = st.state_image_hashes.size();
-        } else {
-            st.model.reset();
-            st.state_tokens.clear();
-            st.state_image_hashes.clear();
-            st.cached_position.store(0, std::memory_order_relaxed);
-            if (st.disk_cache.enabled()) {
-                auto tr0 = std::chrono::steady_clock::now();
-                std::vector<int> restored;
-                std::vector<uint64_t> restored_imgs;
-                int n_rest = st.disk_cache.try_restore(st.model, prompt_ids, restored,
-                                                       req_image_hashes, &restored_imgs);
-                if (n_rest > 0) {
-                    auto tr1 = std::chrono::steady_clock::now();
-                    restore_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
-                    st.state_tokens = std::move(restored);
-                    st.state_image_hashes = std::move(restored_imgs);
-                    reused_images = st.state_image_hashes.size();
-                    start_idx = n_rest;
-                    st.cached_position.store(st.model.position(), std::memory_order_relaxed);
-                }
+            prompt_ids = encode_chat_cached(
+                st, msgs, true, effort, tools_json, &sys_prefix_len,
+                system_before_tools, &cache_breakpoints, tool_breakpoint_indices);
+            if (prompt_ids.empty()) {
+                send_api_error(400, "Bad Request", "invalid_request_error", "empty prompt");
+                return;
+            }
+            if (prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
+                send_api_error(400, "Bad Request", "invalid_request_error",
+                               "Prompt length (" + std::to_string(prompt_ids.size()) +
+                               ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
+                return;
             }
         }
+
+        // Restore longest matching prefix from live GPU state -> RAM snapshot ring -> SSD prefix cache
+        PrefixRestoreResult pr = restore_prefix_state(st, prompt_ids, req_image_hashes,
+                                                      /*allow_exact_match=*/false, model_dirty);
+        const int start_idx = pr.start_idx;
+        const size_t reused_images = pr.reused_images;
+        const double restore_ms = pr.restore_ms;
+        const char* restore_src = pr.src;
 
         std::vector<EncodedImage> new_images;
         if (reused_images < req_images.size()) {
@@ -977,50 +2012,149 @@ void handle_connection(ServerState& st, int fd) {
         int argmax_tok = 0;
         const float* logits = nullptr;
 
-        // Checkpoint ONLY a genuine leading pure-text system/developer+tools block (never single-turn user prompts)
-        int sys_ckpt_len = 0;
-        if (st.disk_cache.enabled() && is_chat && prompt_ids.size() >= 192 &&
-            sys_prefix_len >= 128 && sys_prefix_len < prompt_ids.size() &&
+        // Collect mid-prefill snapshot cut points:
+        // (a) leading system+tools prefix (pin_priority=2, + optional disk cache)
+        // (b) explicit cache_control breakpoints (pin_priority=2)
+        struct PrefillCut {
+            int pos = 0;
+            bool save_disk = false;
+            int pin_priority = 2;
+        };
+        std::vector<PrefillCut> cuts;
+        if (is_chat && sys_prefix_len >= 128 && sys_prefix_len < prompt_ids.size() &&
             static_cast<int>(sys_prefix_len) > start_idx) {
-            sys_ckpt_len = static_cast<int>(sys_prefix_len);
+            bool save_sys_disk = st.disk_cache.enabled() && prompt_ids.size() >= 192;
+            cuts.push_back(PrefillCut{static_cast<int>(sys_prefix_len), save_sys_disk, 2});
+        }
+        for (size_t bp : cache_breakpoints) {
+            if (bp >= 16 && bp < prompt_ids.size() && static_cast<int>(bp) > start_idx) {
+                cuts.push_back(PrefillCut{static_cast<int>(bp), false, 2});
+            }
+        }
+        std::sort(cuts.begin(), cuts.end(), [](const PrefillCut& a, const PrefillCut& b) { return a.pos < b.pos; });
+        std::vector<PrefillCut> merged_cuts;
+        for (const auto& c : cuts) {
+            if (!merged_cuts.empty() && c.pos == merged_cuts.back().pos) {
+                merged_cuts.back().save_disk = merged_cuts.back().save_disk || c.save_disk;
+                merged_cuts.back().pin_priority = std::max(merged_cuts.back().pin_priority, c.pin_priority);
+            } else if (!merged_cuts.empty() && (c.pos - merged_cuts.back().pos) < 64) {
+                if (c.save_disk && !merged_cuts.back().save_disk) merged_cuts.back() = c;
+            } else {
+                merged_cuts.push_back(c);
+            }
+        }
+        if (merged_cuts.size() > 4) {
+            // Keep first (static system / sys+tools) + latest 3 breakpoints so we stay within the 6-slot ring
+            std::vector<PrefillCut> trimmed;
+            trimmed.push_back(merged_cuts.front());
+            for (size_t k = merged_cuts.size() - 3; k < merged_cuts.size(); ++k) {
+                trimmed.push_back(merged_cuts[k]);
+            }
+            merged_cuts = std::move(trimmed);
         }
 
-        auto run_tail_forward = [&](const int* toks, int n, int* out_am, StepStats* stats) -> const float* {
-            if (!new_images.empty()) {
-                return st.model.forward_multimodal(toks, n, new_images, out_am, stats);
+        const int img_tok = st.model.image_token_id();
+
+        // Register mid-prefill disconnect/shutdown cancel hook so long prefills abort cleanly between chunks
+        st.model.set_prefill_cancel_check([&]() -> bool {
+            return is_client_disconnected(fd) || g_shutdown_requested.load(std::memory_order_relaxed);
+        });
+        auto salvage_prefill_prefix = [&](int done_pos) {
+            done_pos = std::clamp(done_pos, 0, static_cast<int>(prompt_ids.size()));
+            // Never pin or keep a mid-image cut (rope_delta/image count would be misaligned); reset live state cleanly
+            if (is_mid_image_cut(prompt_ids, img_tok, done_pos)) {
+                st.model.reset();
+                st.state_tokens.clear();
+                st.state_image_hashes.clear();
+                st.cached_position.store(0, std::memory_order_relaxed);
+                model_dirty = false;
+                return;
             }
-            return st.model.forward(toks, n, out_am, stats);
+            const size_t done_imgs = std::min(req_image_hashes.size(),
+                                              reused_images + count_images_in_span(prompt_ids, req_image_hashes, img_tok, start_idx, done_pos));
+            st.state_tokens.assign(prompt_ids.begin(), prompt_ids.begin() + done_pos);
+            st.state_image_hashes.assign(req_image_hashes.begin(), req_image_hashes.begin() + done_imgs);
+            st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+            if (done_pos >= 32 && done_pos == st.model.position()) {
+                st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
+            }
+            model_dirty = false;
         };
 
         const size_t new_pf_toks = prompt_ids.size() - static_cast<size_t>(start_idx);
-        std::fprintf(stderr, "[req] prefill prompt=%zu (cached=%d, new=%zu, tools=%zu, stream=%d)...\n",
-                     prompt_ids.size(), start_idx, new_pf_toks, tools_json.size(), stream ? 1 : 0);
+        std::fprintf(stderr, "[req] prefill prompt=%zu (cached=%d[%s], new=%zu, tools=%zu, stream=%d, api=%s)...\n",
+                     prompt_ids.size(), start_idx, restore_src, new_pf_toks, tools_json.size(),
+                     stream ? 1 : 0, is_anthropic ? "anthropic" : (is_chat ? "openai" : "completions"));
         std::fflush(stderr);
 
-        if (sys_ckpt_len > start_idx) {
-            StepStats s1{};
-            st.model.forward(prompt_ids.data() + start_idx, sys_ckpt_len - start_idx, nullptr, &s1);
-            std::vector<int> sys_toks(prompt_ids.begin(), prompt_ids.begin() + sys_ckpt_len);
-            st.disk_cache.save(st.model, sys_toks);
-            StepStats s2{};
-            logits = run_tail_forward(
-                prompt_ids.data() + sys_ckpt_len,
-                static_cast<int>(prompt_ids.size()) - sys_ckpt_len,
-                sampler.is_greedy() ? &argmax_tok : nullptr,
-                &s2
-            );
-            pf_stats.gpu_ms = s1.gpu_ms + s2.gpu_ms;
-        } else {
-            logits = run_tail_forward(
-                prompt_ids.data() + start_idx,
-                static_cast<int>(prompt_ids.size()) - start_idx,
-                sampler.is_greedy() ? &argmax_tok : nullptr,
-                &pf_stats
-            );
+        int cur_pos = start_idx;
+        int max_cache_created_pos = start_idx;
+        size_t img_cursor = 0;
+        for (const auto& cut : merged_cuts) {
+            if (is_client_disconnected(fd) || g_shutdown_requested.load(std::memory_order_relaxed)) {
+                salvage_prefill_prefix(cur_pos);
+                return;
+            }
+            StepStats seg_stats{};
+            const size_t seg_imgs = count_images_in_span(prompt_ids, req_image_hashes, img_tok, cur_pos, cut.pos);
+            run_prefill_segment(st.model, prompt_ids.data() + cur_pos, cut.pos - cur_pos,
+                                new_images, img_cursor, seg_imgs, nullptr, &seg_stats);
+            pf_stats.gpu_ms += seg_stats.gpu_ms;
+            if (st.model.was_prefill_cancelled()) {
+                salvage_prefill_prefix(st.model.position());
+                return;
+            }
+            img_cursor += seg_imgs;
+            cur_pos = cut.pos;
+
+            std::vector<int> seg_toks(prompt_ids.begin(), prompt_ids.begin() + cur_pos);
+            const size_t n_hashes = std::min(req_image_hashes.size(), reused_images + img_cursor);
+            std::vector<uint64_t> seg_hashes(req_image_hashes.begin(), req_image_hashes.begin() + n_hashes);
+            bool cut_ram_saved = st.model.save_ram_snapshot(seg_toks, seg_hashes, cut.pin_priority);
+            bool cut_disk_saved = false;
+            if (cut.save_disk) {
+                cut_disk_saved = st.disk_cache.save(st.model, seg_toks, seg_hashes,
+                                                    /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
+            }
+            if (cut_ram_saved || cut_disk_saved) {
+                max_cache_created_pos = std::max(max_cache_created_pos, cur_pos);
+            }
         }
+
+        if (is_client_disconnected(fd) || g_shutdown_requested.load(std::memory_order_relaxed)) {
+            salvage_prefill_prefix(cur_pos);
+            return;
+        }
+
+        {
+            StepStats tail_stats{};
+            const size_t rem_imgs = (img_cursor < new_images.size()) ? (new_images.size() - img_cursor) : 0;
+            logits = run_prefill_segment(
+                st.model,
+                prompt_ids.data() + cur_pos,
+                static_cast<int>(prompt_ids.size()) - cur_pos,
+                new_images,
+                img_cursor, rem_imgs,
+                sampler.is_greedy() ? &argmax_tok : nullptr,
+                &tail_stats
+            );
+            pf_stats.gpu_ms += tail_stats.gpu_ms;
+            if (st.model.was_prefill_cancelled()) {
+                salvage_prefill_prefix(st.model.position());
+                return;
+            }
+        }
+        st.model.set_prefill_cancel_check({});
         st.state_tokens = prompt_ids;
         st.state_image_hashes = std::move(req_image_hashes);
         st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+
+        // (c) Pin RAM snapshot right after prefill / before assistant generation (pin_priority=1)
+        // so 1-token assistant re-tokenization drift rolls back in ~0.18 ms!
+        if (st.state_tokens.size() >= 32 &&
+            static_cast<int>(st.state_tokens.size()) == st.model.position()) {
+            st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
+        }
 
         // Clamp max_tokens to remaining KV capacity so decode never overflows max_seq_len mid-stream
         const int remaining_ctx = std::max(0, st.model.info().max_seq_len - st.model.position());
@@ -1034,18 +2168,21 @@ void handle_connection(ServerState& st, int fd) {
         double ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_req).count() + restore_ms + vis_ms;
 
         const uint64_t rseq = st.req_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-        std::string req_id = "chatcmpl-" + std::to_string(st.server_epoch) + "-" + std::to_string(rseq);
+        std::string req_id = (is_anthropic ? "msg_" : "chatcmpl-") +
+                             std::to_string(st.server_epoch) + "_" + std::to_string(rseq);
         int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
-        bool conn_ok = true;
+        conn_ok = true;
         if (stream) {
             std::string sse_hdr =
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Connection: close\r\n\r\n";
+                "Cache-Control: no-cache\r\n";
+            if (!st.cfg.cors_origin.empty()) {
+                sse_hdr += "Access-Control-Allow-Origin: " + st.cfg.cors_origin + "\r\n";
+            }
+            sse_hdr += "Connection: close\r\n\r\n";
             if (!send_str(fd, sse_hdr)) {
                 conn_ok = false;
             } else {
@@ -1067,11 +2204,99 @@ void handle_connection(ServerState& st, int fd) {
         std::vector<ToolCall> emitted_tools;
         bool strip_post_think_nl = false;
         bool hit_stop = false;
+        std::string matched_stop_seq;
         std::string finish_reason = "length";
 
-        auto send_sse_delta = [&](Json::Object delta) -> bool {
-            if (!stream) return true;
+        // Anthropic SSE state (strict sequential content_block indices + thinking/text/tool_use events)
+        enum class AnthBlock { NONE, THINKING, TEXT };
+        AnthBlock anth_open = AnthBlock::NONE;
+        int anth_block_idx = 0;
+
+        // Reusable SSE output buffer: coalesces all frames emitted in a speculative batch into one send()
+        // and formats per-token text/thinking deltas directly without intermediate Json::Object allocations.
+        std::string sse_buf;
+        if (stream) sse_buf.reserve(4096);
+        bool defer_sse_flush = false;
+
+        std::string oai_prefix;
+        std::string oai_suffix;
+        if (stream && !is_anthropic) {
+            oai_prefix.reserve(64);
+            oai_prefix += "data: {\"choices\":[{\"";
+            oai_prefix += is_chat ? "delta\":" : "text\":";
+            oai_suffix.reserve(192);
+            oai_suffix += ",\"finish_reason\":null,\"index\":0}],\"created\":";
+            oai_suffix += std::to_string(created);
+            oai_suffix += ",\"id\":";
+            Json::escape_string_into(oai_suffix, req_id);
+            oai_suffix += ",\"model\":";
+            Json::escape_string_into(oai_suffix, st.model_id);
+            oai_suffix += ",\"object\":\"";
+            oai_suffix += is_chat ? "chat.completion.chunk" : "text_completion";
+            oai_suffix += "\"}\n\n";
+        }
+
+        auto flush_sse = [&]() -> bool {
+            if (!stream || sse_buf.empty()) return conn_ok;
+            if (!conn_ok) {
+                sse_buf.clear();
+                return false;
+            }
+            if (!send_str(fd, sse_buf)) {
+                conn_ok = false;
+                sse_buf.clear();
+                return false;
+            }
+            sse_buf.clear();
+            return true;
+        };
+
+        auto send_anth_event = [&](const char* event_name, Json::Object payload) -> bool {
             if (!conn_ok) return false;
+            if (!stream) {
+                if (is_client_disconnected(fd)) {
+                    conn_ok = false;
+                    return false;
+                }
+                return true;
+            }
+            sse_buf += "event: ";
+            sse_buf += event_name;
+            sse_buf += "\ndata: ";
+            Json(std::move(payload)).dump_into(sse_buf);
+            sse_buf += "\n\n";
+            return defer_sse_flush ? true : flush_sse();
+        };
+
+        auto close_anth_block = [&]() {
+            if (!is_anthropic || !stream || !conn_ok || anth_open == AnthBlock::NONE) return;
+            if (anth_open == AnthBlock::THINKING) {
+                Json::Object sd;
+                sd["type"] = "signature_delta";
+                sd["signature"] = "mometal";
+                Json::Object ev;
+                ev["type"] = "content_block_delta";
+                ev["index"] = anth_block_idx;
+                ev["delta"] = std::move(sd);
+                send_anth_event("content_block_delta", std::move(ev));
+            }
+            Json::Object stop_ev;
+            stop_ev["type"] = "content_block_stop";
+            stop_ev["index"] = anth_block_idx;
+            send_anth_event("content_block_stop", std::move(stop_ev));
+            ++anth_block_idx;
+            anth_open = AnthBlock::NONE;
+        };
+
+        auto send_sse_delta = [&](Json::Object delta) -> bool {
+            if (!conn_ok) return false;
+            if (!stream) {
+                if (is_client_disconnected(fd)) {
+                    conn_ok = false;
+                    return false;
+                }
+                return true;
+            }
             Json::Object ch;
             ch["index"] = 0;
             if (is_chat) ch["delta"] = std::move(delta);
@@ -1085,40 +2310,171 @@ void handle_connection(ServerState& st, int fd) {
             chunk["created"] = created;
             chunk["model"] = st.model_id;
             chunk["choices"] = std::move(choices);
-            if (!send_str(fd, "data: " + Json(std::move(chunk)).dump() + "\n\n")) {
-                conn_ok = false;
-                return false;
-            }
-            return true;
+            sse_buf += "data: ";
+            Json(std::move(chunk)).dump_into(sse_buf);
+            sse_buf += "\n\n";
+            return defer_sse_flush ? true : flush_sse();
         };
 
-        // Emit standard initial SSE assistant role chunk for chat completions
-        if (stream && is_chat && conn_ok) {
-            Json::Object init_d;
-            init_d["role"] = "assistant";
-            send_sse_delta(std::move(init_d));
+        // Accurate Anthropic prompt caching accounting (conserves input + cache_creation + cache_read == prompt_ids.size())
+        const int64_t anth_cache_read = static_cast<int64_t>(start_idx);
+        const int64_t anth_cache_create = std::max<int64_t>(
+            0, static_cast<int64_t>(max_cache_created_pos) - static_cast<int64_t>(start_idx));
+        const int64_t anth_uncached_in = std::max<int64_t>(
+            0, static_cast<int64_t>(prompt_ids.size()) - anth_cache_read - anth_cache_create);
+
+        // Emit initial SSE framing
+        if (stream && conn_ok) {
+            if (is_anthropic) {
+                Json::Object u;
+                u["input_tokens"] = anth_uncached_in;
+                u["cache_creation_input_tokens"] = anth_cache_create;
+                u["cache_read_input_tokens"] = anth_cache_read;
+                u["output_tokens"] = static_cast<int64_t>(0);
+                Json::Object msg;
+                msg["id"] = req_id;
+                msg["type"] = "message";
+                msg["role"] = "assistant";
+                msg["model"] = resp_model_id;
+                msg["content"] = Json::Array{};
+                msg["stop_reason"] = nullptr;
+                msg["stop_sequence"] = nullptr;
+                msg["usage"] = std::move(u);
+                Json::Object start_ev;
+                start_ev["type"] = "message_start";
+                start_ev["message"] = std::move(msg);
+                send_anth_event("message_start", std::move(start_ev));
+            } else if (is_chat) {
+                Json::Object init_d;
+                init_d["role"] = "assistant";
+                send_sse_delta(std::move(init_d));
+            }
         }
 
+        std::string reasoning_stop_buf;
+        auto emit_reasoning_final = [&](const std::string& r) {
+            if (!conn_ok || r.empty()) return;
+            full_reasoning += r;
+            if (!stream) return;
+            if (is_anthropic) {
+                if (anth_open != AnthBlock::THINKING) {
+                    close_anth_block();
+                    Json::Object cb;
+                    cb["type"] = "thinking";
+                    cb["thinking"] = "";
+                    Json::Object ev;
+                    ev["type"] = "content_block_start";
+                    ev["index"] = anth_block_idx;
+                    ev["content_block"] = std::move(cb);
+                    send_anth_event("content_block_start", std::move(ev));
+                    anth_open = AnthBlock::THINKING;
+                }
+                if (!conn_ok) return;
+                sse_buf += "event: content_block_delta\ndata: {\"delta\":{\"thinking\":";
+                Json::escape_string_into(sse_buf, r);
+                sse_buf += ",\"type\":\"thinking_delta\"},\"index\":";
+                sse_buf += std::to_string(anth_block_idx);
+                sse_buf += ",\"type\":\"content_block_delta\"}\n\n";
+                if (!defer_sse_flush) flush_sse();
+                return;
+            }
+            sse_buf += oai_prefix;
+            if (is_chat) {
+                sse_buf += "{\"reasoning_content\":";
+                Json::escape_string_into(sse_buf, r);
+                sse_buf += '}';
+            } else {
+                sse_buf += "\"\"";
+            }
+            sse_buf += oai_suffix;
+            if (!defer_sse_flush) flush_sse();
+        };
+
         auto emit_reasoning = [&](const std::string& s, bool flush_utf8 = false) {
-            if (!conn_ok) return;
+            if (!conn_ok || hit_stop) return;
             if (!s.empty()) utf8_reasoning_buf += s;
-            if (utf8_reasoning_buf.empty()) return;
             std::string ready;
-            ready.reserve(utf8_reasoning_buf.size());
-            drain_valid_utf8(utf8_reasoning_buf, ready, flush_utf8);
-            if (ready.empty()) return;
-            full_reasoning += ready;
-            Json::Object d;
-            d["reasoning_content"] = ready;
-            send_sse_delta(std::move(d));
+            if (!utf8_reasoning_buf.empty()) {
+                ready.reserve(utf8_reasoning_buf.size());
+                drain_valid_utf8(utf8_reasoning_buf, ready, flush_utf8);
+            }
+            if (stop_seqs.empty()) {
+                emit_reasoning_final(ready);
+                return;
+            }
+
+            if (!ready.empty()) reasoning_stop_buf += ready;
+            if (reasoning_stop_buf.empty()) return;
+
+            size_t earliest = std::string::npos;
+            const std::string* matched = nullptr;
+            for (const auto& seq : stop_seqs) {
+                size_t p = reasoning_stop_buf.find(seq);
+                if (p != std::string::npos && p < earliest) {
+                    earliest = p;
+                    matched = &seq;
+                }
+            }
+            if (earliest != std::string::npos) {
+                if (earliest > 0) emit_reasoning_final(reasoning_stop_buf.substr(0, earliest));
+                reasoning_stop_buf.clear();
+                hit_stop = true;
+                if (matched) matched_stop_seq = *matched;
+                finish_reason = "stop";
+                return;
+            }
+            if (flush_utf8) {
+                emit_reasoning_final(reasoning_stop_buf);
+                reasoning_stop_buf.clear();
+                return;
+            }
+            size_t hold = 0;
+            for (const auto& seq : stop_seqs) {
+                hold = std::max(hold, partial_tag_overlap(reasoning_stop_buf, seq.c_str()));
+            }
+            if (reasoning_stop_buf.size() > hold) {
+                size_t emit_len = reasoning_stop_buf.size() - hold;
+                emit_reasoning_final(reasoning_stop_buf.substr(0, emit_len));
+                reasoning_stop_buf.erase(0, emit_len);
+            }
         };
 
         auto emit_content_final = [&](const std::string& s) {
             if (!conn_ok || s.empty()) return;
             full_content += s;
-            Json::Object d;
-            d["content"] = s;
-            send_sse_delta(std::move(d));
+            if (!stream) return;
+            if (is_anthropic) {
+                if (anth_open != AnthBlock::TEXT) {
+                    close_anth_block();
+                    Json::Object cb;
+                    cb["type"] = "text";
+                    cb["text"] = "";
+                    Json::Object ev;
+                    ev["type"] = "content_block_start";
+                    ev["index"] = anth_block_idx;
+                    ev["content_block"] = std::move(cb);
+                    send_anth_event("content_block_start", std::move(ev));
+                    anth_open = AnthBlock::TEXT;
+                }
+                if (!conn_ok) return;
+                sse_buf += "event: content_block_delta\ndata: {\"delta\":{\"text\":";
+                Json::escape_string_into(sse_buf, s);
+                sse_buf += ",\"type\":\"text_delta\"},\"index\":";
+                sse_buf += std::to_string(anth_block_idx);
+                sse_buf += ",\"type\":\"content_block_delta\"}\n\n";
+                if (!defer_sse_flush) flush_sse();
+                return;
+            }
+            sse_buf += oai_prefix;
+            if (is_chat) {
+                sse_buf += "{\"content\":";
+                Json::escape_string_into(sse_buf, s);
+                sse_buf += '}';
+            } else {
+                Json::escape_string_into(sse_buf, s);
+            }
+            sse_buf += oai_suffix;
+            if (!defer_sse_flush) flush_sse();
         };
 
         auto emit_content = [&](std::string s, bool flush_utf8 = false) {
@@ -1150,14 +2506,19 @@ void handle_connection(ServerState& st, int fd) {
             if (stop_buf.empty()) return;
 
             size_t earliest = std::string::npos;
+            const std::string* matched = nullptr;
             for (const auto& seq : stop_seqs) {
                 size_t p = stop_buf.find(seq);
-                if (p != std::string::npos && p < earliest) earliest = p;
+                if (p != std::string::npos && p < earliest) {
+                    earliest = p;
+                    matched = &seq;
+                }
             }
             if (earliest != std::string::npos) {
                 if (earliest > 0) emit_content_final(stop_buf.substr(0, earliest));
                 stop_buf.clear();
                 hit_stop = true;
+                if (matched) matched_stop_seq = *matched;
                 finish_reason = "stop";
                 return;
             }
@@ -1182,23 +2543,54 @@ void handle_connection(ServerState& st, int fd) {
             std::string name = sanitize_utf8(raw_name);
             std::string args_json = sanitize_utf8(raw_args_json);
             int tc_idx = static_cast<int>(emitted_tools.size());
-            std::string tc_id = "call_" + std::to_string(st.server_epoch) + "_" +
+            std::string tc_id = (is_anthropic ? "toolu_" : "call_") + std::to_string(st.server_epoch) + "_" +
                                 std::to_string(rseq) + "_" + std::to_string(tc_idx);
             emitted_tools.push_back(ToolCall{tc_id, name, args_json});
             if (stream) {
-                Json::Object fn;
-                fn["name"] = name;
-                fn["arguments"] = args_json;
-                Json::Object tc;
-                tc["index"] = tc_idx;
-                tc["id"] = tc_id;
-                tc["type"] = "function";
-                tc["function"] = std::move(fn);
-                Json::Array arr;
-                arr.push_back(Json(std::move(tc)));
-                Json::Object d;
-                d["tool_calls"] = std::move(arr);
-                send_sse_delta(std::move(d));
+                if (is_anthropic) {
+                    close_anth_block();
+                    Json::Object cb;
+                    cb["type"] = "tool_use";
+                    cb["id"] = tc_id;
+                    cb["name"] = name;
+                    cb["input"] = Json::Object{};
+                    Json::Object start_ev;
+                    start_ev["type"] = "content_block_start";
+                    start_ev["index"] = anth_block_idx;
+                    start_ev["content_block"] = std::move(cb);
+                    send_anth_event("content_block_start", std::move(start_ev));
+
+                    if (!args_json.empty()) {
+                        Json::Object d;
+                        d["type"] = "input_json_delta";
+                        d["partial_json"] = args_json;
+                        Json::Object delta_ev;
+                        delta_ev["type"] = "content_block_delta";
+                        delta_ev["index"] = anth_block_idx;
+                        delta_ev["delta"] = std::move(d);
+                        send_anth_event("content_block_delta", std::move(delta_ev));
+                    }
+
+                    Json::Object stop_ev;
+                    stop_ev["type"] = "content_block_stop";
+                    stop_ev["index"] = anth_block_idx;
+                    send_anth_event("content_block_stop", std::move(stop_ev));
+                    ++anth_block_idx;
+                } else {
+                    Json::Object fn;
+                    fn["name"] = name;
+                    fn["arguments"] = args_json;
+                    Json::Object tc;
+                    tc["index"] = tc_idx;
+                    tc["id"] = tc_id;
+                    tc["type"] = "function";
+                    tc["function"] = std::move(fn);
+                    Json::Array arr;
+                    arr.push_back(Json(std::move(tc)));
+                    Json::Object d;
+                    d["tool_calls"] = std::move(arr);
+                    send_sse_delta(std::move(d));
+                }
             }
         };
 
@@ -1208,6 +2600,7 @@ void handle_connection(ServerState& st, int fd) {
                     size_t pos = pending.find("</think>");
                     if (pos != std::string::npos) {
                         emit_reasoning(pending.substr(0, pos), true);
+                        if (hit_stop) break;
                         pending.erase(0, pos + 8);
                         mode = OutMode::CONTENT;
                         strip_post_think_nl = true;
@@ -1343,20 +2736,29 @@ void handle_connection(ServerState& st, int fd) {
         };
 
         bool first_emitted = false;
+        if (!stream && conn_ok && is_client_disconnected(fd)) {
+            conn_ok = false;
+        }
         bool keep_going = (conn_ok && eff_max_tokens > 0) ? emit_tok(next_tok, first_emitted) : false;
         std::vector<int> mtp_batch;
         const int spec_max_batch = std::max(8, st.model.mtp_depth() + 1);
         while (keep_going) {
             if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
+            if (!stream && is_client_disconnected(fd)) {
+                conn_ok = false;
+                break;
+            }
             if (st.model.position() >= st.model.info().max_seq_len) {
                 finish_reason = "length";
                 break;
             }
             sampler.observe(next_tok);
-            // Fall back to 1-token AR for the final < spec_max_batch tokens so max_tokens never
-            // overshoots model.position() mid-speculative-batch and wipes the prefix cache!
-            const bool allow_spec = (eff_max_tokens - gen_count) >= spec_max_batch;
+            const int rem_toks = eff_max_tokens - gen_count;
+            // Bound speculative draft bursts to remaining max_tokens so wide speculative steps never
+            // advance model.position() past max_tokens and invalidate the prefix cache!
+            const bool allow_spec = is_inkling ? (rem_toks >= spec_max_batch) : (rem_toks >= 2);
             if (allow_spec && sampler.is_greedy() && st.model.has_mtp()) {
+                st.model.set_max_spec_tokens(rem_toks);
                 mtp_batch.clear();
                 StepStats ms{};
                 st.model.forward_mtp_greedy(next_tok, mtp_batch, &ms);
@@ -1364,6 +2766,7 @@ void handle_connection(ServerState& st, int fd) {
                 mtp_dft += ms.mtp_drafted;
                 pld_hits += ms.pld_hits;
                 st.state_tokens.push_back(next_tok);
+                defer_sse_flush = stream;
                 for (size_t j = 0; j < mtp_batch.size(); ++j) {
                     int t = mtp_batch[j];
                     if (j + 1 < mtp_batch.size()) sampler.observe(t);
@@ -1374,8 +2777,11 @@ void handle_connection(ServerState& st, int fd) {
                     }
                     if (!keep_going) break;
                 }
+                defer_sse_flush = false;
+                if (!flush_sse()) keep_going = false;
                 next_tok = mtp_batch.back();
             } else if (allow_spec && !sampler.is_greedy() && st.model.supports_mtp_sampled()) {
+                st.model.set_max_spec_tokens(rem_toks);
                 mtp_batch.clear();
                 StepStats ms{};
                 st.model.forward_mtp_sampled(next_tok, sampler, mtp_batch, &ms);
@@ -1383,6 +2789,7 @@ void handle_connection(ServerState& st, int fd) {
                 mtp_dft += ms.mtp_drafted;
                 pld_hits += ms.pld_hits;
                 st.state_tokens.push_back(next_tok);
+                defer_sse_flush = stream;
                 for (size_t j = 0; j < mtp_batch.size(); ++j) {
                     bool emitted_j = false;
                     keep_going = emit_tok(mtp_batch[j], emitted_j);
@@ -1391,6 +2798,8 @@ void handle_connection(ServerState& st, int fd) {
                     }
                     if (!keep_going) break;
                 }
+                defer_sse_flush = false;
+                if (!flush_sse()) keep_going = false;
                 next_tok = mtp_batch.back();
             } else if (sampler.is_greedy()) {
                 st.state_tokens.push_back(next_tok);
@@ -1405,6 +2814,7 @@ void handle_connection(ServerState& st, int fd) {
                 keep_going = emit_tok(next_tok, emitted_n);
             }
         }
+        st.model.set_max_spec_tokens(0);
 
         // If a speculative batch advanced model.position() past the emitted tokens (e.g. mid-batch EOS/stop/max_tokens),
         // invalidate state_tokens so we neither reuse nor persist mismatched cache state.
@@ -1440,124 +2850,222 @@ void handle_connection(ServerState& st, int fd) {
         auto t_dec1 = std::chrono::steady_clock::now();
         double dec_s = std::chrono::duration<double>(t_dec1 - t_dec0).count();
         double dec_tps = (gen_count > 1 && dec_s > 0.0) ? ((gen_count - 1) / dec_s) : 0.0;
-        std::fprintf(stderr, "[req] prompt=%zu (cached=%d, rest=%.1fms, vis=%.1fms, imgs=%zu) gen=%d tools=%zu ttft=%.1fms decode=%.1f tok/s",
-                     prompt_ids.size(), start_idx, restore_ms, vis_ms, total_req_images,
+        std::fprintf(stderr, "[req] prompt=%zu (cached=%d[%s], rest=%.1fms, vis=%.1fms, imgs=%zu) gen=%d tools=%zu ttft=%.1fms decode=%.1f tok/s",
+                     prompt_ids.size(), start_idx, restore_src, restore_ms, vis_ms, total_req_images,
                      gen_count, emitted_tools.size(), ttft_ms, dec_tps);
         if (mtp_dft > 0) {
-            std::fprintf(stderr, " mtp=%d/%d(%.0f%%,pld=%d)", mtp_acc, mtp_dft, 100.0 * mtp_acc / mtp_dft, pld_hits);
+            std::fprintf(stderr, " spec=%d/%d(%.0f%%,pld=%d)", mtp_acc, mtp_dft, 100.0 * mtp_acc / mtp_dft, pld_hits);
         }
         std::fprintf(stderr, "\n");
 
-        Json::Object usage;
-        usage["prompt_tokens"] = static_cast<int64_t>(prompt_ids.size());
-        usage["completion_tokens"] = static_cast<int64_t>(gen_count);
-        usage["total_tokens"] = static_cast<int64_t>(prompt_ids.size() + gen_count);
-        if (start_idx > 0) {
-            Json::Object pd;
-            pd["cached_tokens"] = static_cast<int64_t>(start_idx);
-            usage["prompt_tokens_details"] = std::move(pd);
-        }
+        if (is_anthropic) {
+            std::string anth_stop_reason = "end_turn";
+            if (!emitted_tools.empty() && finish_reason != "length") {
+                anth_stop_reason = "tool_use";
+            } else if (hit_stop) {
+                anth_stop_reason = "stop_sequence";
+            } else if (finish_reason == "length") {
+                anth_stop_reason = "max_tokens";
+            }
 
-        if (stream) {
-            if (conn_ok) {
-                Json::Object ch;
-                ch["index"] = 0;
-                if (is_chat) ch["delta"] = Json::Object{};
-                else ch["text"] = "";
-                ch["finish_reason"] = finish_reason;
-                Json::Array choices;
-                choices.push_back(Json(std::move(ch)));
-                Json::Object end_chunk;
-                end_chunk["id"] = req_id;
-                end_chunk["object"] = is_chat ? "chat.completion.chunk" : "text_completion";
-                end_chunk["created"] = created;
-                end_chunk["model"] = st.model_id;
-                end_chunk["choices"] = std::move(choices);
-                send_str(fd, "data: " + Json(std::move(end_chunk)).dump() + "\n\n");
+            if (stream) {
+                if (conn_ok) {
+                    close_anth_block();
+                    Json::Object d;
+                    d["stop_reason"] = anth_stop_reason;
+                    if (hit_stop && !matched_stop_seq.empty()) d["stop_sequence"] = matched_stop_seq;
+                    else d["stop_sequence"] = nullptr;
+                    Json::Object u;
+                    u["output_tokens"] = static_cast<int64_t>(gen_count);
+                    Json::Object md;
+                    md["type"] = "message_delta";
+                    md["delta"] = std::move(d);
+                    md["usage"] = std::move(u);
+                    send_anth_event("message_delta", std::move(md));
 
-                if (include_usage) {
-                    Json::Object usage_chunk;
-                    usage_chunk["id"] = req_id;
-                    usage_chunk["object"] = is_chat ? "chat.completion.chunk" : "text_completion";
-                    usage_chunk["created"] = created;
-                    usage_chunk["model"] = st.model_id;
-                    usage_chunk["choices"] = Json::Array{};
-                    usage_chunk["usage"] = std::move(usage);
-                    send_str(fd, "data: " + Json(std::move(usage_chunk)).dump() + "\n\n");
+                    Json::Object ms;
+                    ms["type"] = "message_stop";
+                    send_anth_event("message_stop", std::move(ms));
                 }
-                send_str(fd, "data: [DONE]\n\n");
+            } else if (conn_ok && !is_client_disconnected(fd)) {
+                Json::Array content_blocks;
+                if (!full_reasoning.empty()) {
+                    Json::Object tb;
+                    tb["type"] = "thinking";
+                    tb["thinking"] = full_reasoning;
+                    tb["signature"] = "mometal";
+                    content_blocks.push_back(Json(std::move(tb)));
+                }
+                if (!full_content.empty()) {
+                    Json::Object tx;
+                    tx["type"] = "text";
+                    tx["text"] = full_content;
+                    content_blocks.push_back(Json(std::move(tx)));
+                }
+                for (const auto& tc : emitted_tools) {
+                    Json input_obj = Json(Json::Object{});
+                    if (!tc.arguments_json.empty()) {
+                        try {
+                            Json parsed = parse_json(tc.arguments_json);
+                            if (parsed.is_object()) input_obj = std::move(parsed);
+                        } catch (...) {}
+                    }
+                    Json::Object tu;
+                    tu["type"] = "tool_use";
+                    tu["id"] = tc.id;
+                    tu["name"] = tc.name;
+                    tu["input"] = std::move(input_obj);
+                    content_blocks.push_back(Json(std::move(tu)));
+                }
+                Json::Object u;
+                u["input_tokens"] = anth_uncached_in;
+                u["cache_creation_input_tokens"] = anth_cache_create;
+                u["cache_read_input_tokens"] = anth_cache_read;
+                u["output_tokens"] = static_cast<int64_t>(gen_count);
+
+                Json::Object resp;
+                resp["id"] = req_id;
+                resp["type"] = "message";
+                resp["role"] = "assistant";
+                resp["model"] = resp_model_id;
+                resp["content"] = std::move(content_blocks);
+                resp["stop_reason"] = anth_stop_reason;
+                if (hit_stop && !matched_stop_seq.empty()) resp["stop_sequence"] = matched_stop_seq;
+                else resp["stop_sequence"] = nullptr;
+                resp["usage"] = std::move(u);
+                conn_ok = send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), st.cfg.cors_origin);
+            } else {
+                conn_ok = false;
             }
         } else {
-            Json::Object ch;
-            ch["index"] = 0;
-            ch["finish_reason"] = finish_reason;
-            if (is_chat) {
-                Json::Object msg;
-                msg["role"] = "assistant";
-                msg["content"] = (full_content.empty() && !emitted_tools.empty()) ? Json(nullptr) : Json(full_content);
-                if (!full_reasoning.empty()) msg["reasoning_content"] = full_reasoning;
-                if (!emitted_tools.empty()) {
-                    Json::Array tcs;
-                    for (const auto& tc : emitted_tools) {
-                        Json::Object fn;
-                        fn["name"] = tc.name;
-                        fn["arguments"] = tc.arguments_json;
-                        Json::Object jtc;
-                        jtc["id"] = tc.id;
-                        jtc["type"] = "function";
-                        jtc["function"] = std::move(fn);
-                        tcs.push_back(Json(std::move(jtc)));
-                    }
-                    msg["tool_calls"] = std::move(tcs);
-                }
-                ch["message"] = std::move(msg);
-            } else {
-                ch["text"] = full_content;
+            Json::Object usage;
+            usage["prompt_tokens"] = static_cast<int64_t>(prompt_ids.size());
+            usage["completion_tokens"] = static_cast<int64_t>(gen_count);
+            usage["total_tokens"] = static_cast<int64_t>(prompt_ids.size() + gen_count);
+            if (is_chat || start_idx > 0) {
+                Json::Object pd;
+                pd["cached_tokens"] = static_cast<int64_t>(start_idx);
+                usage["prompt_tokens_details"] = std::move(pd);
             }
-            Json::Array choices;
-            choices.push_back(Json(std::move(ch)));
 
-            Json::Object resp;
-            resp["id"] = req_id;
-            resp["object"] = is_chat ? "chat.completion" : "text_completion";
-            resp["created"] = created;
-            resp["model"] = st.model_id;
-            resp["choices"] = std::move(choices);
-            resp["usage"] = std::move(usage);
-            send_json_response(fd, 200, "OK", Json(std::move(resp)).dump());
+            if (stream) {
+                if (conn_ok) {
+                    Json::Object ch;
+                    ch["index"] = 0;
+                    if (is_chat) ch["delta"] = Json::Object{};
+                    else ch["text"] = "";
+                    ch["finish_reason"] = finish_reason;
+                    Json::Array choices;
+                    choices.push_back(Json(std::move(ch)));
+                    Json::Object end_chunk;
+                    end_chunk["id"] = req_id;
+                    end_chunk["object"] = is_chat ? "chat.completion.chunk" : "text_completion";
+                    end_chunk["created"] = created;
+                    end_chunk["model"] = st.model_id;
+                    end_chunk["choices"] = std::move(choices);
+                    send_str(fd, "data: " + Json(std::move(end_chunk)).dump() + "\n\n");
+
+                    if (include_usage) {
+                        Json::Object usage_chunk;
+                        usage_chunk["id"] = req_id;
+                        usage_chunk["object"] = is_chat ? "chat.completion.chunk" : "text_completion";
+                        usage_chunk["created"] = created;
+                        usage_chunk["model"] = st.model_id;
+                        usage_chunk["choices"] = Json::Array{};
+                        usage_chunk["usage"] = std::move(usage);
+                        send_str(fd, "data: " + Json(std::move(usage_chunk)).dump() + "\n\n");
+                    }
+                    send_str(fd, "data: [DONE]\n\n");
+                }
+            } else if (conn_ok && !is_client_disconnected(fd)) {
+                Json::Object ch;
+                ch["index"] = 0;
+                ch["finish_reason"] = finish_reason;
+                if (is_chat) {
+                    Json::Object msg;
+                    msg["role"] = "assistant";
+                    msg["content"] = (full_content.empty() && !emitted_tools.empty()) ? Json(nullptr) : Json(full_content);
+                    if (!full_reasoning.empty()) msg["reasoning_content"] = full_reasoning;
+                    if (!emitted_tools.empty()) {
+                        Json::Array tcs;
+                        for (const auto& tc : emitted_tools) {
+                            Json::Object fn;
+                            fn["name"] = tc.name;
+                            fn["arguments"] = tc.arguments_json;
+                            Json::Object jtc;
+                            jtc["id"] = tc.id;
+                            jtc["type"] = "function";
+                            jtc["function"] = std::move(fn);
+                            tcs.push_back(Json(std::move(jtc)));
+                        }
+                        msg["tool_calls"] = std::move(tcs);
+                    }
+                    ch["message"] = std::move(msg);
+                } else {
+                    ch["text"] = full_content;
+                }
+                Json::Array choices;
+                choices.push_back(Json(std::move(ch)));
+
+                Json::Object resp;
+                resp["id"] = req_id;
+                resp["object"] = is_chat ? "chat.completion" : "text_completion";
+                resp["created"] = created;
+                resp["model"] = st.model_id;
+                resp["choices"] = std::move(choices);
+                resp["usage"] = std::move(usage);
+                conn_ok = send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), st.cfg.cors_origin);
+            } else {
+                conn_ok = false;
+            }
         }
         model_dirty = false;
     } catch (const std::exception& ex) {
         if (model_dirty) {
             st.model.reset();
+            st.model.clear_ram_snapshots();
             st.state_tokens.clear();
             st.state_image_hashes.clear();
             st.cached_position.store(0, std::memory_order_relaxed);
         }
         if (headers_sent) {
-            Json::Object err_obj;
-            err_obj["message"] = std::string(ex.what());
-            err_obj["type"] = "server_error";
-            Json::Object evt;
-            evt["error"] = std::move(err_obj);
-            send_str(fd, "data: " + Json(std::move(evt)).dump() + "\n\n");
-            send_str(fd, "data: [DONE]\n\n");
+            if (is_anthropic) {
+                Json::Object err_obj;
+                err_obj["type"] = "api_error";
+                err_obj["message"] = std::string(ex.what());
+                Json::Object evt;
+                evt["type"] = "error";
+                evt["error"] = std::move(err_obj);
+                send_str(fd, "event: error\ndata: " + Json(std::move(evt)).dump() + "\n\n");
+            } else {
+                Json::Object err_obj;
+                err_obj["message"] = std::string(ex.what());
+                err_obj["type"] = "server_error";
+                Json::Object evt;
+                evt["error"] = std::move(err_obj);
+                send_str(fd, "data: " + Json(std::move(evt)).dump() + "\n\n");
+                send_str(fd, "data: [DONE]\n\n");
+            }
         } else {
-            Json::Object err;
-            err["error"] = std::string(ex.what());
-            send_json_response(fd, 500, "Internal Server Error", Json(std::move(err)).dump());
+            send_api_error(500, "Internal Server Error", "api_error", std::string(ex.what()));
         }
         return;
     }
 
-    // Close client socket BEFORE background disk checkpoint serialization
+    // Close client socket BEFORE post-turn RAM snapshot & background disk checkpoint serialization
     if (fd >= 0) {
         close(fd);
         fd = -1;
     }
-    if (st.disk_cache.enabled() && st.state_tokens.size() >= 256 &&
-        static_cast<int>(st.state_tokens.size()) == st.model.position()) {
-        st.disk_cache.save(st.model, st.state_tokens, st.state_image_hashes);
+    if (conn_ok && static_cast<int>(st.state_tokens.size()) == st.model.position()) {
+        // (d) Pin post-generation end-of-turn RAM snapshot (pin_priority=1)
+        if (st.state_tokens.size() >= 32) {
+            st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
+        }
+        if (st.disk_cache.enabled() && st.state_tokens.size() >= 256) {
+            st.disk_cache.save(st.model, st.state_tokens, st.state_image_hashes,
+                               /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
+        }
     }
 }
 
@@ -1608,34 +3116,109 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     std::fprintf(stderr, "[mometal] Serving %s (%s) on http://%s:%d\n",
                  model_id.c_str(), model.info().arch.c_str(), cfg.host.c_str(), cfg.port);
 
+    struct WorkerGate {
+        std::mutex mtx;
+        std::condition_variable cv;
+        int live_threads = 0;
+    };
+    auto worker_gate = std::make_shared<WorkerGate>();
     auto st = std::make_shared<ServerState>(model, tok, cfg, model_id);
     if (st->disk_cache.enabled()) {
         std::fprintf(stderr, "[mometal] Disk prefix cache enabled: %s\n", cfg.cache_dir.c_str());
     }
 
-    int64_t last_keep_warm_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    struct KeepWarmControl {
+        std::mutex mtx;
+        std::condition_variable cv;
+        bool stop = false;
+    };
+    auto kw_ctrl = std::make_shared<KeepWarmControl>();
+    std::thread keep_warm_thread;
+
+    // RAII join guard guarantees keep-warm & all detached worker threads exit before `model`/`tok` go out of scope,
+    // even if an unexpected exception unwinds out of the accept/poll loop.
+    struct ServerShutdownGuard {
+        int& srv_fd;
+        std::shared_ptr<WorkerGate>& gate;
+        std::shared_ptr<KeepWarmControl>& kw;
+        std::thread& kw_thr;
+        std::shared_ptr<ServerState>& state;
+        Model& model_ref;
+        bool completed = false;
+        ~ServerShutdownGuard() {
+            if (completed) return;
+            g_shutdown_requested.store(true, std::memory_order_relaxed);
+            if (srv_fd >= 0) { close(srv_fd); srv_fd = -1; }
+            {
+                std::lock_guard<std::mutex> lk(kw->mtx);
+                kw->stop = true;
+            }
+            kw->cv.notify_all();
+            if (kw_thr.joinable()) kw_thr.join();
+            {
+                std::unique_lock<std::mutex> lk(gate->mtx);
+                gate->cv.wait(lk, [&]() { return gate->live_threads == 0; });
+            }
+            state.reset();
+            try { model_ref.wait_pending_save(); } catch (...) {}
+        }
+    } shutdown_guard{srv, worker_gate, kw_ctrl, keep_warm_thread, st, model};
+
+    // Run periodic idle keep-warm pings on a dedicated timer thread so the accept() loop never blocks on Metal/ANE
+    if (cfg.enable_keep_warm) {
+        keep_warm_thread = std::thread([st, kw_ctrl]() {
+            int64_t last_keep_warm_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+            std::unique_lock<std::mutex> kw_lk(kw_ctrl->mtx);
+            while (!kw_ctrl->stop && !g_shutdown_requested.load(std::memory_order_relaxed)) {
+                const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+                const int64_t end_ns = st->last_req_end_ns.load(std::memory_order_relaxed);
+                const int64_t idle_ms = std::max<int64_t>(0, (now_ns - end_ns) / 1000000ll);
+                // For 60s after the last completed request, wake at ~0.75s cadence (beating macOS IOGPU's ~1.0s unwire cliff),
+                // then relax back to 15s idle cadence so idle battery isn't wasted. Disable via --no-keep-warm.
+                const int sleep_ms = (idle_ms < 60000ll) ? 200 : 1000;
+                kw_ctrl->cv.wait_for(kw_lk, std::chrono::milliseconds(sleep_ms), [&]() {
+                    return kw_ctrl->stop || g_shutdown_requested.load(std::memory_order_relaxed);
+                });
+                if (kw_ctrl->stop || g_shutdown_requested.load(std::memory_order_relaxed)) break;
+                if (st->urgent_requests.load(std::memory_order_acquire) > 0) continue;
+
+                const int64_t wake_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+                const int64_t wake_end_ns = st->last_req_end_ns.load(std::memory_order_relaxed);
+                const int64_t wake_idle_ms = (wake_ns - wake_end_ns) / 1000000ll;
+                if (wake_idle_ms >= 0 && wake_idle_ms < 900000ll) {
+                    const int64_t kw_period_ms = (wake_idle_ms < 60000ll) ? 750ll : 15000ll;
+                    const int64_t since_kw_ms = (wake_ns - last_keep_warm_ns) / 1000000ll;
+                    if (since_kw_ms >= kw_period_ms && wake_idle_ms >= kw_period_ms) {
+                        kw_lk.unlock();
+                        {
+                            std::unique_lock<std::mutex> lk(st->infer_mtx, std::try_to_lock);
+                            if (lk.owns_lock() &&
+                                !g_shutdown_requested.load(std::memory_order_relaxed) &&
+                                st->urgent_requests.load(std::memory_order_acquire) == 0) {
+                                last_keep_warm_ns = wake_ns;
+                                try {
+                                    st->model.keep_warm();
+                                } catch (const std::exception& ex) {
+                                    std::fprintf(stderr, "[mometal] keep_warm failed: %s\n", ex.what());
+                                } catch (...) {
+                                    std::fprintf(stderr, "[mometal] keep_warm failed with unknown error\n");
+                                }
+                            }
+                        }
+                        kw_lk.lock();
+                    }
+                }
+            }
+        });
+    }
+
     while (!g_shutdown_requested.load(std::memory_order_relaxed)) {
         pollfd pfd{};
         pfd.fd = srv;
         pfd.events = POLLIN;
         int pr = poll(&pfd, 1, 1000);
         if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
-        if (pr == 0) {
-            int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-            int64_t since_kw_s = (now_ns - last_keep_warm_ns) / 1000000000ll;
-            if (since_kw_s >= 15) {
-                last_keep_warm_ns = now_ns;
-                int64_t idle_s = (now_ns - st->last_req_ns.load(std::memory_order_relaxed)) / 1000000000ll;
-                if (idle_s < 900) {
-                    std::unique_lock<std::mutex> lk(st->infer_mtx, std::try_to_lock);
-                    if (lk.owns_lock()) {
-                        st->model.keep_warm();
-                    }
-                }
-            }
-            continue;
-        }
-        if (pr < 0) continue;
+        if (pr <= 0) continue;
 
         sockaddr_in cli{};
         socklen_t cli_len = sizeof(cli);
@@ -1655,23 +3238,53 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
 
         if (st->active_conns.fetch_add(1, std::memory_order_acq_rel) >= MAX_ACTIVE_CONNS) {
             st->active_conns.fetch_sub(1, std::memory_order_acq_rel);
-            send_json_response(fd, 503, "Service Unavailable", "{\"error\":\"too many active connections\"}");
+            send_json_response(fd, 503, "Service Unavailable", "{\"error\":\"too many active connections\"}", cfg.cors_origin);
             close(fd);
             continue;
         }
 
-        std::thread([st, fd]() {
-            handle_connection(*st, fd);
-        }).detach();
+        {
+            std::lock_guard<std::mutex> lk(worker_gate->mtx);
+            ++worker_gate->live_threads;
+        }
+        try {
+            std::thread([st, worker_gate, fd]() mutable {
+                handle_connection(*st, fd);
+                // Release ServerState BEFORE signaling exit so run_http_server never returns
+                // while any detached thread still holds a reference to model/tok/disk_cache.
+                st.reset();
+                std::lock_guard<std::mutex> lk(worker_gate->mtx);
+                if (--worker_gate->live_threads == 0) {
+                    worker_gate->cv.notify_all();
+                }
+            }).detach();
+        } catch (...) {
+            st->active_conns.fetch_sub(1, std::memory_order_acq_rel);
+            close(fd);
+            std::lock_guard<std::mutex> lk(worker_gate->mtx);
+            if (--worker_gate->live_threads == 0) {
+                worker_gate->cv.notify_all();
+            }
+        }
     }
 
     close(srv);
+    srv = -1;
+    {
+        std::lock_guard<std::mutex> lk(kw_ctrl->mtx);
+        kw_ctrl->stop = true;
+    }
+    kw_ctrl->cv.notify_all();
+    if (keep_warm_thread.joinable()) keep_warm_thread.join();
     int pending = st->active_conns.load(std::memory_order_acquire);
     std::fprintf(stderr, "\n[mometal] Shutting down gracefully (%d active connection(s))...\n", pending);
-    while (st->active_conns.load(std::memory_order_acquire) > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    {
+        std::unique_lock<std::mutex> lk(worker_gate->mtx);
+        worker_gate->cv.wait(lk, [&]() { return worker_gate->live_threads == 0; });
     }
+    st.reset();
     model.wait_pending_save();
+    shutdown_guard.completed = true;
     std::fprintf(stderr, "[mometal] Shutdown complete.\n");
 }
 

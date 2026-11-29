@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -8,6 +9,7 @@
 namespace mi {
 
 class Sampler;
+class Tokenizer;
 
 struct EncodedImage {
     uint64_t content_hash = 0;
@@ -84,6 +86,10 @@ public:
         out_tokens.push_back(next);
     }
 
+    // Optional upper bound on tokens accepted in the next speculative round (<= 0 means unlimited).
+    // Prevents wide speculative bursts from advancing model.position() past max_tokens.
+    virtual void set_max_spec_tokens(int max_tokens) { (void)max_tokens; }
+
     // Vision / multimodal support (optional, active when model has vision_tower)
     virtual bool has_vision() const { return false; }
     virtual int image_token_id() const { return -1; }
@@ -100,8 +106,14 @@ public:
     }
 
     // Disk-backed prefix/state cache serialization (MICACHE1 text + MICACHE2 multimodal with image hashes & rope_delta)
-    virtual bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) { return false; }
-    virtual bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) { return false; }
+    virtual bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) {
+        (void)path; (void)tokens;
+        return false;
+    }
+    virtual bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) {
+        (void)path; (void)out_tokens;
+        return false;
+    }
     virtual bool save_state_to_file(const std::string& path, const std::vector<int>& tokens,
                                     const std::vector<uint64_t>& image_hashes) {
         return image_hashes.empty() ? save_state_to_file(path, tokens) : false;
@@ -112,17 +124,38 @@ public:
         return load_state_from_file(path, out_tokens);
     }
 
-    // Wait for any asynchronous background state save to finish before scanning/reusing cache_dir
+    // Query/wait for any asynchronous background state save before scanning/reusing cache_dir
+    virtual bool has_pending_save() const { return false; }
     virtual void wait_pending_save() {}
+
+    // Fast in-RAM GDN/state snapshot ring (sub-ms GPU blit rollback/fork across tool gaps & subagents)
+    virtual bool save_ram_snapshot(const std::vector<int>& tokens,
+                                   const std::vector<uint64_t>& image_hashes = {},
+                                   int pin_priority = 0) {
+        (void)tokens; (void)image_hashes; (void)pin_priority;
+        return false;
+    }
+    virtual int restore_best_ram_snapshot(const std::vector<int>& target_tokens,
+                                          std::vector<int>& out_tokens,
+                                          const std::vector<uint64_t>& target_image_hashes = {},
+                                          std::vector<uint64_t>* out_image_hashes = nullptr) {
+        (void)target_tokens; (void)out_tokens; (void)target_image_hashes; (void)out_image_hashes;
+        return 0;
+    }
+    virtual void clear_ram_snapshots() {}
 
     // Lightweight non-mutating GPU + ANE keep-warm ping (prevents macOS idle clock/power sleep between turns)
     virtual void keep_warm() {}
 
+    // Optional prefill cancellation / preemption hook (polled between prefill chunks)
+    virtual void set_prefill_cancel_check(std::function<bool()> fn) { (void)fn; }
+    virtual bool was_prefill_cancelled() const { return false; }
+
     // Optional workspace/repo suffix corpus indexing for zero-cost multi-branch speculative drafting
     virtual void add_suffix_corpus(const int* tokens, int n_tokens) { (void)tokens; (void)n_tokens; }
 
-    // Hardware per-op GPU + ANE timing breakdown (for optimization diagnostics)
-    virtual void profile_ops() {}
+    // Populate structural delimiter tokens from the already-loaded Tokenizer for suffix re-anchoring
+    virtual void init_suffix_delimiters(const Tokenizer& tok) { (void)tok; }
 };
 
 } // namespace mi

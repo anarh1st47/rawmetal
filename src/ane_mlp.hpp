@@ -20,7 +20,7 @@ namespace mi {
 class AneMlpEngine {
 public:
     static constexpr int MAX_SLOTS = 2;       // Half A (slot 0) and Half B (slot 1)
-    static constexpr int MAX_SUBS  = 2;       // 2 x 256 = 512 tokens/half
+    static constexpr int MAX_SUBS  = 16;      // Up to 16 x 32 = 512 tokens/half (active_subs_ = clamp(512/block_rows_, 1, 16))
     static constexpr int MAX_PIECES = 2;      // 1 (full 4-bit MLP) or 2 (halves)
 
     // Detect Apple Neural Engine architecture string (e.g. "h13g" M1, "h14g" M2, "h15g" M3, "h16g" M4, "h17g" M5)
@@ -41,7 +41,9 @@ public:
     bool ready() const { return ready_; }
     int num_layers() const { return num_layers_; }
     int num_pieces() const { return num_pieces_; }
-    int block_rows() const { return block_rows_; } // typically 256
+    int block_rows() const { return block_rows_; } // 256, 64, or 32 (auto-detected from L0 model.mil)
+    int active_subs() const { return active_subs_; } // clamp(512 / block_rows_, 1, MAX_SUBS)
+    bool is_conv4d() const { return is_conv4d_; } // true for 4D [1, C, 1, S] conv1x1 planar IOSurfaces, false for 2D [S, C]
     int hidden_width() const { return hidden_width_; }
     int packed_width() const { return packed_width_; }
     double load_time_ms() const { return load_time_ms_; }
@@ -92,6 +94,8 @@ private:
     int num_layers_ = 0;
     int num_pieces_ = 1;
     int block_rows_ = 256;
+    int active_subs_ = 2;
+    bool is_conv4d_ = false;
     int hidden_width_ = 5120;
     int packed_width_ = 5184;
     std::string tag_;
@@ -118,7 +122,7 @@ private:
     bool warmup_started_ = false;
     std::string warmup_err_;
 
-    IoSurfaceBinding create_iosurface_io(int rows, int cols);
+    IoSurfaceBinding create_iosurface_io(int seq_rows, int channels, bool conv4d);
     void destroy_iosurface_io(IoSurfaceBinding& b);
     void cleanup_iosurfaces() noexcept;
     void run_warmup_4deep();
