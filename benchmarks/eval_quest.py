@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Complete Honest Verification for #6 Quest Query-Aware Block-Sparse Attention:
-  1. Exact 4k Dense re-check (after gating dual_probe on pre_pos >= 8192) -> updates hardening_results.json 4k row
-  2. 32k-prefix WikiText-2 PPL + Full-Vocab KL + Top-1/Top-5 (Dense vs Quest-8192 [4x sparse] vs Quest-12288)
-  3. Clean Isolated Fresh-Server Sweep at 32k / 64k / 128k for Quest(8192) with BOTH top + 50%-depth mid-haystack needles!
+Quality & Long-Context Evaluation for Quest Query-Aware Block-Sparse Attention:
+  1. Exact 4k Dense baseline check
+  2. 32k-prefix WikiText-2 PPL + Full-Vocab KL + Top-1/Top-5 (Dense vs Quest-8192 vs Quest-12288)
+  3. Isolated fresh-server sweep at 32k / 64k / 128k for Quest(8192) with top + mid-haystack needles
 """
+import argparse
 import json
 import os
 import re
@@ -19,7 +20,7 @@ import harden_suite as hs
 def run_single_ctx(label, n_tok, corpus_ids, tok, sparse_budget, mid_needle=True):
     cmd = [
         hs.BIN, "serve", "--model", hs.MODEL,
-        "--ane-tag", "hf4", "--ane-share",
+        "--ane-tag", "auto", "--ane-share",
         "--max-seq", "131072", "--kv-bits", "8",
         "--host", "127.0.0.1", "--port", str(hs.PORT),
     ]
@@ -58,7 +59,7 @@ def run_single_ctx(label, n_tok, corpus_ids, tok, sparse_budget, mid_needle=True
                     f"First state the exact Reference code from the top of this message, then write a concise 200-word technical summary of the themes above."
                 )
             r = hs.stream_chat(mid, [{"role": "user", "content": prompt}], 256, temp=0.0, timeout=1500)
-            fp_gb, rss_gb = hs.measure_mem(proc.pid)
+            mem = hs.measure_mem(proc.pid)
             hit_top = needle_top in r["text"]
             hit_mid = (needle_mid in r["text"]) if mid_needle else True
         finally:
@@ -68,7 +69,7 @@ def run_single_ctx(label, n_tok, corpus_ids, tok, sparse_budget, mid_needle=True
     with open(log_path) as lf_r:
         req_lines = [l for l in lf_r if "[req]" in l and "prompt=15" not in l]
     if req_lines:
-        m = re.search(r"mtp=(\d+)/(\d+)\(\d+%,pld=(\d+)\)", req_lines[-1])
+        m = re.search(r"(?:spec|mtp)=(\d+)/(\d+)\(\d+%,pld=(\d+)\)", req_lines[-1])
         if m:
             acc, dft, pld = int(m.group(1)), int(m.group(2)), int(m.group(3))
     rounds = max(1, r["ctok"] - acc)
@@ -89,27 +90,39 @@ def run_single_ctx(label, n_tok, corpus_ids, tok, sparse_budget, mid_needle=True
         "ms_per_round": ms_per_round,
         "tok_per_round": tok_per_round,
         "avg_m": avg_m,
-        "mtp_accepted": acc,
-        "mtp_drafted": dft,
+        "spec_accepted": acc,
+        "spec_drafted": dft,
         "pld_hits": pld,
         "needle_top_recalled": hit_top,
         "needle_mid_recalled": hit_mid,
         "needle_recalled": hit_top and hit_mid,
-        "private_fp_gb": fp_gb,
-        "rss_gb": rss_gb,
-        "total_sys_gb": round(fp_gb + hs.SHARED_HWX_GB, 2),
+        "phys_footprint_gib": mem["phys_footprint_gib"],
+        "neural_gib": mem["neural_gib"],
+        "total_phys_gib": mem["total_phys_gib"],
+        "rss_gib": mem["rss_gib"],
         "sample_head": r["text"].strip()[:160],
     }
     print(
         f"  [{tag:<14}] ptok={row['prompt_tokens']:>6} | PF={row['prefill_tps']:>5.1f} tok/s ({row['ttft_s']:>6.2f}s)"
         f" | Dec={row['decode_tps']:>5.1f} tok/s ({ms_per_round:>5.1f} ms/rnd, {tok_per_round:.2f} tok/rnd, M={avg_m:.2f}, pld={pld})"
-        f" | top={hit_top} mid={hit_mid} | FP={fp_gb:.2f} GB | TotRAM={row['total_sys_gb']:.2f} GB",
+        f" | top={hit_top} mid={hit_mid} | FP={mem['phys_footprint_gib']:.2f} + Neu={mem['neural_gib']:.2f} = {mem['total_phys_gib']:.2f} GiB",
         flush=True,
     )
     return row
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Evaluate Quest block-sparse attention quality & long-context scaling.")
+    ap.add_argument("--model", default=hs.MODEL, help="Path to local model directory (or set MOMETAL_MODEL)")
+    ap.add_argument("--binary", default=hs.BIN, help="Path to mometal binary")
+    ap.add_argument("--port", type=int, default=hs.PORT, help="Local HTTP server port")
+    args = ap.parse_args()
+    hs.MODEL = args.model
+    hs.BIN = args.binary
+    hs.PORT = args.port
+    hs.URL = f"http://127.0.0.1:{hs.PORT}"
+    hs.require_model()
+
     tok = hs.AutoTokenizer.from_pretrained(hs.MODEL)
     ds = hs.load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
     raw_text = "\n\n".join(x["text"] for x in ds if len(x["text"].strip()) > 60)
@@ -120,8 +133,8 @@ def main():
     out_path = os.path.join(hs.OUT_DIR, "quest_full_results.json")
     full = json.load(open(out_path)) if os.path.exists(out_path) else {}
 
-    # 1. Re-verify exact 4k Dense row after gating dual_probe on pre_pos >= 8192
-    print("\n=== [1] EXACT 4k DENSE RE-CHECK (pre_pos >= 8192 gate) ===", flush=True)
+    # 1. Exact 4k Dense baseline check
+    print("\n=== [1] EXACT 4k DENSE BASELINE ===", flush=True)
     r4k = run_single_ctx("4k", 4000, corpus_ids, tok, sparse_budget=0, mid_needle=False)
     full["dense_4k_recheck"] = r4k
     hr_path = os.path.join(hs.OUT_DIR, "hardening_results.json")
@@ -135,8 +148,8 @@ def main():
             json.dump(hr, open(hr_path, "w"), indent=2)
     json.dump(full, open(out_path, "w"), indent=2)
 
-    # 2. 32k-Prefix WikiText-2 PPL + Exact KL + Top-1/Top-5 (4x sparsity check!)
-    print("\n=== [2] 32k-PREFIX WIKITEXT-2 PPL + KL (Dense vs Quest 8192 [4x] vs Quest 12288) ===", flush=True)
+    # 2. 32k-Prefix WikiText-2 PPL + Exact KL + Top-1/Top-5
+    print("\n=== [2] 32k-PREFIX WIKITEXT-2 PPL + KL (Dense vs Quest 8192 vs Quest 12288) ===", flush=True)
     wt32_path = os.path.join(hs.OUT_DIR, "wt2_32k.txt")
     ref32_path = os.path.join(hs.OUT_DIR, "wt2_32k_dense.ref")
     with open(wt32_path, "w") as f:
@@ -169,7 +182,7 @@ def main():
     if os.path.exists(ref32_path):
         os.remove(ref32_path)
 
-    # 3. Clean Isolated Quest(8192) Sweep (32k / 64k / 128k) with BOTH top + 50%-depth mid-haystack needles!
+    # 3. Clean Isolated Quest(8192) Sweep (32k / 64k / 128k) with top + mid-haystack needles
     print("\n=== [3] QUEST(8192) CLEAN ISOLATED SWEEP (32k / 64k / 128k, Top + 50% Mid Needles) ===", flush=True)
     sweep_rows = []
     for label, n_tok in [("32k", 32500), ("64k", 65000), ("128k", 126500)]:

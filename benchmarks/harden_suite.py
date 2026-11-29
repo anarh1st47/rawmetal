@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Hardening Verification Suite for metal-infer (1-copy 64/64 ANE-Share)
+Quality & Reliability Verification Suite for mometal (Single-Copy ANE-Share + KV8).
 Covers:
   1. WikiText-2 Perplexity, Full-Vocab KL Divergence, Top-1 & Top-5 Agreement
-     (Exact g64 BF16-KV vs 1-Copy ANE-Share BF16-KV vs 1-Copy ANE-Share KV8)
-  2. Full HumanEval (164 problems, T=0.0) pass@1: Exact g64 vs 1-Copy ANE-Share KV8
-  3. Matched-KV control (BF16 KV vs KV8) + 3x repeated variance trials on 1-Copy ANE-Share
-  4. Long-context sweep (4k / 16k / 32k / 64k / 128k) on 1-Copy ANE-Share KV8
+     (Exact g64 FP16-KV vs Single-Copy ANE-Share FP16-KV vs Single-Copy ANE-Share KV8)
+  2. HumanEval (164 problems, greedy T=0.0) pass@1: Exact g64 vs Single-Copy ANE-Share KV8
+  3. Matched-KV control (FP16 KV vs KV8) + 3x repeated variance trials on Single-Copy ANE-Share
+  4. Long-context sweep (4k / 16k / 32k / 64k / 128k) on Single-Copy ANE-Share KV8
 """
+import argparse
 import json
 import math
 import os
@@ -25,13 +26,19 @@ from datasets import load_dataset
 from transformers import AutoTokenizer
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL = os.environ.get("MOMETAL_MODEL", os.path.expanduser("~/models/qwen38-pi-adapted-mlx4"))
+MODEL = os.environ.get("MOMETAL_MODEL", "")
 BIN = os.environ.get("MOMETAL_BIN", os.path.join(REPO_DIR, "build", "mometal"))
 OUT_DIR = os.environ.get("MOMETAL_OUT_DIR", os.path.join(REPO_DIR, "benchmarks", "out"))
 os.makedirs(OUT_DIR, exist_ok=True)
-PORT = 8098
+PORT = int(os.environ.get("MOMETAL_PORT", "8098"))
 URL = f"http://127.0.0.1:{PORT}"
 GIB = float(1024 ** 3)
+
+
+def require_model():
+    if not MODEL:
+        raise SystemExit("Error: pass --model <dir> or set MOMETAL_MODEL=<dir>.")
+    return MODEL
 
 
 def measure_mem(pid):
@@ -194,8 +201,8 @@ def run_wikitext_ppl():
     ref_bin = os.path.join(OUT_DIR, "wt2_ref_g64.bin")
     configs = [
         ("exact_g64_bf16", ["--ane-models", "none", "--kv-bits", "16", "--save-ref", ref_bin]),
-        ("ane_share_hf4_bf16", ["--ane-tag", "hf4", "--ane-share", "--kv-bits", "16", "--eval-ref", ref_bin]),
-        ("ane_share_hf4_kv8", ["--ane-tag", "hf4", "--ane-share", "--kv-bits", "8", "--eval-ref", ref_bin]),
+        ("ane_share_auto_bf16", ["--ane-tag", "auto", "--ane-share", "--kv-bits", "16", "--eval-ref", ref_bin]),
+        ("ane_share_auto_kv8", ["--ane-tag", "auto", "--ane-share", "--kv-bits", "8", "--eval-ref", ref_bin]),
     ]
     res = {}
     for cid, extra in configs:
@@ -253,7 +260,7 @@ def run_humaneval():
 
     configs = [
         ("exact_g64_bf16", [BIN, "serve", "--model", MODEL, "--ane-models", "none", "--max-seq", "8192", "--kv-bits", "16", "--host", "127.0.0.1", "--port", str(PORT)]),
-        ("ane_share_hf4_kv8", [BIN, "serve", "--model", MODEL, "--ane-tag", "hf4", "--ane-share", "--max-seq", "8192", "--kv-bits", "8", "--host", "127.0.0.1", "--port", str(PORT)]),
+        ("ane_share_auto_kv8", [BIN, "serve", "--model", MODEL, "--ane-tag", "auto", "--ane-share", "--max-seq", "8192", "--kv-bits", "8", "--host", "127.0.0.1", "--port", str(PORT)]),
     ]
     results = {}
     for cid, cmd in configs:
@@ -300,7 +307,7 @@ def run_humaneval():
 
     # Compare per-problem agreement
     o_ref = {x["task_id"]: x["passed"] for x in results["exact_g64_bf16"]["outcomes"]}
-    o_sh = {x["task_id"]: x["passed"] for x in results["ane_share_hf4_kv8"]["outcomes"]}
+    o_sh = {x["task_id"]: x["passed"] for x in results["ane_share_auto_kv8"]["outcomes"]}
     both_pass = sum(1 for k in o_ref if o_ref[k] and o_sh[k])
     only_ref = sum(1 for k in o_ref if o_ref[k] and not o_sh[k])
     only_sh = sum(1 for k in o_ref if not o_ref[k] and o_sh[k])
@@ -308,7 +315,7 @@ def run_humaneval():
     results["agreement"] = {
         "both_pass": both_pass,
         "only_g64_pass": only_ref,
-        "only_hf4_pass": only_sh,
+        "only_ane_pass": only_sh,
         "both_fail": both_fail,
         "exact_outcome_match_pct": round(100.0 * (both_pass + both_fail) / len(problems), 2),
     }
@@ -365,7 +372,7 @@ def run_kv_control_and_3x():
     ]:
         cmd = [
             BIN, "serve", "--model", MODEL,
-            "--ane-tag", "hf4", "--ane-share",
+            "--ane-tag", "auto", "--ane-share",
             "--max-seq", str(max_seq), "--kv-bits", str(kv_bits),
             "--cache-dir", os.path.join(cache_dir, cid),
             "--host", "127.0.0.1", "--port", str(PORT),
@@ -449,7 +456,7 @@ def run_long_context_sweep():
 
     cmd = [
         BIN, "serve", "--model", MODEL,
-        "--ane-tag", "hf4", "--ane-share",
+        "--ane-tag", "auto", "--ane-share",
         "--max-seq", "131072", "--kv-bits", "8",
         "--host", "127.0.0.1", "--port", str(PORT),
     ]
@@ -478,12 +485,12 @@ def run_long_context_sweep():
             finally:
                 kill_tree(proc)
 
-        # Parse exact MTP round stats from server log
+        # Parse exact speculative round stats from server log
         acc = dft = pld = 0
         with open(log_path) as lf_r:
             req_lines = [l for l in lf_r if "[req]" in l and "prompt=15" not in l]
         if req_lines:
-            m = re.search(r"mtp=(\d+)/(\d+)\(\d+%,pld=(\d+)\)", req_lines[-1])
+            m = re.search(r"(?:spec|mtp)=(\d+)/(\d+)\(\d+%,pld=(\d+)\)", req_lines[-1])
             if m:
                 acc, dft, pld = int(m.group(1)), int(m.group(2)), int(m.group(3))
         rounds = max(1, r["ctok"] - acc)
@@ -538,7 +545,7 @@ def run_cold_3x_variance():
         tcache = os.path.join(cache_dir, f"t{t}")
         cmd = [
             BIN, "serve", "--model", MODEL,
-            "--ane-tag", "hf4", "--ane-share",
+            "--ane-tag", "auto", "--ane-share",
             "--max-seq", "131072", "--kv-bits", "8",
             "--cache-dir", tcache,
             "--host", "127.0.0.1", "--port", str(PORT),
@@ -612,7 +619,23 @@ def run_cold_3x_variance():
 
 
 def main():
-    steps = set(sys.argv[1:]) if len(sys.argv) > 1 else {"ppl", "kv3x", "cold3x", "longctx", "humaneval"}
+    global MODEL, BIN, PORT, URL, OUT_DIR
+    ap = argparse.ArgumentParser(description="mometal quality & long-context verification suite.")
+    ap.add_argument("--model", default=MODEL, help="Path to local model directory (or set MOMETAL_MODEL)")
+    ap.add_argument("--binary", default=BIN, help="Path to mometal binary")
+    ap.add_argument("--port", type=int, default=PORT, help="Local HTTP server port")
+    ap.add_argument("--out-dir", default=OUT_DIR, help="Output directory for logs and JSON results")
+    ap.add_argument("steps", nargs="*", help="Subset of steps: ppl kv3x cold3x longctx humaneval")
+    args = ap.parse_args()
+    MODEL = args.model
+    BIN = args.binary
+    PORT = args.port
+    URL = f"http://127.0.0.1:{PORT}"
+    OUT_DIR = args.out_dir
+    os.makedirs(OUT_DIR, exist_ok=True)
+    require_model()
+
+    steps = set(args.steps) if args.steps else {"ppl", "kv3x", "cold3x", "longctx", "humaneval"}
     out_path = os.path.join(OUT_DIR, "hardening_results.json")
     all_res = json.load(open(out_path)) if os.path.exists(out_path) else {}
 

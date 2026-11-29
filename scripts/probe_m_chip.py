@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
                 } else {
                     printf("  [FAIL] %-16s (%s): %s\n", [[path lastPathComponent] UTF8String], vstr,
                            err ? [[err localizedDescription] UTF8String] : "unknown");
-                    if (v == 0) failed++;
+                    failed++;
                 }
             }
         }
@@ -349,7 +349,7 @@ def main():
     ane = detect_ane_info()
     print(f"  Chip: {chip} | macOS {platform.mac_ver()[0]} ({platform.machine()})")
     print(f"  ANE:  arch={ane['arch']} | numANEs={ane['num_anes']} | cores={ane['cores']}")
-    rec = "lut4" if ane["arch"].startswith(("h13", "h14", "h15")) else "hf4"
+    rec = "nf4" if ane["arch"].startswith(("h13", "h14", "h15")) else "hf4"
     print(f"  Recommended mometal single-copy format: --format {rec}")
 
     print("\n=== 2. Metal 3.0 Shader Compilation ===")
