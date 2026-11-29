@@ -7,11 +7,8 @@ inline float bf16_to_f32(ushort bits) {
 }
 
 inline ushort vis_load_u16(const device uchar* base, ulong idx) {
-    if ((ulong(base) & 1ul) == 0ul) {
-        return ((const device ushort*)base)[idx];
-    }
     const device uchar* p = base + (idx << 1);
-    return ushort(p[0]) | (ushort(p[1]) << 8);
+    return as_type<ushort>(uchar2(*(const device packed_uchar2*)p));
 }
 
 inline float vis_load_bf16_f32(const device uchar* base, ulong idx) {
@@ -20,8 +17,15 @@ inline float vis_load_bf16_f32(const device uchar* base, ulong idx) {
 
 inline ushort f32_to_bf16_rne(float v) {
     uint u = as_type<uint>(v);
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        return ushort((u >> 16) | ((u & 0x007FFFFFu) ? 0x0040u : 0u));
+    }
     uint r = u + 0x7FFFu + ((u >> 16) & 1u);
     return ushort(r >> 16);
+}
+
+inline half vis_f32_to_f16_clamped(float v) {
+    return half(clamp(v, -65504.0f, 65504.0f));
 }
 
 #if __METAL_VERSION__ >= 310
@@ -83,34 +87,23 @@ inline bfloat vis_load_bf16(const device uchar* base, ulong idx) {
 
 inline void vis_load_bf16x16(const device uchar* p_bytes, threadgroup bfloat4* dst4) {
     ulong addr = ulong(p_bytes);
-    uint sh = uint(addr & 3ul);
     if ((addr & 7ul) == 0ul) {
         const device bfloat4* wp = (const device bfloat4*)p_bytes;
         dst4[0] = wp[0]; dst4[1] = wp[1]; dst4[2] = wp[2]; dst4[3] = wp[3];
-    } else if (sh == 0u) {
+    } else if ((addr & 3ul) == 0ul) {
         const device uint* wp = (const device uint*)p_bytes;
         dst4[0] = as_type<bfloat4>(uint2(wp[0], wp[1]));
         dst4[1] = as_type<bfloat4>(uint2(wp[2], wp[3]));
         dst4[2] = as_type<bfloat4>(uint2(wp[4], wp[5]));
         dst4[3] = as_type<bfloat4>(uint2(wp[6], wp[7]));
     } else {
-        const device uint* wp = (const device uint*)(addr & ~3ul);
-        uint s8 = sh << 3;
-        uint r8 = 32u - s8;
-        uint w0 = wp[0], w1 = wp[1], w2 = wp[2], w3 = wp[3], w4 = wp[4];
-        uint w5 = wp[5], w6 = wp[6], w7 = wp[7], w8 = wp[8];
-        uint u0 = (w0 >> s8) | (w1 << r8);
-        uint u1 = (w1 >> s8) | (w2 << r8);
-        uint u2 = (w2 >> s8) | (w3 << r8);
-        uint u3 = (w3 >> s8) | (w4 << r8);
-        uint u4 = (w4 >> s8) | (w5 << r8);
-        uint u5 = (w5 >> s8) | (w6 << r8);
-        uint u6 = (w6 >> s8) | (w7 << r8);
-        uint u7 = (w7 >> s8) | (w8 << r8);
-        dst4[0] = as_type<bfloat4>(uint2(u0, u1));
-        dst4[1] = as_type<bfloat4>(uint2(u2, u3));
-        dst4[2] = as_type<bfloat4>(uint2(u4, u5));
-        dst4[3] = as_type<bfloat4>(uint2(u6, u7));
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; i++) {
+            const device uchar* q = p_bytes + (i << 3);
+            uint u0 = as_type<uint>(uchar4(*(const device packed_uchar4*)q));
+            uint u1 = as_type<uint>(uchar4(*(const device packed_uchar4*)(q + 4)));
+            dst4[i] = as_type<bfloat4>(uint2(u0, u1));
+        }
     }
 }
 
@@ -200,6 +193,15 @@ inline void vis_bf16_gemm_native_impl(
     uint fm  = (qid & 4u) + ((lane >> 1) & 3u);
     uint fn  = (qid & 2u) * 2u + (lane & 1u) * 2u;
 
+    float b0_vec[4], b1_vec[4];
+    #pragma clang loop unroll(full)
+    for (uint in_ = 0; in_ < 4u; in_++) {
+        uint gn0 = n0 + sg_n + 8u * in_ + fn;
+        b0_vec[in_] = (p.has_bias && gn0 < p.N)      ? vis_load_bf16_f32(bias, gn0)      : 0.0f;
+        b1_vec[in_] = (p.has_bias && gn0 + 1u < p.N) ? vis_load_bf16_f32(bias, gn0 + 1u) : 0.0f;
+    }
+    const bool n_even = ((p.N & 1u) == 0u);
+
     #pragma clang loop unroll(full)
     for (uint im = 0; im < 4u; im++) {
         uint gm = m0 + sg_m + 8u * im + fm;
@@ -208,35 +210,34 @@ inline void vis_bf16_gemm_native_impl(
             #pragma clang loop unroll(full)
             for (uint in_ = 0; in_ < 4u; in_++) {
                 uint gn0 = n0 + sg_n + 8u * in_ + fn;
-                float v0 = acc[im][in_].thread_elements()[0];
-                float v1 = acc[im][in_].thread_elements()[1];
-                if (p.has_bias) {
-                    if (gn0 < p.N)      v0 += vis_load_bf16_f32(bias, gn0);
-                    if (gn0 + 1u < p.N) v1 += vis_load_bf16_f32(bias, gn0 + 1u);
-                }
+                float v0 = acc[im][in_].thread_elements()[0] + b0_vec[in_];
+                float v1 = acc[im][in_].thread_elements()[1] + b1_vec[in_];
                 if (ACT == 1) {
                     v0 = gelu_tanh_f32(v0);
                     v1 = gelu_tanh_f32(v1);
-                    if (gn0 + 1u < p.N) {
+                    if (n_even && gn0 + 1u < p.N) {
                         *((device bfloat2*)(yr + gn0)) = bfloat2(bfloat(v0), bfloat(v1));
-                    } else if (gn0 < p.N) {
-                        yr[gn0] = OutT(v0);
+                    } else {
+                        if (gn0 < p.N)      yr[gn0]      = OutT(v0);
+                        if (gn0 + 1u < p.N) yr[gn0 + 1u] = OutT(v1);
                     }
                 } else if (ACT == 2) {
                     v0 = gelu_exact_f32(v0);
                     v1 = gelu_exact_f32(v1);
-                    if (gn0 + 1u < p.N) {
+                    if (n_even && gn0 + 1u < p.N) {
                         *((device bfloat2*)(yr + gn0)) = bfloat2(bfloat(v0), bfloat(v1));
-                    } else if (gn0 < p.N) {
-                        yr[gn0] = OutT(v0);
+                    } else {
+                        if (gn0 < p.N)      yr[gn0]      = OutT(v0);
+                        if (gn0 + 1u < p.N) yr[gn0 + 1u] = OutT(v1);
                     }
                 } else {
-                    if (gn0 + 1u < p.N) {
+                    if (n_even && gn0 + 1u < p.N) {
                         device float2* yp = (device float2*)(yr + gn0);
                         float2 vv = float2(v0, v1);
                         *yp = p.add_residual ? (*yp + vv) : vv;
-                    } else if (gn0 < p.N) {
-                        yr[gn0] = p.add_residual ? (yr[gn0] + OutT(v0)) : OutT(v0);
+                    } else {
+                        if (gn0 < p.N)      yr[gn0]      = p.add_residual ? (yr[gn0] + OutT(v0))      : OutT(v0);
+                        if (gn0 + 1u < p.N) yr[gn0 + 1u] = p.add_residual ? (yr[gn0 + 1u] + OutT(v1)) : OutT(v1);
                     }
                 }
             }
@@ -335,8 +336,8 @@ inline void vis_bf16_gemm_m30_impl(
         #pragma clang loop unroll(full)
         for (uint i = 0; i < 16u; i++) {
             uint kc = c_blk + i;
-            sA[r_loc][kc] = (gm_ok && kc < k_rem) ? half(bf16_to_f32(x_base[k0 + kc])) : half(0.0h);
-            sB[r_loc][kc] = (gn_ok && kc < k_rem) ? half(vis_load_bf16_f32(w_base, k0 + kc)) : half(0.0h);
+            sA[r_loc][kc] = (gm_ok && kc < k_rem) ? vis_f32_to_f16_clamped(bf16_to_f32(x_base[k0 + kc])) : half(0.0h);
+            sB[r_loc][kc] = (gn_ok && kc < k_rem) ? vis_f32_to_f16_clamped(vis_load_bf16_f32(w_base, k0 + kc)) : half(0.0h);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -361,6 +362,15 @@ inline void vis_bf16_gemm_m30_impl(
     uint fm  = (qid & 4u) + ((lane >> 1) & 3u);
     uint fn  = (qid & 2u) * 2u + (lane & 1u) * 2u;
 
+    float b0_vec[4], b1_vec[4];
+    #pragma clang loop unroll(full)
+    for (uint in_ = 0; in_ < 4u; in_++) {
+        uint gn0 = n0 + sg_n + 8u * in_ + fn;
+        b0_vec[in_] = (p.has_bias && gn0 < p.N)      ? vis_load_bf16_f32(bias, gn0)      : 0.0f;
+        b1_vec[in_] = (p.has_bias && gn0 + 1u < p.N) ? vis_load_bf16_f32(bias, gn0 + 1u) : 0.0f;
+    }
+    const bool n_even = ((p.N & 1u) == 0u);
+
     #pragma clang loop unroll(full)
     for (uint im = 0; im < 4u; im++) {
         uint gm = m0 + sg_m + 8u * im + fm;
@@ -369,35 +379,34 @@ inline void vis_bf16_gemm_m30_impl(
             #pragma clang loop unroll(full)
             for (uint in_ = 0; in_ < 4u; in_++) {
                 uint gn0 = n0 + sg_n + 8u * in_ + fn;
-                float v0 = acc[im][in_].thread_elements()[0];
-                float v1 = acc[im][in_].thread_elements()[1];
-                if (p.has_bias) {
-                    if (gn0 < p.N)      v0 += vis_load_bf16_f32(bias, gn0);
-                    if (gn0 + 1u < p.N) v1 += vis_load_bf16_f32(bias, gn0 + 1u);
-                }
+                float v0 = acc[im][in_].thread_elements()[0] + b0_vec[in_];
+                float v1 = acc[im][in_].thread_elements()[1] + b1_vec[in_];
                 if (ACT == 1) {
                     v0 = gelu_tanh_f32(v0);
                     v1 = gelu_tanh_f32(v1);
-                    if (gn0 + 1u < p.N) {
+                    if (n_even && gn0 + 1u < p.N) {
                         *((device ushort2*)(yr + gn0)) = ushort2(f32_to_bf16_rne(v0), f32_to_bf16_rne(v1));
-                    } else if (gn0 < p.N) {
-                        yr[gn0] = f32_to_bf16_rne(v0);
+                    } else {
+                        if (gn0 < p.N)      yr[gn0]      = f32_to_bf16_rne(v0);
+                        if (gn0 + 1u < p.N) yr[gn0 + 1u] = f32_to_bf16_rne(v1);
                     }
                 } else if (ACT == 2) {
                     v0 = gelu_exact_f32(v0);
                     v1 = gelu_exact_f32(v1);
-                    if (gn0 + 1u < p.N) {
+                    if (n_even && gn0 + 1u < p.N) {
                         *((device ushort2*)(yr + gn0)) = ushort2(f32_to_bf16_rne(v0), f32_to_bf16_rne(v1));
-                    } else if (gn0 < p.N) {
-                        yr[gn0] = f32_to_bf16_rne(v0);
+                    } else {
+                        if (gn0 < p.N)      yr[gn0]      = f32_to_bf16_rne(v0);
+                        if (gn0 + 1u < p.N) yr[gn0 + 1u] = f32_to_bf16_rne(v1);
                     }
                 } else {
-                    if (gn0 + 1u < p.N) {
+                    if (n_even && gn0 + 1u < p.N) {
                         device float2* yp = (device float2*)(yr + gn0);
                         float2 vv = float2(v0, v1);
                         *yp = p.add_residual ? (*yp + vv) : vv;
-                    } else if (gn0 < p.N) {
-                        yr[gn0] = p.add_residual ? (yr[gn0] + OutT(v0)) : OutT(v0);
+                    } else {
+                        if (gn0 < p.N)      yr[gn0]      = p.add_residual ? (yr[gn0] + OutT(v0))      : OutT(v0);
+                        if (gn0 + 1u < p.N) yr[gn0 + 1u] = p.add_residual ? (yr[gn0 + 1u] + OutT(v1)) : OutT(v1);
                     }
                 }
             }
@@ -484,7 +493,7 @@ kernel void vis_add_pos_and_norm_f16(
     float4 wt = pos_wt[row];
 
     threadgroup float smem[32];
-    uint sg = tid >> 5, lane = tid & 31u, nsg = tg_size >> 5;
+    uint sg = tid >> 5, lane = tid & 31u, nsg = (tg_size + 31u) >> 5;
 
     if (p.D <= 1280u && tg_size == 256u) {
         float vals[5];
@@ -600,7 +609,7 @@ kernel void vis_layernorm_f16(
     device vis_bf16_t*  op = out + (ulong)row * p.D;
 
     threadgroup float smem[32];
-    uint sg = tid >> 5, lane = tid & 31u, nsg = tg_size >> 5;
+    uint sg = tid >> 5, lane = tid & 31u, nsg = (tg_size + 31u) >> 5;
 
     if (p.D <= 1280u && tg_size == 256u) {
         float vals[5];
@@ -705,35 +714,38 @@ kernel void vis_qkv_rope_split(
     device half*        v_out     [[buffer(4)]],
     constant VisAttnParams& p     [[buffer(5)]],
     uint t                        [[threadgroup_position_in_grid]],
-    uint tid                      [[thread_position_in_threadgroup]]
+    uint tid                      [[thread_position_in_threadgroup]],
+    uint tg_size                  [[threads_per_threadgroup]]
 ) {
     uint half_d = p.Dh >> 1;
-    if (t >= p.N || tid >= half_d) return;
-
-    float freq = rot_freqs[(ulong)t * half_d + tid];
-    float c = cos(freq);
-    float s = sin(freq);
+    if (t >= p.N) return;
 
     ulong hd = (ulong)p.H * p.Dh;
     ulong qkv_base = (ulong)t * (3u * hd);
 
-    // Write Q, K, V in contiguous Head-Major [H, N, Dh] layout for 100% coalesced FlashAttention!
-    for (uint h = 0; h < p.H; h++) {
-        ulong h_off   = (ulong)h * p.Dh;
-        ulong dst_off = ((ulong)h * p.N + t) * p.Dh;
+    for (uint d = tid; d < half_d; d += tg_size) {
+        float freq = rot_freqs[(ulong)t * half_d + d];
+        float c;
+        float s = sincos(freq, c);
 
-        float q0 = qkv[qkv_base + h_off + tid];
-        float q1 = qkv[qkv_base + h_off + half_d + tid];
-        q_out[dst_off + tid]          = half(fma(q0, c, -q1 * s));
-        q_out[dst_off + half_d + tid] = half(fma(q1, c,  q0 * s));
+        // Write Q, K, V in contiguous Head-Major [H, N, Dh] layout for 100% coalesced FlashAttention!
+        for (uint h = 0; h < p.H; h++) {
+            ulong h_off   = (ulong)h * p.Dh;
+            ulong dst_off = ((ulong)h * p.N + t) * p.Dh;
 
-        float k0 = qkv[qkv_base + hd + h_off + tid];
-        float k1 = qkv[qkv_base + hd + h_off + half_d + tid];
-        k_out[dst_off + tid]          = half(fma(k0, c, -k1 * s));
-        k_out[dst_off + half_d + tid] = half(fma(k1, c,  k0 * s));
+            float q0 = qkv[qkv_base + h_off + d];
+            float q1 = qkv[qkv_base + h_off + half_d + d];
+            q_out[dst_off + d]          = vis_f32_to_f16_clamped(fma(q0, c, -q1 * s));
+            q_out[dst_off + half_d + d] = vis_f32_to_f16_clamped(fma(q1, c,  q0 * s));
 
-        v_out[dst_off + tid]          = half(qkv[qkv_base + 2u * hd + h_off + tid]);
-        v_out[dst_off + half_d + tid] = half(qkv[qkv_base + 2u * hd + h_off + half_d + tid]);
+            float k0 = qkv[qkv_base + hd + h_off + d];
+            float k1 = qkv[qkv_base + hd + h_off + half_d + d];
+            k_out[dst_off + d]          = vis_f32_to_f16_clamped(fma(k0, c, -k1 * s));
+            k_out[dst_off + half_d + d] = vis_f32_to_f16_clamped(fma(k1, c,  k0 * s));
+
+            v_out[dst_off + d]          = vis_f32_to_f16_clamped(qkv[qkv_base + 2u * hd + h_off + d]);
+            v_out[dst_off + half_d + d] = vis_f32_to_f16_clamped(qkv[qkv_base + 2u * hd + h_off + half_d + d]);
+        }
     }
 }
 
@@ -770,12 +782,11 @@ kernel void vis_flash_attn_f16(
     const device half* k_head = k_in + ((ulong)h * p.N + p.seq_start) * D;
     const device half* v_head = v_in + ((ulong)h * p.N + p.seq_start) * D;
 
-    threadgroup half  sQ[BQ][DS];  // 4,864 B
-    threadgroup half  sKV[BK][DS]; // 4,864 B
-    threadgroup float sS[BQ][BK];  // 4,096 B
-    threadgroup half  sP[BQ][36];  // 2,304 B
-    threadgroup float sAlpha[BQ];  //   128 B
-    threadgroup float sInvL[BQ];   //   128 B -> Total 16,384 B EXACTLY (2 TGs/core!)
+    threadgroup half  sQ[BQ][DS];      // 4,864 B
+    threadgroup half  sKV[BK][DS];     // 4,864 B
+    threadgroup float sS[BQ][BK + 1u]; // 4,224 B (+1 padding eliminates 8-way bank conflicts!)
+    threadgroup half  sP[BQ][36];      // 2,304 B
+    threadgroup float sRowScale[BQ];   //   128 B (aliases alpha inside loop & inv_l after loop -> 16,384 B EXACTLY!)
 
     uint r_ld = tid >> 2;          // 0..31
     uint c_ld = (tid & 3u) * 18u;  // 0, 18, 36, 54
@@ -805,8 +816,9 @@ kernel void vis_flash_attn_f16(
     }
 
     float m_row[8], l_row[8];
+    bool  has_m[8];
     #pragma clang loop unroll(full)
-    for (uint rr = 0; rr < 8u; rr++) { m_row[rr] = -INFINITY; l_row[rr] = 0.0f; }
+    for (uint rr = 0; rr < 8u; rr++) { m_row[rr] = 0.0f; l_row[rr] = 0.0f; has_m[rr] = false; }
     const float scale_log2 = p.scale * 1.4426950408889634f;
 
     for (uint kb = 0; kb < p.seq_len; kb += BK) {
@@ -862,29 +874,31 @@ kernel void vis_flash_attn_f16(
                 float score = sS[r][lane] * scale_log2;
                 float row_max = simd_max(score);
                 float m_old = m_row[rr];
-                float m_new = max(m_old, row_max);
-                float alpha = (kb == 0u) ? 0.0f : exp2(m_old - m_new);
+                float m_new = has_m[rr] ? max(m_old, row_max) : row_max;
+                float alpha = has_m[rr] ? exp2(m_old - m_new) : 0.0f;
                 float p_val = exp2(score - m_new);
                 l_row[rr] = fma(l_row[rr], alpha, simd_sum(p_val));
                 m_row[rr] = m_new;
+                has_m[rr] = true;
                 sP[r][lane] = half(p_val);
-                if (lane == 0u) sAlpha[r] = alpha;
+                if (lane == 0u) sRowScale[r] = alpha;
             }
         } else {
             #pragma clang loop unroll(full)
             for (uint rr = 0; rr < 8u; rr++) {
                 uint r = sg_m + rr;
                 bool valid = (t0 + r < p.seq_len) && (lane < tile_k);
-                float score = valid ? (sS[r][lane] * scale_log2) : -INFINITY;
-                float row_max = simd_max(score);
+                bool any_valid = simd_any(valid);
+                float score = valid ? (sS[r][lane] * scale_log2) : -3.4e38f;
+                float row_max = any_valid ? simd_max(score) : 0.0f;
                 float m_old = m_row[rr];
-                float m_new = max(m_old, row_max);
-                float alpha = (kb == 0u || m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : exp2(m_old - m_new);
+                float m_new = has_m[rr] ? (any_valid ? max(m_old, row_max) : m_old) : row_max;
+                float alpha = (has_m[rr] && any_valid) ? exp2(m_old - m_new) : (has_m[rr] ? 1.0f : 0.0f);
                 float p_val = valid ? exp2(score - m_new) : 0.0f;
                 l_row[rr] = fma(l_row[rr], alpha, simd_sum(p_val));
-                m_row[rr] = m_new;
+                if (any_valid) { m_row[rr] = m_new; has_m[rr] = true; }
                 sP[r][lane] = half(p_val);
-                if (lane == 0u) sAlpha[r] = alpha;
+                if (lane == 0u) sRowScale[r] = alpha;
             }
         }
 
@@ -901,7 +915,7 @@ kernel void vis_flash_attn_f16(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float a_row = sAlpha[sg_m + fm];
+        float a_row = sRowScale[sg_m + fm];
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 9u; j++) {
             O[j].thread_elements()[0] *= a_row;
@@ -925,14 +939,14 @@ kernel void vis_flash_attn_f16(
     if (lane == 0u) {
         #pragma clang loop unroll(full)
         for (uint rr = 0; rr < 8u; rr++) {
-            sInvL[sg_m + rr] = (l_row[rr] > 0.0f) ? (1.0f / l_row[rr]) : 0.0f;
+            sRowScale[sg_m + rr] = (l_row[rr] > 0.0f) ? (1.0f / l_row[rr]) : 0.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint lt = t0 + sg_m + fm;
     if (lt < p.seq_len) {
-        float inv_l = sInvL[sg_m + fm];
+        float inv_l = sRowScale[sg_m + fm];
         device vis_bf16_t* op = out + (ulong)(p.seq_start + lt) * out_stride + out_h_off;
         #pragma clang loop unroll(full)
         for (uint j = 0; j < 9u; j++) {

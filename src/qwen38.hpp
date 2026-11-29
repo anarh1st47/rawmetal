@@ -211,7 +211,8 @@ private:
     static constexpr uint32_t FAST_DRAFT_VOCAB = 32768u;
     static constexpr uint32_t MED_DRAFT_VOCAB  = 65536u;
     static constexpr uint32_t HI_DRAFT_VOCAB   = 151936u;
-    static constexpr uint32_t MAX_DRAFT_ROW_MAP = 73728u;
+    static constexpr uint32_t MAX_DRAFT_ROW_MAP = 160128u;
+    uint32_t draft_row_map_cap_ = MAX_DRAFT_ROW_MAP;
     bool mtp_loaded_ = false;
     bool pld_enabled_ = true;
     int mtp_depth_ = 5;           // base draft depth (1..7)
@@ -292,22 +293,42 @@ private:
     uint32_t pending_path_[16] = {};
     int      pending_win_tokens_[16] = {};
     TreeParams cur_tree_{};
-    id buf_tree_params_ = nil;   // shared 256B TreeParams buffer for pre-encoded CB #2b
-    id buf_dag_masks_   = nil;   // shared [192, 8] uint32 192-bit DAG masks for unified attention
+    id buf_tree_params_        = nil; // shared 256B TreeParams buffer for pre-encoded CB #2b
+    id buf_gdn_tree_wy_params_ = nil; // shared 112B GdnTreeWyParams buffer for pre-encoded CB #2 Tree-WY verify
+    id buf_dag_masks_          = nil; // shared [192, 8] uint32 192-bit DAG masks for unified attention
     float ema_cb2_ms_   = 0.0f;  // live GPU ms EMA (base non-attn) for MTP tree verify
     int last_t7_m_ = 0;
     bool last_t7_tree_ = false;
     static TreeParams make_tree_params(const int* parents, int n_nodes, uint32_t mask_base_pos = 0);
-    // Ping-pong MAX_VERIFY-token record buffers for Lazy Fused GDN Replay (ZERO bak_ssm_state_ -> saves 66 MB RAM!)
+    // Ping-pong MAX_VERIFY-token record buffers for Lazy Fused GDN Replay & Tree-WY Rank-L Commit
+    std::vector<int> lin_layer_index_; // layer_idx -> compact linear layer index [0..num_lin_layers_-1] (or -1)
+    int num_lin_layers_ = 0;
     std::vector<id> rec_qkv_[2]; // f32 [MAX_VERIFY, conv_dim] per linear layer
     std::vector<id> rec_a_[2];   // f32 [MAX_VERIFY, Hv] per linear layer
     std::vector<id> rec_b_[2];   // f32 [MAX_VERIFY, Hv] per linear layer
+    id buf_rec_wy_k_[2]     = {nil, nil}; // packed private f32 [num_lin, 8, Hk, Dk] for Tree-WY m8 Rank-L commit
+    id buf_rec_wy_u_[2]     = {nil, nil}; // packed private f32 [num_lin, 8, Hv, Dv] for Tree-WY m8 Rank-L commit
+    id buf_rec_wy_gamma_[2] = {nil, nil}; // packed private float2 [num_lin, 8, Hv] for Tree-WY m8 Rank-L commit
+    size_t rec_wy_k_stride_     = 0;
+    size_t rec_wy_u_stride_     = 0;
+    size_t rec_wy_gamma_stride_ = 0;
+    bool rec_slot_used_wy_[2]   = {false, false};
     int rec_slot_ = 0;           // slot holding LAST recorded verify round's projections
+    uint32_t gdn_sr_step_ = 0u;  // monotonic salt counter for unbiased BF16 SR WY commits
+
+    // Lazy Chunkwise Extended-WY GDN prefill scratch (allocated on first M >= 128 prefill)
+    id buf_gdn_wy_scratch_ = nil;
+    uint32_t gdn_wy_cap_chunks_ = 0u;
+    size_t gdn_wy_off_W_      = 0;
+    size_t gdn_wy_off_Utilde_ = 0;
+    size_t gdn_wy_off_M_      = 0;
+    size_t gdn_wy_off_decay_  = 0;
 
     // Native DFlash 2 block-diffusion speculative drafter (active when --dflash <dir> is provided)
     std::unique_ptr<DFlashEngine> dflash_;
     bool dflash_loaded_ = false;
     bool df_use_1cb_ = false;    // 1-CB GPU DFlash (bounded-V_eff lm_head + GPU CandidateSelector + verify)
+    uint32_t df_sel_top_k_ = 32u; // streaming LM-head top-K (32 captures 100% of bigram top-K mass!)
     int df_kv_len_ = 0;
     int df_ring_valid_from_ = 0; // lowest seq pos with valid K/V in df_k_cache_/df_v_cache_ (passed in sink_tokens under mask_mode==2)
     int df_pending_commit_ = 0;
@@ -334,9 +355,11 @@ private:
 
     // 32-token Content-Addressed COW Radix KV Pool + 6-slot RAM GDN Snapshot Ring
     RadixKvPool kv_pool_;
-    std::vector<uint32_t> active_kv_pages_; // logical page -> RadixKvPool slot
-    id buf_kv_page_table_ = nil;            // shared uint32 [max_pages] packed (slab<<16 | page_in_slab)
+    std::vector<uint32_t> active_kv_pages_;   // logical page -> RadixKvPool slot
+    std::vector<uint32_t> synced_page_table_; // cached packed_ids synced to buf_kv_page_table_ (dirty-only updates)
+    id buf_kv_page_table_ = nil;              // shared uint32 [max_pages] packed (slab<<16 | page_in_slab)
     uint64_t active_img_sig_ = 0u;
+    std::vector<uint64_t> active_image_hashes_;
 
     static constexpr size_t MAX_RAM_SNAPSHOTS = 6u;
     struct RamSnapshot {
@@ -361,8 +384,7 @@ private:
     uint64_t df_ring_epoch_ = 1;
     int df_ring_max_written_ = 0;
 
-    // Cached keep_warm() residency buffer set (<0.4 ms) + throttled ANE warmup
-    std::vector<id> keep_warm_bufs_;
+    // Throttled ANE warmup timestamp (keep_warm_bufs_ declared after ane_share_/vision_ for safe destruction order)
     std::chrono::steady_clock::time_point last_ane_warm_{};
     bool has_ane_warm_ = false;
 
@@ -390,10 +412,17 @@ private:
     std::function<bool()> prefill_cancel_fn_;
     bool prefill_cancelled_ = false;
     bool ane_prefill_thermal_throttled_ = false;
+    int  ane_thermal_over_streak_ = 0;
+    int  ane_thermal_under_streak_ = 0;
     BetaGeomHazardEstimator wide_hazard_est_{BetaGeomHazardEstimator::Config{
         /*init_fails=*/1.0f, /*init_trials=*/40.0f, /*decay=*/0.90f,
         /*min_trials=*/20.0f, /*lcb_z=*/0.40f, /*min_hazard=*/0.002f, /*max_hazard=*/0.15f
     }};
+    BayesRiskM1Gate m1_gate_;
+    OnlineTempCalibrator temp_cal_;
+    float last_bonus_entropy_ = -1.0f;
+    std::vector<int> cal_p_ids_;
+    std::vector<double> cal_p_probs_;
     bool turn_boundary_pending_ = false;
     int32_t last_suffix_src_pos_ = -1;
     bool    last_suffix_from_sess_ = true;
@@ -406,6 +435,18 @@ private:
     std::vector<id> wide_rec_qkv_; // lazy private f32 [wide_rec_cap_, lin_conv_dim_] per linear layer
     std::vector<id> wide_rec_a_;   // lazy private f32 [wide_rec_cap_, Hv] per linear layer
     std::vector<id> wide_rec_b_;   // lazy private f32 [wide_rec_cap_, Hv] per linear layer
+    // Lazy Wide-DAG Tree-WY (M <= 64) buffers for FP32 MMA verify + Rank-L commit
+    id buf_wide_wy_k_       = nil; // packed private f32 [num_lin, 64, Hk, Dk]
+    id buf_wide_wy_u_       = nil; // packed private f32 [num_lin, 64, Hv, Dv]
+    id buf_wide_wy_gamma_   = nil; // packed private float2 [num_lin, 64, Hv]
+    id buf_wide_wy_scratch_ = nil; // single-layer shared scratch for W, Utilde, M, decay_init (~3.8 MiB)
+    size_t wide_wy_k_stride_     = 0;
+    size_t wide_wy_u_stride_     = 0;
+    size_t wide_wy_gamma_stride_ = 0;
+    size_t wide_wy_off_W_        = 0;
+    size_t wide_wy_off_Utilde_   = 0;
+    size_t wide_wy_off_M_        = 0;
+    size_t wide_wy_off_dec_      = 0;
     id buf_wide_boundary_     = nil; // lazy private bf16 [8, Hv, Dv, Dk] (SubDAG-A -> SubDAG-B handoff)
     id buf_wide_logits_       = nil; // lazy shared f32 [WIDE_LM_STRIPE, vocab_size]
     id buf_wide_am_parts_     = nil; // lazy private ArgmaxOut [WIDE_LM_STRIPE, max_am_parts]
@@ -420,14 +461,19 @@ private:
     // Native CoreML/IOSurface ANE MLP accelerator for prefill (+ optional single-copy hf4 weight sharing!)
     std::unique_ptr<AneMlpEngine> ane_;
     std::unique_ptr<AneShareManager> ane_share_;
-    id buf_hidden_alt_ = nil; // Half-B hidden buffer for 2-half GPU || ANE pipeline
+    id buf_hidden_alt_     = nil; // Half-B hidden buffer for 2-half GPU || ANE pipeline
+    id buf_gdn_cancel_bak_ = nil; // Lazy persistent GDN rollback buffer reused across preemptible ANE chunks
 
     // Async background disk checkpoint writer thread
     std::thread save_thread_;
     std::atomic<bool> save_in_flight_{false};
+    std::atomic<uint64_t> save_tmp_seq_{0};
 
     // Native Metal Vision Tower + M-RoPE / multimodal scatter scratch (allocated lazily!)
     std::unique_ptr<QwenVisionTower> vision_;
+    // Cached keep_warm() / MTLResidencySet buffer list, destroyed BEFORE ane_share_/dflash_/vision_
+    std::vector<id> keep_warm_bufs_;
+    std::vector<id> resident_slab_bufs_; // KV slab buffers registered with ctx_.residency_set()
     id buf_mrope_pos_ = nil;    // shared int [2 * C_attn * 3]
     id buf_vis_embeds_ = nil;   // shared float [2 * C_attn * hidden_size]
     id buf_vis_rows_ = nil;     // shared uint32 [2 * C_attn]
@@ -439,6 +485,7 @@ private:
     id cur_vis_rows_buf_ = nil;
     size_t cur_vis_rows_off_ = 0;
     uint32_t cur_vis_count_ = 0;
+    int cur_chunk_end_rope_delta_ = 0;
 
     // Pre-allocated GPU scratch arena (placement heap aliases mutually-disjoint Attn/GDN, MLP, and MTP scratch!)
     id scratch_heap_ = nil;
@@ -468,6 +515,7 @@ private:
     id buf_quest_pages_ = nil;  // private uint32 [Hkv, QUEST_MAX_ACTIVE_PAGES]
     id buf_quest_counts_ = nil; // private uint32 [Hkv]
     id buf_sk_part_ = nil; // Split-K partial buffer for decode down_proj / out_proj (640 KB, stays in L2!)
+    id buf_sk_part_sq_ = nil; // Multi-TG Split-K partial sum-of-squares scratch [M * n_tiles] (~2 KiB)
     id buf_logits_ = nil;
     id buf_argmax_parts_ = nil;
     id buf_argmax_out_ = nil;
@@ -477,30 +525,48 @@ private:
     id pso_qmm_q4_ = nil;
     id pso_mma_qmm8_ = nil;
     id pso_mma_qmm8_f16x_ = nil;
+    id pso_mma_qmm8_f16x_a16_ = nil;
     id pso_mma_qmm8_f16x_sk_ = nil;
+    id pso_mma_qmm8_f16x_sk_a16_ = nil;
     id pso_mma_sk_reduce_ = nil;
     id pso_mma_sk_reduce_norm_f16_ = nil;
     id pso_mma_sk_reduce_dual_norm_f16_ = nil;
+    id pso_mma_sk_reduce_rmsnorm_mt_p1_ = nil;
+    id pso_mma_sk_reduce_rmsnorm_mt_p2_ = nil;
+    id pso_mma_sk_reduce_dual_norm_mt_p2_ = nil;
     id pso_mma_lmhead_max_f16x_ = nil;
+    id pso_mma_lmhead_max_f16x_a16_ = nil;
     id pso_mma_lmhead_max_f16x_indexed_ = nil;
     id pso_qmv_q4_f16x_max_ = nil;
+    id pso_qmv_q4_f16x_max_a16_ = nil;
     id pso_qmv_q4_f16x_indexed_max_ = nil;
     id pso_mma_qmm8_swiglu_f16_ = nil;
+    id pso_mma_qmm8_swiglu_f16_a16_ = nil;
     id pso_mma_qmm16_ = nil;
     id pso_mma_qmm16_f16x_ = nil;
+    id pso_mma_qmm16_f16x_a16_ = nil;
     id pso_mma_qmm24_f16x_ = nil;
+    id pso_mma_qmm24_f16x_a16_ = nil;
     id pso_mma_qmm16_swiglu_f16_ = nil;
+    id pso_mma_qmm16_swiglu_f16_a16_ = nil;
     id pso_mma_qmm24_swiglu_f16_ = nil;
+    id pso_mma_qmm24_swiglu_f16_a16_ = nil;
     id pso_qmm_q4_tiled_ = nil;
     id pso_qmm_q4_tiled_f16x_ = nil;
+    id pso_qmm_q4_tiled_f16x_a16_ = nil;
     id pso_qmm_q4_tiled_lmhead_max_f16x_ = nil;
+    id pso_qmm_q4_tiled_lmhead_max_f16x_a16_ = nil;
     id pso_qmm_q4_swiglu_f16x_ = nil;
+    id pso_qmm_q4_swiglu_f16x_a16_ = nil;
     id pso_qmm_q4_smalln_f16x_ = nil;
     id pso_qmm_q4_in_proj_ab16_f16x_ = nil;
     id pso_mma_in_proj_ab_f16x_ = nil;
     id pso_qmv_q4_f16x_ = nil;
+    id pso_qmv_q4_f16x_a16_ = nil;
     id pso_qmv_q4_f16x_sk_ = nil;
+    id pso_qmv_q4_f16x_sk_a16_ = nil;
     id pso_qmv_q4_swiglu_f16x_ = nil;
+    id pso_qmv_q4_swiglu_f16x_a16_ = nil;
     id pso_mtp_embed_concat_f16_ = nil;
     id pso_rmsnorm_ = nil;
     id pso_rmsnorm_f16_ = nil;
@@ -525,6 +591,12 @@ private:
     id pso_gdn_rec_tree_lazy_ = nil;
     id pso_gdn_rec_tree_lazy_s1_ = nil;
     id pso_gdn_rec_tree_lazy_s2_ = nil;
+    id pso_gdn_wy_chunk_factor_ = nil;
+    id pso_gdn_wy_chunk_recurrence_ = nil;
+    id pso_gdn_tree_wy_verify_m8_ = nil;
+    id pso_gdn_tree_wy_commit_ = nil;
+    id pso_gdn_tree_wy_factor_m64_ = nil;
+    id pso_gdn_tree_wy_verify_m64_ = nil;
     id pso_gdn_norm_ = nil;
     id pso_gdn_norm_f16_ = nil;
     id pso_gdn_norm_f16_in_ = nil;
@@ -559,9 +631,13 @@ private:
     // Unified bucket-free FlashAttention / Split-KV PSOs (function-constant specialized on D, GQA, KV_QUANT)
     id pso_unified_attn_p1_ = nil;
     id pso_unified_attn_p1_2d_ = nil;
+    id pso_unified_attn_p1_2d_bq48_ = nil;
+    id pso_unified_attn_p1_m1_reg_ = nil;
     id pso_unified_attn_p2_ = nil;
     id pso_mtp_unified_attn_p1_ = nil;
     id pso_mtp_unified_attn_p1_2d_ = nil;
+    id pso_mtp_unified_attn_p1_2d_bq48_ = nil;
+    id pso_mtp_unified_attn_p1_m1_reg_ = nil;
     id pso_mtp_unified_attn_p2_ = nil;
     id pso_df_unified_attn_p1_ = nil;
     id pso_df_unified_attn_p2_ = nil;
@@ -586,6 +662,9 @@ private:
     id pso_ane_prep_f16_ = nil;
     id pso_ane_transpose_pack_ = nil;
     id pso_ane_add_tiled32_ = nil;
+    id pso_ane_add_rmsnorm_conv4d_buf_ = nil;
+    id pso_ane_prep_buf_f16_ = nil;
+    id pso_ane_pack_conv4d_buf_ = nil;
     id pso_ane_hf4_swiglu_bf16_ = nil;
     id pso_ane_hf4_swiglu_m1_ = nil;
     id pso_ane_hf4_down_sk4_bf16_ = nil;
@@ -611,6 +690,12 @@ private:
     id pso_df_conv_prep_f16_ = nil;
     id pso_df_conv_fin_norm_f16_ = nil;
     id pso_df_sk_reduce_conv_fin_norm_f16_ = nil;
+    id pso_df_kp_conv_prep_ = nil;
+    id pso_df_qkv_fused_ = nil;
+    id pso_df_oproj_conv_fin_add_ = nil;
+    id pso_df_sk_conv_fin_add_p1_ = nil;
+    id pso_df_sk_reduce_sq_p1_ = nil;
+    id pso_df_rmsnorm_apply_f16_ = nil;
     id pso_df_kv_write_ = nil;
     id pso_df_qkv_prep_ = nil;
     id pso_df_topk16_p2_ = nil;
@@ -640,11 +725,17 @@ private:
     void shrink_kv_capacity(int target_cap);
     bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages);
     void trim_empty_kv_slabs(uint32_t min_keep_slabs = 1u);
-    void sync_page_table_gpu();
+    void replace_resident_buffers(const std::vector<id>& old_bufs, const std::vector<id>& new_bufs);
+    void sync_page_table_gpu(size_t dirty_from = 0);
+    void ensure_gdn_wy_scratch(uint32_t num_chunks);
+    void ensure_wide_wy_buffers();
+    void encode_sk_reduce_norm_mt(id enc, id part_y_buf, id hid_buf, size_t hid_off,
+                                  const TensorView& next_norm, id dual_out_f32, id out_f16_buf,
+                                  uint32_t M, uint32_t N, uint32_t K, uint32_t sk);
     void prepare_kv_write(int start_pos, int n_tokens, std::vector<RadixKvPool::CowCopyOp>& out_cow_ops);
     void use_kv_slab_resources(id enc, int layer_idx, bool write) const;
     void encode_cow_page_copies(id enc, const std::vector<RadixKvPool::CowCopyOp>& cow_ops);
-    void flush_cow_page_copies(const std::vector<RadixKvPool::CowCopyOp>& cow_ops);
+    void flush_cow_page_copies(std::vector<RadixKvPool::CowCopyOp>& cow_ops);
     void invalidate_ram_snapshots_from(int write_start_pos, int mtp_write_start_pos = -1);
     void collect_keep_warm_buffers();
     void encode_ane_tail_mlp(id enc, const LayerWeights& lw, id hid_buf, size_t tail_hid_off, uint32_t gm);
@@ -694,9 +785,13 @@ private:
                                    bool compute_logits, bool compute_argmax);
     void forward_ane_chunk(const int* tokens, int n_chunk, bool is_last, bool compute_argmax,
                            const int* pos3d = nullptr, const float* const* vis_ptrs = nullptr,
-                           int df_capture_from_pos = INT_MAX, const int* prev_pos3d = nullptr);
+                           int df_capture_from_pos = INT_MAX, const int* prev_pos3d = nullptr,
+                           bool allow_mid_chunk_cancel = true, int end_rope_delta = INT_MIN);
     void encode_dflash_capture(id enc, id src_hid_buf, int src_row_off, int dst_row_off, int n_rows, int slot_idx);
-    void encode_dflash_context_commit(id enc, int cap_row_off, int n_rows, int pos_start);
+    void encode_dflash_context_commit(id enc, int cap_row_off, int n_rows, int pos_start,
+                                      int rope_offset_override = INT_MIN);
+    void encode_dflash_context_commit_mrope(id enc, int cap_row_off, int n_rows, int pos_start,
+                                            const int* pos3d_cap, int end_rope_delta);
     void encode_dflash_draft_step(id enc, int start_pos, const DFlashInpaintArgs* inpaint = nullptr);
     void begin_decode_turn_if_needed();
     void forward_dflash_impl(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats);

@@ -28,7 +28,7 @@ public:
     bool init_lazy(const std::string& model_dir);
     static std::unique_ptr<QwenVisionTower> create_lazy(MetalContext& ctx, const std::string& model_dir);
 
-    ~QwenVisionTower() = default;
+    ~QwenVisionTower();
 
     QwenVisionTower(const QwenVisionTower&) = delete;
     QwenVisionTower& operator=(const QwenVisionTower&) = delete;
@@ -40,11 +40,15 @@ public:
 
     // Decode & encode an image from either:
     //   - "data:image/...;base64,..."
-    //   - "file:///path/to/img.png" or "/path/to/img.png"
+    //   - "file:///path/to/img.png" or "/path/to/img.png" (requires MI_ALLOW_LOCAL_IMAGE_PATHS=1)
     //   - raw image bytes via encode_bytes()
     // Results are cached in an in-memory LRU feature cache keyed by FNV-1a hash of the raw bytes!
     EncodedImage encode_url(const std::string& url, int max_edge = 1280);
     EncodedImage encode_bytes(const uint8_t* data, size_t len, int max_edge = 1280);
+
+    // Header-only visual token count (0 pixel decode, 0 GPU dispatch, 0 weight lazy-load)
+    int count_image_tokens_url(const std::string& url, int max_edge = 1280) const;
+    int count_image_tokens_bytes(const uint8_t* data, size_t len, int max_edge = 1280) const;
 
 private:
     struct BlockWeights {
@@ -61,7 +65,7 @@ private:
     std::atomic<bool> loaded_{false};
     std::string model_dir_;
     std::string pfx_;
-    SafetensorsStore own_store_;
+    std::unique_ptr<SafetensorsStore> own_store_;
     std::mutex load_mtx_;
     std::mutex run_mtx_;
 
@@ -74,9 +78,11 @@ private:
     int patch_size_ = 16;
     int temporal_patch_size_ = 2;
     int spatial_merge_size_ = 2;
+    int in_channels_ = 3;
     int num_pos_embed_ = 2304;
     int num_grid_per_side_ = 48;
     float eps_ = 1e-6f;
+    bool patch_w_channel_first_ = false;
 
     TensorView patch_w_, patch_b_;
     TensorView pos_embed_w_;
@@ -110,6 +116,8 @@ private:
     id b_out_ = nil;
 
     void parse_vision_config(const std::string& model_dir);
+    void validate_vision_config() const;
+    void clear_weight_views();
     void init_pipelines_and_weights(const SafetensorsStore& store, const std::string& pfx);
     void ensure_loaded();
     void ensure_scratch(int N);

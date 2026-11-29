@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -9,7 +10,7 @@ namespace mi {
 
 struct SuffixBranch {
     static constexpr int MAX_CONT = 128;
-    int cont[MAX_CONT] = {};
+    int cont[MAX_CONT]; // Populated for [0..cont_len-1] only (avoids 1 KiB zero-init on misses!)
     int cont_len = 0;
     int match_len = 0;
     int count = 0;
@@ -22,6 +23,30 @@ struct SuffixResult {
     int n_branches = 0;
 };
 
+// Bayesian Hierarchical Pitman-Yor Process (HPYP) continuation candidate for neural+suffix fusion.
+struct HpypSuffixCand {
+    static constexpr int MAX_CONT = 32;
+    int tok = -1;
+    float prob = 0.0f;          // Pitman-Yor discounted predictive probability (sums to 1 over cands)
+    int count = 0;              // Occurrence count across probed matches
+    int match_len = 0;          // Longest suffix match length for this continuation
+    int32_t best_pos = -1;      // Best arena index for cursor tracking
+    bool from_session = false;
+    int cont[MAX_CONT];         // Multi-token continuation starting at tok (`cont[0] == tok`)
+    int cont_len = 0;
+};
+
+struct HpypSuffixDist {
+    static constexpr int MAX_CANDS = 8;
+    HpypSuffixCand cands[MAX_CANDS];
+    int n_cands = 0;
+    int best_match_len = 0;
+    int total_count = 0;
+    bool cursor_locked = false;
+    bool from_session = false;
+    int32_t best_pos = -1;
+};
+
 // Delimiter-Skeleton Patch-Suffix Re-Anchoring candidate.
 // When an agentic Edit/Write diverges from an existing file/turn (`A + x_old + B` -> `A + x_new + B`),
 // each PatchCandidate supplies:
@@ -30,7 +55,7 @@ struct SuffixResult {
 struct PatchCandidate {
     static constexpr int MAX_SUFFIX = 64;
     static constexpr int MAX_BRIDGE = 7;
-    int suffix[MAX_SUFFIX] = {};
+    int suffix[MAX_SUFFIX]; // Populated for [0..suffix_len-1] only (avoids 768 B zero-init on misses!)
     int suffix_len = 0;
     int bridge_len = 0;       // 0 = direct post-delimiter re-anchor; 1..7 = DFlash-2 inpaint bridge slots
     int32_t src_pos = -1;     // Re-anchor delimiter position in source arena
@@ -74,7 +99,7 @@ public:
     static constexpr uint32_t SESS_MASK = 262143u;
     static constexpr uint32_t REPO_MASK = 262143u;
     static constexpr size_t MAX_SESSION_TOKENS = 524288u;
-    static constexpr size_t KEEP_SESSION_TOKENS = 131072u;
+    static constexpr size_t KEEP_SESSION_TOKENS = 262144u;
     static constexpr size_t MAX_REPO_TOKENS = 2000000u;
 
     struct Slot8 {
@@ -93,15 +118,19 @@ public:
     // Register structural delimiter token IDs (e.g. \n, {, }, (, ), ;, :, ,) for Patch-Suffix re-anchoring.
     // Rebuilds the session/repo delimiter position indices so registration can happen before or after ingestion.
     void set_delimiter_tokens(const std::vector<int>& delim_ids, uint8_t cls = DELIM_GENERIC) {
+        bool added = false;
         for (int id : delim_ids) {
             if (id < 0) continue;
             if (static_cast<size_t>(id) >= delim_class_.size()) {
                 delim_class_.resize(static_cast<size_t>(id) + 1u, DELIM_NONE);
             }
             delim_class_[static_cast<size_t>(id)] = (cls == DELIM_NONE) ? DELIM_GENERIC : cls;
+            added = true;
         }
-        has_delims_ = true;
-        rebuild_delim_indices();
+        if (added) {
+            has_delims_ = true;
+            rebuild_delim_indices();
+        }
     }
 
     void set_delimiter_token(int id, uint8_t cls) {
@@ -110,7 +139,17 @@ public:
             delim_class_.resize(static_cast<size_t>(id) + 1u, DELIM_NONE);
         }
         delim_class_[static_cast<size_t>(id)] = cls;
-        if (cls != DELIM_NONE) has_delims_ = true;
+        if (cls != DELIM_NONE) {
+            has_delims_ = true;
+        } else {
+            has_delims_ = false;
+            for (uint8_t c : delim_class_) {
+                if (c != DELIM_NONE) { has_delims_ = true; break; }
+            }
+        }
+        if (!sess_tokens_.empty() || !repo_tokens_.empty()) {
+            rebuild_delim_indices();
+        }
     }
 
     // Batch-set full per-token delimiter class table (token_id -> DelimClass) and rebuild indices once.
@@ -174,6 +213,9 @@ public:
         ++compact_epoch_;
         last_compact_drop_ = 0;
         indexed_prefix_count_ = 0;
+        indexed_prefix_cursor_ = 0;
+        indexed_block_count_ = 0;
+        indexed_block_cursor_ = 0;
     }
 
     // Insert turn separator so n-grams never span unrelated prompts while retaining cross-turn memory
@@ -217,35 +259,60 @@ public:
         if (!toks || n == 0) return;
         const size_t want = std::min(sess_tokens_.size() + n, MAX_SESSION_TOKENS);
         if (want > sess_tokens_.capacity()) sess_tokens_.reserve(want);
+        const uint64_t ep_before = compact_epoch_;
         for (size_t i = 0; i < n; ++i) {
             push_session_token(toks[i]);
         }
+        // Register complete 4096-token prefix blocks from prefill so subsequent RAM/disk restores skip them!
+        if (n >= DEDUP_BLOCK && (compact_epoch_ == ep_before || n <= KEEP_SESSION_TOKENS)) {
+            const size_t n_blocks = n / DEDUP_BLOCK;
+            for (size_t b = 0; b < n_blocks; ++b) {
+                record_indexed_block(hash_block(toks + b * DEDUP_BLOCK, DEDUP_BLOCK));
+            }
+        }
     }
 
-    // Deduplicated batch ingestion for restored RAM/disk snapshots: skips re-indexing identical
-    // prefixes already present in the current session arena since last clear/compaction!
+    // Deduplicated batch ingestion for restored RAM/disk snapshots:
+    // Uses both whole-prefix signatures AND 4096-token block deduplication so multi-turn growing
+    // prefixes (`P_1 < P_2 < P_3`) index ONLY the unindexed suffix delta (zero O(T*L) duplication!).
     bool ingest_restored_prefix(const int* toks, size_t n) {
         if (!toks || n == 0) return false;
-        uint64_t h = 14695981039346656037ull ^ static_cast<uint64_t>(n);
-        for (size_t i = 0; i < n; ++i) {
-            h ^= static_cast<uint64_t>(static_cast<uint32_t>(toks[i]));
-            h *= 1099511628211ull;
-        }
+        const uint64_t h = hash_span(toks, n);
         for (size_t k = 0; k < indexed_prefix_count_; ++k) {
             if (indexed_prefixes_[k].len == n && indexed_prefixes_[k].hash == h) {
                 return false;
             }
         }
+
+        // Skip leading 4096-token blocks already indexed in the current session epoch!
+        const size_t n_blocks = n / DEDUP_BLOCK;
+        size_t first_missing = 0;
+        while (first_missing < n_blocks) {
+            const uint64_t bh = hash_block(toks + first_missing * DEDUP_BLOCK, DEDUP_BLOCK);
+            if (!has_indexed_block(bh)) break;
+            ++first_missing;
+        }
+        const size_t start = first_missing * DEDUP_BLOCK;
+        if (start >= n) {
+            record_indexed_prefix(n, h);
+            return false;
+        }
+
+        // Include a 6-token overlap across block boundaries so 3-grams & 6-grams stay continuous.
+        const size_t push_from = (start >= 6u) ? (start - 6u) : 0u;
+        const size_t push_len = n - push_from;
         begin_turn();
         const uint64_t ep_before = compact_epoch_;
-        push_session_tokens(toks, n);
+        const size_t want = std::min(sess_tokens_.size() + push_len, MAX_SESSION_TOKENS);
+        if (want > sess_tokens_.capacity()) sess_tokens_.reserve(want);
+        for (size_t i = push_from; i < n; ++i) {
+            push_session_token(toks[i]);
+        }
         if (compact_epoch_ == ep_before || n <= KEEP_SESSION_TOKENS) {
-            if (indexed_prefix_count_ < MAX_INDEXED_PREFIXES) {
-                indexed_prefixes_[indexed_prefix_count_++] = {n, h};
-            } else {
-                indexed_prefixes_[indexed_prefix_cursor_] = {n, h};
-                indexed_prefix_cursor_ = (indexed_prefix_cursor_ + 1u) % MAX_INDEXED_PREFIXES;
+            for (size_t b = first_missing; b < n_blocks; ++b) {
+                record_indexed_block(hash_block(toks + b * DEDUP_BLOCK, DEDUP_BLOCK));
             }
+            record_indexed_prefix(n, h);
         }
         return true;
     }
@@ -301,19 +368,66 @@ public:
         int32_t cursor_hint = -1,
         bool cursor_from_sess = true
     ) const {
-        SuffixResult res{};
+        SuffixResult res; // Avoids 1 KiB cont[] zero-init on misses; scalar metadata is default-initialized.
         const int H = static_cast<int>(hist.size());
         if (H < 2 || anchor_tok < 0 || max_draft <= 0) return res;
         const int s1 = hist[H - 1];
         const int s2 = hist[H - 2];
         if (s1 < 0 || s2 < 0) return res;
+        const int lim_draft = std::min(max_draft, SuffixBranch::MAX_CONT);
+
+        // 0. O(1) Sequential Cursor Fast-Path (<0.1 us):
+        //    When cursor_hint is locked on a verbatim stream (exp_p = cursor_hint + 1 matches with
+        //    mlen >= 16 and >= min(lim_draft, 16) non-sentinel continuation tokens ahead), bypass
+        //    all 4 cold 8 MiB hash tables completely!
+        if (cursor_hint >= 1) {
+            const std::vector<int32_t>& f_arena = cursor_from_sess ? sess_tokens_ : repo_tokens_;
+            const int32_t fN = static_cast<int32_t>(f_arena.size());
+            const int32_t exp_p = cursor_hint + 1;
+            if (exp_p >= 2 && exp_p + 1 < fN) {
+                const int32_t* fa = f_arena.data();
+                const bool in_periodic_tail =
+                    cursor_from_sess && exp_p >= fN - 16 && (fN - 1 - exp_p) < lim_draft;
+                if (!in_periodic_tail && fa[cursor_hint] >= 0 &&
+                    fa[exp_p] == anchor_tok && fa[exp_p - 1] == s1 && fa[exp_p - 2] == s2) {
+                    const int next0 = fa[exp_p + 1];
+                    if (next0 >= 0 && (prefer_first < 0 || next0 == prefer_first)) {
+                        int mlen = 3;
+                        const int max_back = std::min({32, static_cast<int>(exp_p) + 1, H + 1});
+                        while (mlen < max_back) {
+                            const int tok_a = fa[exp_p - mlen];
+                            const int tok_h = hist[H - mlen];
+                            if (tok_a < 0 || tok_a != tok_h) break;
+                            ++mlen;
+                        }
+                        if (mlen >= 16) {
+                            int clen = 0;
+                            while (clen < lim_draft && (exp_p + 1 + clen) < fN) {
+                                const int nt = fa[exp_p + 1 + clen];
+                                if (nt < 0) break;
+                                res.b[0].cont[clen++] = nt;
+                            }
+                            if (clen >= std::min(lim_draft, 16)) {
+                                res.b[0].cont_len = clen;
+                                res.b[0].match_len = mlen;
+                                res.b[0].count = 1;
+                                res.b[0].from_session = cursor_from_sess;
+                                res.b[0].best_pos = exp_p;
+                                res.n_branches = 1;
+                                return res;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         const uint32_t h3 = hash3(s2, s1, anchor_tok);
         const bool has_h6 = (H >= 5 && hist[H - 3] >= 0 && hist[H - 4] >= 0 && hist[H - 5] >= 0);
         const uint32_t h6 = has_h6
             ? hash6(hist[H - 5], hist[H - 4], hist[H - 3], s2, s1, anchor_tok)
             : 0u;
-        const int lim_draft = std::min(max_draft, SuffixBranch::MAX_CONT);
+        const int probe_clen_lim = std::min(lim_draft, 16);
 
         struct Cand {
             int next0 = -1;
@@ -322,6 +436,7 @@ public:
             int best_len = 0;
             int best_rank = -1000000;
             int best_cursor_bonus = 0;
+            int best_recency_bonus = 0;
             int count = 0;
             bool from_session = false;
             bool best_from_session = false;
@@ -329,10 +444,12 @@ public:
             int best_period = 0;
             int score = -1;
         };
-        Cand cands[16];
+        static constexpr int MAX_CANDS = 32;
+        Cand cands[MAX_CANDS];
         int nc = 0;
 
-        auto eval_pos = [&](const std::vector<int32_t>& arena, int32_t p, bool is_sess) {
+        auto eval_pos = [&](const std::vector<int32_t>& arena, int32_t p, bool is_sess,
+                            int32_t cur_doc_beg, int32_t cur_doc_end) {
             const int N = static_cast<int>(arena.size());
             const int32_t* a = arena.data();
             if (p < 2 || p >= N || (!is_sess && p + 1 >= N)) return;
@@ -348,28 +465,37 @@ public:
                 ++mlen;
             }
 
-            // Compute continuation length (up to lim_draft, stopping at sentinel -1)
+            // Compute bounded continuation length during probing (<=16; deferred full 128-tok scan
+            // happens ONLY in fill_branch for the top-2 winners!).
             int clen = 0;
             int next0 = -1;
             bool is_periodic = false;
             int period = 0;
-            if (is_sess && p >= N - 16 && (N - 1 - p) < lim_draft && (mlen >= (N - p) || (N - p) <= 8)) {
-                // Exact periodic tail loop (handles periods 1..16 including single-token loops!)
+            // True periodic tail extrapolation: requires at least 2 full verified cycles (mlen >= 2 * period)
+            // plus verified tail equivalence (never fabricates 128-tok loops from non-periodic snippets!).
+            if (is_sess && p >= N - 16 && (N - 1 - p) < lim_draft) {
                 period = N - p;
-                bool ok = true;
-                for (int j = 0; j < period; ++j) {
-                    int src = p + 1 + j;
-                    int nt = (src == N) ? anchor_tok : a[src];
-                    if (nt < 0) { ok = false; break; }
-                }
-                if (ok) {
-                    clen = lim_draft;
-                    next0 = (p + 1 == N) ? anchor_tok : a[p + 1];
-                    is_periodic = true;
+                if (period >= 1 && mlen >= 2 * period &&
+                    a[N - 1] == s1 && (period < 2 || (N >= 2 && a[N - 2] == s2))) {
+                    bool ok = true;
+                    for (int j = 0; j < period; ++j) {
+                        int src = p + 1 + j;
+                        int nt = (src == N) ? anchor_tok : a[src];
+                        if (nt < 0) { ok = false; break; }
+                    }
+                    // Verify tail tokens between p and N match hist[H-period..H-1]
+                    for (int j = 1; ok && j < period; ++j) {
+                        if (H - j < 0 || N - j < 0 || a[N - j] != hist[H - j]) ok = false;
+                    }
+                    if (ok) {
+                        clen = (mlen >= 3 * period) ? lim_draft : std::min(lim_draft, mlen * 2);
+                        next0 = (p + 1 == N) ? anchor_tok : a[p + 1];
+                        is_periodic = true;
+                    }
                 }
             }
             if (!is_periodic) {
-                for (int j = 0; j < lim_draft && (p + 1 + j) < N; ++j) {
+                for (int j = 0; j < probe_clen_lim && (p + 1 + j) < N; ++j) {
                     int nt = a[p + 1 + j];
                     if (nt < 0) break;
                     if (j == 0) next0 = nt;
@@ -378,27 +504,47 @@ public:
             }
             if (clen == 0 || next0 < 0) return;
 
-            // Sequential cursor affinity bonus: keeps multi-function copies/edits locked in forward file order!
+            // Sequential cursor affinity bonus strictly within the sentinel-bounded active document!
             int cursor_bonus = 0;
-            if (cursor_hint >= 0 && is_sess == cursor_from_sess) {
+            if (cur_doc_beg <= cur_doc_end && p >= cur_doc_beg && p <= cur_doc_end) {
                 const int32_t exp_p = cursor_hint + 1;
                 if (p == exp_p) {
                     cursor_bonus = 60;
-                } else if (p >= cursor_hint - 8 && p <= cursor_hint + 96) {
+                } else {
                     const int dist = static_cast<int>(std::abs(p - exp_p));
                     cursor_bonus = std::max(12, 36 - dist / 3);
                 }
             }
-            const int rank = mlen * 6 + cursor_bonus + (is_sess ? 4 : 0);
+            // Mild recency tie-break for fresh session matches (never overrides stronger match_len)
+            int recency_bonus = 0;
+            if (is_sess) {
+                const int age = (N - 1) - static_cast<int>(p);
+                if (age < 8192) recency_bonus = 4;
+                else if (age < 32768) recency_bonus = 2;
+            }
+            const int rank = mlen * 6 + cursor_bonus + (is_sess ? 4 : 0) + recency_bonus;
 
-            // Merge into candidate list by first continuation token next0
+            // Merge into candidate list by first continuation token next0 (with worst-rank eviction when full!)
             int slot = -1;
             for (int i = 0; i < nc; ++i) {
                 if (cands[i].next0 == next0) { slot = i; break; }
             }
-            if (slot < 0 && nc < 16) {
-                slot = nc++;
-                cands[slot].next0 = next0;
+            if (slot < 0) {
+                if (nc < MAX_CANDS) {
+                    slot = nc++;
+                    cands[slot] = Cand{};
+                    cands[slot].next0 = next0;
+                } else {
+                    int worst = 0;
+                    for (int i = 1; i < MAX_CANDS; ++i) {
+                        if (cands[i].best_rank < cands[worst].best_rank) worst = i;
+                    }
+                    if (rank > cands[worst].best_rank) {
+                        slot = worst;
+                        cands[slot] = Cand{};
+                        cands[slot].next0 = next0;
+                    }
+                }
             }
             if (slot >= 0) {
                 Cand& c = cands[slot];
@@ -410,6 +556,7 @@ public:
                     c.best_len = mlen;
                     c.best_rank = rank;
                     c.best_cursor_bonus = cursor_bonus;
+                    c.best_recency_bonus = recency_bonus;
                     c.cont_len = clen;
                     c.best_pos = p;
                     c.best_from_session = is_sess;
@@ -425,36 +572,53 @@ public:
                                const std::vector<Slot8>& tbl6,
                                uint32_t mask, bool is_sess) {
             if (arena.empty() || tbl3.empty()) return;
-            int32_t seen_pos[32];
+            const int32_t N = static_cast<int32_t>(arena.size());
+            const int32_t* a = arena.data();
+
+            // Compute sentinel-bounded cursor window [cur_doc_beg .. cur_doc_end] around cursor_hint!
+            int32_t cur_doc_beg = 1;
+            int32_t cur_doc_end = 0; // empty unless cursor_hint is valid and non-sentinel
+            if (cursor_hint >= 1 && cursor_hint < N && is_sess == cursor_from_sess && a[cursor_hint] >= 0) {
+                cur_doc_end = cursor_hint;
+                const int32_t fwd_lim = std::min<int32_t>(N - 1, cursor_hint + 96);
+                for (int32_t p = cursor_hint + 1; p <= fwd_lim; ++p) {
+                    if (a[p] < 0) break;
+                    cur_doc_end = p;
+                }
+                cur_doc_beg = cursor_hint;
+                const int32_t back_lim = std::max<int32_t>(2, cursor_hint - 8);
+                for (int32_t p = cursor_hint - 1; p >= back_lim; --p) {
+                    if (a[p] < 0) break;
+                    cur_doc_beg = p;
+                }
+                if (cur_doc_beg < 2) cur_doc_beg = 2;
+            }
+
+            static constexpr int MAX_SEEN = 48;
+            int32_t seen_pos[MAX_SEEN];
             int n_seen = 0;
             auto try_pos = [&](int32_t p) {
-                if (p < 2) return;
+                if (p < 2 || p >= N) return;
                 for (int s = 0; s < n_seen; ++s) {
                     if (seen_pos[s] == p) return;
                 }
-                if (n_seen < 32) seen_pos[n_seen++] = p;
-                eval_pos(arena, p, is_sess);
+                if (n_seen < MAX_SEEN) seen_pos[n_seen++] = p;
+                eval_pos(arena, p, is_sess, cur_doc_beg, cur_doc_end);
             };
-            // 1. Direct O(1) sequential cursor & local-window probe (immune to Slot8 eviction on repeated code!)
-            if (cursor_hint >= 1 && is_sess == cursor_from_sess) {
-                const int32_t N = static_cast<int32_t>(arena.size());
-                const int32_t* a = arena.data();
+            // 1. Direct O(1) sequential cursor & local-window probe (strictly within sentinel-bounded document!)
+            if (cur_doc_beg <= cur_doc_end) {
                 const int32_t exp_p = cursor_hint + 1;
-                if (exp_p >= 2 && exp_p < N && a[exp_p] == anchor_tok && a[exp_p - 1] == s1 && a[exp_p - 2] == s2) {
+                if (exp_p >= cur_doc_beg && exp_p <= cur_doc_end &&
+                    a[exp_p] == anchor_tok && a[exp_p - 1] == s1 && a[exp_p - 2] == s2) {
                     try_pos(exp_p);
                 }
-                // Scan forward up to +96 (never crossing a -1 turn/doc sentinel!) and back -8
-                const int32_t fwd_end = std::min<int32_t>(N - 1, cursor_hint + 96);
-                for (int32_t p = std::max<int32_t>(2, cursor_hint + 2); p <= fwd_end; ++p) {
-                    if (a[p] < 0) break;
+                for (int32_t p = std::max<int32_t>(cur_doc_beg, cursor_hint + 2); p <= cur_doc_end; ++p) {
                     if (a[p] == anchor_tok && a[p - 1] == s1 && a[p - 2] == s2) {
                         try_pos(p);
                         if (n_seen >= 8) break;
                     }
                 }
-                const int32_t back_beg = std::max<int32_t>(2, cursor_hint - 8);
-                for (int32_t p = std::min<int32_t>(N - 1, cursor_hint); p >= back_beg; --p) {
-                    if (a[p] < 0) break;
+                for (int32_t p = std::min<int32_t>(cur_doc_end, cursor_hint); p >= cur_doc_beg; --p) {
                     if (a[p] == anchor_tok && a[p - 1] == s1 && a[p - 2] == s2) {
                         try_pos(p);
                     }
@@ -480,13 +644,14 @@ public:
 
         for (int i = 0; i < nc; ++i) {
             Cand& c = cands[i];
-            int sc = c.best_len * 6 + c.best_cursor_bonus + (c.from_session ? 4 : 0) + std::min(c.count, 4) * 2
+            int sc = c.best_len * 6 + c.best_cursor_bonus + (c.best_from_session ? 4 : 0)
+                   + c.best_recency_bonus + std::min(c.count, 4) * 2
                    + (c.cont_len >= 4 ? 2 : 0) + (c.cont_len >= 16 ? 2 : 0);
             if (prefer_first >= 0 && c.next0 == prefer_first) sc += 20;
             c.score = sc;
         }
 
-        // Pick top-2 distinct branches and materialize continuations only for winners
+        // Pick top-2 distinct branches and defer full <=128-tok scan/copy exclusively to winners
         int best0 = 0;
         for (int i = 1; i < nc; ++i) {
             if (cands[i].score > cands[best0].score) best0 = i;
@@ -495,20 +660,24 @@ public:
             const std::vector<int32_t>& arena = src.best_from_session ? sess_tokens_ : repo_tokens_;
             const int N = static_cast<int>(arena.size());
             const int32_t* a = arena.data();
-            dst.cont_len = src.cont_len;
             dst.match_len = src.best_len;
             dst.count = src.count;
-            dst.from_session = src.from_session;
+            dst.from_session = src.best_from_session;
             dst.best_pos = src.best_pos;
             if (src.best_periodic && src.best_period > 0) {
+                dst.cont_len = src.cont_len;
                 for (int j = 0; j < src.cont_len; ++j) {
                     int sidx = src.best_pos + 1 + (j % src.best_period);
                     dst.cont[j] = (sidx == N) ? anchor_tok : a[sidx];
                 }
             } else {
-                for (int j = 0; j < src.cont_len; ++j) {
-                    dst.cont[j] = a[src.best_pos + 1 + j];
+                int actual_len = 0;
+                while (actual_len < lim_draft && (src.best_pos + 1 + actual_len) < N) {
+                    const int nt = a[src.best_pos + 1 + actual_len];
+                    if (nt < 0) break;
+                    dst.cont[actual_len++] = nt;
                 }
+                dst.cont_len = actual_len;
             }
         };
         fill_branch(res.b[0], cands[best0]);
@@ -523,6 +692,279 @@ public:
             fill_branch(res.b[1], cands[best1]);
             res.n_branches = 2;
         }
+        return res;
+    }
+
+    // Bayesian Hierarchical Pitman-Yor Process (HPYP) predictive distribution lookup.
+    // Supports BOTH root (d=0, virtual_prefix=nullptr) AND mid-block grafting (d=1..4, virtual_prefix[0..d-1])
+    // with ZERO heap allocation! Returns top-K (<=8) continuation candidates with Pitman-Yor discounted
+    // probabilities (discount_d = 0.75) and multi-token continuations for exact neural+suffix fusion.
+    HpypSuffixDist lookup_hpyp_dist(
+        const std::vector<int>& hist,
+        int anchor_tok,
+        const int* virtual_prefix = nullptr,
+        int virtual_prefix_len = 0,
+        int32_t cursor_hint = -1,
+        bool cursor_from_sess = true,
+        int max_cont = 16,
+        float discount_d = 0.75f
+    ) const {
+        HpypSuffixDist res; // Scalar metadata default-initialized; avoids zeroing cont[] on misses
+        const int H = static_cast<int>(hist.size());
+        const int V = (virtual_prefix && virtual_prefix_len > 0) ? virtual_prefix_len : 0;
+        const int L_tot = H + 1 + V;
+        if (L_tot < 3 || anchor_tok < 0 || max_cont <= 0) return res;
+
+        auto vtok = [&](int idx) -> int {
+            if (idx < 0 || idx >= L_tot) return -1;
+            if (idx < H) return hist[idx];
+            if (idx == H) return anchor_tok;
+            return virtual_prefix[idx - H - 1];
+        };
+
+        const int q0 = vtok(L_tot - 1);
+        const int q1 = vtok(L_tot - 2);
+        const int q2 = vtok(L_tot - 3);
+        if (q0 < 0 || q1 < 0 || q2 < 0) return res;
+
+        const int lim_cont = std::min(max_cont, HpypSuffixCand::MAX_CONT);
+        const int32_t exp_cursor_p = (cursor_hint >= 1) ? (cursor_hint + 1 + V) : -1;
+
+        // 0. O(1) Sequential Cursor Fast-Path (<0.1 us) for verbatim stream root or mid-block!
+        if (cursor_hint >= 1 && exp_cursor_p >= 2) {
+            const std::vector<int32_t>& f_arena = cursor_from_sess ? sess_tokens_ : repo_tokens_;
+            const int32_t fN = static_cast<int32_t>(f_arena.size());
+            if (exp_cursor_p + 1 < fN && cursor_hint < fN) {
+                const int32_t* fa = f_arena.data();
+                if (fa[cursor_hint] >= 0 && fa[exp_cursor_p] == q0 &&
+                    fa[exp_cursor_p - 1] == q1 && fa[exp_cursor_p - 2] == q2) {
+                    const int next0 = fa[exp_cursor_p + 1];
+                    if (next0 >= 0) {
+                        int mlen = 3;
+                        const int max_back = std::min({32, static_cast<int>(exp_cursor_p) + 1, L_tot});
+                        while (mlen < max_back) {
+                            const int tok_a = fa[exp_cursor_p - mlen];
+                            const int tok_q = vtok(L_tot - 1 - mlen);
+                            if (tok_a < 0 || tok_q < 0 || tok_a != tok_q) break;
+                            ++mlen;
+                        }
+                        if (mlen >= 16) {
+                            int clen = 0;
+                            while (clen < lim_cont && (exp_cursor_p + 1 + clen) < fN) {
+                                const int nt = fa[exp_cursor_p + 1 + clen];
+                                if (nt < 0) break;
+                                res.cands[0].cont[clen++] = nt;
+                            }
+                            if (clen >= std::min(lim_cont, 4)) {
+                                res.cands[0].tok = next0;
+                                res.cands[0].prob = 1.0f;
+                                res.cands[0].count = 1;
+                                res.cands[0].match_len = mlen;
+                                res.cands[0].best_pos = exp_cursor_p;
+                                res.cands[0].from_session = cursor_from_sess;
+                                res.cands[0].cont_len = clen;
+                                res.n_cands = 1;
+                                res.best_match_len = mlen;
+                                res.total_count = 1;
+                                res.cursor_locked = true;
+                                res.from_session = cursor_from_sess;
+                                res.best_pos = exp_cursor_p;
+                                return res;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        const uint32_t h3 = hash3(q2, q1, q0);
+        const bool has_h6 = (L_tot >= 6 && vtok(L_tot - 4) >= 0 && vtok(L_tot - 5) >= 0 && vtok(L_tot - 6) >= 0);
+        const uint32_t h6 = has_h6
+            ? hash6(vtok(L_tot - 6), vtok(L_tot - 5), vtok(L_tot - 4), q2, q1, q0)
+            : 0u;
+
+        struct RawHit {
+            int next0;
+            int mlen;
+            int32_t pos;
+            bool is_sess;
+            bool is_cursor_exact;
+        };
+        static constexpr int MAX_HITS = 48;
+        RawHit hits[MAX_HITS];
+        int n_hits = 0;
+        int m_max = 0;
+
+        auto probe_hpyp_arena = [&](const std::vector<int32_t>& arena,
+                                    const std::vector<Slot8>& tbl3,
+                                    const std::vector<Slot8>& tbl6,
+                                    uint32_t mask, bool is_sess) {
+            if (arena.empty() || tbl3.empty()) return;
+            const int32_t N = static_cast<int32_t>(arena.size());
+            const int32_t* a = arena.data();
+
+            int32_t cur_doc_beg = 1;
+            int32_t cur_doc_end = 0;
+            if (cursor_hint >= 1 && cursor_hint < N && is_sess == cursor_from_sess && a[cursor_hint] >= 0) {
+                cur_doc_end = cursor_hint;
+                const int32_t fwd_lim = std::min<int32_t>(N - 1, cursor_hint + 96 + V);
+                for (int32_t p = cursor_hint + 1; p <= fwd_lim; ++p) {
+                    if (a[p] < 0) break;
+                    cur_doc_end = p;
+                }
+                cur_doc_beg = cursor_hint;
+                const int32_t back_lim = std::max<int32_t>(2, cursor_hint - 8);
+                for (int32_t p = cursor_hint - 1; p >= back_lim; --p) {
+                    if (a[p] < 0) break;
+                    cur_doc_beg = p;
+                }
+                if (cur_doc_beg < 2) cur_doc_beg = 2;
+            }
+
+            static constexpr int MAX_SEEN = 40;
+            int32_t seen_pos[MAX_SEEN];
+            int n_seen = 0;
+            auto try_pos = [&](int32_t p) {
+                if (p < 2 || p + 1 >= N || n_hits >= MAX_HITS) return;
+                for (int s = 0; s < n_seen; ++s) {
+                    if (seen_pos[s] == p) return;
+                }
+                if (n_seen < MAX_SEEN) seen_pos[n_seen++] = p;
+                if (a[p] != q0 || a[p - 1] != q1 || a[p - 2] != q2) return;
+                const int next0 = a[p + 1];
+                if (next0 < 0) return;
+
+                int mlen = 3;
+                const int max_back = std::min({32, static_cast<int>(p) + 1, L_tot});
+                while (mlen < max_back) {
+                    const int tok_a = a[p - mlen];
+                    const int tok_q = vtok(L_tot - 1 - mlen);
+                    if (tok_a < 0 || tok_q < 0 || tok_a != tok_q) break;
+                    ++mlen;
+                }
+                const bool cur_exact = (cur_doc_beg <= cur_doc_end && p == exp_cursor_p &&
+                                        p >= cur_doc_beg && p <= cur_doc_end);
+                hits[n_hits++] = RawHit{next0, mlen, p, is_sess, cur_exact};
+                if (mlen > m_max) m_max = mlen;
+            };
+
+            if (cur_doc_beg <= cur_doc_end && exp_cursor_p >= cur_doc_beg && exp_cursor_p <= cur_doc_end) {
+                if (a[exp_cursor_p] == q0 && a[exp_cursor_p - 1] == q1 && a[exp_cursor_p - 2] == q2) {
+                    try_pos(exp_cursor_p);
+                }
+            }
+            auto try_slot = [&](const Slot8& sl) {
+                for (int k = 0; k < 8; ++k) try_pos(sl.p[k]);
+            };
+            if (has_h6 && !tbl6.empty()) try_slot(tbl6[h6 & mask]);
+            try_slot(tbl3[h3 & mask]);
+        };
+
+        probe_hpyp_arena(sess_tokens_, sess_tbl3_, sess_tbl6_, SESS_MASK, true);
+        if (!repo_tokens_.empty()) {
+            probe_hpyp_arena(repo_tokens_, repo_tbl3_, repo_tbl6_, REPO_MASK, false);
+        }
+        if (n_hits == 0) return res;
+
+        struct Agg {
+            int tok = -1;
+            float w_count = 0.0f;
+            int raw_count = 0;
+            int best_mlen = 0;
+            int best_rank = -1000000;
+            int32_t best_pos = -1;
+            bool best_from_sess = false;
+            bool cursor_locked = false;
+        };
+        static constexpr int MAX_AGG = 32;
+        Agg aggs[MAX_AGG];
+        int n_agg = 0;
+
+        for (int i = 0; i < n_hits; ++i) {
+            const RawHit& h = hits[i];
+            const float backoff = std::pow(0.5f, static_cast<float>(std::max(0, m_max - h.mlen)) / 3.0f);
+            const float w_hit = ((h.is_cursor_exact && h.mlen >= 6) ? 2.0f : 1.0f) * backoff;
+            const int rank = h.mlen * 6 + (h.is_cursor_exact ? 60 : 0) + (h.is_sess ? 4 : 0);
+
+            int slot = -1;
+            for (int j = 0; j < n_agg; ++j) {
+                if (aggs[j].tok == h.next0) { slot = j; break; }
+            }
+            if (slot < 0) {
+                if (n_agg < MAX_AGG) {
+                    slot = n_agg++;
+                    aggs[slot] = Agg{};
+                    aggs[slot].tok = h.next0;
+                } else {
+                    continue;
+                }
+            }
+            Agg& a = aggs[slot];
+            a.w_count += w_hit;
+            a.raw_count += 1;
+            if (h.is_cursor_exact && h.mlen >= 6) a.cursor_locked = true;
+            if (rank > a.best_rank || (rank == a.best_rank && h.mlen > a.best_mlen)) {
+                a.best_rank = rank;
+                a.best_mlen = h.mlen;
+                a.best_pos = h.pos;
+                a.best_from_sess = h.is_sess;
+            }
+        }
+
+        std::sort(aggs, aggs + n_agg, [](const Agg& x, const Agg& y) {
+            if (x.w_count != y.w_count) return x.w_count > y.w_count;
+            if (x.best_mlen != y.best_mlen) return x.best_mlen > y.best_mlen;
+            return x.raw_count > y.raw_count;
+        });
+
+        const int K = std::min(n_agg, HpypSuffixDist::MAX_CANDS);
+        const float d_py = std::clamp(discount_d, 0.0f, 0.95f);
+        float tot_c = 0.0f;
+        float tot_disc = 0.0f;
+        float base_sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            tot_c += aggs[k].w_count;
+            tot_disc += std::min(aggs[k].w_count, d_py);
+            base_sum += 1.0f + 0.25f * static_cast<float>(aggs[k].best_mlen);
+        }
+        if (tot_c <= 1e-12f || base_sum <= 1e-12f) return res;
+
+        float prob_sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const Agg& ag = aggs[k];
+            const float g0 = (1.0f + 0.25f * static_cast<float>(ag.best_mlen)) / base_sum;
+            const float disc_k = std::min(ag.w_count, d_py);
+            const float pk = ((ag.w_count - disc_k) + tot_disc * g0) / tot_c;
+            HpypSuffixCand& dst = res.cands[k];
+            dst.tok = ag.tok;
+            dst.prob = std::max(pk, 1e-6f);
+            dst.count = ag.raw_count;
+            dst.match_len = ag.best_mlen;
+            dst.best_pos = ag.best_pos;
+            dst.from_session = ag.best_from_sess;
+            prob_sum += dst.prob;
+
+            const std::vector<int32_t>& arena = ag.best_from_sess ? sess_tokens_ : repo_tokens_;
+            const int N = static_cast<int>(arena.size());
+            const int32_t* a = arena.data();
+            int clen = 0;
+            while (clen < lim_cont && (ag.best_pos + 1 + clen) < N) {
+                const int nt = a[ag.best_pos + 1 + clen];
+                if (nt < 0) break;
+                dst.cont[clen++] = nt;
+            }
+            dst.cont_len = clen;
+        }
+        for (int k = 0; k < K; ++k) {
+            res.cands[k].prob /= prob_sum;
+        }
+
+        res.n_cands = K;
+        res.best_match_len = m_max;
+        res.total_count = n_hits;
+        res.cursor_locked = aggs[0].cursor_locked;
+        res.from_session = res.cands[0].from_session;
+        res.best_pos = res.cands[0].best_pos;
         return res;
     }
 
@@ -543,7 +985,7 @@ public:
         int max_edit_span = 48,
         int max_lookback = 32
     ) const {
-        PatchSkeletonResult res{};
+        PatchSkeletonResult res; // Avoids 768 B suffix[] zero-init on misses; scalar metadata default-initialized.
         const int H = static_cast<int>(hist.size());
         if (anchor_tok < 0 || max_suffix <= 0 || max_edit_span <= 0) return res;
         const int lim_suffix = std::min(max_suffix, PatchCandidate::MAX_SUFFIX);
@@ -557,38 +999,80 @@ public:
         };
         AnchorHit best_anchor{};
 
-        // 1. Validate caller-supplied pre-edit hint if available
-        if (hint_src_pos >= 0) {
+        auto stream_at = [&](int idx) -> int {
+            if (idx < 0 || idx > H) return -1;
+            return (idx == H) ? anchor_tok : hist[idx];
+        };
+        const int effective_lb = (H >= 3) ? std::min(max_lookback, H - 2) : 0;
+
+        // 1. Validate caller-supplied pre-edit hint by verifying true (lag, match_len) in a local
+        //    sentinel-bounded neighborhood of hint_src_pos (never hardcode lag=0, match_len=6!).
+        if (hint_src_pos >= 2 && H >= 3) {
             const auto& arena = hint_from_session ? sess_tokens_ : repo_tokens_;
-            if (hint_src_pos < static_cast<int32_t>(arena.size()) && arena[hint_src_pos] >= 0) {
-                best_anchor.pos = hint_src_pos;
-                best_anchor.match_len = 6;
-                best_anchor.lag = 0;
-                best_anchor.is_sess = hint_from_session;
-                best_anchor.score = 1000;
+            const int32_t N = static_cast<int32_t>(arena.size());
+            if (hint_src_pos < N && arena[hint_src_pos] >= 0) {
+                const int32_t* a = arena.data();
+                int32_t win_beg = hint_src_pos;
+                const int32_t min_p = std::max<int32_t>(2, hint_src_pos - effective_lb - 8);
+                for (int32_t p = hint_src_pos - 1; p >= min_p; --p) {
+                    if (a[p] < 0) break;
+                    win_beg = p;
+                }
+                int32_t win_end = hint_src_pos;
+                const int32_t max_p = std::min<int32_t>(N - 2, hint_src_pos + 8);
+                for (int32_t p = hint_src_pos + 1; p <= max_p; ++p) {
+                    if (a[p] < 0) break;
+                    win_end = p;
+                }
+
+                auto check_hint_lag = [&](int lag) {
+                    const int end_idx = H - lag;
+                    if (end_idx < 2) return;
+                    const int t2 = stream_at(end_idx);
+                    const int t1 = stream_at(end_idx - 1);
+                    const int t0 = stream_at(end_idx - 2);
+                    if (t2 < 0 || t1 < 0 || t0 < 0) return;
+                    for (int32_t p = win_end; p >= win_beg; --p) {
+                        if (hint_from_session && p >= N - 1 - lag - 2) continue;
+                        if (a[p] != t2 || a[p - 1] != t1 || a[p - 2] != t0 || a[p + 1] < 0) continue;
+                        int mlen = 3;
+                        int max_back = std::min({32, static_cast<int>(p) + 1, end_idx + 1});
+                        while (mlen < max_back) {
+                            int ta = a[p - mlen];
+                            int th = stream_at(end_idx - mlen);
+                            if (ta < 0 || th < 0 || ta != th) break;
+                            ++mlen;
+                        }
+                        if (mlen < 4) continue;
+                        int sc = mlen * 10 - lag * 2 + (hint_from_session ? 8 : 0);
+                        if (sc > best_anchor.score) {
+                            best_anchor = AnchorHit{p, mlen, lag, hint_from_session, sc};
+                        }
+                    }
+                };
+                for (int lag = 1; lag <= effective_lb; ++lag) {
+                    if (stream_at(H - lag) < 0) break;
+                    check_hint_lag(lag);
+                    if (best_anchor.pos >= 0 && best_anchor.match_len >= 12 && lag >= best_anchor.lag + 4) break;
+                }
+                if (best_anchor.pos < 0) {
+                    check_hint_lag(0);
+                }
             }
         }
 
-        // 2. Automatic pre-edit anchor discovery by scanning back in `hist` (lag = 0..max_lookback)
-        //    Note: virtual full stream is `hist[0..H-1]` followed by `anchor_tok` at index `H`.
+        // 2. Automatic pre-edit anchor discovery by scanning back in `hist`!
+        //    Scan lag = 1..effective_lb FIRST so spurious lag=0 matches in x_new never hijack Mode 1;
+        //    only fall back to lag = 0 if no strong lag >= 1 pre-edit anchor was found.
         if (best_anchor.pos < 0 && H >= 3) {
-            auto stream_at = [&](int idx) -> int {
-                if (idx < 0 || idx > H) return -1;
-                return (idx == H) ? anchor_tok : hist[idx];
-            };
-
-            // Stop lookback if we hit a -1 sentinel in hist
-            int effective_lb = std::min(max_lookback, H - 2);
-            for (int lag = 0; lag <= effective_lb; ++lag) {
+            auto scan_lag = [&](int lag) -> bool {
                 int end_idx = H - lag;
-                if (end_idx < 2) break;
+                if (end_idx < 2) return false;
                 int t2 = stream_at(end_idx);
                 int t1 = stream_at(end_idx - 1);
                 int t0 = stream_at(end_idx - 2);
-                if (t2 < 0 || t1 < 0 || t0 < 0) break;
+                if (t2 < 0 || t1 < 0 || t0 < 0) return false;
 
-                // At lag == 0, we only look for a pre-edit match when caller explicitly asks for
-                // re-anchoring right at the divergence boundary (e.g., anchor_tok is the last token of A!).
                 const uint32_t h3 = hash3(t0, t1, t2);
                 const bool has_h6 = (end_idx >= 5 && stream_at(end_idx - 3) >= 0 &&
                                      stream_at(end_idx - 4) >= 0 && stream_at(end_idx - 5) >= 0);
@@ -619,7 +1103,7 @@ public:
                             ++mlen;
                         }
                         if (mlen < 4 && !(mlen == 3 && (is_delimiter(t0) || is_delimiter(t2)))) return;
-                        // Ensure at least 4 non-sentinel tokens exist ahead of p for a meaningful B suffix
+                        // Ensure at least 1 non-sentinel token exists ahead of p for a meaningful B suffix
                         if (a[p + 1] < 0) return;
                         int sc = mlen * 10 - lag * 2 + (is_sess ? 8 : 0);
                         if (sc > best_anchor.score) {
@@ -651,8 +1135,19 @@ public:
                 if (!repo_tokens_.empty()) {
                     probe_anchor(repo_tokens_, repo_tbl3_, repo_tbl6_, REPO_MASK, false);
                 }
-                // Early exit once we find a strong recent pre-edit anchor (mlen >= 6 within lag <= 12)
-                if (best_anchor.pos >= 0 && best_anchor.match_len >= 6 && lag >= 4) break;
+                return true;
+            };
+
+            for (int lag = 1; lag <= effective_lb; ++lag) {
+                if (!scan_lag(lag)) break;
+                // Only early-exit after finding a strong pre-edit anchor (mlen >= 12) and checking >= 4 extra steps!
+                if (best_anchor.pos >= 0 && best_anchor.lag >= 1 && best_anchor.match_len >= 12 &&
+                    lag >= best_anchor.lag + 4) {
+                    break;
+                }
+            }
+            if (best_anchor.pos < 0 || best_anchor.match_len < 6) {
+                scan_lag(0);
             }
         }
 
@@ -740,16 +1235,15 @@ public:
                 push_raw(p + 1, 0, sc);
             }
 
-            // Mode 2: Forward delimiter-skeleton re-anchor with short DFlash-2 inpaint bridge (k = 1..7)
-            //         Triggered when diverging at end of A (lag == 0) OR mid-edit before closing delimiter!
+            // Mode 2: Forward delimiter-skeleton re-anchor with short DFlash-2 inpaint bridge (k = 1..7).
+            // Strictly requires an UPCOMING delimiter (rem_delta >= 1 when lag > 0; delta >= 2 when lag == 0)
+            // and exact fit within MAX_BRIDGE (never clamps already-passed delimiters to br=1 or 8..15 to 7!).
             if (from_delim_idx || cls_p != DELIM_NONE) {
-                // Estimate remaining bridge length before reaching delimiter `p`
-                int rem_delta = delta - best_anchor.lag;
-                int est_bridge = (best_anchor.lag == 0)
-                    ? std::max(1, delta - 1)
-                    : std::max(1, rem_delta);
-                if (est_bridge <= PatchCandidate::MAX_BRIDGE + 8) {
-                    int br = std::clamp(est_bridge, 1, PatchCandidate::MAX_BRIDGE);
+                const int est_bridge = (best_anchor.lag == 0)
+                    ? (delta - 1)
+                    : (delta - best_anchor.lag);
+                if (est_bridge >= 1 && est_bridge <= PatchCandidate::MAX_BRIDGE) {
+                    const int br = est_bridge;
                     int sc = 65;
                     // Favor strong statement/line/block boundaries
                     if (cls_p == DELIM_NEWLINE || cls_p == DELIM_SEMI || cls_p == DELIM_BRACE) {
@@ -757,9 +1251,9 @@ public:
                     } else if (cls_p == DELIM_PAREN || cls_p == DELIM_COLON || cls_p == DELIM_COMMA) {
                         sc += 10;
                     }
-                    // Favor compact, plausible edit spans (1..12 tokens)
-                    sc -= std::min(delta, 32) * 2;
-                    if (best_anchor.lag > 0 && delta > best_anchor.lag) sc += 8;
+                    // Score by short remaining bridge length + mild span preference
+                    sc -= br * 4;
+                    sc -= std::min(delta, 48) / 2;
                     // Suffix B starts AT `p` (includes the closing delimiter + following code!)
                     push_raw(p, br, sc);
                 }
@@ -784,9 +1278,15 @@ public:
 
         if (n_raw == 0) return res;
 
-        // Sort descending by score (stable tie-break by smaller delta)
-        std::sort(raw, raw + n_raw, [](const RawCand& x, const RawCand& y) {
-            return (x.score != y.score) ? (x.score > y.score) : (x.delta < y.delta);
+        // Sort descending by score (tie-break by smaller bridge_len, closer delta to lag, then smaller delta)
+        const int anchor_lag = best_anchor.lag;
+        std::sort(raw, raw + n_raw, [anchor_lag](const RawCand& x, const RawCand& y) {
+            if (x.score != y.score) return x.score > y.score;
+            if (x.bridge_len != y.bridge_len) return x.bridge_len < y.bridge_len;
+            const int dx = std::abs(x.delta - anchor_lag);
+            const int dy = std::abs(y.delta - anchor_lag);
+            if (dx != dy) return dx < dy;
+            return x.delta < y.delta;
         });
 
         // Select up to 3 genuinely distinct parallel re-anchored continuations
@@ -827,6 +1327,53 @@ public:
     }
 
 private:
+    static constexpr size_t DEDUP_BLOCK = 4096u;
+    static constexpr size_t MAX_INDEXED_BLOCKS = 128u;
+
+    static inline uint64_t hash_span(const int* toks, size_t n) {
+        uint64_t h = 14695981039346656037ull ^ static_cast<uint64_t>(n);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(toks[i]));
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    static inline uint64_t hash_block(const int* toks, size_t n) {
+        uint64_t h = 0xCBF29CE484222325ull ^ (static_cast<uint64_t>(n) * 0x9E3779B97F4A7C15ull);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(toks[i]));
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+    bool has_indexed_block(uint64_t bh) const {
+        for (size_t i = 0; i < indexed_block_count_; ++i) {
+            if (indexed_blocks_[i] == bh) return true;
+        }
+        return false;
+    }
+
+    void record_indexed_block(uint64_t bh) {
+        if (has_indexed_block(bh)) return;
+        if (indexed_block_count_ < MAX_INDEXED_BLOCKS) {
+            indexed_blocks_[indexed_block_count_++] = bh;
+        } else {
+            indexed_blocks_[indexed_block_cursor_] = bh;
+            indexed_block_cursor_ = (indexed_block_cursor_ + 1u) % MAX_INDEXED_BLOCKS;
+        }
+    }
+
+    void record_indexed_prefix(size_t len, uint64_t h) {
+        if (indexed_prefix_count_ < MAX_INDEXED_PREFIXES) {
+            indexed_prefixes_[indexed_prefix_count_++] = {len, h};
+        } else {
+            indexed_prefixes_[indexed_prefix_cursor_] = {len, h};
+            indexed_prefix_cursor_ = (indexed_prefix_cursor_ + 1u) % MAX_INDEXED_PREFIXES;
+        }
+    }
+
     void compact_session() {
         size_t keep = std::min(KEEP_SESSION_TOKENS, sess_tokens_.size());
         size_t drop = sess_tokens_.size() - keep;
@@ -838,6 +1385,8 @@ private:
         last_compact_drop_ = drop;
         indexed_prefix_count_ = 0;
         indexed_prefix_cursor_ = 0;
+        indexed_block_count_ = 0;
+        indexed_block_cursor_ = 0;
         for (int32_t i = 0; i < static_cast<int32_t>(sess_tokens_.size()); ++i) {
             int t2 = sess_tokens_[i];
             if (has_delims_ && t2 >= 0 && delim_of(t2) != DELIM_NONE) {
@@ -866,6 +1415,9 @@ private:
     IndexedPrefixSig indexed_prefixes_[MAX_INDEXED_PREFIXES]{};
     size_t indexed_prefix_count_ = 0;
     size_t indexed_prefix_cursor_ = 0;
+    uint64_t indexed_blocks_[MAX_INDEXED_BLOCKS]{};
+    size_t indexed_block_count_ = 0;
+    size_t indexed_block_cursor_ = 0;
     uint64_t compact_epoch_ = 0;
     size_t last_compact_drop_ = 0;
 

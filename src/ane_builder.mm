@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -88,9 +92,18 @@ public:
         size_t rem = buf_.size();
         while (rem > 0) {
             ssize_t n = ::write(fd, p, rem);
-            if (n <= 0) { ::close(fd); return false; }
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                ::close(fd);
+                return false;
+            }
+            if (n == 0) { ::close(fd); return false; }
             p += static_cast<size_t>(n);
             rem -= static_cast<size_t>(n);
+        }
+        if (::fsync(fd) != 0) {
+            ::close(fd);
+            return false;
         }
         return ::close(fd) == 0;
     }
@@ -116,11 +129,103 @@ bool write_bytes_fd(const std::string& path, const void* data, size_t nbytes) {
     size_t rem = nbytes;
     while (rem > 0) {
         ssize_t n = ::write(fd, p, rem);
-        if (n <= 0) { ::close(fd); return false; }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) { ::close(fd); return false; }
         p += static_cast<size_t>(n);
         rem -= static_cast<size_t>(n);
     }
+    if (::fsync(fd) != 0) {
+        ::close(fd);
+        return false;
+    }
     return ::close(fd) == 0;
+}
+
+struct ThreadJoinGuard {
+    std::vector<std::thread>& threads;
+    std::atomic<bool>& stop_flag;
+    bool stop_val = true;
+    bool active = true;
+    void dismiss() noexcept { active = false; }
+    ~ThreadJoinGuard() {
+        if (active) {
+            stop_flag.store(stop_val, std::memory_order_relaxed);
+        }
+        for (auto& th : threads) {
+            if (th.joinable()) th.join();
+        }
+    }
+};
+
+struct AdvisoryFileLock {
+    int fd = -1;
+    bool acquire(const std::string& lock_path) {
+        fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+        if (fd < 0) return false;
+        while (::flock(fd, LOCK_EX) != 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            fd = -1;
+            return false;
+        }
+        return true;
+    }
+    ~AdvisoryFileLock() {
+        if (fd >= 0) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+    }
+};
+
+uint64_t fnv1a_update(uint64_t h, const void* data, size_t len) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool is_safe_tag(const std::string& tag) {
+    if (tag.empty() || tag.size() > 64u || tag == "." || tag == ".." ||
+        tag.find("..") != std::string::npos) {
+        return false;
+    }
+    for (unsigned char c : tag) {
+        if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.')) return false;
+    }
+    return true;
+}
+
+std::atomic<uint64_t> g_tmp_seq{0};
+
+void cleanup_stale_tmp_entries(const std::string& out_dir) {
+    std::error_code ec;
+    for (auto it = fs::directory_iterator(out_dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::string name = it->path().filename().string();
+        size_t pos = name.find(".tmp.");
+        if (pos == std::string::npos) pos = name.find(".bak.");
+        if (pos == std::string::npos) continue;
+        size_t p_start = pos + 5u;
+        if (p_start >= name.size() || !std::isdigit(static_cast<unsigned char>(name[p_start]))) continue;
+        long long pid_ll = 0;
+        size_t i = p_start;
+        while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i]))) {
+            pid_ll = pid_ll * 10 + (name[i] - '0');
+            if (pid_ll > 100000000LL) break;
+            ++i;
+        }
+        if (pid_ll <= 0 || pid_ll == static_cast<long long>(::getpid())) continue;
+        if (::kill(static_cast<pid_t>(pid_ll), 0) == -1 && errno == ESRCH) {
+            std::error_code ec_rm;
+            fs::remove_all(it->path(), ec_rm);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +339,10 @@ struct RawShard {
     size_t size = 0;
     std::unordered_map<std::string, RawTensorMeta> metas;
 
+    RawShard() = default;
     ~RawShard() { close(); }
+    RawShard(const RawShard&) = delete;
+    RawShard& operator=(const RawShard&) = delete;
     void close() {
         if (ptr && ptr != MAP_FAILED) {
             munmap(ptr, size);
@@ -353,21 +461,31 @@ struct ShardPool {
         std::atomic<bool> ok{true};
         int n_thr = std::min<int>(4, static_cast<int>(files.size()));
         std::vector<std::thread> ths;
-        for (int ti = 0; ti < n_thr; ++ti) {
-            ths.emplace_back([&]() {
-                while (true) {
-                    size_t i = next_i.fetch_add(1);
-                    if (i >= files.size()) break;
-                    auto sh = std::make_unique<RawShard>();
-                    if (!sh->open_file(safe_paths[i])) {
-                        ok.store(false);
-                        break;
+        ths.reserve(static_cast<size_t>(n_thr));
+        {
+            ThreadJoinGuard join_guard{ths, ok, false};
+            for (int ti = 0; ti < n_thr; ++ti) {
+                ths.emplace_back([&]() {
+                    try {
+                        while (ok.load(std::memory_order_relaxed)) {
+                            size_t i = next_i.fetch_add(1);
+                            if (i >= files.size()) break;
+                            auto sh = std::make_unique<RawShard>();
+                            if (!sh->open_file(safe_paths[i])) {
+                                ok.store(false, std::memory_order_relaxed);
+                                break;
+                            }
+                            opened[i] = std::move(sh);
+                        }
+                    } catch (...) {
+                        ok.store(false, std::memory_order_relaxed);
                     }
-                    opened[i] = std::move(sh);
-                }
-            });
+                });
+            }
+            for (auto& th : ths) th.join();
+            ths.clear();
+            join_guard.dismiss();
         }
-        for (auto& th : ths) th.join();
         if (!ok.load()) return false;
         for (size_t i = 0; i < files.size(); ++i) {
             shards.emplace(files[i], std::move(opened[i]));
@@ -411,6 +529,20 @@ inline float f16_bits_to_f32(uint16_t bits) {
     __fp16 h;
     std::memcpy(&h, &bits, 2);
     return static_cast<float>(h);
+}
+
+inline float sanitize_scale_f32(float v) {
+    if (std::isnan(v) || v < 1e-6f) return 1e-6f;
+    if (v > 65504.0f) return 65504.0f;
+    return v;
+}
+
+inline uint16_t scale_to_f16_bits(float v) {
+    return f32_to_f16_bits(sanitize_scale_f32(v));
+}
+
+inline float f16_bits_to_scale(uint16_t bits) {
+    return sanitize_scale_f32(f16_bits_to_f32(bits));
 }
 
 // Lightweight direct pointer descriptor to a safetensors weight matrix (ZERO FP32 matrix allocation!)
@@ -470,7 +602,8 @@ bool resolve_weight_ref(const ShardPool& pool,
         if (smit == ssh->metas.end() || bmit == bsh->metas.end()) return false;
         const RawTensorMeta& sm = smit->second;
         const RawTensorMeta& bm = bmit->second;
-        if (sm.shape.size() != 2 || sm.shape[0] != static_cast<int64_t>(exp_O) || sm.shape[1] <= 0) return false;
+        if (sm.shape.size() != 2 || sm.shape[0] != static_cast<int64_t>(exp_O) ||
+            sm.shape[1] <= 0 || sm.shape[1] > static_cast<int64_t>(exp_K)) return false;
         if (bm.shape != sm.shape) return false;
         if (!is_float_dtype(sm.dtype) || !is_float_dtype(bm.dtype)) return false;
 
@@ -485,7 +618,7 @@ bool resolve_weight_ref(const ShardPool& pool,
         const size_t n_groups = static_cast<size_t>(exp_O) * out.groups_per_row;
         if (sm.nbytes < n_groups * dtype_size(sm.dtype)) return false;
         if (bm.nbytes < n_groups * dtype_size(bm.dtype)) return false;
-        return (out.gsize > 0 && out.groups_per_row * out.gsize == exp_K);
+        return (out.gsize > 0 && (out.gsize & 1u) == 0u && out.groups_per_row * out.gsize == exp_K);
     }
     if (!is_float_dtype(wm.dtype)) return false;
     if (wm.shape[1] != static_cast<int64_t>(exp_K)) return false;
@@ -501,6 +634,8 @@ struct WorkerScratch {
     std::vector<uint8_t> d_i4, o_i4;
     std::vector<uint16_t> s_f16;
     std::vector<uint16_t> z_sub, z_hid;
+    std::vector<float> lm_samples;
+    std::vector<double> lm_pref, lm_pref2;
     BlobWriter bw;
 };
 
@@ -567,9 +702,11 @@ void accumulate_col_amax(const RawWeightRef& w, float* aw) {
                 for (uint32_t j = 0; j < w.gsize; j += 2u) {
                     uint8_t b = wr[(k0 + j) >> 1];
                     float v0 = static_cast<float>(b & 0xFu) * sc + bi;
-                    float v1 = static_cast<float>(b >> 4)   * sc + bi;
-                    aw[k0 + j]     = std::max(aw[k0 + j],     std::fabs(v0));
-                    aw[k0 + j + 1] = std::max(aw[k0 + j + 1], std::fabs(v1));
+                    aw[k0 + j] = std::max(aw[k0 + j], std::fabs(v0));
+                    if (j + 1u < w.gsize) {
+                        float v1 = static_cast<float>(b >> 4) * sc + bi;
+                        aw[k0 + j + 1u] = std::max(aw[k0 + j + 1u], std::fabs(v1));
+                    }
                 }
             }
         }
@@ -583,10 +720,15 @@ void accumulate_col_amax(const RawWeightRef& w, float* aw) {
     }
 }
 
-// Pass 2: dequantize row `r` slice `[col0 .. col0+K)` into L1-resident `dst[K]`, fused with SmoothQuant scaling + min/max!
+// Pass 2: dequantize row `r` slice `[col0 .. col0+K)` into L1-resident `dst[K]`, fused with SmoothQuant scaling + min/max/mean/rms!
 inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t col0, uint32_t K,
                                      const float* col_scale, float row_scale,
-                                     float* dst, float& out_min, float& out_max) {
+                                     float* dst, float& out_min, float& out_max,
+                                     float& out_mean, float& out_rms) {
+    if (K == 0u) {
+        out_min = out_max = out_mean = out_rms = 0.0f;
+        return;
+    }
     if (w.is_q4 && (col0 % w.gsize) == 0u && (K % w.gsize) == 0u && (w.gsize & 31u) == 0u) {
 #if defined(__aarch64__) || defined(__ARM_NEON)
         const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
@@ -599,6 +741,8 @@ inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t
 
         float32x4_t vmn = vdupq_n_f32(1e38f);
         float32x4_t vmx = vdupq_n_f32(-1e38f);
+        float32x4_t vsum0 = vdupq_n_f32(0.0f), vsum1 = vdupq_n_f32(0.0f);
+        float32x4_t vsq0  = vdupq_n_f32(0.0f), vsq1  = vdupq_n_f32(0.0f);
 
         for (uint32_t gi = 0; gi < ng; ++gi) {
             float sc = read_scalar(w.s_ptr, w.s_dtype, s_base + gi) * row_scale;
@@ -648,6 +792,13 @@ inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t
                 vst1q_f32(d + 16u, f4); vst1q_f32(d + 20u, f5);
                 vst1q_f32(d + 24u, f6); vst1q_f32(d + 28u, f7);
 
+                vsum0 = vaddq_f32(vsum0, vaddq_f32(vaddq_f32(f0, f1), vaddq_f32(f2, f3)));
+                vsum1 = vaddq_f32(vsum1, vaddq_f32(vaddq_f32(f4, f5), vaddq_f32(f6, f7)));
+                vsq0  = vfmaq_f32(vsq0, f0, f0); vsq1 = vfmaq_f32(vsq1, f1, f1);
+                vsq0  = vfmaq_f32(vsq0, f2, f2); vsq1 = vfmaq_f32(vsq1, f3, f3);
+                vsq0  = vfmaq_f32(vsq0, f4, f4); vsq1 = vfmaq_f32(vsq1, f5, f5);
+                vsq0  = vfmaq_f32(vsq0, f6, f6); vsq1 = vfmaq_f32(vsq1, f7, f7);
+
                 float32x4_t mn01 = vminq_f32(vminq_f32(f0, f1), vminq_f32(f2, f3));
                 float32x4_t mn23 = vminq_f32(vminq_f32(f4, f5), vminq_f32(f6, f7));
                 float32x4_t mx01 = vmaxq_f32(vmaxq_f32(f0, f1), vmaxq_f32(f2, f3));
@@ -656,13 +807,17 @@ inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t
                 vmx = vmaxq_f32(vmx, vmaxq_f32(mx01, mx23));
             }
         }
-        out_min = vminvq_f32(vmn);
-        out_max = vmaxvq_f32(vmx);
+        out_min  = vminvq_f32(vmn);
+        out_max  = vmaxvq_f32(vmx);
+        const float inv_k = 1.0f / static_cast<float>(K);
+        out_mean = vaddvq_f32(vaddq_f32(vsum0, vsum1)) * inv_k;
+        out_rms  = std::sqrt(std::max(0.0f, vaddvq_f32(vaddq_f32(vsq0, vsq1)) * inv_k));
         return;
 #endif
     }
 
     float mn = 1e38f, mx = -1e38f;
+    double sum = 0.0, sum_sq = 0.0;
     if (w.is_q4) {
         const uint8_t* wr = w.w_ptr + static_cast<size_t>(r) * w.bytes_per_row;
         const size_t s_row = static_cast<size_t>(r) * w.groups_per_row;
@@ -676,6 +831,8 @@ inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t
             float v = (static_cast<float>(q) * sc + bi) * row_scale;
             if (col_scale) v *= col_scale[ck];
             dst[k] = v;
+            sum += static_cast<double>(v);
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
             if (v < mn) mn = v;
             if (v > mx) mx = v;
         }
@@ -685,12 +842,16 @@ inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t
             float v = read_scalar(w.w_ptr, w.w_dtype, base + k) * row_scale;
             if (col_scale) v *= col_scale[col0 + k];
             dst[k] = v;
+            sum += static_cast<double>(v);
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
             if (v < mn) mn = v;
             if (v > mx) mx = v;
         }
     }
     out_min = mn;
     out_max = mx;
+    out_mean = static_cast<float>(sum / static_cast<double>(K));
+    out_rms  = static_cast<float>(std::sqrt(std::max(0.0, sum_sq / static_cast<double>(K))));
 }
 
 // ---------------------------------------------------------------------------
@@ -898,20 +1059,22 @@ inline void pack_int4_row_neon(const float* wr, uint32_t K, float inv_sc, float 
         vst1_u8(dst + (k >> 1), vorr_u8(even, vshl_n_u8(odd, 4)));
     }
     for (; k < K; k += 2u) {
-        int q0 = static_cast<int>(std::clamp(std::nearbyintf(wr[k]     * inv_sc) + fzp, -8.0f, 7.0f));
-        int q1 = static_cast<int>(std::clamp(std::nearbyintf(wr[k + 1] * inv_sc) + fzp, -8.0f, 7.0f));
+        int q0 = static_cast<int>(std::clamp(std::nearbyintf(wr[k] * inv_sc) + fzp, -8.0f, 7.0f));
+        int q1 = (k + 1u < K) ? static_cast<int>(std::clamp(std::nearbyintf(wr[k + 1u] * inv_sc) + fzp, -8.0f, 7.0f)) : 0;
         dst[k >> 1] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
     }
 #else
     for (uint32_t k = 0; k < K; k += 2u) {
-        int q0 = static_cast<int>(std::clamp(std::nearbyintf(wr[k]     * inv_sc) + fzp, -8.0f, 7.0f));
-        int q1 = static_cast<int>(std::clamp(std::nearbyintf(wr[k + 1] * inv_sc) + fzp, -8.0f, 7.0f));
+        int q0 = static_cast<int>(std::clamp(std::nearbyintf(wr[k] * inv_sc) + fzp, -8.0f, 7.0f));
+        int q1 = (k + 1u < K) ? static_cast<int>(std::clamp(std::nearbyintf(wr[k + 1u] * inv_sc) + fzp, -8.0f, 7.0f)) : 0;
         dst[k >> 1] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
     }
 #endif
 }
 
 // Stream-quantize [O, K] -> hf4 asymmetric int4 directly from RawWeightRef (L1-resident row buffer!)
+// Enforces the int4 zp in [-8,7] zero-inclusion invariant (0 in [(-8-zp)*sc, (7-zp)*sc]) and uses
+// outlier-invariant sigma-anchored + range-anchored MSE search with strict FP16 ratio/range guards.
 void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O,
                              uint32_t col0, uint32_t K,
                              const float* col_scale, const float* inv_row_scale,
@@ -922,7 +1085,6 @@ void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O
     ws.row_f32.resize(K);
     ws.row_f16.resize(K);
 
-    static constexpr float kCoarseP[6] = { 0.55f, 0.64f, 0.73f, 0.82f, 0.91f, 1.00f };
     float* wr = ws.row_f32.data();
     __fp16* rn = ws.row_f16.data();
     (void)rn;
@@ -930,125 +1092,105 @@ void quantize_slice_hf4_asym(const RawWeightRef& wref, uint32_t row0, uint32_t O
     for (uint32_t r = 0; r < O; ++r) {
         uint32_t gr = row0 + r;
         float rsc = inv_row_scale ? inv_row_scale[gr] : 1.0f;
-        float wmin0 = 0.0f, wmax0 = 0.0f;
-        dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, wmin0, wmax0);
+        float wmin0 = 0.0f, wmax0 = 0.0f, wmean0 = 0.0f, wrms0 = 0.0f;
+        dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, wmin0, wmax0, wmean0, wrms0);
 
-        float mid = 0.5f * (wmin0 + wmax0);
-        float half = 0.5f * (wmax0 - wmin0);
-        float amax0 = std::max(std::fabs(wmin0), std::fabs(wmax0));
+        // Enforce 0 in [lo_z, hi_z] as required by int4 offset zp in [-8, 7] -> q-zp in [-8-zp, 7-zp].
+        const float lo_z = std::min(wmin0, 0.0f);
+        const float hi_z = std::max(wmax0, 0.0f);
+        const float span_z = hi_z - lo_z;
+        const float amax0 = std::max(std::fabs(wmin0), std::fabs(wmax0));
 
-        uint16_t best_sc_h = f32_to_f16_bits(std::max((wmax0 - wmin0) / 15.0f, 1e-6f));
-        float best_sc = std::max(f16_bits_to_f32(best_sc_h), 1e-6f);
-        int best_zp = static_cast<int>(std::clamp(std::nearbyintf(-wmin0 / best_sc) - 8.0f, -8.0f, 7.0f));
+        uint16_t best_sc_h = scale_to_f16_bits(span_z / 15.0f);
+        float best_sc = f16_bits_to_scale(best_sc_h);
+        int best_zp = static_cast<int>(std::clamp(std::nearbyintf(-lo_z / best_sc) - 8.0f, -8.0f, 7.0f));
 
-        if (mse_clip && half > 1e-7f) {
+        if (mse_clip && span_z > 1e-7f && wrms0 > 1e-7f) {
             float best_err = 1e38f;
-            float best_p = 1.0f;
-
+            bool built_rn = false;
+            auto ensure_rn = [&]() {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
-            const bool use_f16 = (amax0 > 1e-6f && (amax0 / std::max((half * 2.0f * 0.50f) / 15.0f, 1e-6f)) < 2048.0f);
-            if (use_f16) {
-                build_norm_f16(wr, K, 1.0f / amax0, rn);
-                // Stage 1: 6 coarse steps evaluated in 3 fused 2-candidate FP16+FMLAL passes!
-                for (int ci = 0; ci < 6; ci += 2) {
-                    float p0 = kCoarseP[ci], p1 = kCoarseP[ci + 1];
-                    float lo0 = mid - half * p0, hi0 = mid + half * p0;
-                    float lo1 = mid - half * p1, hi1 = mid + half * p1;
-                    uint16_t sch0 = f32_to_f16_bits(std::max((hi0 - lo0) / 15.0f, 1e-6f));
-                    uint16_t sch1 = f32_to_f16_bits(std::max((hi1 - lo1) / 15.0f, 1e-6f));
-                    float sc0 = std::max(f16_bits_to_f32(sch0), 1e-6f);
-                    float sc1 = std::max(f16_bits_to_f32(sch1), 1e-6f);
-                    int zp0 = static_cast<int>(std::clamp(std::nearbyintf(-lo0 / sc0) - 8.0f, -8.0f, 7.0f));
-                    int zp1 = static_cast<int>(std::clamp(std::nearbyintf(-lo1 / sc1) - 8.0f, -8.0f, 7.0f));
-                    float e0 = 0.0f, e1 = 0.0f;
-                    eval_hf4_err_2p_f16(rn, K, sc0, amax0 / sc0, static_cast<float>(zp0),
-                                        sc1, amax0 / sc1, static_cast<float>(zp1), e0, e1);
-                    if (e0 < best_err) { best_err = e0; best_p = p0; best_sc_h = sch0; best_sc = sc0; best_zp = zp0; }
-                    if (e1 < best_err) { best_err = e1; best_p = p1; best_sc_h = sch1; best_sc = sc1; best_zp = zp1; }
+                if (!built_rn && amax0 > 1e-6f) {
+                    build_norm_f16(wr, K, 1.0f / amax0, rn);
+                    built_rn = true;
                 }
-                // Stage 2: up to 3 fine steps around best_p testing {zp0-1, zp0, zp0+1} in ONE FP16+FMLAL pass each!
-                float fine_p[3] = {
-                    std::clamp(best_p - 0.045f, 0.50f, 1.00f),
-                    best_p,
-                    std::clamp(best_p + 0.045f, 0.50f, 1.00f)
-                };
-                uint16_t seen_sch[3] = {};
-                int n_seen = 0;
-                for (int fi = 0; fi < 3; ++fi) {
-                    float p = fine_p[fi];
-                    float lo = mid - half * p;
-                    float hi = mid + half * p;
-                    uint16_t sc_h = f32_to_f16_bits(std::max((hi - lo) / 15.0f, 1e-6f));
-                    bool dup = false;
-                    for (int s = 0; s < n_seen; ++s) if (seen_sch[s] == sc_h) { dup = true; break; }
-                    if (dup) continue;
-                    seen_sch[n_seen++] = sc_h;
-                    float sc = std::max(f16_bits_to_f32(sc_h), 1e-6f);
-                    int zp0 = static_cast<int>(std::clamp(std::nearbyintf(-lo / sc) - 8.0f, -8.0f, 7.0f));
-                    int z_cands[3] = { std::max(-8, zp0 - 1), zp0, std::min(7, zp0 + 1) };
-                    float errs[3];
-                    eval_hf4_err_3zp_f16(rn, K, sc, amax0 / sc,
-                                         static_cast<float>(z_cands[0]),
-                                         static_cast<float>(z_cands[1]),
-                                         static_cast<float>(z_cands[2]),
-                                         errs[0], errs[1], errs[2]);
-                    for (int zi = 0; zi < 3; ++zi) {
-                        if (errs[zi] < best_err) {
-                            best_err = errs[zi];
-                            best_sc_h = sc_h;
-                            best_sc = sc;
-                            best_zp = z_cands[zi];
-                        }
-                    }
-                }
-            } else
+#else
+                (void)built_rn;
 #endif
-            {
-                for (int ci = 0; ci < 6; ++ci) {
-                    float p = kCoarseP[ci];
-                    float lo = mid - half * p;
-                    float hi = mid + half * p;
-                    uint16_t sc_h = f32_to_f16_bits(std::max((hi - lo) / 15.0f, 1e-6f));
-                    float sc = std::max(f16_bits_to_f32(sc_h), 1e-6f);
-                    float inv_sc = 1.0f / sc;
-                    int zp = static_cast<int>(std::clamp(std::nearbyintf(-lo * inv_sc) - 8.0f, -8.0f, 7.0f));
-                    float err = eval_hf4_err_1zp_f32(wr, K, sc, inv_sc, static_cast<float>(zp));
-                    if (err < best_err) {
-                        best_err = err; best_p = p; best_sc_h = sc_h; best_sc = sc; best_zp = zp;
-                    }
-                }
-                float fine_p[3] = {
-                    std::clamp(best_p - 0.045f, 0.50f, 1.00f),
-                    best_p,
-                    std::clamp(best_p + 0.045f, 0.50f, 1.00f)
-                };
-                uint16_t seen_sch[3] = {};
-                int n_seen = 0;
-                for (int fi = 0; fi < 3; ++fi) {
-                    float p = fine_p[fi];
-                    float lo = mid - half * p;
-                    float hi = mid + half * p;
-                    uint16_t sc_h = f32_to_f16_bits(std::max((hi - lo) / 15.0f, 1e-6f));
-                    bool dup = false;
-                    for (int s = 0; s < n_seen; ++s) if (seen_sch[s] == sc_h) { dup = true; break; }
-                    if (dup) continue;
-                    seen_sch[n_seen++] = sc_h;
-                    float sc = std::max(f16_bits_to_f32(sc_h), 1e-6f);
-                    float inv_sc = 1.0f / sc;
-                    int zp0 = static_cast<int>(std::clamp(std::nearbyintf(-lo * inv_sc) - 8.0f, -8.0f, 7.0f));
-                    int z_cands[3] = { std::max(-8, zp0 - 1), zp0, std::min(7, zp0 + 1) };
-                    float errs[3];
-                    eval_hf4_err_3zp_f32(wr, K, sc, inv_sc,
+            };
+
+            auto eval_cand_3zp = [&](uint16_t sc_h, float sc, int zp_center) {
+                int z_mid = std::clamp(zp_center, -7, 6);
+                int z_cands[3] = { z_mid - 1, z_mid, z_mid + 1 };
+                float errs[3];
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
+                const float ratio = amax0 / sc;
+                if (amax0 > 1e-6f && ratio < 64.0f) {
+                    ensure_rn();
+                    eval_hf4_err_3zp_f16(rn, K, sc, ratio,
                                          static_cast<float>(z_cands[0]),
                                          static_cast<float>(z_cands[1]),
                                          static_cast<float>(z_cands[2]),
                                          errs[0], errs[1], errs[2]);
-                    for (int zi = 0; zi < 3; ++zi) {
-                        if (errs[zi] < best_err) {
-                            best_err = errs[zi]; best_sc_h = sc_h; best_sc = sc; best_zp = z_cands[zi];
-                        }
+                } else
+#endif
+                {
+                    eval_hf4_err_3zp_f32(wr, K, sc, 1.0f / sc,
+                                         static_cast<float>(z_cands[0]),
+                                         static_cast<float>(z_cands[1]),
+                                         static_cast<float>(z_cands[2]),
+                                         errs[0], errs[1], errs[2]);
+                }
+                for (int zi = 0; zi < 3; ++zi) {
+                    if (errs[zi] < best_err) {
+                        best_err = errs[zi];
+                        best_sc_h = sc_h;
+                        best_sc = sc;
+                        best_zp = z_cands[zi];
                     }
                 }
+            };
+
+            auto pick_zp_center = [&](float sc) -> int {
+                if (wmin0 >= 0.0f) return -8;
+                if (wmax0 <= 0.0f) return 7;
+                // Midpoint of [-8 - zp, 7 - zp] is (-0.5 - zp); align to row mean (outlier-robust!)
+                return static_cast<int>(std::clamp(std::nearbyintf(-0.5f - wmean0 / sc), -8.0f, 7.0f));
+            };
+
+            const float coarse_scales[8] = {
+                wrms0 * 0.28f, wrms0 * 0.33f, wrms0 * 0.38f,
+                wrms0 * 0.44f, wrms0 * 0.52f, wrms0 * 0.62f,
+                (span_z * 0.80f) / 15.0f, span_z / 15.0f
+            };
+            uint16_t seen_sch[12] = {};
+            int n_seen = 0;
+            auto is_new_sch = [&](uint16_t h) -> bool {
+                for (int s = 0; s < n_seen; ++s) if (seen_sch[s] == h) return false;
+                if (n_seen < 12) seen_sch[n_seen++] = h;
+                return true;
+            };
+
+            // Stage 1: outlier-invariant sigma-anchored + zero-anchored full-span candidates
+            for (int ci = 0; ci < 8; ++ci) {
+                uint16_t sc_h = scale_to_f16_bits(coarse_scales[ci]);
+                if (!is_new_sch(sc_h)) continue;
+                float sc = f16_bits_to_scale(sc_h);
+                eval_cand_3zp(sc_h, sc, pick_zp_center(sc));
+            }
+
+            // Stage 2: fine scale refinement around best_sc + zp neighborhood around best_zp
+            const float fine_scales[2] = { best_sc * 0.92f, best_sc * 1.08f };
+            const int fine_zp_c = best_zp;
+            for (int fi = 0; fi < 2; ++fi) {
+                uint16_t sc_h = scale_to_f16_bits(fine_scales[fi]);
+                if (!is_new_sch(sc_h)) continue;
+                float sc = f16_bits_to_scale(sc_h);
+                eval_cand_3zp(sc_h, sc, fine_zp_c);
+            }
+            // If Stage 1/2 winning zp hit an edge of its 3-zp window, check its adjacent zp once more
+            if (best_zp != pick_zp_center(best_sc) && best_zp > -8 && best_zp < 7) {
+                eval_cand_3zp(best_sc_h, best_sc, best_zp);
             }
         }
 
@@ -1072,7 +1214,6 @@ void quantize_slice_lut4_sym(const RawWeightRef& wref, uint32_t row0, uint32_t O
     ws.row_f32.resize(K);
     ws.row_f16.resize(K);
 
-    static constexpr float kCoarseP[6] = { 0.55f, 0.64f, 0.73f, 0.82f, 0.91f, 1.00f };
     float* wr = ws.row_f32.data();
     __fp16* rn = ws.row_f16.data();
     (void)rn;
@@ -1080,56 +1221,86 @@ void quantize_slice_lut4_sym(const RawWeightRef& wref, uint32_t row0, uint32_t O
     for (uint32_t r = 0; r < O; ++r) {
         uint32_t gr = row0 + r;
         float rsc = inv_row_scale ? inv_row_scale[gr] : 1.0f;
-        float wmin0 = 0.0f, wmax0 = 0.0f;
-        dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, wmin0, wmax0);
-        float amax0 = std::max(1e-6f, std::max(std::fabs(wmin0), std::fabs(wmax0)));
+        float wmin0 = 0.0f, wmax0 = 0.0f, wmean0 = 0.0f, wrms0 = 0.0f;
+        dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, wmin0, wmax0, wmean0, wrms0);
+        const float amax0 = std::max(std::fabs(wmin0), std::fabs(wmax0));
+        // Exact unclipped scale for signed int4 in [-8, 7] (avoids 6.7% positive clipping under --no-mse-clip!)
+        const float unclipped_sc = std::max(-wmin0 / 8.0f, wmax0 / 7.0f);
 
-        uint16_t best_sc_h = f32_to_f16_bits(std::max(amax0 / 7.5f, 1e-6f));
-        float best_sc = std::max(f16_bits_to_f32(best_sc_h), 1e-6f);
+        uint16_t best_sc_h = scale_to_f16_bits(unclipped_sc);
+        float best_sc = f16_bits_to_scale(best_sc_h);
 
-        if (mse_clip && amax0 > 1e-6f) {
+        if (mse_clip && amax0 > 1e-6f && wrms0 > 1e-7f) {
             float best_err = 1e38f;
-            float best_p = 1.0f;
+            bool built_rn = false;
+            auto ensure_rn = [&]() {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
-            build_norm_f16(wr, K, 1.0f / amax0, rn);
-            for (int ci = 0; ci < 6; ci += 2) {
-                float p0 = kCoarseP[ci], p1 = kCoarseP[ci + 1];
-                uint16_t sch0 = f32_to_f16_bits(std::max((amax0 * p0) / 7.5f, 1e-6f));
-                uint16_t sch1 = f32_to_f16_bits(std::max((amax0 * p1) / 7.5f, 1e-6f));
-                float sc0 = std::max(f16_bits_to_f32(sch0), 1e-6f);
-                float sc1 = std::max(f16_bits_to_f32(sch1), 1e-6f);
-                float e0 = 0.0f, e1 = 0.0f;
-                eval_hf4_err_2p_f16(rn, K, sc0, amax0 / sc0, 0.0f, sc1, amax0 / sc1, 0.0f, e0, e1);
-                if (e0 < best_err) { best_err = e0; best_p = p0; best_sc_h = sch0; best_sc = sc0; }
-                if (e1 < best_err) { best_err = e1; best_p = p1; best_sc_h = sch1; best_sc = sc1; }
-            }
-            float fp0 = std::clamp(best_p - 0.045f, 0.50f, 1.00f);
-            float fp1 = std::clamp(best_p + 0.045f, 0.50f, 1.00f);
-            uint16_t sch0 = f32_to_f16_bits(std::max((amax0 * fp0) / 7.5f, 1e-6f));
-            uint16_t sch1 = f32_to_f16_bits(std::max((amax0 * fp1) / 7.5f, 1e-6f));
-            float sc0 = std::max(f16_bits_to_f32(sch0), 1e-6f);
-            float sc1 = std::max(f16_bits_to_f32(sch1), 1e-6f);
-            float e0 = 0.0f, e1 = 0.0f;
-            eval_hf4_err_2p_f16(rn, K, sc0, amax0 / sc0, 0.0f, sc1, amax0 / sc1, 0.0f, e0, e1);
-            if (e0 < best_err) { best_err = e0; best_sc_h = sch0; best_sc = sc0; }
-            if (e1 < best_err) { best_err = e1; best_sc_h = sch1; best_sc = sc1; }
+                if (!built_rn) {
+                    build_norm_f16(wr, K, 1.0f / amax0, rn);
+                    built_rn = true;
+                }
 #else
-            for (int ci = 0; ci < 6; ++ci) {
-                float p = kCoarseP[ci];
-                uint16_t sc_h = f32_to_f16_bits(std::max((amax0 * p) / 7.5f, 1e-6f));
-                float sc = std::max(f16_bits_to_f32(sc_h), 1e-6f);
-                float err = eval_hf4_err_1zp_f32(wr, K, sc, 1.0f / sc, 0.0f);
-                if (err < best_err) { best_err = err; best_p = p; best_sc_h = sc_h; best_sc = sc; }
-            }
-            float fine_p[2] = { std::clamp(best_p - 0.045f, 0.50f, 1.00f), std::clamp(best_p + 0.045f, 0.50f, 1.00f) };
-            for (int fi = 0; fi < 2; ++fi) {
-                uint16_t sc_h = f32_to_f16_bits(std::max((amax0 * fine_p[fi]) / 7.5f, 1e-6f));
-                if (sc_h == best_sc_h) continue;
-                float sc = std::max(f16_bits_to_f32(sc_h), 1e-6f);
-                float err = eval_hf4_err_1zp_f32(wr, K, sc, 1.0f / sc, 0.0f);
-                if (err < best_err) { best_err = err; best_sc_h = sc_h; best_sc = sc; }
-            }
+                (void)built_rn;
 #endif
+            };
+
+            const float coarse_scales[8] = {
+                wrms0 * 0.28f, wrms0 * 0.33f, wrms0 * 0.38f,
+                wrms0 * 0.44f, wrms0 * 0.52f, wrms0 * 0.62f,
+                unclipped_sc * 0.80f, unclipped_sc
+            };
+
+            uint16_t seen_sch[12] = {};
+            int n_seen = 0;
+            auto is_new_sch = [&](uint16_t h) -> bool {
+                for (int s = 0; s < n_seen; ++s) if (seen_sch[s] == h) return false;
+                if (n_seen < 12) seen_sch[n_seen++] = h;
+                return true;
+            };
+
+            auto eval_batch = [&](const float* cands, int n_cands) {
+                uint16_t f16_h[8];
+                float    f16_s[8];
+                int n_f16 = 0;
+                for (int i = 0; i < n_cands; ++i) {
+                    uint16_t h = scale_to_f16_bits(cands[i]);
+                    if (!is_new_sch(h)) continue;
+                    float sc = f16_bits_to_scale(h);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
+                    if ((amax0 / sc) < 64.0f) {
+                        f16_h[n_f16] = h;
+                        f16_s[n_f16] = sc;
+                        ++n_f16;
+                        continue;
+                    }
+#endif
+                    float err = eval_hf4_err_1zp_f32(wr, K, sc, 1.0f / sc, 0.0f);
+                    if (err < best_err) { best_err = err; best_sc_h = h; best_sc = sc; }
+                }
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
+                if (n_f16 > 0) {
+                    ensure_rn();
+                    int i = 0;
+                    for (; i + 1 < n_f16; i += 2) {
+                        float e0 = 0.0f, e1 = 0.0f;
+                        eval_hf4_err_2p_f16(rn, K, f16_s[i], amax0 / f16_s[i], 0.0f,
+                                            f16_s[i + 1], amax0 / f16_s[i + 1], 0.0f, e0, e1);
+                        if (e0 < best_err) { best_err = e0; best_sc_h = f16_h[i];     best_sc = f16_s[i]; }
+                        if (e1 < best_err) { best_err = e1; best_sc_h = f16_h[i + 1]; best_sc = f16_s[i + 1]; }
+                    }
+                    if (i < n_f16) {
+                        float e0 = eval_hf4_err_1zp_f32(wr, K, f16_s[i], 1.0f / f16_s[i], 0.0f);
+                        if (e0 < best_err) { best_err = e0; best_sc_h = f16_h[i]; best_sc = f16_s[i]; }
+                    }
+                }
+#else
+                (void)f16_h; (void)f16_s; (void)n_f16;
+#endif
+            };
+
+            eval_batch(coarse_scales, 8);
+            const float fine_scales[2] = { best_sc * 0.92f, best_sc * 1.08f };
+            eval_batch(fine_scales, 2);
         }
 
         ws.s_f16[r] = best_sc_h;
@@ -1139,32 +1310,44 @@ void quantize_slice_lut4_sym(const RawWeightRef& wref, uint32_t row0, uint32_t O
 }
 
 // ---------------------------------------------------------------------------
-// Hardware-verified non-uniform NF4 16-entry FP16 LUT + 8-wide ARM64 NEON binary-tree + vqtbl quantizer!
+// Hardware-verified non-uniform 16-entry FP16 LUT (NF4 + Per-Linear Lloyd-Max)
+// + 8-wide ARM64 NEON branchless binary-tree + vqtbl quantizer!
 // ---------------------------------------------------------------------------
-struct Nf4Tables {
+static constexpr float kNf4Raw[16] = {
+    -1.0f, -0.6961928f, -0.52507305f, -0.39491749f,
+    -0.28444138f, -0.18477343f, -0.09105004f, 0.0f,
+     0.0795803f,  0.1609302f,  0.2461123f,  0.33791524f,
+     0.44070983f, 0.562617f,   0.72295684f, 1.0f
+};
+
+struct Lut16Tables {
     uint16_t lut_f16[16];
     float    lut_f32[16];
     float    mid_f32[15];
     __fp16   mid_h[15];
     uint16_t lv2_f16[8]; // [mid[1], mid[5], mid[9], mid[13], 0, 0, 0, 0]
     uint16_t lv3_f16[8]; // [mid[0], mid[2], mid[4], mid[6], mid[8], mid[10], mid[12], mid[14]]
+    float    cmax = 2.86f; // nominal sc / row_rms ratio
 
-    Nf4Tables() {
-        static constexpr float kRaw[16] = {
-            -1.0f, -0.6961928f, -0.52507305f, -0.39491749f,
-            -0.28444138f, -0.18477343f, -0.09105004f, 0.0f,
-             0.0795803f,  0.1609302f,  0.2461123f,  0.33791524f,
-             0.44070983f, 0.562617f,   0.72295684f, 1.0f
-        };
+    Lut16Tables() { init_from_raw(kNf4Raw, 2.86f); }
+
+    void init_from_raw(const float raw[16], float nominal_cmax) {
+        cmax = std::clamp(nominal_cmax, 0.5f, 16.0f);
         for (int i = 0; i < 16; ++i) {
-            lut_f16[i] = f32_to_f16_bits(kRaw[i]);
-            lut_f32[i] = f16_bits_to_f32(lut_f16[i]);
+            float v = std::isfinite(raw[i]) ? std::clamp(raw[i], -1.0f, 1.0f) : 0.0f;
+            if (std::fabs(v) < 1e-7f) v = 0.0f;
+            uint16_t bits = f32_to_f16_bits(v);
+            if (bits == 0x8000u) bits = 0x0000u; // canonicalize -0.0h -> +0.0h for bit-exact ANECompiler memcmp
+            lut_f16[i] = bits;
+            lut_f32[i] = f16_bits_to_f32(bits);
         }
         uint16_t mid_bits[15];
         for (int i = 0; i < 15; ++i) {
             mid_f32[i] = 0.5f * (lut_f32[i] + lut_f32[i + 1]);
-            mid_h[i] = static_cast<__fp16>(mid_f32[i]);
-            mid_bits[i] = f32_to_f16_bits(mid_f32[i]);
+            uint16_t mb = f32_to_f16_bits(mid_f32[i]);
+            if (mb == 0x8000u) mb = 0x0000u;
+            mid_bits[i] = mb;
+            mid_h[i] = static_cast<__fp16>(f16_bits_to_f32(mb));
         }
         lv2_f16[0] = mid_bits[1];  lv2_f16[1] = mid_bits[5];
         lv2_f16[2] = mid_bits[9];  lv2_f16[3] = mid_bits[13];
@@ -1173,9 +1356,191 @@ struct Nf4Tables {
     }
 };
 
-const Nf4Tables& nf4_tables() {
-    static const Nf4Tables tbl;
+const Lut16Tables& nf4_tables() {
+    static const Lut16Tables tbl;
     return tbl;
+}
+
+// Fast O(N log N + I*16 log N) prefix-sum sorted 1D Lloyd-Max 16-entry FP16 LUT fitter per linear!
+// Strictly monotonic vs Dettmers NF4 (always evaluates NF4 baseline alongside NF4/SymQ/AsymQ Lloyd-Max).
+// Zero runtime overhead: ane_share.mm & common.metal already load a separate 16-entry FP16 LUT per linear!
+void fit_lloyd_max_lut16(const RawWeightRef& wref, uint32_t row0, uint32_t O,
+                         uint32_t col0, uint32_t K,
+                         const float* col_scale, const float* inv_row_scale,
+                         WorkerScratch& ws, Lut16Tables& out_tbl) {
+    out_tbl = nf4_tables();
+    if (O == 0u || K == 0u) return;
+
+    ws.row_f32.resize(K);
+    float* wr = ws.row_f32.data();
+
+    const uint32_t max_rows = std::min<uint32_t>(O, 64u);
+    const uint32_t row_step = std::max<uint32_t>(1u, O / max_rows);
+    const uint32_t col_step = std::max<uint32_t>(1u, K / 1024u);
+
+    auto& samples = ws.lm_samples;
+    samples.clear();
+    samples.reserve(static_cast<size_t>(max_rows) * ((K + col_step - 1u) / col_step));
+
+    for (uint32_t r = 0; r < O && samples.size() < 65536u; r += row_step) {
+        uint32_t gr = row0 + r;
+        float rsc = inv_row_scale ? inv_row_scale[gr] : 1.0f;
+        float mn = 0.0f, mx = 0.0f, mean = 0.0f, rms = 0.0f;
+        dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, mn, mx, mean, rms);
+        if (!std::isfinite(rms) || rms < 1e-7f) continue;
+        const float inv_rms = 1.0f / rms;
+        for (uint32_t k = 0; k < K; k += col_step) {
+            float v = wr[k] * inv_rms;
+            if (std::isfinite(v)) {
+                samples.push_back(std::clamp(v, -16.0f, 16.0f));
+            }
+        }
+    }
+
+    const size_t N = samples.size();
+    if (N < 256u) return;
+
+    std::sort(samples.begin(), samples.end());
+    auto& pref  = ws.lm_pref;
+    auto& pref2 = ws.lm_pref2;
+    pref.resize(N + 1u);
+    pref2.resize(N + 1u);
+    pref[0] = 0.0;
+    pref2[0] = 0.0;
+    for (size_t i = 0; i < N; ++i) {
+        double v = static_cast<double>(samples[i]);
+        pref[i + 1u]  = pref[i]  + v;
+        pref2[i + 1u] = pref2[i] + v * v;
+    }
+
+    auto run_lloyd_max = [&](float c[16], int n_iters) {
+        for (int it = 0; it < n_iters; ++it) {
+            std::sort(c, c + 16);
+            size_t b[17];
+            b[0] = 0u;
+            b[16] = N;
+            for (int j = 0; j < 15; ++j) {
+                float thr = 0.5f * (c[j] + c[j + 1]);
+                b[j + 1] = static_cast<size_t>(
+                    std::lower_bound(samples.begin() + static_cast<std::ptrdiff_t>(b[j]), samples.end(), thr)
+                    - samples.begin());
+            }
+            bool changed = false;
+            for (int j = 0; j < 16; ++j) {
+                size_t cnt = b[j + 1] - b[j];
+                if (cnt > 0u) {
+                    float nc = static_cast<float>((pref[b[j + 1]] - pref[b[j]]) / static_cast<double>(cnt));
+                    if (std::fabs(nc - c[j]) > 1e-5f) changed = true;
+                    c[j] = nc;
+                }
+            }
+            if (!changed) break;
+        }
+    };
+
+    double best_sse = std::numeric_limits<double>::infinity();
+    float  best_norm[16];
+    float  best_cmax = 2.86f;
+    std::memcpy(best_norm, kNf4Raw, sizeof(best_norm));
+
+    auto eval_candidate = [&](const float c_in[16]) {
+        float c[16];
+        std::memcpy(c, c_in, sizeof(c));
+        std::sort(c, c + 16);
+        float cmax = std::max(std::fabs(c[0]), std::fabs(c[15]));
+        if (!std::isfinite(cmax) || cmax < 1e-4f) return;
+
+        float lut[16];
+        for (int j = 0; j < 16; ++j) {
+            float u = std::clamp(c[j] / cmax, -1.0f, 1.0f);
+            if (std::fabs(u) < 1e-7f) u = 0.0f;
+            uint16_t hb = f32_to_f16_bits(u);
+            if (hb == 0x8000u) hb = 0x0000u;
+            lut[j] = f16_bits_to_f32(hb);
+        }
+        // Require strictly increasing FP16 LUT entries with safe midpoint separation
+        for (int j = 0; j < 15; ++j) {
+            if (!(lut[j + 1] > lut[j] + 1e-3f)) return;
+        }
+        float mids[15];
+        for (int j = 0; j < 15; ++j) mids[j] = 0.5f * (lut[j] + lut[j + 1]);
+
+        float sc = cmax;
+        size_t b[17];
+        b[0] = 0u;
+        b[16] = N;
+        for (int pass = 0; pass < 3; ++pass) {
+            for (int j = 0; j < 15; ++j) {
+                float thr = mids[j] * sc;
+                b[j + 1] = static_cast<size_t>(
+                    std::lower_bound(samples.begin() + static_cast<std::ptrdiff_t>(b[j]), samples.end(), thr)
+                    - samples.begin());
+            }
+            if (pass < 2) {
+                double num = 0.0, den = 0.0;
+                for (int j = 0; j < 16; ++j) {
+                    size_t cnt = b[j + 1] - b[j];
+                    if (cnt == 0u) continue;
+                    double lj = static_cast<double>(lut[j]);
+                    num += lj * (pref[b[j + 1]] - pref[b[j]]);
+                    den += lj * lj * static_cast<double>(cnt);
+                }
+                if (den > 1e-12 && num > 1e-12) {
+                    sc = std::clamp(static_cast<float>(num / den), 0.5f, 16.0f);
+                }
+            }
+        }
+        double sse = 0.0;
+        for (int j = 0; j < 16; ++j) {
+            size_t cnt = b[j + 1] - b[j];
+            if (cnt == 0u) continue;
+            double sj  = pref[b[j + 1]]  - pref[b[j]];
+            double s2j = pref2[b[j + 1]] - pref2[b[j]];
+            double qv  = static_cast<double>(lut[j]) * static_cast<double>(sc);
+            sse += s2j - 2.0 * qv * sj + qv * qv * static_cast<double>(cnt);
+        }
+        if (std::isfinite(sse) && sse < best_sse) {
+            best_sse = sse;
+            best_cmax = sc;
+            std::memcpy(best_norm, lut, sizeof(best_norm));
+        }
+    };
+
+    // Candidate 0: Uniterated Dettmers NF4 baseline (guarantees we never regress vs NF4!)
+    float c0[16];
+    for (int j = 0; j < 16; ++j) c0[j] = kNf4Raw[j] * 2.86f;
+    eval_candidate(c0);
+
+    // Candidate 1: Lloyd-Max initialized from NF4
+    float c1[16];
+    std::memcpy(c1, c0, sizeof(c1));
+    run_lloyd_max(c1, 32);
+    eval_candidate(c1);
+
+    // Candidate 2: Lloyd-Max initialized from symmetric zero-free empirical quantiles
+    float c2[16];
+    for (int j = 0; j < 8; ++j) {
+        size_t i_hi = ((static_cast<size_t>(16 + 2 * j + 1) * N) / 32u);
+        size_t i_lo = ((static_cast<size_t>(16 - 2 * j - 1) * N) / 32u);
+        i_hi = std::min(i_hi, N - 1u);
+        i_lo = std::min(i_lo, N - 1u);
+        float mag = 0.5f * (std::fabs(samples[i_hi]) + std::fabs(samples[i_lo]));
+        c2[8 + j] =  mag;
+        c2[7 - j] = -mag;
+    }
+    run_lloyd_max(c2, 32);
+    eval_candidate(c2);
+
+    // Candidate 3: Lloyd-Max initialized from unconstrained asymmetric empirical quantiles
+    float c3[16];
+    for (int j = 0; j < 16; ++j) {
+        size_t idx = std::min(((static_cast<size_t>(2 * j + 1) * N) / 32u), N - 1u);
+        c3[j] = samples[idx];
+    }
+    run_lloyd_max(c3, 32);
+    eval_candidate(c3);
+
+    out_tbl.init_from_raw(best_norm, best_cmax);
 }
 
 inline uint32_t nf4_nearest_scalar(float wn, const float* m) {
@@ -1186,6 +1551,16 @@ inline uint32_t nf4_nearest_scalar(float wn, const float* m) {
         else hi = md;
     }
     return lo;
+}
+
+inline float eval_nf4_err_scalar(const float* wr, uint32_t K, float sc, float inv_sc, const Lut16Tables& tbl) {
+    float err = 0.0f;
+    for (uint32_t k = 0; k < K; ++k) {
+        uint32_t ix = nf4_nearest_scalar(wr[k] * inv_sc, tbl.mid_f32);
+        float d = wr[k] - tbl.lut_f32[ix] * sc;
+        err += d * d;
+    }
+    return err;
 }
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
@@ -1210,8 +1585,8 @@ inline uint16x8_t nf4_classify8_f16(float16x8_t wn,
     return vorrq_u16(vshlq_n_u16(idx, 1), vandq_u16(c3, v0202));
 }
 
-// 100% register-resident 2x-unrolled (16 weights/iter) FP16 + vqtbl2q_u8 + FMLAL NF4 MSE evaluator!
-inline float eval_nf4_err_f16(const __fp16* rn, uint32_t K, float sc, float ratio, const Nf4Tables& tbl) {
+// 100% register-resident 2x-unrolled (16 weights/iter) FP16 + vqtbl2q_u8 + FMLAL LUT16 MSE evaluator!
+inline float eval_nf4_err_f16(const __fp16* rn, uint32_t K, float sc, float ratio, const Lut16Tables& tbl) {
     float16x8_t vr = vdupq_n_f16(static_cast<float16_t>(ratio));
     float16x8_t vm7  = vdupq_n_f16(tbl.mid_h[7]);
     float16x8_t vm3  = vdupq_n_f16(tbl.mid_h[3]);
@@ -1263,12 +1638,12 @@ inline float eval_nf4_err_f16(const __fp16* rn, uint32_t K, float sc, float rati
     return s * (sc * sc);
 }
 
-// 100% register-resident pairwise 2-candidate FP16 + vqtbl2q_u8 + FMLAL NF4 MSE evaluator!
-// Halves L1 row loads (4 passes vs 8) and exposes 2x independent ILP with <=24 NEON regs (0 spills!).
+// 100% register-resident pairwise 2-candidate FP16 + vqtbl2q_u8 + FMLAL LUT16 MSE evaluator!
+// Halves L1 row loads and exposes 2x independent ILP with <=24 NEON regs (0 spills!).
 inline void eval_nf4_err_2p_f16(const __fp16* rn, uint32_t K,
                                 float sc0, float ratio0,
                                 float sc1, float ratio1,
-                                const Nf4Tables& tbl,
+                                const Lut16Tables& tbl,
                                 float& e0, float& e1) {
     float16x8_t vr0  = vdupq_n_f16(static_cast<float16_t>(ratio0));
     float16x8_t vr1  = vdupq_n_f16(static_cast<float16_t>(ratio1));
@@ -1318,8 +1693,8 @@ inline void eval_nf4_err_2p_f16(const __fp16* rn, uint32_t K,
     e1 = s1 * (sc1 * sc1);
 }
 
-// 100% register-resident 16-weight -> 8-byte NF4 packer (zero stack spills!)
-inline void pack_nf4_row_neon(const float* wr, uint32_t K, float inv_sc, const Nf4Tables& tbl, uint8_t* dst) {
+// 100% register-resident 16-weight -> 8-byte LUT16 packer (zero stack spills!)
+inline void pack_nf4_row_neon(const float* wr, uint32_t K, float inv_sc, const Lut16Tables& tbl, uint8_t* dst) {
     float32x4_t vinv = vdupq_n_f32(inv_sc);
     float16x8_t vm7  = vdupq_n_f16(tbl.mid_h[7]);
     float16x8_t vm3  = vdupq_n_f16(tbl.mid_h[3]);
@@ -1348,35 +1723,32 @@ inline void pack_nf4_row_neon(const float* wr, uint32_t K, float inv_sc, const N
         vst1_u8(dst + (k >> 1), vorr_u8(even, vshl_n_u8(odd, 4)));
     }
     for (; k < K; k += 2u) {
-        uint32_t q0 = nf4_nearest_scalar(wr[k]     * inv_sc, tbl.mid_f32);
-        uint32_t q1 = nf4_nearest_scalar(wr[k + 1] * inv_sc, tbl.mid_f32);
+        uint32_t q0 = nf4_nearest_scalar(wr[k] * inv_sc, tbl.mid_f32);
+        uint32_t q1 = (k + 1u < K) ? nf4_nearest_scalar(wr[k + 1u] * inv_sc, tbl.mid_f32) : 0u;
         dst[k >> 1] = static_cast<uint8_t>((q0 & 0xFu) | ((q1 & 0xFu) << 4));
     }
 }
-#else
-inline float eval_nf4_err_scalar(const float* wr, uint32_t K, float sc, float inv_sc, const Nf4Tables& tbl) {
-    float err = 0.0f;
-    for (uint32_t k = 0; k < K; ++k) {
-        uint32_t ix = nf4_nearest_scalar(wr[k] * inv_sc, tbl.mid_f32);
-        float d = wr[k] - tbl.lut_f32[ix] * sc;
-        err += d * d;
-    }
-    return err;
-}
 #endif
 
-// Stream-quantize [O, K] -> hardware-verified non-uniform NF4 lut4_a8!
+// Stream-quantize [O, K] -> hardware-verified non-uniform per-linear Lloyd-Max / NF4 lut4_a8!
 void quantize_slice_nf4(const RawWeightRef& wref, uint32_t row0, uint32_t O,
                         uint32_t col0, uint32_t K,
                         const float* col_scale, const float* inv_row_scale,
-                        bool mse_clip, WorkerScratch& ws) {
-    const Nf4Tables& tbl = nf4_tables();
+                        bool mse_clip, WorkerScratch& ws,
+                        uint16_t out_lut_f16[16]) {
+    Lut16Tables tbl;
+    if (mse_clip) {
+        fit_lloyd_max_lut16(wref, row0, O, col0, K, col_scale, inv_row_scale, ws, tbl);
+    } else {
+        tbl = nf4_tables();
+    }
+    std::memcpy(out_lut_f16, tbl.lut_f16, 16u * sizeof(uint16_t));
+
     ws.d_i4.resize(static_cast<size_t>(O) * (K / 2u));
     ws.s_f16.resize(O);
     ws.row_f32.resize(K);
     ws.row_f16.resize(K);
 
-    static constexpr float kCoarseP[6] = { 0.60f, 0.68f, 0.76f, 0.84f, 0.92f, 1.00f };
     float* wr = ws.row_f32.data();
     __fp16* rn = ws.row_f16.data();
     (void)rn;
@@ -1384,82 +1756,85 @@ void quantize_slice_nf4(const RawWeightRef& wref, uint32_t row0, uint32_t O,
     for (uint32_t r = 0; r < O; ++r) {
         uint32_t gr = row0 + r;
         float rsc = inv_row_scale ? inv_row_scale[gr] : 1.0f;
-        float wmin0 = 0.0f, wmax0 = 0.0f;
-        dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, wmin0, wmax0);
-        float amax0 = std::max(1e-6f, std::max(std::fabs(wmin0), std::fabs(wmax0)));
+        float wmin0 = 0.0f, wmax0 = 0.0f, wmean0 = 0.0f, wrms0 = 0.0f;
+        dequant_row_slice_scaled(wref, gr, col0, K, col_scale, rsc, wr, wmin0, wmax0, wmean0, wrms0);
+        const float amax0 = std::max(std::fabs(wmin0), std::fabs(wmax0));
 
-        uint16_t best_sc_h = f32_to_f16_bits(std::max(amax0, 1e-6f));
-        float best_sc = std::max(f16_bits_to_f32(best_sc_h), 1e-6f);
+        uint16_t best_sc_h = scale_to_f16_bits(amax0);
+        float best_sc = f16_bits_to_scale(best_sc_h);
 
-        if (mse_clip && amax0 > 1e-6f) {
+        if (mse_clip && amax0 > 1e-6f && wrms0 > 1e-7f) {
             float best_err = 1e38f;
-            float best_p = 1.0f;
+            bool built_rn = false;
+            auto ensure_rn = [&]() {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
-            build_norm_f16(wr, K, 1.0f / amax0, rn);
-            uint16_t last_sch = 0xFFFFu;
-            for (int ci = 0; ci < 6; ci += 2) {
-                float p0 = kCoarseP[ci], p1 = kCoarseP[ci + 1];
-                uint16_t sch0 = f32_to_f16_bits(std::max(amax0 * p0, 1e-6f));
-                uint16_t sch1 = f32_to_f16_bits(std::max(amax0 * p1, 1e-6f));
-                bool need0 = (sch0 != last_sch);
-                bool need1 = (sch1 != sch0 && sch1 != last_sch);
-                last_sch = sch1;
-                if (need0 && need1) {
-                    float sc0 = std::max(f16_bits_to_f32(sch0), 1e-6f);
-                    float sc1 = std::max(f16_bits_to_f32(sch1), 1e-6f);
-                    float e0 = 0.0f, e1 = 0.0f;
-                    eval_nf4_err_2p_f16(rn, K, sc0, amax0 / sc0, sc1, amax0 / sc1, tbl, e0, e1);
-                    if (e0 < best_err) { best_err = e0; best_p = p0; best_sc_h = sch0; best_sc = sc0; }
-                    if (e1 < best_err) { best_err = e1; best_p = p1; best_sc_h = sch1; best_sc = sc1; }
-                } else if (need0) {
-                    float sc0 = std::max(f16_bits_to_f32(sch0), 1e-6f);
-                    float e0 = eval_nf4_err_f16(rn, K, sc0, amax0 / sc0, tbl);
-                    if (e0 < best_err) { best_err = e0; best_p = p0; best_sc_h = sch0; best_sc = sc0; }
-                } else if (need1) {
-                    float sc1 = std::max(f16_bits_to_f32(sch1), 1e-6f);
-                    float e1 = eval_nf4_err_f16(rn, K, sc1, amax0 / sc1, tbl);
-                    if (e1 < best_err) { best_err = e1; best_p = p1; best_sc_h = sch1; best_sc = sc1; }
+                if (!built_rn) {
+                    build_norm_f16(wr, K, 1.0f / amax0, rn);
+                    built_rn = true;
                 }
-            }
-            float fp0 = std::clamp(best_p - 0.04f, 0.55f, 1.00f);
-            float fp1 = std::clamp(best_p + 0.04f, 0.55f, 1.00f);
-            uint16_t sch0 = f32_to_f16_bits(std::max(amax0 * fp0, 1e-6f));
-            uint16_t sch1 = f32_to_f16_bits(std::max(amax0 * fp1, 1e-6f));
-            bool need0 = (sch0 != best_sc_h);
-            bool need1 = (sch1 != best_sc_h && sch1 != sch0);
-            if (need0 && need1) {
-                float sc0 = std::max(f16_bits_to_f32(sch0), 1e-6f);
-                float sc1 = std::max(f16_bits_to_f32(sch1), 1e-6f);
-                float e0 = 0.0f, e1 = 0.0f;
-                eval_nf4_err_2p_f16(rn, K, sc0, amax0 / sc0, sc1, amax0 / sc1, tbl, e0, e1);
-                if (e0 < best_err) { best_err = e0; best_sc_h = sch0; best_sc = sc0; }
-                if (e1 < best_err) { best_err = e1; best_sc_h = sch1; best_sc = sc1; }
-            } else if (need0) {
-                float sc0 = std::max(f16_bits_to_f32(sch0), 1e-6f);
-                float e0 = eval_nf4_err_f16(rn, K, sc0, amax0 / sc0, tbl);
-                if (e0 < best_err) { best_err = e0; best_sc_h = sch0; best_sc = sc0; }
-            } else if (need1) {
-                float sc1 = std::max(f16_bits_to_f32(sch1), 1e-6f);
-                float e1 = eval_nf4_err_f16(rn, K, sc1, amax0 / sc1, tbl);
-                if (e1 < best_err) { best_err = e1; best_sc_h = sch1; best_sc = sc1; }
-            }
 #else
-            for (int ci = 0; ci < 6; ++ci) {
-                float p = kCoarseP[ci];
-                uint16_t sc_h = f32_to_f16_bits(std::max(amax0 * p, 1e-6f));
-                float sc = std::max(f16_bits_to_f32(sc_h), 1e-6f);
-                float err = eval_nf4_err_scalar(wr, K, sc, 1.0f / sc, tbl);
-                if (err < best_err) { best_err = err; best_p = p; best_sc_h = sc_h; best_sc = sc; }
-            }
-            float fine_p[2] = { std::clamp(best_p - 0.04f, 0.55f, 1.00f), std::clamp(best_p + 0.04f, 0.55f, 1.00f) };
-            for (int fi = 0; fi < 2; ++fi) {
-                uint16_t sc_h = f32_to_f16_bits(std::max(amax0 * fine_p[fi], 1e-6f));
-                if (sc_h == best_sc_h) continue;
-                float sc = std::max(f16_bits_to_f32(sc_h), 1e-6f);
-                float err = eval_nf4_err_scalar(wr, K, sc, 1.0f / sc, tbl);
-                if (err < best_err) { best_err = err; best_sc_h = sc_h; best_sc = sc; }
-            }
+                (void)built_rn;
 #endif
+            };
+
+            const float sc_nom = wrms0 * tbl.cmax;
+            const float coarse_scales[8] = {
+                sc_nom * 0.65f, sc_nom * 0.78f, sc_nom * 0.90f,
+                sc_nom * 1.00f, sc_nom * 1.12f, sc_nom * 1.28f,
+                amax0 * 0.85f,  amax0
+            };
+
+            uint16_t seen_sch[12] = {};
+            int n_seen = 0;
+            auto is_new_sch = [&](uint16_t h) -> bool {
+                for (int s = 0; s < n_seen; ++s) if (seen_sch[s] == h) return false;
+                if (n_seen < 12) seen_sch[n_seen++] = h;
+                return true;
+            };
+
+            auto eval_batch = [&](const float* cands, int n_cands) {
+                uint16_t f16_h[8];
+                float    f16_s[8];
+                int n_f16 = 0;
+                for (int i = 0; i < n_cands; ++i) {
+                    uint16_t h = scale_to_f16_bits(cands[i]);
+                    if (!is_new_sch(h)) continue;
+                    float sc = f16_bits_to_scale(h);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
+                    if ((amax0 / sc) < 128.0f) {
+                        f16_h[n_f16] = h;
+                        f16_s[n_f16] = sc;
+                        ++n_f16;
+                        continue;
+                    }
+#endif
+                    float err = eval_nf4_err_scalar(wr, K, sc, 1.0f / sc, tbl);
+                    if (err < best_err) { best_err = err; best_sc_h = h; best_sc = sc; }
+                }
+#if defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && defined(__ARM_FEATURE_FP16_FML)
+                if (n_f16 > 0) {
+                    ensure_rn();
+                    int i = 0;
+                    for (; i + 1 < n_f16; i += 2) {
+                        float e0 = 0.0f, e1 = 0.0f;
+                        eval_nf4_err_2p_f16(rn, K, f16_s[i], amax0 / f16_s[i],
+                                            f16_s[i + 1], amax0 / f16_s[i + 1], tbl, e0, e1);
+                        if (e0 < best_err) { best_err = e0; best_sc_h = f16_h[i];     best_sc = f16_s[i]; }
+                        if (e1 < best_err) { best_err = e1; best_sc_h = f16_h[i + 1]; best_sc = f16_s[i + 1]; }
+                    }
+                    if (i < n_f16) {
+                        float e0 = eval_nf4_err_f16(rn, K, f16_s[i], amax0 / f16_s[i], tbl);
+                        if (e0 < best_err) { best_err = e0; best_sc_h = f16_h[i]; best_sc = f16_s[i]; }
+                    }
+                }
+#else
+                (void)f16_h; (void)f16_s; (void)n_f16;
+#endif
+            };
+
+            eval_batch(coarse_scales, 8);
+            const float fine_scales[2] = { best_sc * 0.94f, best_sc * 1.06f };
+            eval_batch(fine_scales, 2);
         }
 
         ws.s_f16[r] = best_sc_h;
@@ -1469,19 +1844,21 @@ void quantize_slice_nf4(const RawWeightRef& wref, uint32_t row0, uint32_t O,
 #else
         float inv_sc = 1.0f / best_sc;
         for (uint32_t k = 0; k < K; k += 2u) {
-            uint32_t q0 = nf4_nearest_scalar(wr[k]     * inv_sc, tbl.mid_f32);
-            uint32_t q1 = nf4_nearest_scalar(wr[k + 1] * inv_sc, tbl.mid_f32);
+            uint32_t q0 = nf4_nearest_scalar(wr[k] * inv_sc, tbl.mid_f32);
+            uint32_t q1 = (k + 1u < K) ? nf4_nearest_scalar(wr[k + 1u] * inv_sc, tbl.mid_f32) : 0u;
             dst[k >> 1] = static_cast<uint8_t>((q0 & 0xFu) | ((q1 & 0xFu) << 4));
         }
 #endif
     }
 }
 
-uint32_t choose_subblocks(uint32_t inter) {
-    for (uint32_t n : {4u, 2u, 1u}) {
+uint32_t choose_subblocks(uint32_t inter, int rows) {
+    if (inter == 0u) return 0u;
+    const uint32_t min_sub = (rows <= 64) ? 512u : 256u;
+    for (uint32_t n : {4u, 3u, 2u, 1u}) {
         if ((inter % n) == 0u) {
             uint32_t sub = inter / n;
-            if ((sub % 256u) == 0u && ((sub / 2u) % 128u) == 0u) return n;
+            if (sub >= min_sub && (sub % 256u) == 0u) return n;
         }
     }
     return 0u;
@@ -1489,6 +1866,9 @@ uint32_t choose_subblocks(uint32_t inter) {
 
 std::vector<int> parse_layers_spec(const std::string& spec, int n_layers) {
     std::vector<int> out;
+    if (n_layers <= 0) {
+        throw std::runtime_error("Invalid num_hidden_layers=" + std::to_string(n_layers));
+    }
     if (spec.empty() || spec == "all") {
         out.reserve(static_cast<size_t>(n_layers));
         for (int i = 0; i < n_layers; ++i) out.push_back(i);
@@ -1522,18 +1902,32 @@ std::vector<int> parse_layers_spec(const std::string& spec, int n_layers) {
             if (a > b) {
                 throw std::runtime_error("Invalid --layers range (start > end): \"" + part + "\"");
             }
-            for (int i = a; i <= b; ++i) if (i >= 0 && i < n_layers) out.push_back(i);
+            if (a >= n_layers || b >= n_layers) {
+                throw std::runtime_error("Out-of-range --layers range \"" + part +
+                                         "\" (model has " + std::to_string(n_layers) + " layers: 0.." +
+                                         std::to_string(n_layers - 1) + ")");
+            }
+            for (int i = a; i <= b; ++i) out.push_back(i);
         } else {
             int v = parse_nonneg(part);
-            if (v >= 0 && v < n_layers) out.push_back(v);
+            if (v >= n_layers) {
+                throw std::runtime_error("Out-of-range --layers index " + std::to_string(v) +
+                                         " (model has " + std::to_string(n_layers) + " layers: 0.." +
+                                         std::to_string(n_layers - 1) + ")");
+            }
+            out.push_back(v);
         }
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
+    if (out.empty()) {
+        throw std::runtime_error("Empty --layers spec: \"" + spec + "\"");
+    }
     return out;
 }
 
 float vec_median(const std::vector<float>& v, std::vector<float>& tmp) {
+    if (v.empty()) return 1e-5f;
     tmp = v;
     size_t mid = tmp.size() / 2u;
     std::nth_element(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(mid), tmp.end());
@@ -1586,8 +1980,11 @@ bool build_one_layer(const ShardPool& pool,
         float inv_med1 = 1.0f / med1;
         ws.s1.resize(HID);
         for (uint32_t k = 0; k < HID; ++k) {
-            ws.s1[k] = std::clamp(std::pow(ws.aw1[k] * inv_med1, exp_w), s_lo, s_hi);
-            ws.inv1_f16[k] = f32_to_f16_bits(1.0f / ws.s1[k]);
+            float s1_raw = std::clamp(std::pow(ws.aw1[k] * inv_med1, exp_w), s_lo, s_hi);
+            ws.inv1_f16[k] = f32_to_f16_bits(1.0f / s1_raw);
+            // Snap s1[k] to exact reciprocal of stored FP16 inv1[k] so s1 * inv1 == 1.0 on ANE!
+            float inv1_q = f16_bits_to_f32(ws.inv1_f16[k]);
+            ws.s1[k] = (inv1_q > 1e-6f) ? (1.0f / inv1_q) : s1_raw;
         }
 
         ws.aw2.assign(INTER, 1e-5f);
@@ -1622,7 +2019,6 @@ bool build_one_layer(const ShardPool& pool,
 
     uint16_t lut_i4[16];
     for (int i = 0; i < 16; ++i) lut_i4[i] = f32_to_f16_bits(static_cast<float>(i < 8 ? i : i - 16));
-    const uint16_t* active_lut = is_nf4 ? nf4_tables().lut_f16 : lut_i4;
 
     auto act_shape = [&](uint32_t C) -> std::string {
         if (conv4d) return "[1, " + std::to_string(C) + ", 1, " + std::to_string(rows) + "]";
@@ -1679,13 +2075,15 @@ bool build_one_layer(const ShardPool& pool,
                                          : ("[1, " + std::to_string(O) + "]");
         const std::string y_sh  = act_shape(O);
         if (is_lut4) {
+            uint16_t lin_lut_f16[16];
             if (is_nf4) {
-                quantize_slice_nf4(wref, r0, O, c0, K, col_sc, inv_row_sc, mse_clip, ws);
+                quantize_slice_nf4(wref, r0, O, c0, K, col_sc, inv_row_sc, mse_clip, ws, lin_lut_f16);
             } else {
                 quantize_slice_lut4_sym(wref, r0, O, c0, K, col_sc, inv_row_sc, mse_clip, ws);
+                std::memcpy(lin_lut_f16, lut_i4, sizeof(lin_lut_f16));
             }
             uint64_t ioff = ws.bw.add_blob(BlobWriter::kDTypeUInt4, ws.d_i4.data(), ws.d_i4.size());
-            uint64_t loff = ws.bw.add_blob(BlobWriter::kDTypeFP16, active_lut, 32u);
+            uint64_t loff = ws.bw.add_blob(BlobWriter::kDTypeFP16, lin_lut_f16, 32u);
             uint64_t soff = ws.bw.add_blob(BlobWriter::kDTypeFP16, ws.s_f16.data(), ws.s_f16.size() * 2u);
             const std::string lut_sh = conv4d ? "[1, 1, 1, 1, 16, 1]" : "[1, 1, 16, 1]";
             mil << "            tensor<fp16, " << w_sh << "> linear_" << li << "_weight_lut4 = constexpr_lut_to_dense("
@@ -1701,8 +2099,9 @@ bool build_one_layer(const ShardPool& pool,
                 mil << "            tensor<fp16, " << y_sh << "> linear_" << li
                     << " = linear(bias = " << bias_var << ", weight = linear_" << li << "_weight_lut4, x = " << x_var << ")[name = string(\"linear_" << li << "\")];\n";
             }
-            mil << "            tensor<fp16, " << y_sh << "> linear_" << li << "_sc = mul(x = linear_" << li << ", y = linear_" << li << "_scale)[name = string(\"linear_" << li << "_sc\")];\n";
-            mil << "            tensor<fp16, " << y_sh << "> " << out_var << " = mul(x = linear_" << li << "_sc, y = " << r_var << ")[name = string(\"" << out_var << "\")];\n";
+            // Combine scale * r_var FIRST so small dot products never underflow into FP16 subnormals!
+            mil << "            tensor<fp16, " << y_sh << "> linear_" << li << "_sr = mul(x = linear_" << li << "_scale, y = " << r_var << ")[name = string(\"linear_" << li << "_sr\")];\n";
+            mil << "            tensor<fp16, " << y_sh << "> " << out_var << " = mul(x = linear_" << li << ", y = linear_" << li << "_sr)[name = string(\"" << out_var << "\")];\n";
         } else {
             quantize_slice_hf4_asym(wref, r0, O, c0, K, col_sc, inv_row_sc, mse_clip, ws);
             uint64_t doff = ws.bw.add_blob(BlobWriter::kDTypeInt4, ws.d_i4.data(), ws.d_i4.size());
@@ -1765,11 +2164,17 @@ bool build_one_layer(const ShardPool& pool,
         << "        } -> (down_proj);\n"
         << "}\n";
 
-    std::string pid_suf = ".tmp." + std::to_string(getpid());
-    std::string tmp_mlc = mlc_path + pid_suf;
-    std::string tmp_inv1 = inv1_path + pid_suf;
+    // Crash-safe atomic pair staging: unique temp suffix, fsync all files, park any old mlc_path
+    // BEFORE installing inv1_path, then install mlc_path so mlc_path NEVER exists without its matching inv1!
+    const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string uniq = std::to_string(static_cast<long long>(::getpid())) + "." + std::to_string(seq);
+    std::string tmp_mlc  = mlc_path  + ".tmp." + uniq;
+    std::string bak_mlc  = mlc_path  + ".bak." + uniq;
+    std::string tmp_inv1 = inv1_path + ".tmp." + uniq;
+
     std::error_code ec;
     fs::remove_all(tmp_mlc, ec);
+    fs::remove_all(bak_mlc, ec);
     fs::remove(tmp_inv1, ec);
     fs::create_directories(tmp_mlc + "/weights", ec);
     if (ec) return false;
@@ -1782,26 +2187,131 @@ bool build_one_layer(const ShardPool& pool,
     ok = ok && write_npy_f16(tmp_inv1, ws.inv1_f16);
 
     if (!ok) {
-        fs::remove_all(tmp_mlc, ec);
-        fs::remove(tmp_inv1, ec);
-        return false;
-    }
-
-    fs::remove_all(mlc_path, ec);
-    fs::rename(tmp_mlc, mlc_path, ec);
-    if (ec) {
         std::error_code ec_rm;
         fs::remove_all(tmp_mlc, ec_rm);
         fs::remove(tmp_inv1, ec_rm);
         return false;
     }
+
+    // Step 1: Move aside existing mlc_path (if any) so mlc_path never pairs with mismatched inv1
+    bool had_old_mlc = false;
+    {
+        std::error_code ec_ex;
+        if (fs::exists(mlc_path, ec_ex) && !ec_ex) {
+            fs::rename(mlc_path, bak_mlc, ec);
+            if (ec) {
+                std::error_code ec_rm;
+                fs::remove_all(tmp_mlc, ec_rm);
+                fs::remove(tmp_inv1, ec_rm);
+                return false;
+            }
+            had_old_mlc = true;
+        }
+    }
+
+    // Step 2: Atomically replace inv1_path FIRST
     fs::rename(tmp_inv1, inv1_path, ec);
     if (ec) {
-        std::error_code ec_rm;
-        fs::remove(tmp_inv1, ec_rm);
+        std::error_code ec_rb;
+        if (had_old_mlc) fs::rename(bak_mlc, mlc_path, ec_rb);
+        fs::remove_all(tmp_mlc, ec_rb);
+        fs::remove(tmp_inv1, ec_rb);
         return false;
     }
+
+    // Step 3: Atomically publish mlc_path (now guaranteed paired with fresh inv1_path)
+    fs::rename(tmp_mlc, mlc_path, ec);
+    if (ec) {
+        std::error_code ec_rm;
+        fs::remove_all(tmp_mlc, ec_rm);
+        if (had_old_mlc) fs::remove_all(bak_mlc, ec_rm);
+        fs::remove(inv1_path, ec_rm);
+        return false;
+    }
+
+    // Step 4: Clean up backup of replaced mlc_path
+    if (had_old_mlc) {
+        std::error_code ec_rm;
+        fs::remove_all(bak_mlc, ec_rm);
+    }
     return true;
+}
+
+std::string compute_model_fingerprint(const std::string& model_dir,
+                                      const std::unordered_map<std::string, std::string>& wmap) {
+    uint64_t h = 14695981039346656037ull;
+    auto hash_file_stat = [&](const std::string& rel, const fs::path& p) {
+        h = fnv1a_update(h, rel.data(), rel.size());
+        struct stat st{};
+        if (::stat(p.c_str(), &st) == 0) {
+            uint64_t sz = static_cast<uint64_t>(st.st_size);
+            uint64_t sec = static_cast<uint64_t>(st.st_mtimespec.tv_sec);
+            uint64_t nsec = static_cast<uint64_t>(st.st_mtimespec.tv_nsec);
+            h = fnv1a_update(h, &sz, sizeof(sz));
+            h = fnv1a_update(h, &sec, sizeof(sec));
+            h = fnv1a_update(h, &nsec, sizeof(nsec));
+        }
+    };
+    fs::path base(model_dir);
+    hash_file_stat("config.json", base / "config.json");
+    if (fs::is_regular_file(base / "model.safetensors.index.json")) {
+        hash_file_stat("model.safetensors.index.json", base / "model.safetensors.index.json");
+    }
+    std::unordered_set<std::string> shard_set;
+    for (const auto& kv : wmap) shard_set.insert(kv.second);
+    std::vector<std::string> shards(shard_set.begin(), shard_set.end());
+    std::sort(shards.begin(), shards.end());
+    for (const auto& rel : shards) {
+        hash_file_stat(rel, base / rel);
+    }
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
+
+std::string make_build_meta_string(const std::string& canon_model_dir,
+                                   const std::string& model_fp,
+                                   const std::string& fmt,
+                                   const std::string& tag,
+                                   int rows, bool conv4d,
+                                   uint32_t HID, uint32_t INTER, uint32_t n_sb,
+                                   float alpha, float max_sq_scale, bool mse_clip) {
+    char num_buf[128];
+    std::snprintf(num_buf, sizeof(num_buf), "%.6g|%.6g",
+                  static_cast<double>(alpha), static_cast<double>(max_sq_scale));
+    std::ostringstream oss;
+    oss << "v=2|model=" << canon_model_dir
+        << "|fp=" << model_fp
+        << "|fmt=" << fmt
+        << "|tag=" << tag
+        << "|rows=" << rows
+        << "|conv4d=" << (conv4d ? 1 : 0)
+        << "|hid=" << HID
+        << "|inter=" << INTER
+        << "|nsb=" << n_sb
+        << "|sq=" << num_buf
+        << "|mse=" << (mse_clip ? 1 : 0)
+        << "|lm_lut=1\n";
+    return oss.str();
+}
+
+bool layer_cache_valid(const std::string& out_dir, const std::string& tag, int L,
+                       size_t exp_coremldata_bytes, size_t min_weight_bytes, size_t min_inv1_bytes) {
+    std::string mlc = out_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
+    std::string inv = out_dir + "/pieces_inv1_" + tag + "_L" + std::to_string(L) + ".npy";
+    std::error_code ec;
+    if (!fs::is_directory(mlc, ec) || ec) return false;
+    auto check_file = [&](const std::string& p, size_t min_sz, bool exact) -> bool {
+        std::error_code ec_f;
+        if (!fs::is_regular_file(p, ec_f) || ec_f) return false;
+        auto sz = fs::file_size(p, ec_f);
+        if (ec_f) return false;
+        return exact ? (static_cast<size_t>(sz) == min_sz) : (static_cast<size_t>(sz) >= min_sz);
+    };
+    return check_file(mlc + "/model.mil", 256u, false) &&
+           check_file(mlc + "/coremldata.bin", exp_coremldata_bytes, true) &&
+           check_file(mlc + "/weights/weight.bin", min_weight_bytes, false) &&
+           check_file(inv, min_inv1_bytes, false);
 }
 
 } // namespace
@@ -1817,9 +2327,16 @@ std::string resolve_ane_build_format(const std::string& format) {
 }
 
 std::string default_ane_cache_dir(const std::string& model_dir, const std::string& fmt, int rows, bool conv4d) {
-    fs::path mp = fs::weakly_canonical(fs::path(model_dir));
-    std::string base = mp.filename().string();
-    if (base.empty()) base = "model";
+    std::string cleaned = model_dir;
+    while (cleaned.size() > 1u && cleaned.back() == '/') cleaned.pop_back();
+    std::error_code ec;
+    fs::path mp = fs::weakly_canonical(fs::path(cleaned), ec);
+    if (ec) mp = fs::path(cleaned).lexically_normal();
+    std::string mp_s = mp.string();
+    while (mp_s.size() > 1u && mp_s.back() == '/') mp_s.pop_back();
+    std::string base = fs::path(mp_s).filename().string();
+    if (base.empty() || base == "." || base == "..") base = "model";
+
     const char* home = std::getenv("HOME");
     std::string root;
     if (home && home[0] != '\0') {
@@ -1854,12 +2371,34 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             return res;
         }
         if (opts.rows <= 0 || (opts.rows % 16) != 0 || opts.rows > 512) {
-            res.error = "Invalid ANE rows (expected multiple of 16 in 16..512, e.g. 32 or 256): " + std::to_string(opts.rows);
+            res.error = "Invalid ANE rows (expected multiple of 16 in 16..512, e.g. 32, 64, or 256): " + std::to_string(opts.rows);
+            return res;
+        }
+        if (opts.rows == 80 || (512 % opts.rows) != 0) {
+            std::fprintf(stderr,
+                         "[ane-build] Warning: non-power-of-two --ane-rows=%d (recommended: 64, 256, or 32 for G=32/G=8 ANE-Share parity)\n",
+                         opts.rows);
+        }
+        if (!opts.format.empty() && opts.format != "auto" &&
+            opts.format != "hf4" && opts.format != "lut4" && opts.format != "nf4") {
+            res.error = "Invalid --format \"" + opts.format + "\" (expected auto, hf4, lut4, or nf4)";
+            return res;
+        }
+        if (!std::isfinite(opts.alpha) || opts.alpha < 0.0f || opts.alpha > 1.0f) {
+            res.error = "Invalid --alpha (expected finite value in [0.0, 1.0])";
+            return res;
+        }
+        if (!std::isfinite(opts.max_sq_scale) || opts.max_sq_scale < 1.0f) {
+            res.error = "Invalid max_sq_scale (expected finite value >= 1.0)";
             return res;
         }
 
         std::string fmt = resolve_ane_build_format(opts.format);
         std::string tag = (opts.tag.empty() || opts.tag == "auto") ? fmt : opts.tag;
+        if (!is_safe_tag(tag)) {
+            res.error = "Invalid unsafe --ane-tag \"" + tag + "\" (expected [A-Za-z0-9._-], no path separators or '..')";
+            return res;
+        }
         std::string out_dir = opts.out_dir.empty() ? default_ane_cache_dir(opts.model_dir, fmt, opts.rows, opts.conv4d) : opts.out_dir;
 
         res.format = fmt;
@@ -1878,19 +2417,40 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
                 return res;
             }
         }
-        uint32_t HID   = static_cast<uint32_t>(tc["hidden_size"].as_int(5120));
-        uint32_t INTER = static_cast<uint32_t>(tc["intermediate_size"].as_int(17408));
-        int n_layers   = static_cast<int>(tc["num_hidden_layers"].as_int(64));
-        if (n_layers <= 0) {
-            res.error = "Invalid num_hidden_layers=" + std::to_string(n_layers);
-            return res;
+        if (tc.contains("hidden_act") && tc["hidden_act"].is_string()) {
+            const std::string& act = tc["hidden_act"].as_string();
+            if (!act.empty() && act != "silu" && act != "swiglu") {
+                res.error = "Unsupported hidden_act=\"" + act + "\" for ANE MLP builder (only silu/swiglu supported)";
+                return res;
+            }
         }
 
-        uint32_t n_sb = choose_subblocks(INTER);
-        if ((HID % 128u) != 0u || n_sb == 0u) {
-            res.error = "Unsupported MLP dims for ANE-Share: HID=" + std::to_string(HID) +
-                        " INTER=" + std::to_string(INTER);
+        const int64_t hid_i64   = tc["hidden_size"].as_int(0);
+        const int64_t inter_i64 = tc["intermediate_size"].as_int(0);
+        const int64_t nl_i64    = tc["num_hidden_layers"].as_int(0);
+        if (hid_i64 <= 0 || hid_i64 > 131072 || inter_i64 <= 0 || inter_i64 > 1048576 || nl_i64 <= 0 || nl_i64 > 4096) {
+            res.error = "Invalid or missing MLP config dims in config.json: hidden_size=" + std::to_string(hid_i64) +
+                        " intermediate_size=" + std::to_string(inter_i64) +
+                        " num_hidden_layers=" + std::to_string(nl_i64);
             return res;
+        }
+        const uint32_t HID   = static_cast<uint32_t>(hid_i64);
+        const uint32_t INTER = static_cast<uint32_t>(inter_i64);
+        const int n_layers   = static_cast<int>(nl_i64);
+
+        const uint32_t n_sb = choose_subblocks(INTER, opts.rows);
+        if ((HID % 128u) != 0u || n_sb == 0u || (opts.rows <= 64 && HID < 512u)) {
+            res.error = "Unsupported MLP dims for ANE-Share (rows=" + std::to_string(opts.rows) +
+                        "): HID=" + std::to_string(HID) + " INTER=" + std::to_string(INTER) +
+                        ((opts.rows <= 64 && (HID < 512u || INTER < 512u))
+                             ? " (G=32 rows<=64 requires HID>=512 and SUB>=512; try --ane-rows 256)"
+                             : "");
+            return res;
+        }
+        if (fmt == "lut4" && HID >= 8192u) {
+            std::fprintf(stderr,
+                         "[ane-build] Warning: --format lut4 with HID=%u risks FP16 accumulation overflow before scaling; recommend --format nf4\n",
+                         HID);
         }
 
         std::unordered_map<std::string, std::string> wmap;
@@ -1901,13 +2461,30 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
                 wmap.emplace(kv.first, kv.second.as_string());
             }
         } else {
-            std::string single = opts.model_dir + "/model.safetensors";
-            RawShard sh;
-            if (!sh.open_file(single)) {
-                res.error = "Could not open model.safetensors or model.safetensors.index.json in " + opts.model_dir;
+            std::vector<std::string> sf_files;
+            std::error_code ec_sf;
+            for (auto it = fs::directory_iterator(opts.model_dir, ec_sf);
+                 !ec_sf && it != fs::directory_iterator(); it.increment(ec_sf)) {
+                std::error_code ec_f;
+                if (!it->is_regular_file(ec_f) || ec_f) continue;
+                std::string fn = it->path().filename().string();
+                if (fn.size() > 12u && fn.compare(fn.size() - 12u, 12u, ".safetensors") == 0) {
+                    sf_files.push_back(std::move(fn));
+                }
+            }
+            std::sort(sf_files.begin(), sf_files.end());
+            if (sf_files.empty()) {
+                res.error = "Could not find *.safetensors or model.safetensors.index.json in " + opts.model_dir;
                 return res;
             }
-            for (const auto& kv : sh.metas) wmap.emplace(kv.first, "model.safetensors");
+            for (const auto& fn : sf_files) {
+                RawShard sh;
+                if (!sh.open_file(opts.model_dir + "/" + fn)) {
+                    res.error = "Could not open safetensors shard " + fn + " in " + opts.model_dir;
+                    return res;
+                }
+                for (const auto& kv : sh.metas) wmap.emplace(kv.first, fn);
+            }
         }
 
         std::string pfx = "language_model.model.";
@@ -1921,28 +2498,55 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
 
         std::vector<int> layers = parse_layers_spec(opts.layers_spec, n_layers);
         res.total_layers = static_cast<int>(layers.size());
-        std::error_code ec;
-        fs::create_directories(out_dir, ec);
-        if (ec) {
-            res.error = "Failed to create output directory: " + out_dir;
-            return res;
-        }
+
+        const uint32_t PW = ((HID + 64u) / 64u) * 64u;
+        const std::vector<uint8_t> coremldata_bytes = make_coremldata_bin(opts.rows, static_cast<int>(PW), static_cast<int>(HID), opts.conv4d);
+        const size_t min_weight_bytes = (3ull * HID * INTER) / 2ull;
+        const size_t min_inv1_bytes   = 64u + static_cast<size_t>(HID) * 2u;
+
+        std::error_code ec_canon;
+        fs::path canon_mp = fs::weakly_canonical(fs::path(opts.model_dir), ec_canon);
+        const std::string canon_model_dir = ec_canon ? opts.model_dir : canon_mp.string();
+        const std::string model_fp = compute_model_fingerprint(opts.model_dir, wmap);
+        const std::string expected_meta = make_build_meta_string(
+            canon_model_dir, model_fp, fmt, tag, opts.rows, opts.conv4d,
+            HID, INTER, n_sb, opts.alpha, opts.max_sq_scale, opts.mse_clip);
+        const std::string meta_path = out_dir + "/.ane_build_meta_" + tag;
+
+        auto scan_cache = [&](std::vector<int>& out_todo, int& out_cached, bool& out_meta_match) {
+            out_todo.clear();
+            out_cached = 0;
+            out_meta_match = false;
+            std::error_code ec_d;
+            if (!fs::is_directory(out_dir, ec_d) || ec_d) {
+                out_todo = layers;
+                return;
+            }
+            {
+                std::ifstream mfs(meta_path, std::ios::binary);
+                if (mfs) {
+                    std::ostringstream mss;
+                    mss << mfs.rdbuf();
+                    out_meta_match = (mss.str() == expected_meta);
+                }
+            }
+            if (!out_meta_match) {
+                out_todo = layers;
+                return;
+            }
+            for (int L : layers) {
+                if (layer_cache_valid(out_dir, tag, L, coremldata_bytes.size(), min_weight_bytes, min_inv1_bytes)) {
+                    ++out_cached;
+                } else {
+                    out_todo.push_back(L);
+                }
+            }
+        };
 
         std::vector<int> todo;
         int cached = 0;
-        for (int L : layers) {
-            std::string mlc = out_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
-            std::string inv = out_dir + "/pieces_inv1_" + tag + "_L" + std::to_string(L) + ".npy";
-            if (fs::is_directory(mlc) &&
-                fs::is_regular_file(mlc + "/model.mil") &&
-                fs::is_regular_file(mlc + "/weights/weight.bin") &&
-                fs::is_regular_file(mlc + "/coremldata.bin") &&
-                fs::is_regular_file(inv)) {
-                ++cached;
-            } else {
-                todo.push_back(L);
-            }
-        }
+        bool meta_match = false;
+        scan_cache(todo, cached, meta_match);
         res.cached_layers = cached;
 
         if (todo.empty()) {
@@ -1951,21 +2555,56 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             return res;
         }
 
-        // Invalidate any stale .hwx_manifest_<tag> before emitting new layer bundles
-        fs::remove(out_dir + "/.hwx_manifest_" + tag, ec);
-
-        // Pre-open all needed safetensors shards ONCE in a shared read-only pool!
+        // Pre-open all needed safetensors shards BEFORE creating out_dir so failures never leave an empty cache dir!
         ShardPool pool;
         if (!pool.load_needed(opts.model_dir, wmap, pfx, todo)) {
             res.error = "Failed opening safetensors shards in " + opts.model_dir;
             return res;
         }
 
-        const uint32_t PW = ((HID + 64u) / 64u) * 64u;
-        const std::vector<uint8_t> coremldata_bytes = make_coremldata_bin(opts.rows, static_cast<int>(PW), static_cast<int>(HID), opts.conv4d);
+        std::error_code ec;
+        const bool out_dir_existed = fs::is_directory(out_dir, ec) && !ec;
+        if (!out_dir_existed) {
+            fs::create_directories(out_dir, ec);
+            if (ec) {
+                res.error = "Failed to create output directory: " + out_dir;
+                return res;
+            }
+        }
+        const bool created_out_dir = !out_dir_existed;
 
+        // Serialize concurrent builds targeting the same (out_dir, tag) and re-check cache under lock!
+        AdvisoryFileLock build_lock;
+        if (!build_lock.acquire(out_dir + "/.ane_build_lock_" + tag)) {
+            if (created_out_dir) {
+                std::error_code ec_rm;
+                fs::remove_all(out_dir, ec_rm);
+            }
+            res.error = "Failed acquiring build lock in " + out_dir;
+            return res;
+        }
+        cleanup_stale_tmp_entries(out_dir);
+
+        // Double-check cache after acquiring lock (another process may have just finished building!)
+        scan_cache(todo, cached, meta_match);
+        res.cached_layers = cached;
+        if (todo.empty()) {
+            res.ok = true;
+            res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return res;
+        }
+
+        // Invalidate stale metadata and .hwx_manifest_<tag> before emitting new layer bundles
+        if (!meta_match) {
+            fs::remove(meta_path, ec);
+        }
+        fs::remove(out_dir + "/.hwx_manifest_" + tag, ec);
+
+        const size_t est_blob_bytes = (3ull * HID * INTER) / 2ull + 2097152ull;
         int hw_thr = static_cast<int>(std::thread::hardware_concurrency());
-        int req_workers = (opts.workers > 0) ? opts.workers : std::min<int>(12, std::max<int>(4, hw_thr));
+        int max_auto_workers = std::min<int>(12, std::max<int>(4, hw_thr));
+        if (est_blob_bytes > 268435456ull) max_auto_workers = std::min(max_auto_workers, 4);
+        int req_workers = (opts.workers > 0) ? opts.workers : max_auto_workers;
         int n_workers = std::max(1, std::min<int>(req_workers, static_cast<int>(todo.size())));
 
         std::string arch = AneMlpEngine::detect_ane_arch();
@@ -1975,49 +2614,89 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
                      opts.conv4d ? "conv4d" : "linear2d", opts.rows,
                      HID, INTER, n_sb, n_workers, todo.size(), res.total_layers, out_dir.c_str());
 
-        // Dynamic work-stealing queue (eliminates per-worker tail stragglers!)
+        // Dynamic work-stealing queue with full exception safety & RAII thread join guard!
         std::atomic<size_t> next_todo{0};
         std::atomic<int> done_cnt{0};
         std::atomic<bool> failed{false};
         std::mutex err_mtx;
         std::string err_msg;
-        const size_t est_blob_bytes = (3ull * HID * INTER) / 2ull + 2097152ull;
 
         std::vector<std::thread> threads;
-        for (int wi = 0; wi < n_workers; ++wi) {
-            threads.emplace_back([&]() {
-                WorkerScratch ws;
-                ws.bw.reserve(est_blob_bytes);
-                while (!failed.load()) {
-                    size_t ti = next_todo.fetch_add(1);
-                    if (ti >= todo.size()) break;
-                    int L = todo[ti];
-                    bool ok = build_one_layer(
-                        pool, wmap, pfx, coremldata_bytes, ws, out_dir, fmt, tag,
-                        L, HID, INTER, n_sb, opts.rows, opts.conv4d, opts.alpha, opts.max_sq_scale, opts.mse_clip
-                    );
-                    if (!ok) {
-                        failed.store(true);
+        threads.reserve(static_cast<size_t>(n_workers));
+        {
+            ThreadJoinGuard join_guard{threads, failed, true};
+            for (int wi = 0; wi < n_workers; ++wi) {
+                threads.emplace_back([&]() {
+                    try {
+                        WorkerScratch ws;
+                        ws.bw.reserve(est_blob_bytes);
+                        while (!failed.load(std::memory_order_relaxed)) {
+                            size_t ti = next_todo.fetch_add(1);
+                            if (ti >= todo.size()) break;
+                            int L = todo[ti];
+                            bool ok = build_one_layer(
+                                pool, wmap, pfx, coremldata_bytes, ws, out_dir, fmt, tag,
+                                L, HID, INTER, n_sb, opts.rows, opts.conv4d, opts.alpha, opts.max_sq_scale, opts.mse_clip
+                            );
+                            if (!ok) {
+                                failed.store(true, std::memory_order_relaxed);
+                                std::lock_guard<std::mutex> lk(err_mtx);
+                                if (err_msg.empty()) err_msg = "Failed building ANE MLP layer L" + std::to_string(L);
+                                break;
+                            }
+                            int c = done_cnt.fetch_add(1) + 1;
+                            if (c == static_cast<int>(todo.size()) || (c % 8) == 0) {
+                                double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                                std::fprintf(stderr, "[ane-build] %d/%zu layers (%.1fs)\n", c, todo.size(), dt);
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        failed.store(true, std::memory_order_relaxed);
                         std::lock_guard<std::mutex> lk(err_mtx);
-                        if (err_msg.empty()) err_msg = "Failed building ANE MLP layer L" + std::to_string(L);
-                        break;
+                        if (err_msg.empty()) err_msg = std::string("ANE worker exception: ") + e.what();
+                    } catch (...) {
+                        failed.store(true, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(err_mtx);
+                        if (err_msg.empty()) err_msg = "ANE worker unknown exception";
                     }
-                    int c = done_cnt.fetch_add(1) + 1;
-                    if (c == static_cast<int>(todo.size()) || (c % 8) == 0) {
-                        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                        std::fprintf(stderr, "[ane-build] %d/%zu layers (%.1fs)\n", c, todo.size(), dt);
-                    }
-                }
-            });
+                });
+            }
+            for (auto& th : threads) th.join();
+            threads.clear();
+            join_guard.dismiss();
         }
-        for (auto& th : threads) th.join();
 
         res.built_layers = done_cnt.load();
         res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (failed.load()) {
-            res.error = err_msg;
+            // Release lock before cleaning up newly-created directory so partial failure never poisons auto-build!
+            if (created_out_dir) {
+                if (build_lock.fd >= 0) {
+                    ::flock(build_lock.fd, LOCK_UN);
+                    ::close(build_lock.fd);
+                    build_lock.fd = -1;
+                }
+                std::error_code ec_rm;
+                fs::remove_all(out_dir, ec_rm);
+            }
+            res.error = err_msg.empty() ? "ANE MLP build failed" : err_msg;
             return res;
         }
+
+        // Atomically commit build metadata file only after all requested layers succeed!
+        {
+            const std::string tmp_meta = meta_path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) +
+                                         "." + std::to_string(g_tmp_seq.fetch_add(1, std::memory_order_relaxed));
+            if (write_bytes_fd(tmp_meta, expected_meta.data(), expected_meta.size())) {
+                std::error_code ec_rn;
+                fs::rename(tmp_meta, meta_path, ec_rn);
+                if (ec_rn) {
+                    std::error_code ec_rm;
+                    fs::remove(tmp_meta, ec_rm);
+                }
+            }
+        }
+
         std::fprintf(stderr, "[ane-build] Built %d layers (+%d cached) in %.2fs -> %s\n",
                      res.built_layers, res.cached_layers, res.elapsed_sec, out_dir.c_str());
         res.ok = true;

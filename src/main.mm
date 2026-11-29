@@ -12,6 +12,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <vector>
 
@@ -127,12 +129,40 @@ static bool is_eos_token(int tok, const std::vector<int>& eos_ids) {
     return false;
 }
 
+static int parse_strict_int(const std::string& s, const std::string& flag) {
+    if (s.empty()) throw std::runtime_error("Invalid integer for " + flag + ": empty");
+    size_t pos = 0;
+    int v = std::stoi(s, &pos);
+    if (pos != s.size()) throw std::runtime_error("Invalid integer for " + flag + ": " + s);
+    return v;
+}
+
+static uint64_t parse_strict_u64(const std::string& s, const std::string& flag) {
+    if (s.empty() || s[0] == '-') throw std::runtime_error("Invalid unsigned integer for " + flag + ": " + s);
+    size_t pos = 0;
+    unsigned long long v = std::stoull(s, &pos);
+    if (pos != s.size()) throw std::runtime_error("Invalid unsigned integer for " + flag + ": " + s);
+    return static_cast<uint64_t>(v);
+}
+
+static float parse_strict_float(const std::string& s, const std::string& flag) {
+    if (s.empty()) throw std::runtime_error("Invalid float for " + flag + ": empty");
+    size_t pos = 0;
+    float v = std::stof(s, &pos);
+    if (pos != s.size() || !std::isfinite(v)) throw std::runtime_error("Invalid float for " + flag + ": " + s);
+    return v;
+}
+
 static std::vector<int> parse_csv_ints(const std::string& s) {
     std::vector<int> out;
     std::stringstream ss(s);
     std::string item;
     while (std::getline(ss, item, ',')) {
-        if (!item.empty()) out.push_back(std::stoi(item));
+        size_t a = 0;
+        while (a < item.size() && std::isspace(static_cast<unsigned char>(item[a]))) ++a;
+        size_t b = item.size();
+        while (b > a && std::isspace(static_cast<unsigned char>(item[b - 1]))) --b;
+        if (b > a) out.push_back(parse_strict_int(item.substr(a, b - a), "--tokens"));
     }
     return out;
 }
@@ -197,6 +227,13 @@ int main(int argc, char** argv) {
     bool enable_pld = true;
     SamplerConfig sc;
 
+    if (cmd != "run" && cmd != "chat" && cmd != "bench" && cmd != "verify" &&
+        cmd != "eval-ppl" && cmd != "serve" && cmd != "build-ane") {
+        std::fprintf(stderr, "Unknown command: %s\n", cmd.c_str());
+        print_usage();
+        return 1;
+    }
+
     try {
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
@@ -207,29 +244,29 @@ int main(int argc, char** argv) {
             if (a == "--model" || a == "-m") model_dir = next();
             else if (a == "--prompt" || a == "-p") prompt = next();
             else if (a == "--system") system_prompt = next();
-            else if (a == "--max-tokens" || a == "-n") max_tokens = std::stoi(next());
-            else if (a == "--max-seq") max_seq = std::stoi(next());
-            else if (a == "--kv-bits") { kv_bits = std::stoi(next()); kv_bits_explicit = true; }
-            else if (a == "--temp") sc.temperature = std::stof(next());
-            else if (a == "--top-k") sc.top_k = std::stoi(next());
-            else if (a == "--top-p") sc.top_p = std::stof(next());
-            else if (a == "--presence-penalty") sc.presence_penalty = std::stof(next());
-            else if (a == "--seed") sc.seed = std::stoull(next());
+            else if (a == "--max-tokens" || a == "-n") max_tokens = parse_strict_int(next(), a);
+            else if (a == "--max-seq") max_seq = parse_strict_int(next(), a);
+            else if (a == "--kv-bits") { kv_bits = parse_strict_int(next(), a); kv_bits_explicit = true; }
+            else if (a == "--temp") sc.temperature = parse_strict_float(next(), a);
+            else if (a == "--top-k") sc.top_k = parse_strict_int(next(), a);
+            else if (a == "--top-p") sc.top_p = parse_strict_float(next(), a);
+            else if (a == "--presence-penalty") sc.presence_penalty = parse_strict_float(next(), a);
+            else if (a == "--seed") sc.seed = parse_strict_u64(next(), a);
             else if (a == "--effort") effort = next();
             else if (a == "--host") host = next();
-            else if (a == "--port") port = std::stoi(next());
+            else if (a == "--port") port = parse_strict_int(next(), a);
             else if (a == "--tokens") tokens_csv = next();
             else if (a == "--tokens-file") tokens_file = next();
-            else if (a == "--prefix-len") eval_prefix_len = std::stoi(next());
+            else if (a == "--prefix-len") eval_prefix_len = parse_strict_int(next(), a);
             else if (a == "--save-ref") save_ref_path = next();
             else if (a == "--eval-ref") eval_ref_path = next();
-            else if (a == "--top") top_verify = std::stoi(next());
-            else if (a == "--prompt-tokens") prompt_tokens_bench = std::stoi(next());
-            else if (a == "--gen-tokens") gen_tokens_bench = std::stoi(next());
+            else if (a == "--top") top_verify = parse_strict_int(next(), a);
+            else if (a == "--prompt-tokens") prompt_tokens_bench = parse_strict_int(next(), a);
+            else if (a == "--gen-tokens") gen_tokens_bench = parse_strict_int(next(), a);
             else if (a == "--mtp") { mtp_dir = next(); mtp_explicit = true; }
-            else if (a == "--mtp-depth") mtp_depth = std::stoi(next());
+            else if (a == "--mtp-depth") mtp_depth = parse_strict_int(next(), a);
             else if (a == "--dflash") {
-                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                if (i + 1 < argc && argv[i + 1][0] != '\0' && argv[i + 1][0] != '-') {
                     dflash_dir = argv[++i];
                 } else {
                     dflash_dir = "auto";
@@ -240,7 +277,7 @@ int main(int argc, char** argv) {
             else if (a == "--no-pld") enable_pld = false;
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-tag") ane_tag = next();
-            else if (a == "--ane-rows") { ane_rows = std::stoi(next()); ane_rows_explicit = true; }
+            else if (a == "--ane-rows") { ane_rows = parse_strict_int(next(), a); ane_rows_explicit = true; }
             else if (a == "--ane-layout") {
                 std::string lay = next();
                 if (lay == "conv4d" || lay == "4d") { ane_conv4d = true; ane_conv4d_explicit = true; }
@@ -252,14 +289,14 @@ int main(int argc, char** argv) {
             else if (a == "--out") ane_out_dir = next();
             else if (a == "--format") ane_format = next();
             else if (a == "--layers") ane_layers_spec = next();
-            else if (a == "--workers") ane_workers = std::stoi(next());
-            else if (a == "--alpha") ane_alpha = std::stof(next());
+            else if (a == "--workers") ane_workers = parse_strict_int(next(), a);
+            else if (a == "--alpha") ane_alpha = parse_strict_float(next(), a);
             else if (a == "--no-mse-clip") ane_mse_clip = false;
             else if (a == "--ane-share") { ane_share_layers = 64; ane_share_explicit = true; }
             else if (a == "--no-ane-share") { ane_share_layers = 0; ane_share_explicit = true; }
-            else if (a == "--sparse-kv-budget") sparse_kv_budget = std::stoi(next());
+            else if (a == "--sparse-kv-budget") sparse_kv_budget = parse_strict_int(next(), a);
             else if (a == "--cache-dir") cache_dir = next();
-            else if (a == "--max-disk-cache-gb") max_disk_cache_gb = std::stoi(next());
+            else if (a == "--max-disk-cache-gb") max_disk_cache_gb = parse_strict_int(next(), a);
             else if (a == "--model-name") model_name = next();
             else if (a == "--cors-origin") cors_origin = next();
             else if (a == "--no-keep-warm") enable_keep_warm = false;
@@ -276,7 +313,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (mtp_explicit && !dflash_explicit) {
+    if (mtp_explicit && !dflash_explicit && mtp_dir != "off" && mtp_dir != "none") {
         dflash_dir = "off";
     }
 
@@ -290,6 +327,22 @@ int main(int argc, char** argv) {
     }
     if (max_tokens < 0) {
         std::fprintf(stderr, "Error: --max-tokens must be >= 0 (got %d).\n", max_tokens);
+        return 1;
+    }
+    if (sc.temperature < 0.0f) {
+        std::fprintf(stderr, "Error: --temp must be >= 0 (got %g).\n", sc.temperature);
+        return 1;
+    }
+    if (sc.top_k < 0) {
+        std::fprintf(stderr, "Error: --top-k must be >= 0 (got %d).\n", sc.top_k);
+        return 1;
+    }
+    if (sc.top_p <= 0.0f || sc.top_p > 1.0f) {
+        std::fprintf(stderr, "Error: --top-p must be in (0, 1] (got %g).\n", sc.top_p);
+        return 1;
+    }
+    if (mtp_depth < 0) {
+        std::fprintf(stderr, "Error: --mtp-depth must be >= 0 (got %d).\n", mtp_depth);
         return 1;
     }
     if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4) {
@@ -336,74 +389,85 @@ int main(int argc, char** argv) {
 
     if (cmd == "build-ane") {
         if (!ane_rows_explicit) ane_rows = 64; // Unified r64-c4d default (explicit --ane-rows 256|64|32 still honored)
-        @autoreleasepool {
-            AneBuildOptions bopt;
-            bopt.model_dir = model_dir;
-            bopt.out_dir = ane_out_dir;
-            bopt.format = ane_format;
-            bopt.tag = ane_tag;
-            bopt.layers_spec = ane_layers_spec;
-            bopt.alpha = ane_alpha;
-            bopt.mse_clip = ane_mse_clip;
-            bopt.rows = ane_rows;
-            bopt.conv4d = ane_conv4d;
-            bopt.workers = ane_workers;
-            AneBuildResult r = build_ane_mlps_native(bopt);
-            if (!r.ok) {
-                std::fprintf(stderr, "Error: %s\n", r.error.c_str());
-                return 1;
+        try {
+            @autoreleasepool {
+                AneBuildOptions bopt;
+                bopt.model_dir = model_dir;
+                bopt.out_dir = ane_out_dir;
+                bopt.format = ane_format;
+                bopt.tag = ane_tag;
+                bopt.layers_spec = ane_layers_spec;
+                bopt.alpha = ane_alpha;
+                bopt.mse_clip = ane_mse_clip;
+                bopt.rows = ane_rows;
+                bopt.conv4d = ane_conv4d;
+                bopt.workers = ane_workers;
+                AneBuildResult r = build_ane_mlps_native(bopt);
+                if (!r.ok) {
+                    std::fprintf(stderr, "Error: %s\n", r.error.c_str());
+                    return 1;
+                }
+                return 0;
             }
-            return 0;
-        }
-    }
-
-    // Unified r64-c4d auto-default:
-    // When --ane-rows is omitted and --ane-models is auto (and --ane-linear2d was not forced),
-    // automatically prefer the unified r64-c4d pack when present, or default fresh auto-builds
-    // to r64-c4d if no legacy r256 pack exists. Explicit --ane-rows 256|64|32 remains selectable.
-    if (!ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 &&
-        !(ane_conv4d_explicit && !ane_conv4d)) {
-        std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
-        std::string r64_c4d = default_ane_cache_dir(model_dir, want_fmt, 64, /*conv4d=*/true);
-        auto has_pack = [&](const std::string& dir) {
-            return std::filesystem::is_directory(dir) &&
-                   std::filesystem::is_directory(dir + "/L0_mlp_p0_" + want_fmt + ".mlmodelc");
-        };
-        if (has_pack(r64_c4d)) {
-            ane_rows = 64;
-            ane_models_dir = r64_c4d;
-        } else {
-            std::string r256_c4d = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/true);
-            std::string r256_2d  = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/false);
-            bool has_legacy_256 = std::filesystem::is_directory(model_dir + "/ane-models") ||
-                                  std::filesystem::is_directory(model_dir + "-ane") ||
-                                  has_pack(r256_c4d) || has_pack(r256_2d);
-            if (!has_legacy_256) ane_rows = 64;
-        }
-    }
-
-    // When --ane-conv4d / --ane-layout conv4d is requested with --ane-models auto, resolve (and auto-build if missing)
-    // the native 4D conv1x1 pack (-r<rows>-c4d) while leaving existing 2D packs untouched by default.
-    if (ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto" && ane_share_layers > 0) {
-        std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
-        std::string c4d_dir = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
-        if (!std::filesystem::is_directory(c4d_dir) ||
-            !std::filesystem::is_directory(c4d_dir + "/L0_mlp_p0_" + want_fmt + ".mlmodelc")) {
-            AneBuildOptions bopt;
-            bopt.model_dir = model_dir;
-            bopt.out_dir = c4d_dir;
-            bopt.format = want_fmt;
-            bopt.tag = want_fmt;
-            bopt.rows = ane_rows;
-            bopt.conv4d = true;
-            AneBuildResult br = build_ane_mlps_native(bopt);
-            if (br.ok) ane_models_dir = br.out_dir;
-        } else {
-            ane_models_dir = c4d_dir;
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "Fatal: %s\n", ex.what());
+            return 1;
         }
     }
 
     try {
+        // Unified r64-c4d auto-default & optional --ane-conv4d auto-build (inside try/catch + @autoreleasepool
+        // AFTER subcommand validation so Obj-C build objects drain cleanly and invalid cmds never build ANE!)
+        @autoreleasepool {
+            auto is_dir_safe = [](const std::string& p) {
+                std::error_code ec;
+                return std::filesystem::is_directory(p, ec) && !ec;
+            };
+            if (!ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 &&
+                !(ane_conv4d_explicit && !ane_conv4d)) {
+                std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
+                std::string r64_c4d = default_ane_cache_dir(model_dir, want_fmt, 64, /*conv4d=*/true);
+                auto has_pack = [&](const std::string& dir) {
+                    return is_dir_safe(dir) &&
+                           is_dir_safe(dir + "/L0_mlp_p0_" + want_fmt + ".mlmodelc");
+                };
+                if (has_pack(r64_c4d)) {
+                    ane_rows = 64;
+                    ane_models_dir = r64_c4d;
+                } else {
+                    std::string r256_c4d = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/true);
+                    std::string r256_2d  = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/false);
+                    bool has_legacy_256 = is_dir_safe(model_dir + "/ane-models") ||
+                                          is_dir_safe(model_dir + "-ane") ||
+                                          has_pack(r256_c4d) || has_pack(r256_2d);
+                    if (!has_legacy_256) ane_rows = 64;
+                }
+            }
+
+            if (ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto" && ane_share_layers > 0) {
+                std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
+                std::string c4d_dir = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
+                if (!is_dir_safe(c4d_dir) ||
+                    !is_dir_safe(c4d_dir + "/L0_mlp_p0_" + want_fmt + ".mlmodelc")) {
+                    AneBuildOptions bopt;
+                    bopt.model_dir = model_dir;
+                    bopt.out_dir = c4d_dir;
+                    bopt.format = want_fmt;
+                    bopt.tag = want_fmt;
+                    bopt.rows = ane_rows;
+                    bopt.conv4d = true;
+                    AneBuildResult br = build_ane_mlps_native(bopt);
+                    if (br.ok) {
+                        ane_models_dir = br.out_dir;
+                    } else {
+                        std::fprintf(stderr, "[mometal] Warning: ANE conv4d auto-build failed: %s (continuing with fallback)\n",
+                                     br.error.c_str());
+                    }
+                } else {
+                    ane_models_dir = c4d_dir;
+                }
+            }
+        }
         const bool need_tokenizer = (cmd == "serve" || cmd == "run" || cmd == "chat");
         Tokenizer tok;
         std::thread tok_thread;
@@ -566,13 +630,14 @@ int main(int argc, char** argv) {
                     ++total_scored;
 
                     if (ref_out.is_open()) {
+                        const int topk_eff = std::min(TOPK, V);
                         for (int v = 0; v < V; ++v) scratch[v] = {logits[v], v};
-                        std::partial_sort(scratch.begin(), scratch.begin() + TOPK, scratch.end(),
+                        std::partial_sort(scratch.begin(), scratch.begin() + topk_eff, scratch.end(),
                                           [](const auto& a, const auto& b) { return a.first > b.first; });
                         RefEntry e{};
-                        for (int i = 0; i < 5; ++i) e.top5[i] = scratch[i].second;
+                        for (int i = 0; i < std::min(5, topk_eff); ++i) e.top5[i] = scratch[i].second;
                         double p_sum = 0.0;
-                        for (int i = 0; i < TOPK; ++i) {
+                        for (int i = 0; i < topk_eff; ++i) {
                             e.ids[i] = scratch[i].second;
                             double p = std::exp(static_cast<double>(scratch[i].first) - lse);
                             e.probs[i] = static_cast<float>(p);
@@ -690,23 +755,70 @@ int main(int argc, char** argv) {
                     }
                     fake_prompt[static_cast<size_t>(i)] = tid;
                 }
+                if (prompt_tokens_bench + gen_tokens_bench > info.max_seq_len) {
+                    std::fprintf(stderr, "Error: --prompt-tokens (%d) + --gen-tokens (%d) exceeds --max-seq (%d).\n",
+                                 prompt_tokens_bench, gen_tokens_bench, info.max_seq_len);
+                    return 1;
+                }
                 model->forward_greedy(fake_prompt[0]);
                 model->reset();
 
+                Sampler sampler(sc);
+                const bool use_greedy = sampler.is_greedy();
+                if (!use_greedy) {
+                    for (int id : fake_prompt) sampler.observe(id);
+                }
+
                 StepStats pf{};
                 int tok_id = 0;
-                model->forward(fake_prompt.data(), static_cast<int>(fake_prompt.size()), &tok_id, &pf);
-                double pf_tps = fake_prompt.size() / (pf.gpu_ms / 1000.0);
+                if (use_greedy) {
+                    model->forward(fake_prompt.data(), static_cast<int>(fake_prompt.size()), &tok_id, &pf);
+                } else {
+                    const float* logits = model->forward(fake_prompt.data(), static_cast<int>(fake_prompt.size()), nullptr, &pf);
+                    tok_id = sampler.sample(logits, info.vocab_size);
+                }
+                double pf_tps = (pf.gpu_ms > 0.0) ? (fake_prompt.size() / (pf.gpu_ms / 1000.0)) : 0.0;
 
                 auto t0 = std::chrono::steady_clock::now();
                 double min_ms = 1e9, max_ms = 0.0;
                 int emitted = 0, rounds = 0, total_acc = 0, total_dft = 0;
-                if (model->has_mtp()) {
+                if (use_greedy) {
+                    if (model->has_mtp()) {
+                        std::vector<int> batch;
+                        while (emitted < gen_tokens_bench && model->position() < info.max_seq_len) {
+                            model->set_max_spec_tokens(gen_tokens_bench - emitted);
+                            batch.clear();
+                            StepStats ds{};
+                            model->forward_mtp_greedy(tok_id, batch, &ds);
+                            if (batch.empty()) break;
+                            tok_id = batch.back();
+                            emitted += static_cast<int>(batch.size());
+                            total_acc += ds.mtp_accepted;
+                            total_dft += ds.mtp_drafted;
+                            ++rounds;
+                            min_ms = std::min(min_ms, ds.gpu_ms);
+                            max_ms = std::max(max_ms, ds.gpu_ms);
+                        }
+                        model->set_max_spec_tokens(0);
+                    } else {
+                        for (int i = 0; i < gen_tokens_bench && model->position() < info.max_seq_len; ++i) {
+                            StepStats ds{};
+                            tok_id = model->forward_greedy(tok_id, &ds);
+                            ++emitted;
+                            ++rounds;
+                            min_ms = std::min(min_ms, ds.gpu_ms);
+                            max_ms = std::max(max_ms, ds.gpu_ms);
+                        }
+                    }
+                } else if (model->supports_mtp_sampled()) {
                     std::vector<int> batch;
-                    while (emitted < gen_tokens_bench) {
+                    while (emitted < gen_tokens_bench && model->position() < info.max_seq_len) {
+                        sampler.observe(tok_id);
+                        model->set_max_spec_tokens(gen_tokens_bench - emitted);
                         batch.clear();
                         StepStats ds{};
-                        model->forward_mtp_greedy(tok_id, batch, &ds);
+                        model->forward_mtp_sampled(tok_id, sampler, batch, &ds);
+                        if (batch.empty()) break;
                         tok_id = batch.back();
                         emitted += static_cast<int>(batch.size());
                         total_acc += ds.mtp_accepted;
@@ -715,10 +827,13 @@ int main(int argc, char** argv) {
                         min_ms = std::min(min_ms, ds.gpu_ms);
                         max_ms = std::max(max_ms, ds.gpu_ms);
                     }
+                    model->set_max_spec_tokens(0);
                 } else {
-                    for (int i = 0; i < gen_tokens_bench; ++i) {
+                    for (int i = 0; i < gen_tokens_bench && model->position() < info.max_seq_len; ++i) {
+                        sampler.observe(tok_id);
                         StepStats ds{};
-                        tok_id = model->forward_greedy(tok_id, &ds);
+                        const float* lg = model->forward(&tok_id, 1, nullptr, &ds);
+                        tok_id = sampler.sample(lg, info.vocab_size);
                         ++emitted;
                         ++rounds;
                         min_ms = std::min(min_ms, ds.gpu_ms);
@@ -727,7 +842,7 @@ int main(int argc, char** argv) {
                 }
                 auto t1 = std::chrono::steady_clock::now();
                 double dec_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                double dec_tps = emitted / (dec_ms / 1000.0);
+                double dec_tps = (dec_ms > 0.0) ? (emitted / (dec_ms / 1000.0)) : 0.0;
 
                 std::printf(
                     "Benchmark (%s, %s)\n"
@@ -740,13 +855,21 @@ int main(int argc, char** argv) {
                     info.kv_cache_bytes / (1024.0 * 1024.0 * 1024.0),
                     info.load_time_ms,
                     prompt_tokens_bench, pf.gpu_ms, pf_tps,
-                    emitted, dec_ms, dec_tps, dec_ms / emitted, min_ms, max_ms
+                    emitted, dec_ms, dec_tps, dec_ms / std::max(1, emitted),
+                    (rounds > 0 ? min_ms : 0.0), max_ms
                 );
                 if (total_dft > 0) {
                     std::printf(
                         "  Spec:    accepted=%d/%d (%.1f%%) | %.2f tok/round (%d rounds)\n",
                         total_acc, total_dft, 100.0 * total_acc / total_dft,
-                        static_cast<double>(emitted) / rounds, rounds
+                        static_cast<double>(emitted) / std::max(1, rounds), rounds
+                    );
+                }
+                if (!use_greedy) {
+                    std::printf(
+                        "  Sampler: temp=%.2f | top_k=%d | top_p=%.2f | presence=%.2f | seed=%llu\n",
+                        sc.temperature, sc.top_k, sc.top_p, sc.presence_penalty,
+                        static_cast<unsigned long long>(sc.seed)
                     );
                 }
 
@@ -797,8 +920,10 @@ int main(int argc, char** argv) {
 
             if (!suffix_dirs.empty()) {
                 auto st0 = std::chrono::steady_clock::now();
+                constexpr size_t kMaxSuffixTokens = 2000000u;
                 size_t n_files = 0, n_toks = 0;
-                auto is_code_ext = [](const std::string& ext) -> bool {
+                auto is_code_ext = [](std::string ext) -> bool {
+                    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                     static const char* exts[] = {
                         ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".mm", ".m", ".metal",
                         ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".sh", ".zsh",
@@ -807,38 +932,79 @@ int main(int argc, char** argv) {
                     for (const char* e : exts) if (ext == e) return true;
                     return false;
                 };
+                auto is_noisy_file = [](const std::string& fname) -> bool {
+                    if (fname == "package-lock.json" || fname == "yarn.lock" || fname == "pnpm-lock.yaml") return true;
+                    if (fname.size() > 7 && fname.compare(fname.size() - 7, 7, ".min.js") == 0) return true;
+                    if (fname.size() > 8 && fname.compare(fname.size() - 8, 8, ".min.css") == 0) return true;
+                    return false;
+                };
+                auto looks_binary = [](const std::string& s) -> bool {
+                    const size_t probe = std::min<size_t>(s.size(), 4096u);
+                    if (probe == 0) return true;
+                    size_t ctrl = 0;
+                    for (size_t k = 0; k < probe; ++k) {
+                        const unsigned char c = static_cast<unsigned char>(s[k]);
+                        if (c == 0u) return true; // NUL byte -> binary / UTF-16
+                        if (c < 0x20u && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v') {
+                            ++ctrl;
+                        }
+                    }
+                    return (ctrl * 20u > probe); // > 5% non-printable control bytes
+                };
                 namespace fs = std::filesystem;
                 for (const auto& dir : suffix_dirs) {
+                    if (n_toks >= kMaxSuffixTokens) break;
                     std::error_code ec;
-                    if (!fs::exists(dir, ec)) continue;
+                    struct stat dir_st{};
+                    if (::lstat(dir.c_str(), &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) continue;
                     for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
                          it != fs::recursive_directory_iterator(); it.increment(ec)) {
                         if (ec) { ec.clear(); continue; }
+                        if (n_toks >= kMaxSuffixTokens) break;
                         const auto& p = it->path();
+                        std::string pstr = p.string();
+                        struct stat lst{};
+                        if (::lstat(pstr.c_str(), &lst) != 0) continue;
+                        // Strictly skip all symlinks (both directory and regular-file symlinks)
+                        if (S_ISLNK(lst.st_mode)) {
+                            it.disable_recursion_pending();
+                            continue;
+                        }
                         std::string fname = p.filename().string();
-                        if (it->is_directory(ec)) {
+                        if (S_ISDIR(lst.st_mode)) {
                             if (fname == ".git" || fname == "build" || fname == "node_modules" ||
-                                fname == ".venv" || fname == "__pycache__" || fname == "target" || fname == "dist") {
+                                fname == ".venv" || fname == "__pycache__" || fname == "target" ||
+                                fname == "dist" || fname == ".next" || fname == "vendor" ||
+                                fname == "third_party" || fname == "Pods" || fname == "DerivedData") {
                                 it.disable_recursion_pending();
                             }
                             continue;
                         }
-                        if (!it->is_regular_file(ec)) continue;
-                        auto fsz = it->file_size(ec);
-                        if (ec || fsz == 0 || fsz > 262144u) continue;
+                        if (!S_ISREG(lst.st_mode)) continue;
+                        if (lst.st_size <= 0 || static_cast<uint64_t>(lst.st_size) > 262144u) continue;
+                        if (is_noisy_file(fname)) continue;
                         if (!is_code_ext(p.extension().string()) && fname != "CMakeLists.txt" && fname != "Makefile") continue;
                         std::ifstream ifs(p, std::ios::binary);
                         if (!ifs) continue;
+                        const size_t fsz = static_cast<size_t>(lst.st_size);
                         std::string content(fsz, '\0');
                         ifs.read(content.data(), static_cast<std::streamsize>(fsz));
+                        const std::streamsize got = ifs.gcount();
+                        if (got <= 0) continue;
+                        content.resize(static_cast<size_t>(got));
+                        if (looks_binary(content)) continue;
                         auto ids = tok.encode(content, false);
                         if (ids.size() >= 4) {
-                            model->add_suffix_corpus(ids.data(), static_cast<int>(ids.size()));
+                            const size_t cap_rem = (kMaxSuffixTokens > n_toks) ? (kMaxSuffixTokens - n_toks) : 0u;
+                            if (cap_rem < 4u) break;
+                            const size_t take = std::min(ids.size(), cap_rem);
+                            model->add_suffix_corpus(ids.data(), static_cast<int>(take));
                             ++n_files;
-                            n_toks += ids.size();
-                            if (n_toks >= 2000000u) break;
+                            n_toks += take;
+                            if (n_toks >= kMaxSuffixTokens) break;
                         }
                     }
+                    if (n_toks >= kMaxSuffixTokens) break;
                 }
                 double s_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
                 std::fprintf(stderr, "[mometal] Indexed suffix corpus: %zu files, %zu tokens in %.1f ms\n",
@@ -990,8 +1156,16 @@ int main(int argc, char** argv) {
             std::vector<ChatMessage> history;
             if (!system_prompt.empty()) history.push_back(ChatMessage{"system", system_prompt, {}, {}, {}, {}, {}});
             std::vector<int> cached_ids;
+            size_t sampler_observed_len = 0;
             PrefixCacheManager disk_cache(cache_dir, cache_max_bytes);
             Sampler sampler(sc);
+            const bool is_inkling = (info.arch == "inkling2");
+            auto is_thinking_effort = [](const std::string& eff) {
+                std::string lo = eff;
+                for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                return !(lo.empty() || lo == "none" || lo == "off");
+            };
+            const bool thinking_enabled = is_thinking_effort(effort);
 
             std::fprintf(stderr, "Interactive chat started. Type /reset to clear context, /quit to exit.\n");
             std::string line;
@@ -1003,7 +1177,9 @@ int main(int argc, char** argv) {
                     history.clear();
                     if (!system_prompt.empty()) history.push_back(ChatMessage{"system", system_prompt, {}, {}, {}, {}, {}});
                     cached_ids.clear();
+                    sampler_observed_len = 0;
                     model->reset();
+                    model->clear_ram_snapshots();
                     sampler.reset(sc.seed);
                     std::fprintf(stderr, "[context cleared]\n");
                     continue;
@@ -1013,6 +1189,12 @@ int main(int argc, char** argv) {
                 @autoreleasepool {
                     history.push_back(ChatMessage{"user", line, {}, {}, {}, {}, {}});
                     std::vector<int> ids = tok.encode_chat_template(history, true, effort);
+                    if (ids.size() > static_cast<size_t>(info.max_seq_len)) {
+                        history.pop_back();
+                        std::fprintf(stderr, "[error: prompt length %zu exceeds --max-seq %d; type /reset to clear context]\n",
+                                     ids.size(), info.max_seq_len);
+                        continue;
+                    }
 
                     int start_idx = 0;
                     if (!cached_ids.empty() &&
@@ -1021,17 +1203,45 @@ int main(int argc, char** argv) {
                         std::equal(cached_ids.begin(), cached_ids.end(), ids.begin())) {
                         start_idx = static_cast<int>(cached_ids.size());
                     } else {
-                        model->reset();
-                        cached_ids.clear();
-                        if (disk_cache.enabled()) {
+                        // Try sub-ms RAM snapshot rollback before resetting to 0 / SSD disk cache
+                        bool ram_hit = false;
+                        if (ids.size() >= 2) {
                             std::vector<int> restored;
-                            int n_rest = disk_cache.try_restore(*model, ids, restored);
-                            if (n_rest > 0) {
+                            int n_ram = model->restore_best_ram_snapshot(ids, restored);
+                            if (n_ram > 0 && static_cast<size_t>(n_ram) < ids.size() &&
+                                restored.size() == static_cast<size_t>(n_ram) &&
+                                n_ram == model->position()) {
                                 cached_ids = std::move(restored);
-                                start_idx = n_rest;
+                                start_idx = n_ram;
+                                ram_hit = true;
+                            }
+                        }
+                        if (!ram_hit) {
+                            model->reset();
+                            cached_ids.clear();
+                            if (disk_cache.enabled()) {
+                                std::vector<int> restored;
+                                int n_rest = disk_cache.try_restore(*model, ids, restored);
+                                if (n_rest > 0 && static_cast<size_t>(n_rest) < ids.size() &&
+                                    restored.size() == static_cast<size_t>(n_rest) &&
+                                    n_rest == model->position()) {
+                                    cached_ids = std::move(restored);
+                                    start_idx = n_rest;
+                                } else if (n_rest > 0 || model->position() != 0) {
+                                    model->reset();
+                                }
                             }
                         }
                     }
+
+                    // Observe prompt/user tokens in sampler so --presence-penalty behaves consistently with run/serve
+                    if (static_cast<size_t>(start_idx) < sampler_observed_len) {
+                        sampler_observed_len = 0;
+                    }
+                    for (size_t k = sampler_observed_len; k < ids.size(); ++k) {
+                        sampler.observe(ids[k]);
+                    }
+                    sampler_observed_len = ids.size();
 
                     StepStats pf{};
                     int argmax_tok = 0;
@@ -1040,9 +1250,19 @@ int main(int argc, char** argv) {
                         sampler.is_greedy() ? &argmax_tok : nullptr, &pf
                     );
                     cached_ids = ids;
-                    int next_tok = sampler.is_greedy() ? argmax_tok : sampler.sample(logits, info.vocab_size);
+                    if (cached_ids.size() >= 32 && static_cast<int>(cached_ids.size()) == model->position()) {
+                        model->save_ram_snapshot(cached_ids, {}, /*pin_priority=*/1);
+                    }
+                    const int remaining_ctx = std::max(0, info.max_seq_len - model->position());
+                    const int eff_max_tokens = std::min(max_tokens, remaining_ctx);
+                    int next_tok = (eff_max_tokens > 0)
+                        ? (sampler.is_greedy() ? argmax_tok : sampler.sample(logits, info.vocab_size))
+                        : 0;
 
-                    std::string reply;
+                    std::string reply_raw;
+                    std::string inkling_reasoning;
+                    std::string inkling_content;
+                    bool inkling_in_think = thinking_enabled;
                     int gen = 0;
                     int mtp_acc = 0, mtp_dft = 0;
                     auto t0 = std::chrono::steady_clock::now();
@@ -1050,24 +1270,38 @@ int main(int argc, char** argv) {
                     auto emit_chat = [&](int t, bool& was_emitted) -> bool {
                         was_emitted = false;
                         if (is_eos_token(t, info.eos_token_ids)) return false;
+                        if (is_inkling) {
+                            std::string raw_sp = tok.decode_token(t, false);
+                            if (raw_sp == "<|content_model_end_sampling|>") return false;
+                            if (raw_sp == "<|content_thinking|>") { inkling_in_think = true; ++gen; was_emitted = true; return gen < eff_max_tokens; }
+                            if (raw_sp == "<|content_text|>") { inkling_in_think = false; ++gen; was_emitted = true; return gen < eff_max_tokens; }
+                            if (tok.is_special(t)) { ++gen; was_emitted = true; return gen < eff_max_tokens; }
+                            std::string piece = tok.decode_token(t, true);
+                            if (inkling_in_think) inkling_reasoning += piece;
+                            else inkling_content += piece;
+                            std::fwrite(piece.data(), 1, piece.size(), stdout);
+                            std::fflush(stdout);
+                            ++gen;
+                            was_emitted = true;
+                            return gen < eff_max_tokens;
+                        }
                         std::string piece = tok.decode_token(t, true);
-                        reply += piece;
+                        reply_raw += piece;
                         std::fwrite(piece.data(), 1, piece.size(), stdout);
                         std::fflush(stdout);
                         ++gen;
                         was_emitted = true;
-                        return gen < max_tokens;
+                        return gen < eff_max_tokens;
                     };
 
                     bool first_emitted = false;
-                    bool keep = (max_tokens > 0) ? emit_chat(next_tok, first_emitted) : false;
+                    bool keep = (eff_max_tokens > 0) ? emit_chat(next_tok, first_emitted) : false;
                     std::vector<int> batch;
-                    const bool is_inkling = (info.arch == "inkling2");
                     const int spec_max_batch = std::max(8, model->mtp_depth() + 1);
                     while (keep) {
                         if (model->position() >= info.max_seq_len) break;
                         sampler.observe(next_tok);
-                        const int rem_toks = max_tokens - gen;
+                        const int rem_toks = eff_max_tokens - gen;
                         const bool allow_spec = is_inkling ? (rem_toks >= spec_max_batch) : (rem_toks >= 2);
                         if (allow_spec && sampler.is_greedy() && model->has_mtp()) {
                             model->set_max_spec_tokens(rem_toks);
@@ -1116,11 +1350,15 @@ int main(int argc, char** argv) {
                     model->set_max_spec_tokens(0);
                     if (static_cast<int>(cached_ids.size()) != model->position()) {
                         cached_ids.clear();
+                    } else if (cached_ids.size() >= 32) {
+                        model->save_ram_snapshot(cached_ids, {}, /*pin_priority=*/1);
                     }
                     if (disk_cache.enabled() && cached_ids.size() >= 64 &&
                         static_cast<int>(cached_ids.size()) == model->position()) {
                         disk_cache.save(*model, cached_ids);
                     }
+                    sampler_observed_len = cached_ids.size();
+
                     auto t1 = std::chrono::steady_clock::now();
                     double dt = std::chrono::duration<double>(t1 - t0).count();
                     std::printf("\n");
@@ -1131,7 +1369,48 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, " | spec %d/%d", mtp_acc, mtp_dft);
                     }
                     std::fprintf(stderr, "]\n");
-                    history.push_back(ChatMessage{"assistant", reply, {}, {}, {}, {}, {}});
+
+                    // Separate <think>...</think> into reasoning_content vs content so next turn's chat template
+                    // never injects stray </think> into content or breaks KV prefix cache matching!
+                    std::string clean_reasoning;
+                    std::string clean_content;
+                    if (is_inkling) {
+                        clean_reasoning = std::move(inkling_reasoning);
+                        clean_content = std::move(inkling_content);
+                    } else {
+                        std::string s = std::move(reply_raw);
+                        if (s.rfind("<think>", 0) == 0) {
+                            s.erase(0, 7);
+                            size_t close_pos = s.find("</think>");
+                            if (close_pos != std::string::npos) {
+                                clean_reasoning = s.substr(0, close_pos);
+                                clean_content = s.substr(close_pos + 8);
+                            } else {
+                                clean_reasoning = std::move(s);
+                            }
+                        } else if (thinking_enabled) {
+                            size_t close_pos = s.find("</think>");
+                            if (close_pos != std::string::npos) {
+                                clean_reasoning = s.substr(0, close_pos);
+                                clean_content = s.substr(close_pos + 8);
+                            } else {
+                                clean_reasoning = std::move(s);
+                            }
+                        } else {
+                            clean_content = std::move(s);
+                        }
+                        auto trim_newlines = [](std::string& str) {
+                            size_t a = 0;
+                            while (a < str.size() && (str[a] == '\n' || str[a] == '\r')) ++a;
+                            if (a > 0) str.erase(0, a);
+                            while (!str.empty() && (str.back() == '\n' || str.back() == '\r')) str.pop_back();
+                        };
+                        trim_newlines(clean_reasoning);
+                        size_t lead = 0;
+                        while (lead < clean_content.size() && (clean_content[lead] == '\n' || clean_content[lead] == '\r')) ++lead;
+                        if (lead > 0) clean_content.erase(0, lead);
+                    }
+                    history.push_back(ChatMessage{"assistant", std::move(clean_content), std::move(clean_reasoning), {}, {}, {}, {}});
                 }
             }
             return 0;

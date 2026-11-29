@@ -86,12 +86,21 @@ public:
         size_t header_tok_len = 0;
         size_t sys_prefix_len = 0;
         std::vector<size_t> header_bps;
+        // Breakpoint-independent header span map so moving cache_control never thrashes token cache
+        bool sys_has_img = false;
+        size_t sys_before_tools_bp = 0;
+        size_t tools_block_end_bp = 0;
+        std::vector<size_t> sys_seg_tok_ends;
+        std::vector<std::vector<size_t>> sys_part_tok_ends;
+        std::vector<size_t> tool_tok_ends;
 
         struct MsgBoundary {
             uint64_t cum_h1 = 0, cum_h2 = 0;
             size_t cum_bytes = 0;
             size_t tok_end = 0;
             size_t bp_end = 0;
+            bool emitted = true;
+            std::vector<size_t> part_tok_ends;
         };
         std::vector<MsgBoundary> boundaries; // indexed by (msg_idx - lead_sys_end)
         std::vector<int> tokens;             // tokens up through last message (excludes generation prompt)
@@ -114,22 +123,39 @@ public:
     ) const;
 
 private:
+    enum class FastPreTok : uint8_t {
+        NONE = 0,
+        QWEN35, // Qwen3.5 / Qwen3.8 regex ([\p{L}\p{M}]+, \p{N})
+        QWEN2,  // Qwen2 / Qwen2.5 regex (\p{L}+, \p{N})
+        CL100K, // cl100k_base / Llama-3 regex (\p{L}+, \p{N}{1,3})
+        O200K   // Inkling 2 / o200k_base regex
+    };
+
     struct TokenSpan {
         uint32_t off = UINT32_MAX;
         uint32_t len = 0;
     };
 
+    struct MergeSlot {
+        uint64_t key = UINT64_MAX;
+        int32_t rank = -1;
+        int32_t merged_id = -1;
+    };
+
     std::string arch_;
     bool use_nfc_ = false;
-    void* regex_handle_ = nullptr; // NSRegularExpression* (retained via CFBridgingRetain)
+    bool qwen_has_reasoning_effort_ = true;
+    bool qwen_preserve_thinking_ = true;
+    FastPreTok fast_pretok_ = FastPreTok::NONE;
+    uint64_t instance_id_ = 0;
+    void* regex_handle_ = nullptr; // NSRegularExpression* fallback for unknown regexes (retained via CFBridgingRetain)
 
-    // Compact flat contiguous vocab & merge tables (~11.8 MiB vs ~81.5 MiB unordered_map)
+    // Compact flat contiguous vocab & merge tables (~14 MiB vs ~81.5 MiB unordered_map)
     std::vector<char> vocab_arena_;
     std::vector<TokenSpan> id_to_span_;
     std::vector<int32_t> tok_ht_ids_; // open-addressed token string -> id (-1 = empty)
     size_t tok_ht_mask_ = 0;
-    std::vector<uint64_t> merge_keys_; // open-addressed (id_a<<32)|id_b (UINT64_MAX = empty)
-    std::vector<int32_t> merge_vals_;  // merge rank
+    std::vector<MergeSlot> merge_ht_; // open-addressed (id_a<<32)|id_b -> {rank, merged_id} in one 16B slot
     size_t merge_ht_mask_ = 0;
 
     // All added_tokens (both special:true and special:false) matched during encode(..., parse_special=true)
@@ -147,14 +173,21 @@ private:
     int16_t cp_to_byte_[512] = {};
 
     int find_token_id(std::string_view sv) const;
-    int find_merge_rank(uint64_t key) const;
+    uint64_t find_merge(uint64_t key) const;
 
     void init_byte_level_tables();
     struct BpeScratch;
+    BpeScratch& acquire_tls_scratch() const;
     void bpe_encode_piece_into(std::string_view raw_bytes, std::vector<int>& out, BpeScratch& scratch) const;
     std::vector<int> bpe_encode_piece(const std::string& raw_bytes) const;
     void encode_ordinary(const std::string& text, std::vector<int>& out) const;
-    void encode_ordinary_with_scratch(std::string_view text, std::vector<int>& out, BpeScratch& scratch) const;
+    void encode_ordinary_with_scratch(
+        std::string_view text,
+        std::vector<int>& out,
+        BpeScratch& scratch,
+        const std::vector<size_t>* mark_byte_offsets = nullptr,
+        std::vector<size_t>* out_mark_tok_offsets = nullptr
+    ) const;
 };
 
 } // namespace mi

@@ -39,6 +39,9 @@ public:
         uint32_t src_packed_id = INVALID_PAGE;
         uint32_t dst_packed_id = INVALID_PAGE;
         uint32_t valid_tokens  = 0u; // 1..31
+        uint32_t src_slot      = INVALID_SLOT; // retained until GPU copy finishes (or restored on rollback)
+        uint32_t dst_slot      = INVALID_SLOT; // newly allocated COW destination page
+        uint32_t logical_page  = INVALID_SLOT; // logical index into seq_pages
     };
 
     struct PageMeta {
@@ -88,7 +91,13 @@ public:
     uint32_t slab_page_count(uint32_t s) const { return (s < num_slabs_) ? slab_pages_[s] : 0u; }
     uint32_t slab_live_count(uint32_t s) const { return (s < num_slabs_) ? slab_live_[s] : 0u; }
     uint32_t live_pages() const { return live_pages_; }
-    uint32_t free_pages() const { return static_cast<uint32_t>(free_list_.size()); }
+    uint32_t free_pages() const {
+        uint32_t n = 0u;
+        for (uint32_t s = 0u; s < num_slabs_; ++s) {
+            n += static_cast<uint32_t>(slab_free_[s].size());
+        }
+        return n;
+    }
 
     const PageMeta& page(uint32_t slot) const { return pages_[slot]; }
     uint32_t packed_id(uint32_t slot) const { return pages_[slot].packed_id; }
@@ -101,8 +110,10 @@ public:
         slab_pages_[slab_idx] = num_pages;
         slab_live_[slab_idx] = 0u;
         pages_.resize(static_cast<size_t>(base_slot) + num_pages);
-        // Push in reverse order so lower indices pop first
-        free_list_.reserve(free_list_.size() + num_pages);
+        // Push in reverse order so lower page indices within each slab pop first
+        auto& fl = slab_free_[slab_idx];
+        fl.clear();
+        fl.reserve(num_pages);
         for (uint32_t i = num_pages; i > 0u; --i) {
             const uint32_t p = i - 1u;
             const uint32_t slot = base_slot + p;
@@ -114,7 +125,7 @@ public:
             m.filled = 0u;
             m.sealed = false;
             m.in_free = true;
-            free_list_.push_back(slot);
+            fl.push_back(slot);
         }
         ++num_slabs_;
     }
@@ -137,7 +148,7 @@ public:
             --slab_live_[m.slab_idx];
             if (!m.in_free) {
                 m.in_free = true;
-                free_list_.push_back(slot);
+                slab_free_[m.slab_idx].push_back(slot);
             }
         }
     }
@@ -151,17 +162,21 @@ public:
         slots.clear();
     }
 
-    // Allocate one exclusive physical page (refcnt == 1, filled == 0, unsealed) in O(1).
+    // Allocate one exclusive physical page (refcnt == 1, filled == 0, unsealed) in O(1),
+    // strictly preferring the lowest slab index so trailing slabs stay empty and trimmable.
     uint32_t alloc_page(const SlabAllocFn& alloc_cb) {
-        while (!free_list_.empty()) {
-            const uint32_t slot = free_list_.back();
-            free_list_.pop_back();
-            if (slot >= pages_.size()) continue;
-            PageMeta& m = pages_[slot];
-            m.in_free = false;
-            if (m.refcnt > 0u) continue;
-            reset_for_alloc(slot);
-            return slot;
+        for (uint32_t s = 0u; s < num_slabs_; ++s) {
+            auto& fl = slab_free_[s];
+            while (!fl.empty()) {
+                const uint32_t slot = fl.back();
+                fl.pop_back();
+                if (slot >= pages_.size()) continue;
+                PageMeta& m = pages_[slot];
+                m.in_free = false;
+                if (m.refcnt > 0u) continue;
+                reset_for_alloc(slot);
+                return slot;
+            }
         }
 
         // Grow a new slab on demand (zero blits!)
@@ -199,10 +214,18 @@ public:
         const uint32_t need_pages = static_cast<uint32_t>(last_pg_u) + 1u;
 
         // Allocation phase: acquire all required new slots before mutating `seq_pages` or `out_cow_ops`.
+        // RAII guard ensures zero leaked pages even if `alloc_cb` throws (e.g. Metal OOM).
         std::vector<uint32_t> newly_alloc;
-        auto rollback_allocs = [&]() {
-            for (uint32_t s : newly_alloc) release(s);
-        };
+        struct AllocRollbackGuard {
+            RadixKvPool* pool;
+            std::vector<uint32_t>& slots;
+            bool armed = true;
+            ~AllocRollbackGuard() {
+                if (armed) {
+                    for (uint32_t s : slots) pool->release(s);
+                }
+            }
+        } alloc_guard{this, newly_alloc, true};
 
         uint32_t cow_first_slot = INVALID_SLOT;
         if (first_off > 0u && first_pg < seq_pages.size()) {
@@ -210,7 +233,6 @@ public:
             if (pages_[old_slot].refcnt > 1u || pages_[old_slot].sealed) {
                 cow_first_slot = alloc_page(alloc_cb);
                 if (cow_first_slot == INVALID_SLOT) {
-                    rollback_allocs();
                     return false;
                 }
                 newly_alloc.push_back(cow_first_slot);
@@ -226,7 +248,6 @@ public:
             if (pages_[old_slot].refcnt > 1u || pages_[old_slot].sealed) {
                 const uint32_t new_slot = alloc_page(alloc_cb);
                 if (new_slot == INVALID_SLOT) {
-                    rollback_allocs();
                     return false;
                 }
                 newly_alloc.push_back(new_slot);
@@ -240,7 +261,6 @@ public:
             for (uint32_t pg = orig_sz; pg < need_pages; ++pg) {
                 const uint32_t new_slot = alloc_page(alloc_cb);
                 if (new_slot == INVALID_SLOT) {
-                    rollback_allocs();
                     return false;
                 }
                 newly_alloc.push_back(new_slot);
@@ -249,6 +269,7 @@ public:
         }
 
         // Commit phase (infallible): apply COW copy, replacements, tail trim, and appends.
+        alloc_guard.armed = false;
         if (cow_first_slot != INVALID_SLOT) {
             const uint32_t old_slot = seq_pages[first_pg];
             const PageMeta src_copy = pages_[old_slot];
@@ -259,9 +280,17 @@ public:
             dst_m.last_rope_delta = src_copy.last_rope_delta;
             dst_m.last_img_sig = src_copy.last_img_sig;
 
-            out_cow_ops.push_back(CowCopyOp{src_copy.packed_id, dst_m.packed_id, first_off});
+            // Keep `old_slot` retained inside CowCopyOp until GPU copy finishes (or rollback restores it).
+            out_cow_ops.push_back(CowCopyOp{
+                src_copy.packed_id, dst_m.packed_id, first_off,
+                old_slot, cow_first_slot, first_pg
+            });
             seq_pages[first_pg] = cow_first_slot;
-            release(old_slot);
+        } else if (first_off > 0u && first_pg < seq_pages.size()) {
+            PageMeta& fm = pages_[seq_pages[first_pg]];
+            if (!fm.sealed && fm.refcnt == 1u && fm.filled > first_off) {
+                fm.filled = static_cast<uint8_t>(first_off);
+            }
         }
 
         for (const auto& [pg, new_slot] : replacements) {
@@ -270,26 +299,54 @@ public:
             release(old_slot);
         }
 
-        if (first_off == 0u) {
-            // Re-writing starting at a page boundary: clear kept exclusive unsealed pages and drop excess tail
-            for (uint32_t pg = first_pg; pg < overlap_end; ++pg) {
-                PageMeta& m = pages_[seq_pages[pg]];
+        // Reset kept exclusive unsealed pages in [excl_from, overlap_end) and drop any excess tail past need_pages.
+        for (uint32_t pg = excl_from; pg < overlap_end; ++pg) {
+            PageMeta& m = pages_[seq_pages[pg]];
+            if (!m.sealed && m.refcnt == 1u) {
                 m.filled = 0u;
                 m.rope_delta = 0;
                 m.img_sig = 0ull;
                 m.last_rope_delta = 0;
                 m.last_img_sig = 0ull;
             }
-            while (seq_pages.size() > need_pages) {
-                release(seq_pages.back());
-                seq_pages.pop_back();
-            }
+        }
+        while (seq_pages.size() > need_pages) {
+            release(seq_pages.back());
+            seq_pages.pop_back();
         }
 
         for (uint32_t new_slot : appends) {
             seq_pages.push_back(new_slot);
         }
         return true;
+    }
+
+    // Release retained COW source pages once their GPU page-copy commands have completed.
+    void finish_cow_ops(std::vector<CowCopyOp>& cow_ops) {
+        for (const auto& op : cow_ops) {
+            if (op.src_slot != INVALID_SLOT && op.src_slot < pages_.size()) {
+                release(op.src_slot);
+            }
+        }
+        cow_ops.clear();
+    }
+
+    // Roll back pending/failed COW ops before GPU copy completion: restore original `src_slot`
+    // into `seq_pages[logical_page]` and release the uncopied `dst_slot`.
+    void rollback_cow_ops(std::vector<uint32_t>& seq_pages, std::vector<CowCopyOp>& cow_ops) {
+        for (const auto& op : cow_ops) {
+            if (op.logical_page < seq_pages.size() &&
+                seq_pages[op.logical_page] == op.dst_slot &&
+                op.src_slot != INVALID_SLOT && op.src_slot < pages_.size()) {
+                seq_pages[op.logical_page] = op.src_slot;
+                if (op.dst_slot != INVALID_SLOT && op.dst_slot < pages_.size()) {
+                    release(op.dst_slot);
+                }
+            } else if (op.src_slot != INVALID_SLOT && op.src_slot < pages_.size()) {
+                release(op.src_slot);
+            }
+        }
+        cow_ops.clear();
     }
 
     // Commit `n_tokens` written at `[start_pos, start_pos + n_tokens)` into `seq_pages`.
@@ -372,7 +429,6 @@ public:
     // Pop trailing empty slabs (slab_live_[s] == 0) above `min_keep_slabs` so GPU buffers can be freed on reset().
     // Returns the new `num_slabs_` count.
     uint32_t trim_trailing_empty_slabs(uint32_t min_keep_slabs = 1u) {
-        bool trimmed = false;
         while (num_slabs_ > min_keep_slabs && slab_live_[num_slabs_ - 1u] == 0u) {
             const uint32_t s = num_slabs_ - 1u;
             const uint32_t base = slab_base_slot_[s];
@@ -380,16 +436,8 @@ public:
             slab_pages_[s] = 0u;
             slab_base_slot_[s] = 0u;
             slab_live_[s] = 0u;
+            slab_free_[s].clear();
             --num_slabs_;
-            trimmed = true;
-        }
-        if (trimmed) {
-            const uint32_t lim = static_cast<uint32_t>(pages_.size());
-            size_t w = 0;
-            for (size_t r = 0; r < free_list_.size(); ++r) {
-                if (free_list_[r] < lim) free_list_[w++] = free_list_[r];
-            }
-            free_list_.resize(w);
         }
         return num_slabs_;
     }
@@ -423,7 +471,7 @@ private:
     uint32_t live_pages_ = 0u;
 
     std::vector<PageMeta> pages_;
-    std::vector<uint32_t> free_list_;
+    std::vector<uint32_t> slab_free_[MAX_SLABS];
 };
 
 } // namespace mi

@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -37,7 +39,7 @@ struct TensorView {
 
     bool valid() const { return buffer != nil; }
     int64_t numel() const {
-        if (shape.empty()) return 0;
+        if (shape.empty()) return valid() ? 1 : 0;
         uint64_t n = 1;
         for (int64_t s : shape) {
             if (s < 0) return 0;
@@ -49,6 +51,20 @@ struct TensorView {
     }
 };
 
+// Ref-counted RAII owner for an mmap'd safetensors shard; captured by NoCopy MTLBuffer deallocators
+// so munmap() NEVER executes before Metal finishes GPU work and releases every referencing MTLBuffer.
+struct MmapRegion {
+    void* ptr = nullptr;
+    size_t size = 0;
+
+    MmapRegion() = default;
+    MmapRegion(void* p, size_t s) : ptr(p), size(s) {}
+    ~MmapRegion();
+
+    MmapRegion(const MmapRegion&) = delete;
+    MmapRegion& operator=(const MmapRegion&) = delete;
+};
+
 struct MappedSubRange {
     size_t offset = 0;
     size_t length = 0;
@@ -57,7 +73,8 @@ struct MappedSubRange {
 
 struct MappedShard {
     std::string path;
-    void* mmap_ptr = nullptr;
+    std::shared_ptr<MmapRegion> region;
+    void* mmap_ptr = nullptr; // non-owning view of region->ptr
     size_t file_size = 0;
     size_t mapped_size = 0;
     id mtl_buffer = nil; // id<MTLBuffer> (whole-shard buffer when no skip_prefixes)
@@ -95,8 +112,14 @@ public:
     size_t total_mapped_bytes() const { return total_mapped_bytes_; }
     size_t tensor_count() const { return tensors_.size(); }
 
+    // Collect all live MTLBuffer allocations owned by this store (e.g. for MetalContext::add_resident_allocations)
+    std::vector<id> metal_buffers() const;
+
     // Advise OS kernel to asynchronously pre-read non-evicted mapped shards back into RAM
     void prefetch() const;
+
+    // Non-blocking fcntl(F_RDADVISE) bounded prefetch into Unified Buffer Cache (never stalls boot; 0 = unbounded)
+    void prefetch_async(size_t max_bytes = 0) const;
 
     // Release resident pages of an unused mmap'd tensor back to macOS (e.g. GPU MLP weights replaced by ANE_SHARE)
     void evict_tensor(const TensorView& tv);
@@ -105,6 +128,7 @@ private:
     std::vector<MappedShard> shards_;
     std::vector<id> aligned_copies_; // fallback only if a tensor offset is misaligned
     std::unordered_map<std::string, TensorView> tensors_;
+    mutable std::mutex evict_mtx_;
     std::vector<std::pair<uintptr_t, uintptr_t>> evicted_ranges_;
     size_t total_mapped_bytes_ = 0;
 };

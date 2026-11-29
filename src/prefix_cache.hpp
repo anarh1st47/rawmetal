@@ -17,14 +17,60 @@
 namespace mi {
 
 struct PrefixCacheHeader {
-    char magic[8];        // "MICACHE1" (text-only) or "MICACHE2" (multimodal: rope_delta + image_hashes)
+    char magic[8];        // "MICACHE1" (text-only), "MICACHE2" (multimodal), or "MICACHE3" (multimodal + V3 ext + checksum)
     uint64_t model_hash;  // FNV-1a hash of arch + model_dir + quant_desc + layers
     uint32_t pos;         // number of cached tokens
     uint32_t reserved;    // bit 31 = has_mtp, bit 28 = 16B-aligned state_bytes, bits 0..27 = mtp_pos / df_kv_len
-    uint64_t state_bytes; // payload bytes following token_ids (+ MultimodalCacheMeta, hashes, and optional 16B pad)
+    uint64_t state_bytes; // payload bytes following token_ids (+ MultimodalCacheMeta, hashes, optional V3 ext, and optional 16B pad)
 };
 
 inline constexpr uint32_t MICACHE_FLAG_ALIGNED16 = 0x10000000u;
+inline constexpr uint32_t MICACHE_V3_FLAG_HAS_CHECKSUM = 0x00000001u;
+
+struct MicacheV3Ext {
+    uint32_t df_ring_valid_from = 0u;
+    uint32_t flags = 0u;
+    uint64_t payload_hash = 0ull; // 4-lane 64-bit integrity hash over tokens + meta + image_hashes + state_bytes
+};
+
+inline bool is_micache_v3(const PrefixCacheHeader& hdr) {
+    return std::memcmp(hdr.magic, "MICACHE3", 8) == 0;
+}
+
+inline uint64_t micache_fast_hash64(const void* data, size_t len, uint64_t seed = 0x243F6A8885A308D3ull) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h0 = seed ^ 0x9E3779B97F4A7C15ull;
+    uint64_t h1 = seed ^ 0xBF58476D1CE4E5B9ull;
+    uint64_t h2 = seed ^ 0x94D049BB133111EBull;
+    uint64_t h3 = seed ^ 0xD1B54A32D192ED03ull;
+    size_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        uint64_t w0, w1, w2, w3;
+        std::memcpy(&w0, p + i, 8);
+        std::memcpy(&w1, p + i + 8, 8);
+        std::memcpy(&w2, p + i + 16, 8);
+        std::memcpy(&w3, p + i + 24, 8);
+        h0 = (h0 ^ w0) * 0x9E3779B185EBCA87ull;
+        h1 = (h1 ^ w1) * 0xC2B2AE3D27D4EB4Full;
+        h2 = (h2 ^ w2) * 0x165667B19E3779F9ull;
+        h3 = (h3 ^ w3) * 0x85EBCA77C2B2AE63ull;
+    }
+    uint64_t h = (h0 ^ (h0 >> 33)) ^ ((h1 ^ (h1 >> 31)) * 0x9E3779B97F4A7C15ull) ^
+                 ((h2 ^ (h2 >> 29)) * 0xBF58476D1CE4E5B9ull) ^ ((h3 ^ (h3 >> 27)) * 0x94D049BB133111EBull);
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x9E3779B185EBCA87ull;
+    }
+    for (; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    h ^= static_cast<uint64_t>(len);
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+    return h ^ (h >> 31);
+}
 
 inline bool parse_micache_header(const PrefixCacheHeader& hdr, bool& is_v2_meta, bool& is_aligned16) {
     if (std::memcmp(hdr.magic, "MICACHE1", 8) == 0) {
@@ -233,31 +279,39 @@ public:
 
             std::ifstream ifs(fe.path, std::ios::binary);
             if (!ifs) continue;
+            ifs.seekg(0, std::ios::end);
+            const std::streamoff end_off = ifs.tellg();
+            if (end_off < static_cast<std::streamoff>(sizeof(PrefixCacheHeader))) continue;
+            const uint64_t fsz = static_cast<uint64_t>(end_off);
+            ifs.seekg(0, std::ios::beg);
             PrefixCacheHeader hdr{};
             ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
             if (!ifs) continue;
             bool is_v2_meta = false, is_aligned16 = false;
             if (!parse_micache_header(hdr, is_v2_meta, is_aligned16)) continue;
+            const bool is_v3 = is_micache_v3(hdr);
             if (hdr.model_hash != want_hash) continue;
             if (hdr.pos == 0 || hdr.pos >= prompt_ids.size() || hdr.pos > max_seq) continue;
 
             uint64_t tok_bytes = static_cast<uint64_t>(hdr.pos) * sizeof(int);
             uint64_t cursor = sizeof(PrefixCacheHeader) + tok_bytes;
-            if (cursor > fe.fsz) continue;
+            if (cursor > fsz) continue;
 
             cached_ids.resize(hdr.pos);
             ifs.read(reinterpret_cast<char*>(cached_ids.data()), static_cast<std::streamsize>(tok_bytes));
             if (!ifs) continue;
             if (std::memcmp(cached_ids.data(), prompt_ids.data(), static_cast<size_t>(tok_bytes)) != 0) continue;
 
+            uint32_t cached_num_imgs = 0u;
             if (is_v2_meta) {
-                if (fe.fsz - cursor < sizeof(MultimodalCacheMeta)) continue;
+                if (fsz - cursor < sizeof(MultimodalCacheMeta)) continue;
                 MultimodalCacheMeta meta{};
                 ifs.read(reinterpret_cast<char*>(&meta), sizeof(meta));
                 cursor += sizeof(meta);
                 if (!ifs || meta.num_images > req_image_hashes.size()) continue;
+                cached_num_imgs = meta.num_images;
                 uint64_t img_bytes = static_cast<uint64_t>(meta.num_images) * sizeof(uint64_t);
-                if (fe.fsz - cursor < img_bytes) continue;
+                if (fsz - cursor < img_bytes) continue;
                 if (meta.num_images > 0) {
                     cached_imgs.resize(meta.num_images);
                     ifs.read(reinterpret_cast<char*>(cached_imgs.data()), static_cast<std::streamsize>(img_bytes));
@@ -266,13 +320,32 @@ public:
                 }
                 cursor += img_bytes;
             }
+            if (is_v3) {
+                if (fsz - cursor < sizeof(MicacheV3Ext)) continue;
+                MicacheV3Ext ext{};
+                ifs.read(reinterpret_cast<char*>(&ext), sizeof(ext));
+                cursor += sizeof(ext);
+                if (!ifs) continue;
+            }
+            // Prevent multimodal prefix false-hits: verify prefix never splits an image span and image counts match.
+            const int img_tok = model.image_token_id();
+            if (img_tok >= 0 && (!req_image_hashes.empty() || cached_num_imgs > 0u)) {
+                if (prompt_ids[hdr.pos - 1] == img_tok && prompt_ids[hdr.pos] == img_tok) continue;
+                size_t spans_in_prefix = 0;
+                for (size_t k = 0; k < hdr.pos; ++k) {
+                    if (prompt_ids[k] == img_tok && (k == 0 || prompt_ids[k - 1] != img_tok)) {
+                        ++spans_in_prefix;
+                    }
+                }
+                if (spans_in_prefix != cached_num_imgs) continue;
+            }
             if (is_aligned16) {
                 cursor = micache_align16(cursor);
-                if (cursor > fe.fsz) continue;
+                if (cursor > fsz) continue;
             }
 
             // Skip truncated payloads early so a damaged file never masks shorter valid checkpoints
-            if (hdr.state_bytes > fe.fsz - cursor) continue;
+            if (hdr.state_bytes > fsz - cursor) continue;
 
             // Fast path: all unhinted files have already been inspected and all remaining hinted files
             // have `hint_len <= fe.hint_len`, so an exact-hint match >= any pending candidate is guaranteed longest!
@@ -311,7 +384,8 @@ public:
             ? std::max(min_advance_tokens, tokens.size() / 8u)
             : 0u;
         if (eff_min_adv > 0) {
-            size_t prev_len = longest_saved_prefix_within(mhash, tokens, image_hashes, eff_min_adv);
+            size_t prev_len = longest_saved_prefix_within(mhash, tokens, image_hashes, eff_min_adv,
+                                                          model.has_pending_save());
             if (prev_len > 0 && tokens.size() >= prev_len && (tokens.size() - prev_len) < eff_min_adv) {
                 return false;
             }
@@ -326,10 +400,13 @@ public:
         if (std::filesystem::exists(path, ec) && cache_file_matches(path, mhash, tokens, image_hashes)) {
             std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
             record_saved_ckpt(mhash, tokens, image_hashes, path);
-            if (max_bytes_ > 0) evict_lru(max_bytes_);
+            if (max_bytes_ > 0) evict_lru(max_bytes_, 0ull);
             return true;
         }
-        if (max_bytes_ > 0) evict_lru(max_bytes_);
+        if (max_bytes_ > 0) {
+            const uint64_t est_new = estimate_checkpoint_bytes(model.info(), tokens.size(), image_hashes.size());
+            evict_lru(max_bytes_, est_new);
+        }
         bool ok = model.save_state_to_file(path, tokens, image_hashes);
         if (ok) {
             record_saved_ckpt(mhash, tokens, image_hashes, path);
@@ -374,7 +451,8 @@ private:
 
     size_t longest_saved_prefix_within(uint64_t mhash, const std::vector<int>& tokens,
                                        const std::vector<uint64_t>& image_hashes,
-                                       size_t min_advance) const {
+                                       size_t min_advance,
+                                       bool save_in_flight = false) const {
         std::lock_guard<std::mutex> lk(ckpt_mtx_);
         if (saved_ckpts_.empty()) return 0;
 
@@ -398,10 +476,11 @@ private:
         size_t best_len = 0;
         for (size_t idx : cands) {
             const auto& e = saved_ckpts_[idx];
-            // Verify on-disk file still exists (with 10s grace for in-flight async .tmp rename)
+            // Verify on-disk file still exists; allow grace ONLY while an async save is actually in flight
             std::error_code ec;
             const bool exists_on_disk = !e.path.empty() && std::filesystem::exists(e.path, ec);
-            const bool recent_async = (now >= e.saved_at) && ((now - e.saved_at) < std::chrono::seconds(10));
+            const bool recent_async = save_in_flight && (now >= e.saved_at) &&
+                                      ((now - e.saved_at) < std::chrono::seconds(10));
             if (!exists_on_disk && !recent_async) {
                 stale_indices.push_back(idx);
                 continue;
@@ -427,13 +506,18 @@ private:
     static bool parse_filename_len_hint(const std::string& fname, size_t& out_len) {
         // Expected format: "<16-hex>_<len>.micache"
         const std::string suffix = ".micache";
-        if (fname.size() <= suffix.size() + 2 ||
+        if (fname.size() < suffix.size() + 18 ||
             fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) != 0) {
             return false;
         }
         const size_t dot = fname.size() - suffix.size();
         const size_t us = fname.rfind('_', dot);
-        if (us == std::string::npos || us + 1 >= dot) return false;
+        if (us != 16u || us + 1 >= dot) return false;
+        for (size_t i = 0; i < 16u; ++i) {
+            char c = fname[i];
+            const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!is_hex) return false;
+        }
         size_t val = 0;
         for (size_t i = us + 1; i < dot; ++i) {
             char c = fname[i];
@@ -448,18 +532,20 @@ private:
     static bool cache_file_matches(const std::string& path, uint64_t want_hash,
                                    const std::vector<int>& tokens,
                                    const std::vector<uint64_t>& image_hashes) {
-        std::error_code ec;
-        uint64_t fsz = std::filesystem::file_size(path, ec);
-        if (ec || fsz < sizeof(PrefixCacheHeader)) return false;
-
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) return false;
+        ifs.seekg(0, std::ios::end);
+        const std::streamoff end_off = ifs.tellg();
+        if (end_off < static_cast<std::streamoff>(sizeof(PrefixCacheHeader))) return false;
+        const uint64_t fsz = static_cast<uint64_t>(end_off);
+        ifs.seekg(0, std::ios::beg);
         PrefixCacheHeader hdr{};
         ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
         if (!ifs) return false;
 
         bool is_v2_meta = false, is_aligned16 = false;
         if (!parse_micache_header(hdr, is_v2_meta, is_aligned16)) return false;
+        const bool is_v3 = is_micache_v3(hdr);
         if (!image_hashes.empty() && !is_v2_meta) return false;
         if (hdr.model_hash != want_hash || hdr.pos != tokens.size()) return false;
 
@@ -488,12 +574,39 @@ private:
             }
             cursor += img_bytes;
         }
+        if (is_v3) {
+            if (fsz - cursor < sizeof(MicacheV3Ext)) return false;
+            MicacheV3Ext ext{};
+            ifs.read(reinterpret_cast<char*>(&ext), sizeof(ext));
+            cursor += sizeof(ext);
+            if (!ifs) return false;
+        }
         if (is_aligned16) {
             cursor = micache_align16(cursor);
             if (cursor > fsz) return false;
         }
 
         return hdr.state_bytes <= (fsz - cursor);
+    }
+    static uint64_t estimate_checkpoint_bytes(const ModelInfo& info, size_t n_tokens, size_t n_images) {
+        // Conservative upper-bound estimate for incoming .micache size so evict_lru frees room BEFORE writing.
+        uint64_t hdr_meta = sizeof(PrefixCacheHeader) + sizeof(MultimodalCacheMeta) + sizeof(MicacheV3Ext) +
+                            static_cast<uint64_t>(n_tokens) * sizeof(int) +
+                            static_cast<uint64_t>(n_images) * sizeof(uint64_t) + 16ull;
+        // Fixed recurrent/DFlash overhead (~128 MiB for 48L GDN + 40 MiB DFlash ring) + per-token KV estimate
+        uint64_t per_tok_kv = 36ull * 1024ull; // ~36 KiB/tok for Qwen3.8 27B KV8
+        if (info.quant_desc.find("KV16") != std::string::npos || info.quant_desc.find("FP16 KV") != std::string::npos) {
+            per_tok_kv = 68ull * 1024ull;
+        } else if (info.quant_desc.find("KV4") != std::string::npos) {
+            per_tok_kv = 20ull * 1024ull;
+        }
+        if (info.num_layers > 0 && info.num_layers != 64) {
+            per_tok_kv = std::max<uint64_t>(4096ull, (per_tok_kv * static_cast<uint64_t>(info.num_layers)) / 64ull);
+        }
+        const uint64_t fixed_state = (info.num_layers > 0)
+            ? (static_cast<uint64_t>(info.num_layers) * 2ull * 1024ull * 1024ull)
+            : (128ull * 1024ull * 1024ull);
+        return hdr_meta + fixed_state + static_cast<uint64_t>(n_tokens) * per_tok_kv;
     }
     static bool is_tmp_cache_file(const std::filesystem::path& p) {
         if (p.extension() == ".tmp") return true;
@@ -517,7 +630,7 @@ private:
         }
     }
 
-    void evict_lru(uint64_t max_bytes) const {
+    void evict_lru(uint64_t max_bytes, uint64_t incoming_bytes = 0ull) const {
         std::error_code ec;
         const auto now = std::filesystem::file_time_type::clock::now();
         constexpr auto kStaleTmpAge = std::chrono::seconds(60);
@@ -547,10 +660,13 @@ private:
             items.push_back({e.path(), mt, sz});
             total += sz;
         }
-        // Keep >= 1 newest checkpoint if a single file exceeds max_bytes; otherwise evict down to cap
-        if (total <= max_bytes || items.size() <= 1) return;
+        const uint64_t budget = (incoming_bytes >= max_bytes) ? 0ull : (max_bytes - incoming_bytes);
+        // When evicting to make room for an incoming save (`incoming_bytes > 0`), allow clearing all old files
+        // so disk usage stays bounded by `max_bytes`; when pruning post-hoc (`incoming_bytes == 0`), keep >= 1 newest.
+        const size_t min_keep = (incoming_bytes > 0ull) ? 0u : 1u;
+        if (total <= budget || items.size() <= min_keep) return;
         std::sort(items.begin(), items.end(), [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });
-        for (size_t i = 0; i + 1 < items.size() && total > max_bytes; ++i) {
+        for (size_t i = 0; i + min_keep < items.size() && total > budget; ++i) {
             std::filesystem::remove(items[i].p, ec);
             if (!ec) {
                 total = (total >= items[i].sz) ? (total - items[i].sz) : 0;

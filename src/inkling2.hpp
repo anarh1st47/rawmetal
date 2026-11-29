@@ -24,6 +24,7 @@ public:
 
     bool has_mtp() const override { return mtp_loaded_; }
     int mtp_depth() const override { return mtp_loaded_ ? mtp_depth_ : 0; }
+    void set_max_spec_tokens(int max_tokens) override { max_spec_tokens_ = max_tokens; }
     void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
 
     bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) override;
@@ -102,7 +103,7 @@ private:
 
     struct VisitState {
         bool is_sliding = true;
-        int kv_cap = 1040;
+        int kv_cap = 1184;
         id k_cache = nil;   // half [kv_cap, Hkv, head_dim]
         id v_cache = nil;   // half [kv_cap, Hkv, head_dim]
         id conv_k = nil;    // f32 [3, Hkv*head_dim]
@@ -231,6 +232,7 @@ private:
     // Inkling DSpark MTP drafter state
     bool mtp_loaded_ = false;
     int mtp_depth_ = 3;          // 1..3 draft tokens (verify M = depth + 1 <= 4)
+    int max_spec_tokens_ = 0;    // <= 0 means unlimited
     int mtp_num_layers_ = 3;
     int mtp_inter_ = 9216;
     int mtp_block_size_ = 8;
@@ -320,7 +322,8 @@ private:
     id pso_mtp_markov_gate_ = nil;
     id pso_mtp_add_h_bias_ = nil;
 
-    LinearWeight load_linear(const std::string& full_key, const std::unordered_map<std::string, int>& quant_bits);
+    LinearWeight load_linear(const std::string& full_key, const std::unordered_map<std::string, int>& quant_bits,
+                             uint32_t expected_out = 0, uint32_t expected_in = 0, bool min_out_only = false);
     void encode_linear(id enc, const LinearWeight& w, id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M, bool add_res = false);
     void encode_bf16_mat(id enc, const TensorView& w, uint32_t out_dim, uint32_t in_dim, id x_buf, size_t x_off, id y_buf, size_t y_off, uint32_t M, bool add_res = false);
     void encode_copy(id enc, id src, size_t src_off, id dst, size_t dst_off, uint32_t count);

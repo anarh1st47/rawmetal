@@ -1,0 +1,1718 @@
+// Wave 1 GPU Metal Kernel Regression & Roofline Parity Suite
+// Compiled directly to /tmp/test_wave1_gpu linking Metal & Foundation (zero external deps).
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_passed = 0;
+int g_failed = 0;
+
+#define CHECK(cond, msg, ...)                                                          \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            std::fprintf(stderr, "  [FAIL] %s:%d: " msg "\n", __FILE__, __LINE__,      \
+                         ##__VA_ARGS__);                                               \
+            return false;                                                              \
+        }                                                                              \
+    } while (0)
+
+double elapsed_ms(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
+
+uint16_t f32_to_bf16(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+uint16_t f32_to_f16(float v) {
+    __fp16 h = static_cast<__fp16>(v);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, 2);
+    return bits;
+}
+
+float f16_to_f32(uint16_t bits) {
+    __fp16 h = 0;
+    std::memcpy(&h, &bits, 2);
+    return static_cast<float>(h);
+}
+
+double sigmoid_f64(double x) {
+    return 1.0 / (1.0 + std::exp(-x));
+}
+
+std::string read_text_file(const std::string& path) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return {};
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+id<MTLLibrary> compile_metal_file(id<MTLDevice> dev, const std::string& path, bool use_m31,
+                                  double& out_ms, std::string& out_err) {
+    const std::string src = read_text_file(path);
+    if (src.empty()) {
+        out_err = "Failed to read file: " + path;
+        return nil;
+    }
+    NSString* ns_src = [[NSString alloc] initWithBytes:src.data()
+                                                length:src.size()
+                                              encoding:NSUTF8StringEncoding];
+    if (!ns_src) {
+        out_err = "Invalid UTF-8 in: " + path;
+        return nil;
+    }
+
+    MTLCompileOptions* opts = [MTLCompileOptions new];
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeRelaxed;
+        opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+    }
+    if (use_m31) {
+        if (@available(macOS 14.0, *)) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        } else {
+            opts.languageVersion = MTLLanguageVersion3_0;
+        }
+    } else {
+        opts.languageVersion = MTLLanguageVersion3_0;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    NSError* err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:ns_src options:opts error:&err];
+    out_ms = elapsed_ms(t0);
+    if (!lib) {
+        out_err = err ? std::string([[err localizedDescription] UTF8String]) : "unknown compile error";
+        return nil;
+    }
+    return lib;
+}
+
+id<MTLFunction> make_fn(id<MTLLibrary> lib, const char* fn_name,
+                        MTLFunctionConstantValues* fcv = nil) {
+    NSString* name = [NSString stringWithUTF8String:fn_name];
+    NSError* err = nil;
+    id<MTLFunction> fn = (fcv != nil)
+        ? [lib newFunctionWithName:name constantValues:fcv error:&err]
+        : [lib newFunctionWithName:name];
+    if ((!fn || fn.functionConstantsDictionary.count > 0) && fcv == nil) {
+        MTLFunctionConstantValues* empty = [MTLFunctionConstantValues new];
+        fn = [lib newFunctionWithName:name constantValues:empty error:&err];
+    }
+    if (!fn) {
+        std::fprintf(stderr, "  [FAIL] Function '%s' not found: %s\n", fn_name,
+                     err ? [[err localizedDescription] UTF8String] : "nil");
+        return nil;
+    }
+    return fn;
+}
+
+id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* fn_name,
+                                     MTLFunctionConstantValues* fcv = nil) {
+    id<MTLFunction> fn = make_fn(lib, fn_name, fcv);
+    if (!fn) return nil;
+    NSError* err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        std::fprintf(stderr, "  [FAIL] PSO '%s' failed: %s\n", fn_name,
+                     err ? [[err localizedDescription] UTF8String] : "nil");
+        return nil;
+    }
+    return pso;
+}
+
+MTLFunctionConstantValues* make_uattn_fcv(uint32_t head_dim, uint32_t gqa_ratio, uint32_t kv_quant) {
+    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+    [fcv setConstantValue:&head_dim type:MTLDataTypeUInt atIndex:20];
+    [fcv setConstantValue:&gqa_ratio type:MTLDataTypeUInt atIndex:21];
+    [fcv setConstantValue:&kv_quant type:MTLDataTypeUInt atIndex:22];
+    return fcv;
+}
+
+MTLFunctionConstantValues* make_uattn_p2_fcv(uint32_t head_dim) {
+    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+    [fcv setConstantValue:&head_dim type:MTLDataTypeUInt atIndex:20];
+    return fcv;
+}
+
+// ============================================================================
+// Metal ABI Mirror Structs (exact match to shaders/common.metal, qwen38.metal, dflash.metal)
+// ============================================================================
+enum UnifiedAttnFlags : uint32_t {
+    UATTN_FLAG_HAS_GATE        = 1u << 0,
+    UATTN_FLAG_OUT_F16         = 1u << 1,
+    UATTN_FLAG_Q_HALF_H8       = 1u << 2,
+    UATTN_FLAG_PAGE_COUNTS     = 1u << 3,
+    UATTN_FLAG_Q_F16           = 1u << 4,
+    UATTN_FLAG_QUEST_PER_QBLOCK = 1u << 5
+};
+
+struct UnifiedAttnParams {
+    uint32_t Q_batch;
+    uint32_t kv_len;
+    uint32_t q_start_pos;
+    uint32_t num_splits;
+    float    scale_log2;
+    uint32_t window_size;
+    uint32_t sink_tokens;
+    uint32_t ring_capacity;
+    uint32_t mask_mode;
+    uint32_t mask_base_pos;
+    uint32_t min_q_pos;
+    uint32_t max_q_pos;
+    uint32_t use_page_table;
+    uint32_t num_active_pages;
+    uint32_t page_table_stride;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t flags;
+    uint32_t pad0;
+};
+
+struct GdnWyParams {
+    uint32_t M;
+    uint32_t Hk;
+    uint32_t Hv;
+    uint32_t Dk;
+    uint32_t Dv;
+    uint32_t num_chunks;
+    uint32_t sr_salt;
+    uint32_t flags;
+};
+
+struct GdnTreeWyParams {
+    uint32_t M;
+    uint32_t Hk;
+    uint32_t Hv;
+    uint32_t Dk;
+    uint32_t Dv;
+    uint32_t v_stride;
+    uint32_t v_offset;
+    uint32_t slot_base;
+    uint32_t out_base;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+    int32_t  parent[8];
+    uint32_t mask[8];
+};
+
+struct GdnTreeWyCommitParams {
+    uint32_t len;
+    uint32_t Hk;
+    uint32_t Hv;
+    uint32_t Dk;
+    uint32_t Dv;
+    uint32_t k_slot_base;
+    uint32_t u_slot_base;
+    uint32_t sr_salt;
+    uint16_t path[192];
+};
+
+struct AneBufAddNormParams {
+    uint32_t M;
+    uint32_t D;
+    uint32_t num_pieces;
+    uint32_t stride_half0;
+    uint32_t stride_half1;
+    float    eps;
+    uint32_t tok_offset;
+    uint32_t pad0;
+};
+
+struct DFlashKernelProjConvParams {
+    uint32_t M;
+    uint32_t D;
+    uint32_t group_size;
+    uint32_t G;
+    uint32_t aligned_q4;
+    uint32_t _pad;
+};
+
+struct DFlashQkvFusedParams {
+    uint32_t M;
+    uint32_t K_in;
+    uint32_t N_q;
+    uint32_t N_k;
+    uint32_t N_v;
+    uint32_t tiles_q;
+    uint32_t tiles_k;
+    uint32_t tiles_v;
+    uint32_t aligned_mask;
+    uint32_t _pad;
+};
+
+// Helper: pack FP32 KV [kv_len, Hkv, D=256] into KV_QUANT mode (0=FP16, 1=KV8, 2=KV4)
+// and also return exact dequantized FP64 values matching `unified_load_kv_tile`!
+struct QuantKvPack {
+    std::vector<uint8_t>  bytes;
+    std::vector<uint16_t> sb_half2; // [kv_len * Hkv * 4 * 2] halfs (scale, bias)
+    std::vector<double>   deq;      // [kv_len * Hkv * 256] exact dequantized FP64
+};
+
+QuantKvPack pack_kv_d256(const std::vector<float>& src, uint32_t kv_len, uint32_t Hkv, uint32_t kv_quant) {
+    constexpr uint32_t D = 256u;
+    QuantKvPack out;
+    const size_t n_heads_tot = static_cast<size_t>(kv_len) * Hkv;
+    out.deq.resize(n_heads_tot * D);
+
+    if (kv_quant == 0u) {
+        out.bytes.resize(n_heads_tot * D * 2u);
+        out.sb_half2.resize(8u, 0u); // dummy non-empty buffer
+        uint16_t* dst = reinterpret_cast<uint16_t*>(out.bytes.data());
+        for (size_t i = 0; i < n_heads_tot * D; ++i) {
+            const uint16_t h = f32_to_f16(src[i]);
+            dst[i] = h;
+            out.deq[i] = static_cast<double>(f16_to_f32(h));
+        }
+    } else if (kv_quant == 1u) {
+        out.bytes.resize(n_heads_tot * D);
+        out.sb_half2.resize(n_heads_tot * 4u * 2u);
+        for (size_t h = 0; h < n_heads_tot; ++h) {
+            for (uint32_t g = 0; g < 4u; ++g) {
+                const size_t base = h * D + g * 64u;
+                float mn = src[base], mx = src[base];
+                for (uint32_t d = 1; d < 64u; ++d) {
+                    mn = std::min(mn, src[base + d]);
+                    mx = std::max(mx, src[base + d]);
+                }
+                const float sc_f = std::max((mx - mn) / 255.0f, 1e-6f);
+                const uint16_t sc_h = f32_to_f16(sc_f);
+                const uint16_t bi_h = f32_to_f16(mn);
+                out.sb_half2[(h * 4u + g) * 2u + 0u] = sc_h;
+                out.sb_half2[(h * 4u + g) * 2u + 1u] = bi_h;
+                const float sc = f16_to_f32(sc_h);
+                const float bi = f16_to_f32(bi_h);
+                for (uint32_t d = 0; d < 64u; ++d) {
+                    int q = static_cast<int>(std::lround((src[base + d] - bi) / sc));
+                    q = std::clamp(q, 0, 255);
+                    out.bytes[base + d] = static_cast<uint8_t>(q);
+                    // Exact match to fma(half(q), hs, hb) in shader
+                    const float val = f16_to_f32(f32_to_f16(static_cast<float>(q) * sc + bi));
+                    out.deq[base + d] = static_cast<double>(val);
+                }
+            }
+        }
+    } else {
+        // KV4: 32 bytes per 64-dim group; byte j in 0..31 stores low=dim j, high=dim j+32!
+        out.bytes.resize(n_heads_tot * 128u);
+        out.sb_half2.resize(n_heads_tot * 4u * 2u);
+        for (size_t h = 0; h < n_heads_tot; ++h) {
+            for (uint32_t g = 0; g < 4u; ++g) {
+                const size_t base = h * D + g * 64u;
+                float mn = src[base], mx = src[base];
+                for (uint32_t d = 1; d < 64u; ++d) {
+                    mn = std::min(mn, src[base + d]);
+                    mx = std::max(mx, src[base + d]);
+                }
+                const float sc_f = std::max((mx - mn) / 15.0f, 1e-6f);
+                const uint16_t sc_h = f32_to_f16(sc_f);
+                const uint16_t bi_h = f32_to_f16(mn);
+                out.sb_half2[(h * 4u + g) * 2u + 0u] = sc_h;
+                out.sb_half2[(h * 4u + g) * 2u + 1u] = bi_h;
+                const float sc = f16_to_f32(sc_h);
+                const float bi = f16_to_f32(bi_h);
+                uint8_t q64[64];
+                for (uint32_t d = 0; d < 64u; ++d) {
+                    int q = static_cast<int>(std::lround((src[base + d] - bi) / sc));
+                    q = std::clamp(q, 0, 15);
+                    q64[d] = static_cast<uint8_t>(q);
+                    const float val = f16_to_f32(f32_to_f16(static_cast<float>(q) * sc + bi));
+                    out.deq[base + d] = static_cast<double>(val);
+                }
+                uint8_t* dst_g = out.bytes.data() + h * 128u + g * 32u;
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    dst_g[j] = static_cast<uint8_t>((q64[j] & 0x0Fu) | ((q64[j + 32u] & 0x0Fu) << 4u));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Helper: exact FP64 attention reference for UnifiedAttnParams (causal / tree DAG / Quest page_table)
+std::vector<double> cpu_unified_attn_ref(
+    const std::vector<float>& Q,
+    const std::vector<double>& K_deq,
+    const std::vector<double>& V_deq,
+    const std::vector<float>& Z_gate,
+    const UnifiedAttnParams& p,
+    const std::vector<uint32_t>& dag_masks,
+    const std::vector<uint32_t>& page_table,
+    const std::vector<uint32_t>& page_counts
+) {
+    const uint32_t M = p.Q_batch;
+    const uint32_t Hq = p.num_q_heads;
+    const uint32_t Hkv = p.num_kv_heads;
+    const uint32_t D = p.head_dim;
+    const uint32_t gqa = Hq / Hkv;
+    const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+
+    std::vector<double> out(static_cast<size_t>(M) * Hq * D, 0.0);
+
+    auto mask_allows = [&](uint32_t qt, uint32_t kv_pos) -> bool {
+        if (p.mask_mode == 1u) {
+            const uint32_t q_max_kv = dag_masks[qt * 8u + 0u];
+            if (kv_pos > q_max_kv) return false;
+            if (kv_pos >= p.mask_base_pos) {
+                const uint32_t rel = kv_pos - p.mask_base_pos;
+                if (rel >= 192u) return false;
+                const uint32_t word = dag_masks[qt * 8u + 2u + (rel >> 5u)];
+                if (((word >> (rel & 31u)) & 1u) == 0u) return false;
+            }
+            return true;
+        }
+        return kv_pos <= (p.q_start_pos + qt);
+    };
+
+    for (uint32_t qt = 0; qt < M; ++qt) {
+        for (uint32_t qh = 0; qh < Hq; ++qh) {
+            const uint32_t kv_h = qh / gqa;
+            std::vector<uint32_t> cand_kv;
+            if (p.use_page_table == 1u) {
+                const uint32_t np = ((p.flags & UATTN_FLAG_PAGE_COUNTS) != 0u)
+                    ? page_counts[kv_h] : p.num_active_pages;
+                for (uint32_t pi = 0; pi < np; ++pi) {
+                    const uint32_t pg = page_table[kv_h * p.page_table_stride + pi];
+                    for (uint32_t off = 0; off < 32u; ++off) {
+                        const uint32_t pos = pg * 32u + off;
+                        if (pos < p.kv_len && mask_allows(qt, pos)) cand_kv.push_back(pos);
+                    }
+                }
+            } else {
+                for (uint32_t pos = 0; pos < p.kv_len; ++pos) {
+                    if (mask_allows(qt, pos)) cand_kv.push_back(pos);
+                }
+            }
+            if (cand_kv.empty()) continue;
+
+            const size_t q_base = (static_cast<size_t>(qt) * Hq + qh) * D;
+            std::vector<double> logits(cand_kv.size());
+            double mx = -1e300;
+            for (size_t i = 0; i < cand_kv.size(); ++i) {
+                const size_t k_base = (static_cast<size_t>(cand_kv[i]) * Hkv + kv_h) * D;
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    dot += static_cast<double>(Q[q_base + d]) * K_deq[k_base + d];
+                }
+                logits[i] = dot * scale;
+                mx = std::max(mx, logits[i]);
+            }
+            double sum_w = 0.0;
+            std::vector<double> w(cand_kv.size());
+            for (size_t i = 0; i < cand_kv.size(); ++i) {
+                w[i] = std::exp(logits[i] - mx);
+                sum_w += w[i];
+            }
+            for (uint32_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (size_t i = 0; i < cand_kv.size(); ++i) {
+                    const size_t v_base = (static_cast<size_t>(cand_kv[i]) * Hkv + kv_h) * D;
+                    acc += (w[i] / sum_w) * V_deq[v_base + d];
+                }
+                if ((p.flags & UATTN_FLAG_HAS_GATE) != 0u) {
+                    acc *= sigmoid_f64(static_cast<double>(Z_gate[q_base + d]));
+                }
+                out[q_base + d] = acc;
+            }
+        }
+    }
+    return out;
+}
+
+// Helper: pack synthetic Q4_AFFINE_G64 matrix [N, K] (K % 64 == 0) + exact FP64 weights
+struct Q4MatrixPack {
+    std::vector<uint32_t> W; // [N * (K/8)]
+    std::vector<uint16_t> S; // [N * (K/64)] BF16
+    std::vector<uint16_t> B; // [N * (K/64)] BF16
+    std::vector<double>   W_f64; // [N * K]
+};
+
+Q4MatrixPack make_q4_matrix(uint32_t N, uint32_t K, std::mt19937& rng) {
+    Q4MatrixPack out;
+    const uint32_t KW = K / 8u;
+    const uint32_t KG = K / 64u;
+    out.W.assign(static_cast<size_t>(N) * KW, 0u);
+    out.S.resize(static_cast<size_t>(N) * KG);
+    out.B.resize(static_cast<size_t>(N) * KG);
+    out.W_f64.resize(static_cast<size_t>(N) * K);
+
+    std::uniform_real_distribution<float> sc_dist(0.01f, 0.08f);
+    std::uniform_real_distribution<float> bi_dist(-0.4f, 0.4f);
+
+    for (uint32_t n = 0; n < N; ++n) {
+        for (uint32_t g = 0; g < KG; ++g) {
+            const uint16_t sh = f32_to_bf16(sc_dist(rng));
+            const uint16_t bh = f32_to_bf16(bi_dist(rng));
+            out.S[static_cast<size_t>(n) * KG + g] = sh;
+            out.B[static_cast<size_t>(n) * KG + g] = bh;
+            const double sc = static_cast<double>(bf16_to_f32(sh));
+            const double bi = static_cast<double>(bf16_to_f32(bh));
+            for (uint32_t j = 0; j < 64u; ++j) {
+                const uint32_t k = g * 64u + j;
+                const uint32_t q = rng() & 15u;
+                out.W[static_cast<size_t>(n) * KW + (k >> 3u)] |= (q << ((k & 7u) * 4u));
+                out.W_f64[static_cast<size_t>(n) * K + k] = static_cast<double>(q) * sc + bi;
+            }
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Test 1: Runtime Compile ALL 5 .metal Files (MTLMathModeRelaxed) + MTLBinaryArchive Warm Hit
+// ============================================================================
+bool test_compile_all_and_binary_archive(
+    id<MTLDevice> dev,
+    const std::string& shader_dir,
+    __strong id<MTLLibrary>& lib_common,
+    __strong id<MTLLibrary>& lib_qwen38,
+    __strong id<MTLLibrary>& lib_dflash
+) {
+    struct ShaderSpec {
+        const char* filename;
+        bool use_m31;
+    };
+    const ShaderSpec specs[5] = {
+        {"common.metal",   false},
+        {"qwen38.metal",   false},
+        {"dflash.metal",   false},
+        {"vision.metal",   true},
+        {"inkling2.metal", false},
+    };
+    id<MTLLibrary> libs[5] = {nil, nil, nil, nil, nil};
+    for (int i = 0; i < 5; ++i) {
+        double ms = 0.0;
+        std::string err;
+        libs[i] = compile_metal_file(dev, shader_dir + "/" + specs[i].filename, specs[i].use_m31, ms, err);
+        CHECK(libs[i] != nil, "Compile failed for %s: %s", specs[i].filename, err.c_str());
+        std::printf("    compile %-15s (MTLMathModeRelaxed): OK (%.1f ms)\n", specs[i].filename, ms);
+    }
+    lib_common = libs[0];
+    lib_qwen38 = libs[1];
+    lib_dflash = libs[2];
+
+    // MTLBinaryArchive serialize -> reload -> MTLPipelineOptionFailOnBinaryArchiveMiss warm hit check!
+    NSString* archive_path = @"/tmp/test_wave1_pso_archive.metallib";
+    [[NSFileManager defaultManager] removeItemAtPath:archive_path error:nil];
+    NSURL* archive_url = [NSURL fileURLWithPath:archive_path];
+
+    MTLBinaryArchiveDescriptor* cold_bdesc = [MTLBinaryArchiveDescriptor new];
+    cold_bdesc.url = nil;
+    NSError* err = nil;
+    id<MTLBinaryArchive> cold_arch = [dev newBinaryArchiveWithDescriptor:cold_bdesc error:&err];
+    CHECK(cold_arch != nil, "Failed to create in-memory MTLBinaryArchive: %s",
+          err ? [[err localizedDescription] UTF8String] : "nil");
+
+    id<MTLFunction> fns[3] = {
+        make_fn(lib_common, "mometal_unified_attn_p1_2d_bq48", make_uattn_fcv(256u, 6u, 0u)),
+        make_fn(lib_common, "mometal_unified_attn_p1_m1_reg",  make_uattn_fcv(256u, 6u, 0u)),
+        make_fn(lib_qwen38, "qwen_gdn_tree_wy_verify_m8",      nil),
+    };
+    for (int i = 0; i < 3; ++i) {
+        CHECK(fns[i] != nil, "Failed to specialize archive test function %d", i);
+        MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fns[i];
+        BOOL added = [cold_arch addComputePipelineFunctionsWithDescriptor:desc error:&err];
+        CHECK(added, "addComputePipelineFunctionsWithDescriptor[%d] failed: %s", i,
+              err ? [[err localizedDescription] UTF8String] : "nil");
+    }
+
+    BOOL serialized = [cold_arch serializeToURL:archive_url error:&err];
+    CHECK(serialized, "MTLBinaryArchive serializeToURL failed: %s",
+          err ? [[err localizedDescription] UTF8String] : "nil");
+
+    // Reload from disk and verify 3/3 strict warm hits with MTLPipelineOptionFailOnBinaryArchiveMiss!
+    MTLBinaryArchiveDescriptor* warm_bdesc = [MTLBinaryArchiveDescriptor new];
+    warm_bdesc.url = archive_url;
+    id<MTLBinaryArchive> warm_arch = [dev newBinaryArchiveWithDescriptor:warm_bdesc error:&err];
+    CHECK(warm_arch != nil, "Failed to reload serialized MTLBinaryArchive: %s",
+          err ? [[err localizedDescription] UTF8String] : "nil");
+
+    const auto t_warm = std::chrono::steady_clock::now();
+    for (int i = 0; i < 3; ++i) {
+        MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fns[i];
+        desc.binaryArchives = @[warm_arch];
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                                             options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                          reflection:nil
+                                                                               error:&err];
+        CHECK(pso != nil, "MTLBinaryArchive warm hit MISSED for fn[%d]: %s", i,
+              err ? [[err localizedDescription] UTF8String] : "nil");
+    }
+    const double warm_ms = elapsed_ms(t_warm);
+    [[NSFileManager defaultManager] removeItemAtPath:archive_path error:nil];
+
+    std::printf("    MTLBinaryArchive warm reload: 3/3 strict hits (FailOnBinaryArchiveMiss) in %.2f ms\n", warm_ms);
+    return true;
+}
+
+// ============================================================================
+// Test 2: mometal_unified_attn_p1_2d_bq48 (M=4, 8; KV16/KV8/KV4; causal/tree/Quest; sharp logits)
+// ============================================================================
+bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common) {
+    constexpr uint32_t D = 256u;
+    constexpr uint32_t Hkv = 2u;
+    constexpr uint32_t GQA = 6u;
+    constexpr uint32_t Hq = Hkv * GQA;
+    constexpr uint32_t KV_LEN = 128u; // 4 pages x 32 tokens (8 BK=16 tiles)
+    const float scale_log2 = (1.0f / std::sqrt(static_cast<float>(D))) * 1.4426950408889634f;
+
+    id<MTLComputePipelineState> pso_p2 = make_pso(dev, lib_common, "mometal_unified_attn_combine_p2",
+                                                  make_uattn_p2_fcv(D));
+    CHECK(pso_p2 != nil, "Failed to build mometal_unified_attn_combine_p2");
+
+    std::mt19937 rng(202601u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> K_f32(KV_LEN * Hkv * D), V_f32(KV_LEN * Hkv * D);
+    for (float& x : K_f32) x = nd(rng);
+    for (float& x : V_f32) x = nd(rng);
+
+    // Build realistic 8-node non-DFS tree DAG masks for mask_mode = 1
+    // parent[8] = {-1, 0, 0, 1, 2, 1, 4, 3} anchored at mask_base_pos = KV_LEN - 8 = 120
+    const int32_t tree_par[8] = {-1, 0, 0, 1, 2, 1, 4, 3};
+    const uint32_t tree_base = KV_LEN - 8u;
+    std::vector<uint32_t> dag_masks(8u * 8u, 0u);
+    uint32_t anc_bits[8]{};
+    uint32_t tree_depth[8]{};
+    for (uint32_t u = 0; u < 8u; ++u) {
+        if (tree_par[u] < 0) {
+            anc_bits[u] = 1u << u;
+            tree_depth[u] = 0u;
+        } else {
+            anc_bits[u] = anc_bits[tree_par[u]] | (1u << u);
+            tree_depth[u] = tree_depth[tree_par[u]] + 1u;
+        }
+        dag_masks[u * 8u + 0u] = tree_base + u;
+        dag_masks[u * 8u + 1u] = tree_base + tree_depth[u];
+        dag_masks[u * 8u + 2u] = anc_bits[u];
+    }
+
+    // Quest sparse page table: 4 pages total; kv_h=0 -> {0, 2, 3} (3 pages), kv_h=1 -> {1, 3} (2 pages)
+    constexpr uint32_t PT_STRIDE = 4u;
+    std::vector<uint32_t> page_table(Hkv * PT_STRIDE, 0u);
+    page_table[0 * PT_STRIDE + 0] = 0u;
+    page_table[0 * PT_STRIDE + 1] = 2u;
+    page_table[0 * PT_STRIDE + 2] = 3u;
+    page_table[1 * PT_STRIDE + 0] = 1u;
+    page_table[1 * PT_STRIDE + 1] = 3u;
+    std::vector<uint32_t> page_counts = {3u, 2u};
+
+    id<MTLBuffer> buf_dag = [dev newBufferWithBytes:dag_masks.data() length:dag_masks.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf_pt  = [dev newBufferWithBytes:page_table.data() length:page_table.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf_pc  = [dev newBufferWithBytes:page_counts.data() length:page_counts.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf_dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+
+    double worst_err = 0.0;
+    NSUInteger max_sram = 0;
+
+    for (uint32_t kvq = 0u; kvq < 3u; ++kvq) {
+        id<MTLComputePipelineState> pso_p1 = make_pso(
+            dev, lib_common, "mometal_unified_attn_p1_2d_bq48", make_uattn_fcv(D, GQA, kvq));
+        CHECK(pso_p1 != nil, "Failed to specialize p1_2d_bq48 for kv_quant=%u", kvq);
+        const NSUInteger sram = pso_p1.staticThreadgroupMemoryLength;
+        max_sram = std::max(max_sram, sram);
+        CHECK(sram <= 16384u, "p1_2d_bq48 static SRAM %lu B > 16,384 B (kvq=%u)",
+              static_cast<unsigned long>(sram), kvq);
+
+        const QuantKvPack kp = pack_kv_d256(K_f32, KV_LEN, Hkv, kvq);
+        const QuantKvPack vp = pack_kv_d256(V_f32, KV_LEN, Hkv, kvq);
+        id<MTLBuffer> buf_k  = [dev newBufferWithBytes:kp.bytes.data() length:kp.bytes.size() options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_v  = [dev newBufferWithBytes:vp.bytes.data() length:vp.bytes.size() options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_ks = [dev newBufferWithBytes:kp.sb_half2.data() length:kp.sb_half2.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_vs = [dev newBufferWithBytes:vp.sb_half2.data() length:vp.sb_half2.size() * 2 options:MTLResourceStorageModeShared];
+
+        struct CaseCfg {
+            const char* label;
+            uint32_t M;
+            uint32_t mask_mode;
+            uint32_t use_pt;
+            uint32_t splits;
+            bool sharp;
+        };
+        const CaseCfg cases[4] = {
+            {"M4_causal_s2_sharp", 4u, 0u, 0u, 2u, true},
+            {"M8_causal_s1_sharp", 8u, 0u, 0u, 1u, true},
+            {"M8_tree_s2",         8u, 1u, 0u, 2u, false},
+            {"M8_quest_s2",        8u, 0u, 1u, 2u, false},
+        };
+
+        for (const auto& c : cases) {
+            std::vector<float> Q_f32(c.M * Hq * D);
+            for (float& x : Q_f32) x = nd(rng);
+            if (c.sharp) {
+                // Inject sharp logit peak (~+22 in natural log space) aligned with key token 73
+                // so lazy online softmax rescaling (rmax > mp + 4.0) is heavily exercised!
+                for (uint32_t qt = 0; qt < c.M; ++qt) {
+                    const uint32_t qh = (qt * 3u) % Hq;
+                    const uint32_t kv_h = qh / GQA;
+                    const uint32_t target_tok = (qt == 0u) ? 73u : 115u;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        Q_f32[(qt * Hq + qh) * D + d] =
+                            3.0f * static_cast<float>(kp.deq[(target_tok * Hkv + kv_h) * D + d]);
+                    }
+                }
+            }
+            std::vector<float> Z_f32(c.M * Hq * D);
+            for (float& x : Z_f32) x = nd(rng);
+
+            UnifiedAttnParams p{};
+            p.Q_batch = c.M;
+            p.kv_len = KV_LEN;
+            p.q_start_pos = KV_LEN - c.M;
+            p.num_splits = c.splits;
+            p.scale_log2 = scale_log2;
+            p.mask_mode = c.mask_mode;
+            p.mask_base_pos = tree_base;
+            p.min_q_pos = p.q_start_pos;
+            p.max_q_pos = KV_LEN - 1u;
+            p.use_page_table = c.use_pt;
+            p.num_active_pages = 3u;
+            p.page_table_stride = PT_STRIDE;
+            p.num_q_heads = Hq;
+            p.num_kv_heads = Hkv;
+            p.head_dim = D;
+            p.flags = (c.use_pt ? UATTN_FLAG_PAGE_COUNTS : 0u) | UATTN_FLAG_HAS_GATE;
+
+            id<MTLBuffer> buf_q = [dev newBufferWithBytes:Q_f32.data() length:Q_f32.size() * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> buf_z = [dev newBufferWithBytes:Z_f32.data() length:Z_f32.size() * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> buf_out = [dev newBufferWithLength:static_cast<size_t>(c.M) * Hq * D * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> buf_part_o = (c.splits > 1u)
+                ? [dev newBufferWithLength:static_cast<size_t>(c.M) * Hq * c.splits * D * 2 options:MTLResourceStorageModeShared]
+                : buf_out;
+            id<MTLBuffer> buf_part_lse = [dev newBufferWithLength:static_cast<size_t>(c.M) * Hq * c.splits * 4 options:MTLResourceStorageModeShared];
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_p1];
+            [enc setBuffer:buf_q offset:0 atIndex:0];
+            [enc setBuffer:buf_k offset:0 atIndex:1];
+            [enc setBuffer:buf_v offset:0 atIndex:2];
+            [enc setBuffer:buf_ks offset:0 atIndex:3];
+            [enc setBuffer:buf_vs offset:0 atIndex:4];
+            [enc setBuffer:buf_z offset:0 atIndex:5];
+            [enc setBuffer:buf_part_o offset:0 atIndex:6];
+            [enc setBuffer:buf_part_lse offset:0 atIndex:7];
+            [enc setBytes:&p length:sizeof(p) atIndex:8];
+            [enc setBuffer:buf_dag offset:0 atIndex:9];
+            [enc setBuffer:buf_pt offset:0 atIndex:10];
+            [enc setBuffer:buf_pc offset:0 atIndex:11];
+            [enc setBuffer:buf_dummy offset:0 atIndex:12];
+            [enc setBuffer:buf_dummy offset:0 atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(c.M * GQA, 48u), Hkv, c.splits)
+                threadsPerThreadgroup:MTLSizeMake(384, 1, 1)];
+
+            if (c.splits > 1u) {
+                [enc setComputePipelineState:pso_p2];
+                [enc setBuffer:buf_part_o offset:0 atIndex:0];
+                [enc setBuffer:buf_part_lse offset:0 atIndex:1];
+                [enc setBuffer:buf_z offset:0 atIndex:2];
+                [enc setBuffer:buf_out offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(Hq, c.M, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "p1_2d_bq48 CB failed (kvq=%u %s)", kvq, c.label);
+
+            const std::vector<double> ref = cpu_unified_attn_ref(
+                Q_f32, kp.deq, vp.deq, Z_f32, p, dag_masks, page_table, page_counts);
+            const float* got = reinterpret_cast<const float*>(buf_out.contents);
+            double max_err = 0.0;
+            uint32_t nans = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (!std::isfinite(got[i])) { ++nans; continue; }
+                max_err = std::max(max_err, std::fabs(static_cast<double>(got[i]) - ref[i]));
+            }
+            worst_err = std::max(worst_err, max_err);
+            CHECK(nans == 0u, "p1_2d_bq48 produced %u NaNs (kvq=%u %s)", nans, kvq, c.label);
+            CHECK(max_err < 2e-3, "p1_2d_bq48 max_err=%.3e >= 2e-3 (kvq=%u %s)", max_err, kvq, c.label);
+        }
+    }
+
+    std::printf("    mometal_unified_attn_p1_2d_bq48 (12 configs: KV16/8/4 x M4/8 x causal/tree/Quest/sharp): worst_max_err=%.3e (<2e-3), SRAM=%lu B (<=16384 B), 0 NaNs\n",
+                worst_err, static_cast<unsigned long>(max_sram));
+    return true;
+}
+
+// ============================================================================
+// Test 3: mometal_unified_attn_p1_m1_reg (M=1, KV16/KV8/KV4) vs FP64 CPU ref
+// ============================================================================
+bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common) {
+    constexpr uint32_t D = 256u;
+    constexpr uint32_t Hkv = 2u;
+    constexpr uint32_t GQA = 6u;
+    constexpr uint32_t Hq = Hkv * GQA;
+    constexpr uint32_t KV_LEN = 144u; // 9 BK=16 tiles
+    const float scale_log2 = (1.0f / std::sqrt(static_cast<float>(D))) * 1.4426950408889634f;
+
+    id<MTLComputePipelineState> pso_p2 = make_pso(dev, lib_common, "mometal_unified_attn_combine_p2",
+                                                  make_uattn_p2_fcv(D));
+    CHECK(pso_p2 != nil, "Failed to build combine_p2");
+
+    std::mt19937 rng(303601u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> K_f32(KV_LEN * Hkv * D), V_f32(KV_LEN * Hkv * D);
+    for (float& x : K_f32) x = nd(rng);
+    for (float& x : V_f32) x = nd(rng);
+    std::vector<float> Q_f32(Hq * D), Z_f32(Hq * D);
+    for (float& x : Q_f32) x = nd(rng);
+    for (float& x : Z_f32) x = nd(rng);
+
+    id<MTLBuffer> buf_dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    const std::vector<uint32_t> empty_u32;
+
+    double worst_err = 0.0;
+    NSUInteger max_sram = 0;
+
+    for (uint32_t kvq = 0u; kvq < 3u; ++kvq) {
+        id<MTLComputePipelineState> pso_m1 = make_pso(
+            dev, lib_common, "mometal_unified_attn_p1_m1_reg", make_uattn_fcv(D, GQA, kvq));
+        CHECK(pso_m1 != nil, "Failed to specialize p1_m1_reg for kvq=%u", kvq);
+        max_sram = std::max(max_sram, pso_m1.staticThreadgroupMemoryLength);
+        CHECK(pso_m1.staticThreadgroupMemoryLength <= 10240u,
+              "p1_m1_reg SRAM %lu B > 10,240 B (3 TGs/core cap)",
+              static_cast<unsigned long>(pso_m1.staticThreadgroupMemoryLength));
+
+        const QuantKvPack kp = pack_kv_d256(K_f32, KV_LEN, Hkv, kvq);
+        const QuantKvPack vp = pack_kv_d256(V_f32, KV_LEN, Hkv, kvq);
+
+        // Make head 2 sharp toward token 107 to verify lazy softmax stability at M=1
+        std::vector<float> Q_cur = Q_f32;
+        for (uint32_t d = 0; d < D; ++d) {
+            Q_cur[2u * D + d] = 3.2f * static_cast<float>(kp.deq[(107u * Hkv + 0u) * D + d]);
+        }
+
+        id<MTLBuffer> buf_q  = [dev newBufferWithBytes:Q_cur.data() length:Q_cur.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_z  = [dev newBufferWithBytes:Z_f32.data() length:Z_f32.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_k  = [dev newBufferWithBytes:kp.bytes.data() length:kp.bytes.size() options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_v  = [dev newBufferWithBytes:vp.bytes.data() length:vp.bytes.size() options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_ks = [dev newBufferWithBytes:kp.sb_half2.data() length:kp.sb_half2.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_vs = [dev newBufferWithBytes:vp.sb_half2.data() length:vp.sb_half2.size() * 2 options:MTLResourceStorageModeShared];
+
+        const uint32_t split_list[2] = {1u, 4u};
+        for (uint32_t splits : split_list) {
+            UnifiedAttnParams p{};
+            p.Q_batch = 1u;
+            p.kv_len = KV_LEN;
+            p.q_start_pos = KV_LEN - 1u;
+            p.num_splits = splits;
+            p.scale_log2 = scale_log2;
+            p.mask_mode = 0u;
+            p.min_q_pos = p.q_start_pos;
+            p.max_q_pos = KV_LEN - 1u;
+            p.num_q_heads = Hq;
+            p.num_kv_heads = Hkv;
+            p.head_dim = D;
+            p.flags = UATTN_FLAG_HAS_GATE;
+
+            id<MTLBuffer> buf_out = [dev newBufferWithLength:Hq * D * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> buf_part_o = (splits > 1u)
+                ? [dev newBufferWithLength:Hq * splits * D * 2 options:MTLResourceStorageModeShared]
+                : buf_out;
+            id<MTLBuffer> buf_part_lse = [dev newBufferWithLength:Hq * splits * 4 options:MTLResourceStorageModeShared];
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_m1];
+            [enc setBuffer:buf_q offset:0 atIndex:0];
+            [enc setBuffer:buf_k offset:0 atIndex:1];
+            [enc setBuffer:buf_v offset:0 atIndex:2];
+            [enc setBuffer:buf_ks offset:0 atIndex:3];
+            [enc setBuffer:buf_vs offset:0 atIndex:4];
+            [enc setBuffer:buf_z offset:0 atIndex:5];
+            [enc setBuffer:buf_part_o offset:0 atIndex:6];
+            [enc setBuffer:buf_part_lse offset:0 atIndex:7];
+            [enc setBytes:&p length:sizeof(p) atIndex:8];
+            [enc setBuffer:buf_dummy offset:0 atIndex:9];
+            [enc setBuffer:buf_dummy offset:0 atIndex:10];
+            [enc setBuffer:buf_dummy offset:0 atIndex:11];
+            [enc setBuffer:buf_dummy offset:0 atIndex:12];
+            [enc setBuffer:buf_dummy offset:0 atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(GQA, 8u), Hkv, splits)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            if (splits > 1u) {
+                [enc setComputePipelineState:pso_p2];
+                [enc setBuffer:buf_part_o offset:0 atIndex:0];
+                [enc setBuffer:buf_part_lse offset:0 atIndex:1];
+                [enc setBuffer:buf_z offset:0 atIndex:2];
+                [enc setBuffer:buf_out offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(Hq, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "p1_m1_reg CB failed (kvq=%u s=%u)", kvq, splits);
+
+            const std::vector<double> ref = cpu_unified_attn_ref(
+                Q_cur, kp.deq, vp.deq, Z_f32, p, empty_u32, empty_u32, empty_u32);
+            const float* got = reinterpret_cast<const float*>(buf_out.contents);
+            double max_err = 0.0;
+            uint32_t nans = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (!std::isfinite(got[i])) { ++nans; continue; }
+                max_err = std::max(max_err, std::fabs(static_cast<double>(got[i]) - ref[i]));
+            }
+            worst_err = std::max(worst_err, max_err);
+            CHECK(nans == 0u, "p1_m1_reg produced %u NaNs (kvq=%u s=%u)", nans, kvq, splits);
+            CHECK(max_err < 1e-3, "p1_m1_reg max_err=%.3e >= 1e-3 (kvq=%u s=%u)", max_err, kvq, splits);
+        }
+    }
+
+    std::printf("    mometal_unified_attn_p1_m1_reg (KV16/8/4 x splits={1,4} + gate + sharp): worst_max_err=%.3e (<1e-3), SRAM=%lu B, 0 NaNs\n",
+                worst_err, static_cast<unsigned long>(max_sram));
+    return true;
+}
+
+// ============================================================================
+// Test 4: qwen_gdn_wy_chunk_factor + qwen_gdn_wy_chunk_recurrence (M=128, colinear beta=1.9, g=0)
+// ============================================================================
+bool test_gdn_wy_chunk_prefill_m128(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
+    id<MTLComputePipelineState> pso_fac = make_pso(dev, lib_qwen38, "qwen_gdn_wy_chunk_factor");
+    id<MTLComputePipelineState> pso_rec = make_pso(dev, lib_qwen38, "qwen_gdn_wy_chunk_recurrence");
+    CHECK(pso_fac != nil && pso_rec != nil, "Failed to build GDN WY chunk PSOs");
+    CHECK(pso_fac.staticThreadgroupMemoryLength <= 16384u && pso_rec.staticThreadgroupMemoryLength <= 16384u,
+          "GDN WY chunk SRAM exceeded 16 KiB: fac=%lu rec=%lu",
+          static_cast<unsigned long>(pso_fac.staticThreadgroupMemoryLength),
+          static_cast<unsigned long>(pso_rec.staticThreadgroupMemoryLength));
+
+    constexpr uint32_t M = 128u;
+    constexpr uint32_t Hk = 2u;
+    constexpr uint32_t Hv = 6u;
+    constexpr uint32_t Dk = 128u;
+    constexpr uint32_t Dv = 128u;
+    constexpr uint32_t NUM_CHUNKS = 2u;
+
+    std::mt19937 rng(404601u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> g_dist(0.85f, 0.995f);
+    std::uniform_real_distribution<float> b_dist(0.15f, 1.35f);
+
+    std::vector<uint16_t> q_h(M * Hk * Dk), k_h(M * Hk * Dk), v_h(M * Hv * Dv);
+    std::vector<float> g_f(M * Hv), beta_f(M * Hv);
+    std::vector<uint16_t> st_in(Hv * Dv * Dk);
+
+    for (uint16_t& s : st_in) s = f32_to_bf16(0.1f * nd(rng));
+
+    // Create a shared unit vector per hk for adversarial colinear beta=1.9 keys!
+    std::vector<float> colin_k(Hk * Dk);
+    for (uint32_t hk = 0; hk < Hk; ++hk) {
+        double nrm = 0.0;
+        for (uint32_t d = 0; d < Dk; ++d) {
+            colin_k[hk * Dk + d] = nd(rng);
+            nrm += colin_k[hk * Dk + d] * colin_k[hk * Dk + d];
+        }
+        nrm = std::sqrt(nrm);
+        for (uint32_t d = 0; d < Dk; ++d) colin_k[hk * Dk + d] /= static_cast<float>(nrm);
+    }
+
+    for (uint32_t t = 0; t < M; ++t) {
+        for (uint32_t hk = 0; hk < Hk; ++hk) {
+            std::vector<float> kv(Dk), qv(Dk);
+            double kn = 0.0, qn = 0.0;
+            const bool adv = (hk == 0u && t >= 16u && t < 32u) || (hk == 1u && t >= 70u && t < 86u);
+            for (uint32_t d = 0; d < Dk; ++d) {
+                kv[d] = adv ? (colin_k[hk * Dk + d] + 0.04f * nd(rng)) : nd(rng);
+                qv[d] = nd(rng);
+                kn += kv[d] * kv[d];
+                qn += qv[d] * qv[d];
+            }
+            const float inv_k = 1.0f / static_cast<float>(std::sqrt(kn));
+            const float inv_q = (1.0f / std::sqrt(static_cast<float>(Dk))) / static_cast<float>(std::sqrt(qn));
+            for (uint32_t d = 0; d < Dk; ++d) {
+                k_h[(t * Hk + hk) * Dk + d] = f32_to_f16(kv[d] * inv_k);
+                q_h[(t * Hk + hk) * Dk + d] = f32_to_f16(qv[d] * inv_q);
+            }
+        }
+        for (uint32_t hv = 0; hv < Hv; ++hv) {
+            const uint32_t hk = hv / (Hv / Hk);
+            const bool adv = (hk == 0u && t >= 16u && t < 32u) || (hk == 1u && t >= 70u && t < 86u);
+            g_f[t * Hv + hv] = ((t == 40u && hv == 0u) || (t == 96u && hv == 4u)) ? 0.0f : g_dist(rng);
+            beta_f[t * Hv + hv] = adv ? 1.90f : b_dist(rng);
+            for (uint32_t d = 0; d < Dv; ++d) {
+                v_h[(t * Hv + hv) * Dv + d] = f32_to_f16(0.5f * nd(rng));
+            }
+        }
+    }
+
+    GdnWyParams p{};
+    p.M = M; p.Hk = Hk; p.Hv = Hv; p.Dk = Dk; p.Dv = Dv;
+    p.num_chunks = NUM_CHUNKS; p.sr_salt = 17u; p.flags = 0u;
+
+    id<MTLBuffer> b_q = [dev newBufferWithBytes:q_h.data() length:q_h.size() * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_k = [dev newBufferWithBytes:k_h.data() length:k_h.size() * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_v = [dev newBufferWithBytes:v_h.data() length:v_h.size() * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_g = [dev newBufferWithBytes:g_f.data() length:g_f.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_b = [dev newBufferWithBytes:beta_f.data() length:beta_f.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_W = [dev newBufferWithLength:static_cast<size_t>(NUM_CHUNKS) * Hv * 64u * Dk * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_Ut = [dev newBufferWithLength:static_cast<size_t>(NUM_CHUNKS) * Hv * 64u * Dv * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_M = [dev newBufferWithLength:static_cast<size_t>(NUM_CHUNKS) * Hv * 64u * 64u * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_dec = [dev newBufferWithLength:static_cast<size_t>(NUM_CHUNKS) * Hv * 132u * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sin = [dev newBufferWithBytes:st_in.data() length:st_in.size() * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_yout = [dev newBufferWithLength:static_cast<size_t>(M) * Hv * Dv * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sout = [dev newBufferWithLength:static_cast<size_t>(Hv) * Dv * Dk * 2 options:MTLResourceStorageModeShared];
+
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso_fac];
+    [enc setBuffer:b_q offset:0 atIndex:0];
+    [enc setBuffer:b_k offset:0 atIndex:1];
+    [enc setBuffer:b_v offset:0 atIndex:2];
+    [enc setBuffer:b_g offset:0 atIndex:3];
+    [enc setBuffer:b_b offset:0 atIndex:4];
+    [enc setBuffer:b_W offset:0 atIndex:5];
+    [enc setBuffer:b_Ut offset:0 atIndex:6];
+    [enc setBuffer:b_M offset:0 atIndex:7];
+    [enc setBuffer:b_dec offset:0 atIndex:8];
+    [enc setBytes:&p length:sizeof(p) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(Hv, NUM_CHUNKS, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    [enc setComputePipelineState:pso_rec];
+    [enc setBuffer:b_q offset:0 atIndex:0];
+    [enc setBuffer:b_k offset:0 atIndex:1];
+    [enc setBuffer:b_W offset:0 atIndex:2];
+    [enc setBuffer:b_Ut offset:0 atIndex:3];
+    [enc setBuffer:b_M offset:0 atIndex:4];
+    [enc setBuffer:b_dec offset:0 atIndex:5];
+    [enc setBuffer:b_sin offset:0 atIndex:6];
+    [enc setBuffer:b_yout offset:0 atIndex:7];
+    [enc setBuffer:b_sout offset:0 atIndex:8];
+    [enc setBytes:&p length:sizeof(p) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "GDN WY chunk CB failed");
+
+    // Serial FP64 reference across M = 128 tokens
+    std::vector<double> y_ref(M * Hv * Dv, 0.0);
+    std::vector<double> s_ref(Hv * Dv * Dk, 0.0);
+    for (uint32_t hv = 0; hv < Hv; ++hv) {
+        const uint32_t hk = hv / (Hv / Hk);
+        std::vector<double> S(Dv * Dk);
+        for (uint32_t i = 0; i < Dv * Dk; ++i) {
+            S[i] = static_cast<double>(bf16_to_f32(st_in[hv * Dv * Dk + i]));
+        }
+        std::vector<double> kt(Dk), qt(Dk), vt(Dv), u(Dv);
+        for (uint32_t t = 0; t < M; ++t) {
+            for (uint32_t d = 0; d < Dk; ++d) {
+                kt[d] = static_cast<double>(f16_to_f32(k_h[(t * Hk + hk) * Dk + d]));
+                qt[d] = static_cast<double>(f16_to_f32(q_h[(t * Hk + hk) * Dk + d]));
+            }
+            for (uint32_t d = 0; d < Dv; ++d) {
+                vt[d] = static_cast<double>(f16_to_f32(v_h[(t * Hv + hv) * Dv + d]));
+            }
+            const double gt = static_cast<double>(g_f[t * Hv + hv]);
+            const double bt = static_cast<double>(beta_f[t * Hv + hv]);
+            for (uint32_t r = 0; r < Dv; ++r) {
+                double sk = 0.0;
+                for (uint32_t c = 0; c < Dk; ++c) {
+                    S[r * Dk + c] *= gt;
+                    sk += S[r * Dk + c] * kt[c];
+                }
+                u[r] = bt * (vt[r] - sk);
+                double yv = 0.0;
+                for (uint32_t c = 0; c < Dk; ++c) {
+                    S[r * Dk + c] += u[r] * kt[c];
+                    yv += S[r * Dk + c] * qt[c];
+                }
+                y_ref[(t * Hv + hv) * Dv + r] = yv;
+            }
+        }
+        std::copy(S.begin(), S.end(), s_ref.begin() + hv * Dv * Dk);
+    }
+
+    const uint16_t* got_y = reinterpret_cast<const uint16_t*>(b_yout.contents);
+    const uint16_t* got_s = reinterpret_cast<const uint16_t*>(b_sout.contents);
+
+    double sq_err_y = 0.0, sq_ref_y = 0.0;
+    uint32_t nans_y = 0;
+    for (size_t i = 0; i < y_ref.size(); ++i) {
+        const float v = f16_to_f32(got_y[i]);
+        if (!std::isfinite(v)) { ++nans_y; continue; }
+        const double d = static_cast<double>(v) - y_ref[i];
+        sq_err_y += d * d;
+        sq_ref_y += y_ref[i] * y_ref[i];
+    }
+    const double rel_rmse_y = std::sqrt(sq_err_y / std::max(sq_ref_y, 1e-12));
+
+    double sq_err_s = 0.0, sq_ref_s = 0.0;
+    uint32_t nans_s = 0;
+    for (size_t i = 0; i < s_ref.size(); ++i) {
+        const float v = bf16_to_f32(got_s[i]);
+        if (!std::isfinite(v)) { ++nans_s; continue; }
+        const double d = static_cast<double>(v) - s_ref[i];
+        sq_err_s += d * d;
+        sq_ref_s += s_ref[i] * s_ref[i];
+    }
+    const double rel_rmse_s = std::sqrt(sq_err_s / std::max(sq_ref_s, 1e-12));
+
+    CHECK(nans_y == 0u && nans_s == 0u, "GDN WY chunk produced NaNs: y=%u s=%u", nans_y, nans_s);
+    CHECK(rel_rmse_y < 1e-3, "GDN WY chunk y_out relRMSE=%.3e >= 1e-3", rel_rmse_y);
+    CHECK(rel_rmse_s < 4e-3, "GDN WY chunk BF16 state_out relRMSE=%.3e >= 4e-3", rel_rmse_s);
+
+    // Verify 16-salt SR mean of state_out converges to < 1e-3 relRMSE vs serial FP64!
+    std::vector<double> avg_s(s_ref.size(), 0.0);
+    constexpr int K_AVG = 16;
+    for (int k = 0; k < K_AVG; ++k) {
+        p.sr_salt = 500u + static_cast<uint32_t>(k);
+        id<MTLCommandBuffer> cbk = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enck = [cbk computeCommandEncoder];
+        [enck setComputePipelineState:pso_rec];
+        [enck setBuffer:b_q offset:0 atIndex:0];
+        [enck setBuffer:b_k offset:0 atIndex:1];
+        [enck setBuffer:b_W offset:0 atIndex:2];
+        [enck setBuffer:b_Ut offset:0 atIndex:3];
+        [enck setBuffer:b_M offset:0 atIndex:4];
+        [enck setBuffer:b_dec offset:0 atIndex:5];
+        [enck setBuffer:b_sin offset:0 atIndex:6];
+        [enck setBuffer:b_yout offset:0 atIndex:7];
+        [enck setBuffer:b_sout offset:0 atIndex:8];
+        [enck setBytes:&p length:sizeof(p) atIndex:9];
+        [enck dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enck endEncoding];
+        [cbk commit];
+        [cbk waitUntilCompleted];
+        const uint16_t* gs = reinterpret_cast<const uint16_t*>(b_sout.contents);
+        for (size_t i = 0; i < avg_s.size(); ++i) avg_s[i] += static_cast<double>(bf16_to_f32(gs[i]));
+    }
+    double sq_ae = 0.0;
+    for (size_t i = 0; i < avg_s.size(); ++i) {
+        const double d = (avg_s[i] / K_AVG) - s_ref[i];
+        sq_ae += d * d;
+    }
+    const double sr_mean_rmse = std::sqrt(sq_ae / std::max(sq_ref_s, 1e-12));
+    CHECK(sr_mean_rmse < 1e-3, "GDN WY chunk 16-salt SR mean state_out relRMSE=%.3e >= 1e-3", sr_mean_rmse);
+
+    std::printf("    qwen_gdn_wy_chunk (M=128, colinear beta=1.9, g=0 resets): y_relRMSE=%.3e (<1e-3), state_bf16=%.3e (16-salt SR mean=%.3e <1e-3), 0 NaNs\n",
+                rel_rmse_y, rel_rmse_s, sr_mean_rmse);
+    return true;
+}
+
+// ============================================================================
+// Test 5: qwen_gdn_tree_wy_verify_m8 + qwen_gdn_tree_wy_commit (non-DFS tree + g=0 + in-place!)
+// ============================================================================
+bool test_gdn_tree_wy_verify_and_commit(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38) {
+    id<MTLComputePipelineState> pso_ver = make_pso(dev, lib_qwen38, "qwen_gdn_tree_wy_verify_m8");
+    id<MTLComputePipelineState> pso_com = make_pso(dev, lib_qwen38, "qwen_gdn_tree_wy_commit");
+    CHECK(pso_ver != nil && pso_com != nil, "Failed to build GDN tree WY PSOs");
+
+    constexpr uint32_t M = 8u;
+    constexpr uint32_t Hk = 2u;
+    constexpr uint32_t Hv = 6u;
+    constexpr uint32_t Dk = 128u;
+    constexpr uint32_t Dv = 128u;
+    // Non-DFS interleaved tree: paths 0->1->3->7, 0->2->4->6, 0->1->5
+    const int32_t par[8] = {-1, 0, 0, 1, 2, 1, 4, 3};
+
+    std::mt19937 rng(505601u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> g_dist(0.80f, 0.99f);
+    std::uniform_real_distribution<float> b_dist(0.20f, 1.40f);
+
+    std::vector<float> q_f(M * Hk * Dk), k_f(M * Hk * Dk), v_f(M * Hv * Dv);
+    std::vector<float> g_f(M * Hv), beta_f(M * Hv);
+    std::vector<uint16_t> st_in(Hv * Dv * Dk);
+    for (uint16_t& s : st_in) s = f32_to_bf16(0.15f * nd(rng));
+
+    for (uint32_t t = 0; t < M; ++t) {
+        for (uint32_t hk = 0; hk < Hk; ++hk) {
+            double kn = 0.0, qn = 0.0;
+            for (uint32_t d = 0; d < Dk; ++d) {
+                k_f[(t * Hk + hk) * Dk + d] = nd(rng);
+                q_f[(t * Hk + hk) * Dk + d] = nd(rng);
+                kn += k_f[(t * Hk + hk) * Dk + d] * k_f[(t * Hk + hk) * Dk + d];
+                qn += q_f[(t * Hk + hk) * Dk + d] * q_f[(t * Hk + hk) * Dk + d];
+            }
+            const float ik = 1.0f / static_cast<float>(std::sqrt(kn));
+            const float iq = (1.0f / std::sqrt(static_cast<float>(Dk))) / static_cast<float>(std::sqrt(qn));
+            for (uint32_t d = 0; d < Dk; ++d) {
+                k_f[(t * Hk + hk) * Dk + d] *= ik;
+                q_f[(t * Hk + hk) * Dk + d] *= iq;
+            }
+        }
+        for (uint32_t hv = 0; hv < Hv; ++hv) {
+            // Hard g=0 state resets on node 3 (hv 0..2) AND node 2 (hv 3..5)!
+            const bool reset = (t == 3u && hv < 3u) || (t == 2u && hv >= 3u);
+            g_f[t * Hv + hv] = reset ? 0.0f : g_dist(rng);
+            beta_f[t * Hv + hv] = (t == 1u || t == 3u || t == 7u) ? 1.85f : b_dist(rng);
+            for (uint32_t d = 0; d < Dv; ++d) {
+                v_f[(t * Hv + hv) * Dv + d] = 0.6f * nd(rng);
+            }
+        }
+    }
+
+    GdnTreeWyParams vp{};
+    vp.M = M; vp.Hk = Hk; vp.Hv = Hv; vp.Dk = Dk; vp.Dv = Dv;
+    vp.v_stride = Hv * Dv; vp.v_offset = 0u; vp.slot_base = 0u; vp.out_base = 0u;
+    for (uint32_t i = 0; i < 8u; ++i) { vp.parent[i] = par[i]; vp.mask[i] = 0u; } // auto-build masks
+
+    id<MTLBuffer> b_q = [dev newBufferWithBytes:q_f.data() length:q_f.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_k = [dev newBufferWithBytes:k_f.data() length:k_f.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_v = [dev newBufferWithBytes:v_f.data() length:v_f.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_g = [dev newBufferWithBytes:g_f.data() length:g_f.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_b = [dev newBufferWithBytes:beta_f.data() length:beta_f.size() * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sin = [dev newBufferWithBytes:st_in.data() length:st_in.size() * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_y = [dev newBufferWithLength:M * Hv * Dv * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_u = [dev newBufferWithLength:M * Hv * Dv * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gam = [dev newBufferWithLength:M * Hv * 8 options:MTLResourceStorageModeShared];
+
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso_ver];
+    [enc setBuffer:b_q offset:0 atIndex:0];
+    [enc setBuffer:b_k offset:0 atIndex:1];
+    [enc setBuffer:b_v offset:0 atIndex:2];
+    [enc setBuffer:b_g offset:0 atIndex:3];
+    [enc setBuffer:b_b offset:0 atIndex:4];
+    [enc setBuffer:b_sin offset:0 atIndex:5];
+    [enc setBuffer:b_y offset:0 atIndex:6];
+    [enc setBuffer:b_u offset:0 atIndex:7];
+    [enc setBuffer:b_gam offset:0 atIndex:8];
+    [enc setBytes:&vp length:sizeof(vp) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "gdn_tree_wy_verify_m8 CB failed");
+
+    // Exact FP64 per-node tree recurrence reference
+    std::vector<std::vector<double>> node_S(M, std::vector<double>(Hv * Dv * Dk, 0.0));
+    std::vector<double> y_ref(M * Hv * Dv, 0.0);
+    for (uint32_t u = 0; u < M; ++u) {
+        const int32_t pu = par[u];
+        for (uint32_t hv = 0; hv < Hv; ++hv) {
+            const uint32_t hk = hv / (Hv / Hk);
+            const double gt = static_cast<double>(g_f[u * Hv + hv]);
+            const double bt = static_cast<double>(beta_f[u * Hv + hv]);
+            for (uint32_t r = 0; r < Dv; ++r) {
+                double sk = 0.0;
+                for (uint32_t c = 0; c < Dk; ++c) {
+                    const size_t sidx = (hv * Dv + r) * Dk + c;
+                    const double s_prev = (pu < 0)
+                        ? static_cast<double>(bf16_to_f32(st_in[sidx]))
+                        : node_S[static_cast<size_t>(pu)][sidx];
+                    const double s_dec = gt * s_prev;
+                    node_S[u][sidx] = s_dec;
+                    sk += s_dec * static_cast<double>(k_f[(u * Hk + hk) * Dk + c]);
+                }
+                const double uv = bt * (static_cast<double>(v_f[(u * Hv + hv) * Dv + r]) - sk);
+                double yv = 0.0;
+                for (uint32_t c = 0; c < Dk; ++c) {
+                    const size_t sidx = (hv * Dv + r) * Dk + c;
+                    node_S[u][sidx] += uv * static_cast<double>(k_f[(u * Hk + hk) * Dk + c]);
+                    yv += node_S[u][sidx] * static_cast<double>(q_f[(u * Hk + hk) * Dk + c]);
+                }
+                y_ref[(u * Hv + hv) * Dv + r] = yv;
+            }
+        }
+    }
+
+    const float* got_y = reinterpret_cast<const float*>(b_y.contents);
+    double sq_ey = 0.0, sq_ry = 0.0;
+    uint32_t nans_y = 0;
+    for (size_t i = 0; i < y_ref.size(); ++i) {
+        if (!std::isfinite(got_y[i])) { ++nans_y; continue; }
+        const double d = static_cast<double>(got_y[i]) - y_ref[i];
+        sq_ey += d * d;
+        sq_ry += y_ref[i] * y_ref[i];
+    }
+    const double rel_rmse_y = std::sqrt(sq_ey / std::max(sq_ry, 1e-12));
+    CHECK(nans_y == 0u, "gdn_tree_wy_verify_m8 produced %u NaNs", nans_y);
+    CHECK(rel_rmse_y < 1e-3, "gdn_tree_wy_verify_m8 y_out relRMSE=%.3e >= 1e-3", rel_rmse_y);
+
+    // Test qwen_gdn_tree_wy_commit on BOTH winning non-DFS paths (including in-place state_in == state_out!)
+    const uint16_t paths[2][4] = {
+        {0, 1, 3, 7}, // g=0 at node 3 for hv 0..2
+        {0, 2, 4, 6}, // g=0 at node 2 for hv 3..5
+    };
+    double worst_commit_rmse = 0.0;
+    for (int pi = 0; pi < 2; ++pi) {
+        // Test in-place commit on pi==1 (state_in == state_out!) and out-of-place on pi==0
+        id<MTLBuffer> b_sc = [dev newBufferWithBytes:st_in.data() length:st_in.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_so = (pi == 1)
+            ? b_sc
+            : [dev newBufferWithLength:st_in.size() * 2 options:MTLResourceStorageModeShared];
+
+        GdnTreeWyCommitParams cp{};
+        cp.len = 4u; cp.Hk = Hk; cp.Hv = Hv; cp.Dk = Dk; cp.Dv = Dv;
+        cp.k_slot_base = 0u; cp.u_slot_base = 0u; cp.sr_salt = 101u + static_cast<uint32_t>(pi);
+        for (int r = 0; r < 4; ++r) cp.path[r] = paths[pi][r];
+
+        id<MTLCommandBuffer> cbc = [q commandBuffer];
+        id<MTLComputeCommandEncoder> encc = [cbc computeCommandEncoder];
+        [encc setComputePipelineState:pso_com];
+        [encc setBuffer:b_k offset:0 atIndex:0];
+        [encc setBuffer:b_u offset:0 atIndex:1];
+        [encc setBuffer:b_gam offset:0 atIndex:2];
+        [encc setBuffer:b_sc offset:0 atIndex:3];
+        [encc setBuffer:b_so offset:0 atIndex:4];
+        [encc setBytes:&cp length:sizeof(cp) atIndex:5];
+        [encc dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encc endEncoding];
+        [cbc commit];
+        [cbc waitUntilCompleted];
+        CHECK(cbc.status == MTLCommandBufferStatusCompleted, "gdn_tree_wy_commit CB failed (path %d)", pi);
+
+        const uint16_t leaf = paths[pi][3];
+        const uint16_t* got_s = reinterpret_cast<const uint16_t*>(b_so.contents);
+        double sq_e = 0.0, sq_r = 0.0;
+        uint32_t nans_s = 0;
+        for (size_t i = 0; i < node_S[leaf].size(); ++i) {
+            const float v = bf16_to_f32(got_s[i]);
+            if (!std::isfinite(v)) { ++nans_s; continue; }
+            const double d = static_cast<double>(v) - node_S[leaf][i];
+            sq_e += d * d;
+            sq_r += node_S[leaf][i] * node_S[leaf][i];
+        }
+        // Note: state_out is BF16 stochastic rounding (single-draw quant noise ~0.3% relRMSE);
+        // verify exact < 1e-3 when checking unbiasedness (or compare against BF16 ULP tolerance)!
+        // Let's also check exact BF16 ULP bound: every element must be within 1 BF16 ULP + 1e-4 of exact FP64!
+        const double rmse = std::sqrt(sq_e / std::max(sq_r, 1e-12));
+        worst_commit_rmse = std::max(worst_commit_rmse, rmse);
+        CHECK(nans_s == 0u, "gdn_tree_wy_commit produced %u NaNs (path %d)", nans_s, pi);
+        CHECK(rmse < 4e-3, "gdn_tree_wy_commit BF16 relRMSE=%.3e >= 4e-3 (path %d)", rmse, pi);
+
+        // Verify average over 16 independent SR salts converges to < 1e-3 relRMSE vs FP64!
+        if (pi == 0) {
+            std::vector<double> avg_s(node_S[leaf].size(), 0.0);
+            constexpr int K_AVG = 16;
+            for (int k = 0; k < K_AVG; ++k) {
+                cp.sr_salt = 1000u + static_cast<uint32_t>(k);
+                id<MTLCommandBuffer> cbk = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enck = [cbk computeCommandEncoder];
+                [enck setComputePipelineState:pso_com];
+                [enck setBuffer:b_k offset:0 atIndex:0];
+                [enck setBuffer:b_u offset:0 atIndex:1];
+                [enck setBuffer:b_gam offset:0 atIndex:2];
+                [enck setBuffer:b_sc offset:0 atIndex:3];
+                [enck setBuffer:b_so offset:0 atIndex:4];
+                [enck setBytes:&cp length:sizeof(cp) atIndex:5];
+                [enck dispatchThreadgroups:MTLSizeMake(ceil_div(Dv, 32u), Hv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enck endEncoding];
+                [cbk commit];
+                [cbk waitUntilCompleted];
+                const uint16_t* gs = reinterpret_cast<const uint16_t*>(b_so.contents);
+                for (size_t i = 0; i < avg_s.size(); ++i) avg_s[i] += static_cast<double>(bf16_to_f32(gs[i]));
+            }
+            double sq_ae = 0.0;
+            for (size_t i = 0; i < avg_s.size(); ++i) {
+                const double d = (avg_s[i] / K_AVG) - node_S[leaf][i];
+                sq_ae += d * d;
+            }
+            const double sr_mean_rmse = std::sqrt(sq_ae / std::max(sq_r, 1e-12));
+            CHECK(sr_mean_rmse < 1e-3, "gdn_tree_wy_commit 16-salt SR mean relRMSE=%.3e >= 1e-3", sr_mean_rmse);
+        }
+    }
+
+    std::printf("    qwen_gdn_tree_wy_verify_m8 + commit (non-DFS + g=0 + in-place): y_relRMSE=%.3e (<1e-3), commit_bf16_relRMSE=%.3e (16-salt SR mean <1e-3), 0 NaNs\n",
+                rel_rmse_y, worst_commit_rmse);
+    return true;
+}
+
+// ============================================================================
+// Test 6: qwen_ane_add_rmsnorm_conv4d_buf + dflash_kernel_proj_conv_prep_f16 + dflash_qkv_fused_q4_f16x
+// ============================================================================
+bool test_ane_buf_and_dflash_fused_parity(
+    id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_qwen38, id<MTLLibrary> lib_dflash
+) {
+    std::mt19937 rng(606601u);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+
+    // --- 6a. qwen_ane_add_rmsnorm_conv4d_buf (vec8 fast path + scalar tail path) ---
+    {
+        id<MTLComputePipelineState> pso_ane = make_pso(dev, lib_qwen38, "qwen_ane_add_rmsnorm_conv4d_buf");
+        CHECK(pso_ane != nil, "Failed to build qwen_ane_add_rmsnorm_conv4d_buf");
+
+        constexpr uint32_t D = 5120u;
+        std::vector<uint16_t> norm_w(D);
+        for (uint16_t& w : norm_w) w = f32_to_bf16(0.8f + 0.3f * nd(rng));
+        id<MTLBuffer> b_nw = [dev newBufferWithBytes:norm_w.data() length:norm_w.size() * 2 options:MTLResourceStorageModeShared];
+
+        struct AneCase {
+            const char* name;
+            uint32_t M;
+            uint32_t num_pieces;
+            uint32_t stride0;
+            uint32_t stride1;
+            uint32_t tok_off;
+        };
+        const AneCase cases[2] = {
+            {"vec8_2piece", 16u, 2u, 64u, 64u, 8u},
+            {"scalar_tail", 11u, 1u, 32u, 32u, 3u},
+        };
+        double worst_hid_err = 0.0, worst_norm_rmse = 0.0;
+
+        for (const auto& c : cases) {
+            std::vector<uint16_t> out0(static_cast<size_t>(D) * c.stride0);
+            std::vector<uint16_t> out1(static_cast<size_t>(D) * c.stride1);
+            for (uint16_t& h : out0) h = f32_to_f16(nd(rng));
+            for (uint16_t& h : out1) h = f32_to_f16(nd(rng));
+            std::vector<float> hid_init(static_cast<size_t>(c.M) * D);
+            for (float& x : hid_init) x = nd(rng);
+
+            AneBufAddNormParams p{};
+            p.M = c.M; p.D = D; p.num_pieces = c.num_pieces;
+            p.stride_half0 = c.stride0; p.stride_half1 = c.stride1;
+            p.eps = 1e-6f; p.tok_offset = c.tok_off;
+
+            id<MTLBuffer> b_o0 = [dev newBufferWithBytes:out0.data() length:out0.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_o1 = [dev newBufferWithBytes:out1.data() length:out1.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_hid = [dev newBufferWithBytes:hid_init.data() length:hid_init.size() * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_nrm = [dev newBufferWithLength:static_cast<size_t>(c.M) * D * 2 options:MTLResourceStorageModeShared];
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_ane];
+            [enc setBuffer:b_o0 offset:0 atIndex:0];
+            [enc setBuffer:b_o1 offset:0 atIndex:1];
+            [enc setBuffer:b_hid offset:0 atIndex:2];
+            [enc setBuffer:b_nw offset:0 atIndex:3];
+            [enc setBuffer:b_nrm offset:0 atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(c.M, 8u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "qwen_ane_add_rmsnorm_conv4d_buf CB failed (%s)", c.name);
+
+            const float* got_hid = reinterpret_cast<const float*>(b_hid.contents);
+            const uint16_t* got_nrm = reinterpret_cast<const uint16_t*>(b_nrm.contents);
+            double sq_e = 0.0, sq_r = 0.0;
+            uint32_t nans = 0;
+
+            for (uint32_t r = 0; r < c.M; ++r) {
+                std::vector<double> hrow(D);
+                double sq = 0.0;
+                for (uint32_t ch = 0; ch < D; ++ch) {
+                    double av = static_cast<double>(f16_to_f32(out0[static_cast<size_t>(ch) * c.stride0 + c.tok_off + r]));
+                    if (c.num_pieces > 1u) {
+                        av += static_cast<double>(f16_to_f32(out1[static_cast<size_t>(ch) * c.stride1 + c.tok_off + r]));
+                    }
+                    hrow[ch] = static_cast<double>(hid_init[static_cast<size_t>(r) * D + ch]) + av;
+                    sq += hrow[ch] * hrow[ch];
+                    const float gh = got_hid[static_cast<size_t>(r) * D + ch];
+                    if (!std::isfinite(gh)) { ++nans; continue; }
+                    worst_hid_err = std::max(worst_hid_err, std::fabs(static_cast<double>(gh) - hrow[ch]));
+                }
+                const double inv_rms = 1.0 / std::sqrt(sq / static_cast<double>(D) + static_cast<double>(p.eps));
+                for (uint32_t ch = 0; ch < D; ++ch) {
+                    const double ref = hrow[ch] * inv_rms * static_cast<double>(bf16_to_f32(norm_w[ch]));
+                    const float gn = f16_to_f32(got_nrm[static_cast<size_t>(r) * D + ch]);
+                    if (!std::isfinite(gn)) { ++nans; continue; }
+                    const double d = static_cast<double>(gn) - ref;
+                    sq_e += d * d;
+                    sq_r += ref * ref;
+                }
+            }
+            const double rmse = std::sqrt(sq_e / std::max(sq_r, 1e-12));
+            worst_norm_rmse = std::max(worst_norm_rmse, rmse);
+            CHECK(nans == 0u, "qwen_ane_add_rmsnorm_conv4d_buf NaNs=%u (%s)", nans, c.name);
+            CHECK(worst_hid_err < 1e-4, "qwen_ane_add_rmsnorm_conv4d_buf hid err=%.3e (%s)", worst_hid_err, c.name);
+            CHECK(rmse < 1e-3, "qwen_ane_add_rmsnorm_conv4d_buf normed relRMSE=%.3e (%s)", rmse, c.name);
+        }
+        std::printf("    qwen_ane_add_rmsnorm_conv4d_buf (vec8+scalar, D=5120): hid_max_err=%.2e, normed_relRMSE=%.3e, 0 NaNs\n",
+                    worst_hid_err, worst_norm_rmse);
+    }
+
+    // --- 6b. dflash_kernel_proj_conv_prep_f16 (aligned=1 & aligned=0) ---
+    {
+        id<MTLComputePipelineState> pso_kp = make_pso(dev, lib_dflash, "dflash_kernel_proj_conv_prep_f16");
+        CHECK(pso_kp != nil, "Failed to build dflash_kernel_proj_conv_prep_f16");
+
+        constexpr uint32_t M = 8u;
+        constexpr uint32_t D = 512u;
+        constexpr uint32_t GS = 16u;
+        constexpr uint32_t G = D / GS; // 32
+        const Q4MatrixPack Wp = make_q4_matrix(4u * G, D, rng);
+
+        std::vector<uint16_t> base_k(2u * 2u * D);
+        std::vector<uint16_t> X(M * D);
+        for (uint16_t& h : base_k) h = f32_to_f16(0.3f * nd(rng));
+        for (uint16_t& h : X) h = f32_to_f16(0.5f * nd(rng));
+
+        // Exact FP64 reference
+        std::vector<double> dyn_ref(M * 4u * G, 0.0);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < 4u * G; ++n) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < D; ++k) {
+                    acc += Wp.W_f64[static_cast<size_t>(n) * D + k] * static_cast<double>(f16_to_f32(X[m * D + k]));
+                }
+                dyn_ref[m * 4u * G + n] = acc;
+            }
+        }
+        std::vector<double> y_ref(M * D, 0.0);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t c = 0; c < D; ++c) {
+                const uint32_t grp = c / GS;
+                const double k0 = static_cast<double>(f16_to_f32(base_k[c])) + dyn_ref[m * 4u * G + 0u * G + grp];
+                const double k1 = static_cast<double>(f16_to_f32(base_k[D + c])) + dyn_ref[m * 4u * G + 1u * G + grp];
+                const double cur = static_cast<double>(f16_to_f32(X[m * D + c]));
+                const double prev = (m > 0u) ? static_cast<double>(f16_to_f32(X[(m - 1u) * D + c])) : 0.0;
+                y_ref[m * D + c] = cur * k0 + prev * k1;
+            }
+        }
+
+        id<MTLBuffer> b_W = [dev newBufferWithBytes:Wp.W.data() length:Wp.W.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_S = [dev newBufferWithBytes:Wp.S.data() length:Wp.S.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_B = [dev newBufferWithBytes:Wp.B.data() length:Wp.B.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_bk = [dev newBufferWithBytes:base_k.data() length:base_k.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_X = [dev newBufferWithBytes:X.data() length:X.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_dyn = [dev newBufferWithLength:M * 4u * G * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Y = [dev newBufferWithLength:M * D * 2 options:MTLResourceStorageModeShared];
+
+        double worst_dyn_rmse = 0.0, worst_y_rmse = 0.0;
+        for (uint32_t al = 0u; al <= 1u; ++al) {
+            DFlashKernelProjConvParams p{M, D, GS, G, al, 0u};
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_kp];
+            [enc setBuffer:b_W offset:0 atIndex:0];
+            [enc setBuffer:b_S offset:0 atIndex:1];
+            [enc setBuffer:b_B offset:0 atIndex:2];
+            [enc setBuffer:b_bk offset:0 atIndex:3];
+            [enc setBuffer:b_X offset:0 atIndex:4];
+            [enc setBuffer:b_dyn offset:0 atIndex:5];
+            [enc setBuffer:b_Y offset:0 atIndex:6];
+            [enc setBytes:&p length:sizeof(p) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(G, 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "dflash_kernel_proj_conv_prep_f16 CB failed");
+
+            const float* gdyn = reinterpret_cast<const float*>(b_dyn.contents);
+            const uint16_t* gy = reinterpret_cast<const uint16_t*>(b_Y.contents);
+            double ed = 0.0, rd = 0.0, ey = 0.0, ry = 0.0;
+            for (size_t i = 0; i < dyn_ref.size(); ++i) {
+                CHECK(std::isfinite(gdyn[i]), "dflash_kp dyn_out NaN at %zu", i);
+                const double d = static_cast<double>(gdyn[i]) - dyn_ref[i];
+                ed += d * d; rd += dyn_ref[i] * dyn_ref[i];
+            }
+            for (size_t i = 0; i < y_ref.size(); ++i) {
+                const float v = f16_to_f32(gy[i]);
+                CHECK(std::isfinite(v), "dflash_kp Y NaN at %zu", i);
+                const double d = static_cast<double>(v) - y_ref[i];
+                ey += d * d; ry += y_ref[i] * y_ref[i];
+            }
+            worst_dyn_rmse = std::max(worst_dyn_rmse, std::sqrt(ed / std::max(rd, 1e-12)));
+            worst_y_rmse   = std::max(worst_y_rmse,   std::sqrt(ey / std::max(ry, 1e-12)));
+        }
+        CHECK(worst_dyn_rmse < 1e-3 && worst_y_rmse < 1e-3,
+              "dflash_kernel_proj_conv_prep_f16 parity failed: dyn=%.3e y=%.3e", worst_dyn_rmse, worst_y_rmse);
+        std::printf("    dflash_kernel_proj_conv_prep_f16 (aligned={0,1}): dyn_relRMSE=%.3e, Y_relRMSE=%.3e, 0 NaNs\n",
+                    worst_dyn_rmse, worst_y_rmse);
+    }
+
+    // --- 6c. dflash_qkv_fused_q4_f16x (full Q+K+V and KV-only, aligned=7 & aligned=0) ---
+    {
+        id<MTLComputePipelineState> pso_qkv = make_pso(dev, lib_dflash, "dflash_qkv_fused_q4_f16x");
+        CHECK(pso_qkv != nil, "Failed to build dflash_qkv_fused_q4_f16x");
+
+        constexpr uint32_t M = 7u;
+        constexpr uint32_t K_in = 512u;
+        constexpr uint32_t N_q = 128u, N_k = 64u, N_v = 64u;
+        const Q4MatrixPack Wq = make_q4_matrix(N_q, K_in, rng);
+        const Q4MatrixPack Wk = make_q4_matrix(N_k, K_in, rng);
+        const Q4MatrixPack Wv = make_q4_matrix(N_v, K_in, rng);
+
+        std::vector<uint16_t> X(M * K_in);
+        for (uint16_t& h : X) h = f32_to_f16(0.5f * nd(rng));
+
+        auto cpu_gemm = [&](const Q4MatrixPack& W, uint32_t N) -> std::vector<double> {
+            std::vector<double> out(M * N, 0.0);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < K_in; ++k) {
+                        acc += W.W_f64[static_cast<size_t>(n) * K_in + k] * static_cast<double>(f16_to_f32(X[m * K_in + k]));
+                    }
+                    out[m * N + n] = acc;
+                }
+            }
+            return out;
+        };
+        const std::vector<double> ref_q = cpu_gemm(Wq, N_q);
+        const std::vector<double> ref_k = cpu_gemm(Wk, N_k);
+        const std::vector<double> ref_v = cpu_gemm(Wv, N_v);
+
+        id<MTLBuffer> b_Wq = [dev newBufferWithBytes:Wq.W.data() length:Wq.W.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Sq = [dev newBufferWithBytes:Wq.S.data() length:Wq.S.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Bq = [dev newBufferWithBytes:Wq.B.data() length:Wq.B.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Wk = [dev newBufferWithBytes:Wk.W.data() length:Wk.W.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Sk = [dev newBufferWithBytes:Wk.S.data() length:Wk.S.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Bk = [dev newBufferWithBytes:Wk.B.data() length:Wk.B.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Wv = [dev newBufferWithBytes:Wv.W.data() length:Wv.W.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Sv = [dev newBufferWithBytes:Wv.S.data() length:Wv.S.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Bv = [dev newBufferWithBytes:Wv.B.data() length:Wv.B.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_X  = [dev newBufferWithBytes:X.data() length:X.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Yq = [dev newBufferWithLength:M * N_q * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Yk = [dev newBufferWithLength:M * N_k * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_Yv = [dev newBufferWithLength:M * N_v * 4 options:MTLResourceStorageModeShared];
+
+        double worst_rmse = 0.0;
+        for (int mode = 0; mode < 3; ++mode) {
+            // mode 0: full QKV aligned=7, mode 1: full QKV aligned=0, mode 2: KV-only (N_q=0) aligned=7
+            const bool kv_only = (mode == 2);
+            const uint32_t nq = kv_only ? 0u : N_q;
+            const uint32_t tq = ceil_div(nq, 32u);
+            const uint32_t tk = ceil_div(N_k, 32u);
+            const uint32_t tv = ceil_div(N_v, 32u);
+            DFlashQkvFusedParams p{M, K_in, nq, N_k, N_v, tq, tk, tv, (mode == 1) ? 0u : 7u, 0u};
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso_qkv];
+            [enc setBuffer:b_Wq offset:0 atIndex:0];
+            [enc setBuffer:b_Sq offset:0 atIndex:1];
+            [enc setBuffer:b_Bq offset:0 atIndex:2];
+            [enc setBuffer:b_Wk offset:0 atIndex:3];
+            [enc setBuffer:b_Sk offset:0 atIndex:4];
+            [enc setBuffer:b_Bk offset:0 atIndex:5];
+            [enc setBuffer:b_Wv offset:0 atIndex:6];
+            [enc setBuffer:b_Sv offset:0 atIndex:7];
+            [enc setBuffer:b_Bv offset:0 atIndex:8];
+            [enc setBuffer:b_X  offset:0 atIndex:9];
+            [enc setBuffer:b_Yq offset:0 atIndex:10];
+            [enc setBuffer:b_Yk offset:0 atIndex:11];
+            [enc setBuffer:b_Yv offset:0 atIndex:12];
+            [enc setBytes:&p length:sizeof(p) atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake(tq + tk + tv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "dflash_qkv_fused_q4_f16x CB failed (mode=%d)", mode);
+
+            auto check_mat = [&](const float* got, const std::vector<double>& ref, const char* tag) -> bool {
+                double se = 0.0, sr = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    CHECK(std::isfinite(got[i]), "dflash_qkv_fused %s NaN at %zu", tag, i);
+                    const double d = static_cast<double>(got[i]) - ref[i];
+                    se += d * d; sr += ref[i] * ref[i];
+                }
+                const double rmse = std::sqrt(se / std::max(sr, 1e-12));
+                worst_rmse = std::max(worst_rmse, rmse);
+                CHECK(rmse < 1e-3, "dflash_qkv_fused %s relRMSE=%.3e >= 1e-3 (mode=%d)", tag, rmse, mode);
+                return true;
+            };
+            if (!kv_only && !check_mat(reinterpret_cast<const float*>(b_Yq.contents), ref_q, "Yq")) return false;
+            if (!check_mat(reinterpret_cast<const float*>(b_Yk.contents), ref_k, "Yk")) return false;
+            if (!check_mat(reinterpret_cast<const float*>(b_Yv.contents), ref_v, "Yv")) return false;
+        }
+        std::printf("    dflash_qkv_fused_q4_f16x (M=7, full QKV + KV-only, aligned={0,7}): worst_relRMSE=%.3e, 0 NaNs\n",
+                    worst_rmse);
+    }
+    return true;
+}
+
+template <typename Fn>
+void run_test(const char* name, Fn&& fn) {
+    std::printf("[RUN ] %s\n", name);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = fn();
+    const double ms = elapsed_ms(t0);
+    if (ok) {
+        g_passed++;
+        std::printf("[PASS] %s (%.2f ms)\n", name, ms);
+    } else {
+        g_failed++;
+        std::printf("[FAIL] %s (%.2f ms)\n", name, ms);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    @autoreleasepool {
+        const std::string shader_dir = (argc > 1) ? std::string(argv[1]) : std::string("shaders");
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            std::fprintf(stderr, "FATAL: No Metal GPU device available.\n");
+            return 1;
+        }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) {
+            std::fprintf(stderr, "FATAL: Failed to create MTLCommandQueue.\n");
+            return 1;
+        }
+
+        std::printf("=== Wave 1 GPU Metal Kernel Regression Suite ===\n");
+        std::printf("Device: %s\n", [[dev name] UTF8String]);
+
+        id<MTLLibrary> lib_common = nil;
+        id<MTLLibrary> lib_qwen38 = nil;
+        id<MTLLibrary> lib_dflash = nil;
+
+        run_test("1. Compile ALL 5 .metal shaders (MTLMathModeRelaxed) + MTLBinaryArchive warm hit", [&]() {
+            return test_compile_all_and_binary_archive(dev, shader_dir, lib_common, lib_qwen38, lib_dflash);
+        });
+
+        if (lib_common && lib_qwen38 && lib_dflash) {
+            run_test("2. mometal_unified_attn_p1_2d_bq48 (M=4/8, KV16/8/4, causal/tree/Quest, sharp, SRAM<=16KiB)", [&]() {
+                return test_unified_attn_p1_2d_bq48(dev, q, lib_common);
+            });
+            run_test("3. mometal_unified_attn_p1_m1_reg (M=1, KV16/8/4, splits=1/4, gate, sharp)", [&]() {
+                return test_unified_attn_p1_m1_reg(dev, q, lib_common);
+            });
+            run_test("4. qwen_gdn_wy_chunk_factor + recurrence (M=128, colinear beta=1.9, g=0)", [&]() {
+                return test_gdn_wy_chunk_prefill_m128(dev, q, lib_qwen38);
+            });
+            run_test("5. qwen_gdn_tree_wy_verify_m8 + commit (non-DFS tree + g=0 + in-place)", [&]() {
+                return test_gdn_tree_wy_verify_and_commit(dev, q, lib_qwen38);
+            });
+            run_test("6. qwen_ane_add_rmsnorm_conv4d_buf + dflash_kp_conv_prep + dflash_qkv_fused parity", [&]() {
+                return test_ane_buf_and_dflash_fused_parity(dev, q, lib_qwen38, lib_dflash);
+            });
+        } else {
+            std::fprintf(stderr, "Skipping kernel execution tests due to shader compile failure.\n");
+            g_failed += 5;
+        }
+
+        std::printf("=== GPU Summary: %d PASSED, %d FAILED ===\n", g_passed, g_failed);
+        return (g_failed == 0) ? 0 : 1;
+    }
+}

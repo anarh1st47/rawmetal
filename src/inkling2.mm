@@ -46,7 +46,7 @@ struct MtpAttnParams {
     float eps, rope_theta, scale;
 };
 struct MtpAddNormParams { uint32_t M, D, has_res, write_sum; float eps; };
-struct MarkovPrepParams { uint32_t rank, D, step, prev_idx, V; };
+struct MarkovPrepParams { uint32_t rank, D, step, prev_idx, V, block_size; };
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
@@ -57,17 +57,54 @@ inline float bf16_bits_to_f32(uint16_t bits) {
     return f;
 }
 
+void validate_tensor(const TensorView& tv, const std::string& name, DType expected_dtype,
+                     size_t expected_elems, bool min_elems_only = false) {
+    if (!tv.valid()) {
+        throw std::runtime_error("Inkling2Model: invalid tensor " + name);
+    }
+    if (tv.dtype != expected_dtype) {
+        throw std::runtime_error("Inkling2Model: unexpected dtype for " + name);
+    }
+    const size_t elem_sz = dtype_size(expected_dtype);
+    const size_t need_bytes = expected_elems * elem_sz;
+    if (min_elems_only ? (tv.nbytes < need_bytes) : (tv.nbytes != need_bytes)) {
+        throw std::runtime_error("Inkling2Model: size mismatch for " + name +
+                                 " (got " + std::to_string(tv.nbytes) + " bytes, expected " +
+                                 (min_elems_only ? ">= " : "") + std::to_string(need_bytes) + ")");
+    }
+}
+
+void validate_tensor_bytes(const TensorView& tv, const std::string& name,
+                           DType dt1, DType dt2, size_t expected_bytes) {
+    if (!tv.valid() || (tv.dtype != dt1 && tv.dtype != dt2) || tv.nbytes != expected_bytes) {
+        throw std::runtime_error("Inkling2Model: invalid dtype/size for " + name +
+                                 " (got " + std::to_string(tv.nbytes) + " bytes, expected " +
+                                 std::to_string(expected_bytes) + ")");
+    }
+}
+
 } // namespace
 
 Inkling2Model::LinearWeight Inkling2Model::load_linear(
-    const std::string& full_key, const std::unordered_map<std::string, int>& quant_bits
+    const std::string& full_key, const std::unordered_map<std::string, int>& quant_bits,
+    uint32_t expected_out, uint32_t expected_in, bool min_out_only
 ) {
     LinearWeight lw;
     lw.w = store_.get(full_key);
+    if (!lw.w.valid() || lw.w.shape.size() != 2 || lw.w.shape[0] <= 0 || lw.w.shape[1] <= 0) {
+        throw std::runtime_error("Inkling2Model: expected non-empty 2D weight tensor for " + full_key);
+    }
     auto it = quant_bits.find(full_key);
     if (it != quant_bits.end() && store_.has(full_key + ".mtplx_scales")) {
         lw.s = store_.get(full_key + ".mtplx_scales");
         lw.b = store_.get(full_key + ".mtplx_biases");
+        if (lw.w.dtype != DType::U32 || lw.s.dtype != DType::BF16 || lw.b.dtype != DType::BF16) {
+            throw std::runtime_error("Inkling2Model: invalid quantized weight/scale/bias dtype for " + full_key);
+        }
+        if (lw.s.shape.size() != 2 || lw.b.shape.size() != 2 ||
+            lw.s.shape != lw.b.shape || lw.s.shape[0] != lw.w.shape[0]) {
+            throw std::runtime_error("Inkling2Model: scale/bias shape mismatch for " + full_key);
+        }
         lw.out_dim = static_cast<uint32_t>(lw.w.shape[0]);
         if (it->second == 8) {
             lw.kind = LinKind::Q8_G64;
@@ -78,10 +115,27 @@ Inkling2Model::LinearWeight Inkling2Model::load_linear(
         } else {
             throw std::runtime_error("Unsupported mtplx bit width for " + full_key);
         }
+        if (lw.in_dim == 0u || (lw.in_dim % 64u) != 0u ||
+            lw.s.shape[1] != static_cast<int64_t>(lw.in_dim / 64u)) {
+            throw std::runtime_error("Inkling2Model: quantized group-64 dimension mismatch for " + full_key);
+        }
     } else {
+        if (lw.w.dtype != DType::BF16) {
+            throw std::runtime_error("Inkling2Model: expected BF16 dtype for unquantized weight " + full_key);
+        }
         lw.kind = LinKind::BF16;
         lw.out_dim = static_cast<uint32_t>(lw.w.shape[0]);
         lw.in_dim  = static_cast<uint32_t>(lw.w.shape[1]);
+    }
+    if (expected_out > 0u && (min_out_only ? (lw.out_dim < expected_out) : (lw.out_dim != expected_out))) {
+        throw std::runtime_error("Inkling2Model: out_dim mismatch for " + full_key +
+                                 " (got " + std::to_string(lw.out_dim) + ", expected " +
+                                 (min_out_only ? ">= " : "") + std::to_string(expected_out) + ")");
+    }
+    if (expected_in > 0u && lw.in_dim != expected_in) {
+        throw std::runtime_error("Inkling2Model: in_dim mismatch for " + full_key +
+                                 " (got " + std::to_string(lw.in_dim) + ", expected " +
+                                 std::to_string(expected_in) + ")");
     }
     return lw;
 }
@@ -107,11 +161,11 @@ Inkling2Model::Inkling2Model(
     pso_qmm_q8_              = ctx_.pipeline("common", "qmm_q8_g64_f32");
     pso_qmm_q8_b4_           = ctx_.pipeline("common", "qmm_q8_g64_m8");
     pso_qmm_q8_tiled_        = ctx_.pipeline("common", "qmm_q8_g64_tiled");
-    pso_qmm_bf16_            = ctx_.pipeline("common", "qmm_bf16_f32");
-    pso_qmm_bf16_b4_         = ctx_.pipeline("common", "qmm_bf16_m8");
-    pso_qmm_bf16_tiled_      = ctx_.pipeline("common", "qmm_bf16_tiled");
+    pso_qmm_bf16_            = ctx_.pipeline("inkling2", "inkling_qmm_bf16_f32");
+    pso_qmm_bf16_b4_         = ctx_.pipeline("inkling2", "inkling_qmm_bf16_m8");
+    pso_qmm_bf16_tiled_      = ctx_.pipeline("inkling2", "inkling_qmm_bf16_tiled");
     pso_embed_q4_            = ctx_.pipeline("common", "embed_q4_g64_f32");
-    pso_rmsnorm_             = ctx_.pipeline("common", "rmsnorm_f32_bf16w");
+    pso_rmsnorm_             = ctx_.pipeline("inkling2", "inkling_rmsnorm_f32_bf16w");
     pso_swiglu_              = ctx_.pipeline("common", "swiglu_f32");
     pso_copy_                = ctx_.pipeline("common", "vec_copy_f32");
     pso_argmax1_             = ctx_.pipeline("common", "argmax_stage1");
@@ -202,8 +256,11 @@ Inkling2Model::Inkling2Model(
     if (head_dim_ != 128) {
         throw std::runtime_error("Inkling2Model: unsupported head_dim " + std::to_string(head_dim_) + " (expected 128)");
     }
-    if (d_rel_ <= 0 || rel_extent_ <= 0 || sliding_window_ <= 0) {
-        throw std::runtime_error("Inkling2Model: d_rel, rel_extent, and sliding_window_size must be > 0");
+    if (d_rel_ != 16) {
+        throw std::runtime_error("Inkling2Model: unsupported d_rel " + std::to_string(d_rel_) + " (expected 16)");
+    }
+    if (rel_extent_ <= 0 || sliding_window_ <= 0) {
+        throw std::runtime_error("Inkling2Model: rel_extent and sliding_window_size must be > 0");
     }
     if (attn_res_block_ <= 0) {
         throw std::runtime_error("Inkling2Model: n_layers_per_attn_res_block must be > 0");
@@ -214,14 +271,16 @@ Inkling2Model::Inkling2Model(
     if (top_k_ <= 0 || top_k_ > 8 || top_k_ > num_experts_) {
         throw std::runtime_error("Inkling2Model: num_experts_per_tok out of supported range 1..8");
     }
-    if (moe_inter_ <= 0) {
-        throw std::runtime_error("Inkling2Model: intermediate_size must be > 0");
+    if (moe_inter_ <= 0 || (moe_inter_ % 32) != 0) {
+        throw std::runtime_error("Inkling2Model: intermediate_size must be a positive multiple of 32 (got " +
+                                 std::to_string(moe_inter_) + ")");
     }
     if (core_start_ < 0 || core_end_ < core_start_ || core_end_ > num_layers_ || num_passes_ < 1) {
         throw std::runtime_error("Inkling2Model: invalid loop_config core_start/core_end/num_passes");
     }
-    if (gate_rank_ <= 0 || gate_rank_ > 64) {
-        throw std::runtime_error("Inkling2Model: gate_rank out of supported range 1..64");
+    if (gate_rank_ <= 0 || gate_rank_ > 64 || (gate_rank_ % 4) != 0) {
+        throw std::runtime_error("Inkling2Model: gate_rank must be a multiple of 4 in 1..64 (got " +
+                                 std::to_string(gate_rank_) + ")");
     }
     {
         int entry_bnd = 0, core_bnd = 0, post_bnd = 0;
@@ -240,25 +299,44 @@ Inkling2Model::Inkling2Model(
 
     // Parse optional mtplx_inkling_precision overrides
     std::unordered_map<std::string, int> quant_bits;
+    bool has_q8 = false;
     if (cfg.contains("mtplx_inkling_precision") && cfg["mtplx_inkling_precision"].is_object()) {
         for (const auto& [k, v] : cfg["mtplx_inkling_precision"].as_object()) {
-            quant_bits[k] = static_cast<int>(v["bits"].as_int(8));
+            int b = static_cast<int>(v["bits"].as_int(8));
+            quant_bits[k] = b;
+            if (b == 8) has_q8 = true;
         }
     }
 
-    // Zero-copy mmap weights (skip vision tower; keep aligned copies for any misaligned tensors
-    // since qmm_q8_g64_*/qmm_bf16_*/inkling_embed_bf16_norm require aligned uint*/ushort* pointers)
-    store_.load_dir(ctx_.device(), model_dir, {"model.visual."});
+    // Zero-copy mmap weights (skip vision tower). All inkling2.metal BF16/NVFP4/MXFP8 kernels
+    // and common.metal Q4 kernels use byte-safe packed_uchar2/packed_uchar4 loads; only keep
+    // aligned copies when Q8 weights/scales are present (common::qmm_q8_g64_* use typed uint*/ushort*).
+    store_.load_dir(ctx_.device(), model_dir, {"model.visual."},
+                    /*prefetch_now=*/true, /*allow_unaligned_q4=*/!has_q8,
+                    /*allow_unaligned_bf16=*/!has_q8);
 
     const std::string pfx = "model.llm.";
-    embed_        = load_linear(pfx + "embed.weight", quant_bits);
+    const uint32_t D_u     = static_cast<uint32_t>(hidden_size_);
+    const uint32_t q_dim_u = static_cast<uint32_t>(num_heads_ * head_dim_);
+    const uint32_t kv_dim_u = static_cast<uint32_t>(num_kv_heads_ * head_dim_);
+    const uint32_t r_dim_u = static_cast<uint32_t>(num_heads_ * d_rel_);
+    const size_t   D_sz_v  = static_cast<size_t>(hidden_size_);
+    const size_t   E_sz    = static_cast<size_t>(num_experts_);
+    const size_t   I_sz    = static_cast<size_t>(moe_inter_);
+
+    embed_        = load_linear(pfx + "embed.weight", quant_bits,
+                                static_cast<uint32_t>(vocab_size_), D_u, /*min_out_only=*/true);
     if (embed_.kind != LinKind::BF16 && embed_.kind != LinKind::Q4_G64) {
         throw std::runtime_error("Inkling2Model: unsupported embed.weight quantization (expected BF16 or Q4_G64)");
     }
     embed_norm_   = store_.get(pfx + "embed_norm.weight");
     final_norm_   = store_.get(pfx + "norm.weight");
     output_query_ = store_.get(pfx + "attn_res.output_query");
-    unembed_      = load_linear(pfx + "unembed.weight", quant_bits);
+    unembed_      = load_linear(pfx + "unembed.weight", quant_bits,
+                                static_cast<uint32_t>(unpadded_vocab_size_), D_u, /*min_out_only=*/true);
+    validate_tensor(embed_norm_,   pfx + "embed_norm.weight",    DType::BF16, D_sz_v);
+    validate_tensor(final_norm_,   pfx + "norm.weight",          DType::BF16, D_sz_v);
+    validate_tensor(output_query_, pfx + "attn_res.output_query", DType::F32, D_sz_v);
 
     // Assemble cross-pass message queries [core_size, 4, D] from main [core_size*2, D] and kv [core_size*2, D]
     int core_size = core_end_ - core_start_;
@@ -271,85 +349,129 @@ Inkling2Model::Inkling2Model(
             mq_main.nbytes < need_mq_bytes || mq_kv.nbytes < need_mq_bytes) {
             throw std::runtime_error("Inkling2Model: invalid middle_cycle_cross_pass_queries tensor dtype/size");
         }
-        const float* main_p = reinterpret_cast<const float*>(mq_main.host_ptr);
-        const float* kv_p   = reinterpret_cast<const float*>(mq_kv.host_ptr);
+        const uint8_t* main_b = mq_main.host_ptr;
+        const uint8_t* kv_b   = mq_kv.host_ptr;
+        const size_t row_bytes = D_sz_v * sizeof(float);
         msg_queries_buf_.resize(core_size);
         for (int i = 0; i < core_size; ++i) {
             std::vector<float> q4(static_cast<size_t>(4) * hidden_size_);
             // [main[i,0], kv[i,0], kv[i,1], main[i,1]]
-            std::memcpy(q4.data() + 0 * hidden_size_, main_p + (2 * i + 0) * hidden_size_, hidden_size_ * sizeof(float));
-            std::memcpy(q4.data() + 1 * hidden_size_, kv_p   + (2 * i + 0) * hidden_size_, hidden_size_ * sizeof(float));
-            std::memcpy(q4.data() + 2 * hidden_size_, kv_p   + (2 * i + 1) * hidden_size_, hidden_size_ * sizeof(float));
-            std::memcpy(q4.data() + 3 * hidden_size_, main_p + (2 * i + 1) * hidden_size_, hidden_size_ * sizeof(float));
+            std::memcpy(q4.data() + 0 * hidden_size_, main_b + static_cast<size_t>(2 * i + 0) * row_bytes, row_bytes);
+            std::memcpy(q4.data() + 1 * hidden_size_, kv_b   + static_cast<size_t>(2 * i + 0) * row_bytes, row_bytes);
+            std::memcpy(q4.data() + 2 * hidden_size_, kv_b   + static_cast<size_t>(2 * i + 1) * row_bytes, row_bytes);
+            std::memcpy(q4.data() + 3 * hidden_size_, main_b + static_cast<size_t>(2 * i + 1) * row_bytes, row_bytes);
             msg_queries_buf_[i] = ctx_.alloc_shared_copy(q4.data(), q4.size() * sizeof(float));
         }
     }
 
-    // Load 24 physical layers
+    // Load physical layers
     layers_.resize(num_layers_);
     for (int i = 0; i < num_layers_; ++i) {
         std::string lp = pfx + "layers." + std::to_string(i) + ".";
         LayerWeights& lw = layers_[i];
         lw.is_sliding  = (local_ids.count(i) > 0);
         lw.is_boundary = (i % attn_res_block_) == 0;
-        if (i > 0) lw.attn_query = store_.get(pfx + "attn_res.attn_queries." + std::to_string(i - 1));
+        if (i > 0) {
+            lw.attn_query = store_.get(pfx + "attn_res.attn_queries." + std::to_string(i - 1));
+            validate_tensor(lw.attn_query, pfx + "attn_res.attn_queries." + std::to_string(i - 1),
+                            DType::F32, (lw.is_sliding ? 1ull : 3ull) * D_sz_v);
+        }
         lw.mlp_query = store_.get(pfx + "attn_res.mlp_queries." + std::to_string(i));
+        validate_tensor(lw.mlp_query, pfx + "attn_res.mlp_queries." + std::to_string(i), DType::F32, D_sz_v);
 
         if (lw.is_sliding) {
             lw.attn_norm = store_.get(lp + "attn_norm.weight");
+            validate_tensor(lw.attn_norm, lp + "attn_norm.weight", DType::BF16, D_sz_v);
         } else {
             lw.q_input_norm = store_.get(lp + "q_input_norm.weight");
             lw.k_input_norm = store_.get(lp + "k_input_norm.weight");
             lw.v_input_norm = store_.get(lp + "v_input_norm.weight");
+            validate_tensor(lw.q_input_norm, lp + "q_input_norm.weight", DType::BF16, D_sz_v);
+            validate_tensor(lw.k_input_norm, lp + "k_input_norm.weight", DType::BF16, D_sz_v);
+            validate_tensor(lw.v_input_norm, lp + "v_input_norm.weight", DType::BF16, D_sz_v);
         }
         lw.mlp_norm = store_.get(lp + "mlp_norm.weight");
+        validate_tensor(lw.mlp_norm, lp + "mlp_norm.weight", DType::BF16, D_sz_v);
 
-        lw.wq_du     = load_linear(lp + "attn.wq_du.weight", quant_bits);
-        lw.wk_dv     = load_linear(lp + "attn.wk_dv.weight", quant_bits);
-        lw.wv_dv     = load_linear(lp + "attn.wv_dv.weight", quant_bits);
-        lw.wr_du     = load_linear(lp + "attn.wr_du.weight", quant_bits);
-        lw.sink_proj = load_linear(lp + "attn.attn_sink_proj.weight", quant_bits);
-        lw.gate_attn = load_linear(lp + "attn.gate_attn.weight", quant_bits);
-        lw.wo_ud     = load_linear(lp + "attn.wo_ud.weight", quant_bits);
+        lw.wq_du     = load_linear(lp + "attn.wq_du.weight",           quant_bits, q_dim_u,  D_u);
+        lw.wk_dv     = load_linear(lp + "attn.wk_dv.weight",           quant_bits, kv_dim_u, D_u);
+        lw.wv_dv     = load_linear(lp + "attn.wv_dv.weight",           quant_bits, kv_dim_u, D_u);
+        lw.wr_du     = load_linear(lp + "attn.wr_du.weight",           quant_bits, r_dim_u,  D_u);
+        lw.sink_proj = load_linear(lp + "attn.attn_sink_proj.weight",  quant_bits, static_cast<uint32_t>(num_heads_), D_u);
+        lw.gate_attn = load_linear(lp + "attn.gate_attn.weight",       quant_bits, q_dim_u,  D_u);
+        lw.wo_ud     = load_linear(lp + "attn.wo_ud.weight",           quant_bits, D_u,      q_dim_u);
 
         lw.q_scale   = store_.get(lp + "attn.q_l2_clip.scale");
         lw.r_scale   = store_.get(lp + "attn.rel_l2_clip.scale");
         lw.rel_basis = store_.get(lp + "attn.rel_logits_proj.proj");
+        validate_tensor(lw.q_scale,   lp + "attn.q_l2_clip.scale",      DType::BF16, static_cast<size_t>(q_dim_u));
+        validate_tensor(lw.r_scale,   lp + "attn.rel_l2_clip.scale",    DType::BF16, static_cast<size_t>(r_dim_u));
+        validate_tensor(lw.rel_basis, lp + "attn.rel_logits_proj.proj", DType::BF16, static_cast<size_t>(d_rel_) * rel_extent_);
 
         if (lw.is_sliding) {
             lw.k_sconv_w = store_.get(lp + "attn.k_sconv.weight");
             lw.v_sconv_w = store_.get(lp + "attn.v_sconv.weight");
+            validate_tensor(lw.k_sconv_w, lp + "attn.k_sconv.weight", DType::BF16, 4ull * kv_dim_u);
+            validate_tensor(lw.v_sconv_w, lp + "attn.v_sconv.weight", DType::BF16, 4ull * kv_dim_u);
         } else {
             lw.k_sconv_w        = store_.get(lp + "attn.k_sconv.static_w");
             lw.k_sconv_dyn_proj = store_.get(lp + "attn.k_sconv.weight_proj");
             lw.v_sconv_w        = store_.get(lp + "attn.v_sconv.static_w");
             lw.v_sconv_dyn_proj = store_.get(lp + "attn.v_sconv.weight_proj");
+            validate_tensor(lw.k_sconv_w,        lp + "attn.k_sconv.static_w",    DType::BF16, 4ull * kv_dim_u);
+            validate_tensor(lw.k_sconv_dyn_proj, lp + "attn.k_sconv.weight_proj", DType::BF16, 4ull * num_kv_heads_ * D_sz_v);
+            validate_tensor(lw.v_sconv_w,        lp + "attn.v_sconv.static_w",    DType::BF16, 4ull * kv_dim_u);
+            validate_tensor(lw.v_sconv_dyn_proj, lp + "attn.v_sconv.weight_proj", DType::BF16, 4ull * num_kv_heads_ * D_sz_v);
         }
         lw.attn_sconv_w = store_.get(lp + "attn_sconv.weight");
         lw.mlp_sconv_w  = store_.get(lp + "mlp_sconv.weight");
+        validate_tensor(lw.attn_sconv_w, lp + "attn_sconv.weight", DType::BF16, 4ull * D_sz_v);
+        validate_tensor(lw.mlp_sconv_w,  lp + "mlp_sconv.weight",  DType::BF16, 4ull * D_sz_v);
 
         lw.router_w    = store_.get(lp + "mlp.gate.weight");
         lw.router_bias = store_.get(lp + "mlp.gate.bias");
+        validate_tensor(lw.router_w,    lp + "mlp.gate.weight", DType::BF16, E_sz * D_sz_v);
+        validate_tensor(lw.router_bias, lp + "mlp.gate.bias",   DType::F32,  E_sz);
+
         lw.w13_w       = store_.get(lp + "mlp.experts.w13_weight");
         lw.w13_scale   = store_.get(lp + "mlp.experts.w13_weight_scale");
         lw.w2_w        = store_.get(lp + "mlp.experts.w2_weight");
         lw.w2_scale    = store_.get(lp + "mlp.experts.w2_weight_scale");
         lw.is_mxfp8    = (lw.w13_w.dtype == DType::F8_E4M3);
-        if (!lw.is_mxfp8) {
+        if (lw.is_mxfp8) {
+            validate_tensor(lw.w13_w,     lp + "mlp.experts.w13_weight",       DType::F8_E4M3, E_sz * (2ull * I_sz) * D_sz_v);
+            validate_tensor(lw.w13_scale, lp + "mlp.experts.w13_weight_scale", DType::U8,      E_sz * (2ull * I_sz) * (D_sz_v / 32ull));
+            validate_tensor(lw.w2_w,      lp + "mlp.experts.w2_weight",        DType::F8_E4M3, E_sz * D_sz_v * I_sz);
+            validate_tensor(lw.w2_scale,  lp + "mlp.experts.w2_weight_scale",  DType::U8,      E_sz * D_sz_v * (I_sz / 32ull));
+        } else {
+            validate_tensor(lw.w13_w, lp + "mlp.experts.w13_weight", DType::U8, E_sz * (2ull * I_sz) * (D_sz_v / 2ull));
+            validate_tensor_bytes(lw.w13_scale, lp + "mlp.experts.w13_weight_scale", DType::F8_E4M3, DType::U8,
+                                  E_sz * (2ull * I_sz) * (D_sz_v / 16ull));
+            validate_tensor(lw.w2_w, lp + "mlp.experts.w2_weight", DType::U8, E_sz * D_sz_v * (I_sz / 2ull));
+            validate_tensor_bytes(lw.w2_scale, lp + "mlp.experts.w2_weight_scale", DType::F8_E4M3, DType::U8,
+                                  E_sz * D_sz_v * (I_sz / 16ull));
             lw.w13_amax  = store_.get(lp + "mlp.experts.w13_weight_amax");
             lw.w13_denom = store_.get(lp + "mlp.experts.w13_weight_outer_scale_denominator");
             lw.w2_amax   = store_.get(lp + "mlp.experts.w2_weight_amax");
             lw.w2_denom  = store_.get(lp + "mlp.experts.w2_weight_outer_scale_denominator");
+            validate_tensor(lw.w13_amax,  lp + "mlp.experts.w13_weight_amax", DType::F32, E_sz);
+            validate_tensor(lw.w13_denom, lp + "mlp.experts.w13_weight_outer_scale_denominator", DType::F32, 1ull);
+            validate_tensor(lw.w2_amax,   lp + "mlp.experts.w2_weight_amax",  DType::F32, E_sz);
+            validate_tensor(lw.w2_denom,  lp + "mlp.experts.w2_weight_outer_scale_denominator",  DType::F32, 1ull);
         }
 
         if (store_.has(lp + "controllers.attn.down_weight")) {
             lw.has_controllers = true;
             const char* cnames[4] = {"attn", "k", "v", "mlp"};
+            const size_t R_sz = static_cast<size_t>(gate_rank_);
             for (int c = 0; c < 4; ++c) {
                 std::string cp = lp + "controllers." + cnames[c] + ".";
                 lw.ctrl[c].down   = store_.get(cp + "down_weight");
                 lw.ctrl[c].forget = store_.get(cp + "forget_weight");
                 lw.ctrl[c].gain   = store_.get(cp + "gain_weight");
+                validate_tensor(lw.ctrl[c].down,   cp + "down_weight",   DType::BF16, R_sz * (2ull * D_sz_v));
+                validate_tensor(lw.ctrl[c].forget, cp + "forget_weight", DType::BF16, D_sz_v * R_sz);
+                validate_tensor(lw.ctrl[c].gain,   cp + "gain_weight",   DType::BF16, D_sz_v * R_sz);
             }
         }
     }
@@ -369,7 +491,11 @@ Inkling2Model::Inkling2Model(
     }
     for (int i = core_end_; i < num_layers_; ++i) visit_order_.push_back(i);
 
-    // Allocate per-visit KV + short-conv caches (sliding kv_cap = window + 16 for overwrite-free MTP verify!)
+    // Allocate per-visit KV + short-conv caches.
+    // Sliding ring needs >= window + chunk_size - 1 slots so M=chunk_size prefill writes
+    // never overwrite live past KV slots before attention reads them (+16 MTP slack, 32-aligned = 1184).
+    const int sliding_ring_cap = ((sliding_window_ + std::max(chunk_size_, 16) + 16 + 31) / 32) * 32;
+    const int eff_sliding_cap  = std::max(1, std::min(max_seq_len_, sliding_ring_cap));
     visit_states_.resize(visit_order_.size());
     size_t kv_bytes = 0;
     size_t kv_dim = static_cast<size_t>(num_kv_heads_) * head_dim_;
@@ -377,7 +503,7 @@ Inkling2Model::Inkling2Model(
         int lidx = visit_order_[v];
         VisitState& vs = visit_states_[v];
         vs.is_sliding = layers_[lidx].is_sliding;
-        vs.kv_cap = vs.is_sliding ? (sliding_window_ + 16) : max_seq_len_;
+        vs.kv_cap = vs.is_sliding ? eff_sliding_cap : max_seq_len_;
         size_t kv_sz = static_cast<size_t>(vs.kv_cap) * kv_dim * sizeof(uint16_t);
         vs.k_cache = ctx_.alloc_private(kv_sz);
         vs.v_cache = ctx_.alloc_private(kv_sz);
@@ -402,7 +528,9 @@ Inkling2Model::Inkling2Model(
         if (std::filesystem::is_directory(resolved_mtp)) {
             resolved_mtp = resolved_mtp + "/mtp.safetensors";
         }
-        mtp_store_.load_file(ctx_.device(), resolved_mtp);
+        // DSpark MTP drafter tensors are all BF16 and consumed solely by byte-safe inkling2.metal kernels
+        mtp_store_.load_file(ctx_.device(), resolved_mtp, "", /*prefetch_now=*/true, {},
+                             /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
 
         std::set<int> mtp_local = {0, 2};
         if (tc.contains("mtp_config") && tc["mtp_config"].is_object()) {
@@ -430,32 +558,39 @@ Inkling2Model::Inkling2Model(
         if (mtp_block_size_ < 2 || mtp_block_size_ > 8) {
             throw std::runtime_error("Inkling2Model: mtp block_size out of supported range 2..8");
         }
+        // Guarantee mtp_block_size_ >= mtp_depth_ + 1 so Markov step s+1 never reads OOB of buf_mtp_normed_
+        mtp_depth_ = std::min(mtp_depth_, mtp_block_size_ - 1);
         if (mtp_inter_ <= 0 || mtp_markov_rank_ <= 0) {
             throw std::runtime_error("Inkling2Model: mtp intermediate_size and markov_rank must be > 0");
         }
-        for (int c = 0; c < 3; ++c) {
-            if (target_capture_ids_[c] < 0 || target_capture_ids_[c] >= static_cast<int>(visit_order_.size())) {
-                throw std::runtime_error("Inkling2Model: mtp target_layer_ids out of visit range");
+        for (int c = 0; c < 4; ++c) {
+            if (target_capture_ids_[c] < 0 || target_capture_ids_[c] > static_cast<int>(visit_order_.size())) {
+                throw std::runtime_error("Inkling2Model: mtp target_layer_ids[" + std::to_string(c) + "] out of visit range");
             }
         }
 
-        // Compute softmax(fuse_weight [4, 4], axis=-1) once on CPU
+        // Compute softmax(fuse_weight [4, 4], axis=-1) once on CPU (alignment-safe memcpy)
         TensorView fw = mtp_store_.get("fuse_weight");
         if (fw.dtype != DType::BF16 || !fw.host_ptr || fw.nbytes < 16u * sizeof(uint16_t)) {
             throw std::runtime_error("Inkling2Model: invalid MTP fuse_weight tensor dtype/size (expected BF16 [4, 4])");
         }
-        const uint16_t* fw_ptr = reinterpret_cast<const uint16_t*>(fw.host_ptr);
         for (int r = 0; r < 4; ++r) {
             float vals[4];
             float mx = -1e30f;
             for (int c = 0; c < 4; ++c) {
-                vals[c] = bf16_bits_to_f32(fw_ptr[r * 4 + c]);
+                uint16_t raw = 0;
+                std::memcpy(&raw, fw.host_ptr + static_cast<size_t>(r * 4 + c) * sizeof(uint16_t), sizeof(uint16_t));
+                vals[c] = bf16_bits_to_f32(raw);
                 mx = std::max(mx, vals[c]);
             }
             float sum = 0.0f;
             for (int c = 0; c < 4; ++c) { vals[c] = std::exp(vals[c] - mx); sum += vals[c]; }
             for (int c = 0; c < 4; ++c) mtp_blend_[r][c] = vals[c] / sum;
         }
+
+        const size_t mtp_R = static_cast<size_t>(mtp_markov_rank_);
+        const size_t mtp_I = static_cast<size_t>(mtp_inter_);
+        const size_t mtp_rnn_in = 2ull * mtp_R + 2ull * D_sz_v;
 
         mtp_mask_embed_         = mtp_store_.get("mask_embed");
         mtp_output_norm_        = mtp_store_.get("norm.weight");
@@ -465,6 +600,19 @@ Inkling2Model::Inkling2Model(
         mtp_markov_rnn_b_       = mtp_store_.get("markov_head.rnn_proj.bias");
         mtp_markov_hid_w_       = mtp_store_.get("markov_head.hidden_out.weight");
         mtp_markov_hid_b_       = mtp_store_.get("markov_head.hidden_out.bias");
+
+        validate_tensor(mtp_mask_embed_,         "mtp:mask_embed",                     DType::BF16, D_sz_v);
+        validate_tensor(mtp_output_norm_,        "mtp:norm.weight",                    DType::BF16, D_sz_v);
+        validate_tensor(mtp_markov_dflare_norm_, "mtp:markov_head.dflare_norm.weight", DType::BF16, D_sz_v);
+        if (!mtp_markov_w1_.valid() || mtp_markov_w1_.dtype != DType::BF16 ||
+            mtp_markov_w1_.shape.size() != 2 || mtp_markov_w1_.shape[0] <= 0 ||
+            mtp_markov_w1_.shape[1] != static_cast<int64_t>(mtp_markov_rank_)) {
+            throw std::runtime_error("Inkling2Model: invalid mtp markov_head.markov_w1.weight dtype/shape");
+        }
+        validate_tensor(mtp_markov_rnn_w_, "mtp:markov_head.rnn_proj.weight",   DType::BF16, 3ull * mtp_R * mtp_rnn_in);
+        validate_tensor(mtp_markov_rnn_b_, "mtp:markov_head.rnn_proj.bias",     DType::BF16, 3ull * mtp_R);
+        validate_tensor(mtp_markov_hid_w_, "mtp:markov_head.hidden_out.weight", DType::BF16, D_sz_v * mtp_R);
+        validate_tensor(mtp_markov_hid_b_, "mtp:markov_head.hidden_out.bias",   DType::BF16, D_sz_v);
 
         mtp_blocks_.resize(mtp_num_layers_);
         mtp_states_.resize(mtp_num_layers_);
@@ -488,9 +636,25 @@ Inkling2Model::Inkling2Model(
             bw.up_proj             = mtp_store_.get(lp + "mlp.up_proj.weight");
             bw.down_proj           = mtp_store_.get(lp + "mlp.down_proj.weight");
 
+            validate_tensor(bw.dflare_norm,         "mtp:" + lp + "dflare_norm.weight",              DType::BF16, D_sz_v);
+            validate_tensor(bw.input_layernorm,     "mtp:" + lp + "input_layernorm.weight",          DType::BF16, D_sz_v);
+            validate_tensor(bw.post_attn_layernorm, "mtp:" + lp + "post_attention_layernorm.weight", DType::BF16, D_sz_v);
+            validate_tensor(bw.q_proj,              "mtp:" + lp + "self_attn.q_proj.weight",         DType::BF16, static_cast<size_t>(q_dim_u) * D_sz_v);
+            validate_tensor(bw.k_proj,              "mtp:" + lp + "self_attn.k_proj.weight",         DType::BF16, static_cast<size_t>(kv_dim_u) * D_sz_v);
+            validate_tensor(bw.v_proj,              "mtp:" + lp + "self_attn.v_proj.weight",         DType::BF16, static_cast<size_t>(kv_dim_u) * D_sz_v);
+            validate_tensor(bw.o_proj,              "mtp:" + lp + "self_attn.o_proj.weight",         DType::BF16, D_sz_v * static_cast<size_t>(q_dim_u));
+            validate_tensor(bw.k_proj_ctx,          "mtp:" + lp + "self_attn.k_proj_ctx.weight",     DType::BF16, static_cast<size_t>(kv_dim_u) * D_sz_v);
+            validate_tensor(bw.v_proj_ctx,          "mtp:" + lp + "self_attn.v_proj_ctx.weight",     DType::BF16, static_cast<size_t>(kv_dim_u) * D_sz_v);
+            validate_tensor(bw.q_norm,              "mtp:" + lp + "self_attn.q_norm.weight",         DType::BF16, static_cast<size_t>(head_dim_));
+            validate_tensor(bw.k_norm,              "mtp:" + lp + "self_attn.k_norm.weight",         DType::BF16, static_cast<size_t>(head_dim_));
+            validate_tensor(bw.k_norm_ctx,          "mtp:" + lp + "self_attn.k_norm_ctx.weight",     DType::BF16, static_cast<size_t>(head_dim_));
+            validate_tensor(bw.gate_proj,           "mtp:" + lp + "mlp.gate_proj.weight",            DType::BF16, mtp_I * D_sz_v);
+            validate_tensor(bw.up_proj,             "mtp:" + lp + "mlp.up_proj.weight",              DType::BF16, mtp_I * D_sz_v);
+            validate_tensor(bw.down_proj,           "mtp:" + lp + "mlp.down_proj.weight",            DType::BF16, D_sz_v * mtp_I);
+
             DraftBlockState& bs = mtp_states_[b];
             bs.is_sliding = bw.is_sliding;
-            bs.kv_cap = bs.is_sliding ? sliding_window_ : max_seq_len_;
+            bs.kv_cap = bs.is_sliding ? std::max(1, std::min(max_seq_len_, sliding_window_)) : max_seq_len_;
             size_t dkv_sz = static_cast<size_t>(bs.kv_cap) * kv_dim * sizeof(uint16_t);
             bs.k_cache = ctx_.alloc_private(dkv_sz);
             bs.v_cache = ctx_.alloc_private(dkv_sz);
@@ -644,7 +808,12 @@ void Inkling2Model::encode_linear(
     id<MTLComputeCommandEncoder> enc = enc_id;
     QmmParams p{M, w.out_dim, w.in_dim, add_res ? 1u : 0u};
 
-    if (M > 8u && (w.in_dim % 32u == 0u)) {
+    // Quantized Q4_G64 / Q8_G64 tiled & m8 kernels step k0 by 64 (group size 64); require K % 64 == 0
+    const bool k_ok_tiled = (w.kind == LinKind::BF16)
+        ? ((w.in_dim % 32u) == 0u)
+        : ((w.in_dim % 64u) == 0u);
+
+    if (M > 8u && k_ok_tiled) {
         if (w.kind == LinKind::BF16) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_bf16_tiled_];
             [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
@@ -678,7 +847,7 @@ void Inkling2Model::encode_linear(
         return;
     }
 
-    if (M > 1u && (w.in_dim % 32u == 0u)) {
+    if (M > 1u && k_ok_tiled) {
         MTLSize tg = MTLSizeMake(128, 1, 1);
         MTLSize grid = MTLSizeMake(ceil_div(w.out_dim, 32u), ceil_div(M, 8u), 1);
         if (w.kind == LinKind::BF16) {
@@ -865,7 +1034,7 @@ void Inkling2Model::encode_chunk(
 
         // Capture pre-visit hidden for DSpark MTP drafter (target_layer_ids = [5, 23, 41, 48])
         if (capture_mtp) {
-            for (int c = 0; c < 3; ++c) {
+            for (int c = 0; c < 4; ++c) {
                 if (static_cast<int>(visit) == target_capture_ids_[c]) {
                     encode_copy(enc, buf_x_, 0, buf_mtp_cap_[c], 0, MD);
                 }
@@ -888,9 +1057,39 @@ void Inkling2Model::encode_chunk(
         // Attention input via Block Attention Residual (fused norm when sliding & no messages!)
         bool shared_qkv_in = false;
         if (lidx == 0) {
-            encode_rmsnorm(enc, buf_x_, 0, lw.attn_norm, buf_q_in_, 0, M);
-            shared_qkv_in = true;
-            barrier();
+            if (has_messages) {
+                // core_start_ == 0 Pass 1+: wait for buf_msg_out_, then run fused controllers on buf_x_
+                barrier();
+                id dst_bufs[3] = {buf_q_in_, buf_k_in_, buf_v_in_};
+                const TensorView* norms[3] = {
+                    lw.is_sliding ? &lw.attn_norm : &lw.q_input_norm,
+                    lw.is_sliding ? &lw.attn_norm : &lw.k_input_norm,
+                    lw.is_sliding ? &lw.attn_norm : &lw.v_input_norm
+                };
+                CtrlParams cp{M, D, static_cast<uint32_t>(gate_rank_), rms_eps_};
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_ctrl_fused_];
+                for (int s = 0; s < 3; ++s) {
+                    [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_msg_out_ offset:s * MD_bytes atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].down.buffer offset:lw.ctrl[s].down.offset atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].forget.buffer offset:lw.ctrl[s].forget.offset atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ctrl[s].gain.buffer offset:lw.ctrl[s].gain.offset atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)norms[s]->buffer offset:norms[s]->offset atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)dst_bufs[s] offset:0 atIndex:6];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                barrier();
+            } else if (lw.is_sliding) {
+                encode_rmsnorm(enc, buf_x_, 0, lw.attn_norm, buf_q_in_, 0, M);
+                shared_qkv_in = true;
+                barrier();
+            } else {
+                encode_rmsnorm(enc, buf_x_, 0, lw.q_input_norm, buf_q_in_, 0, M);
+                encode_rmsnorm(enc, buf_x_, 0, lw.k_input_norm, buf_k_in_, 0, M);
+                encode_rmsnorm(enc, buf_x_, 0, lw.v_input_norm, buf_v_in_, 0, M);
+                barrier();
+            }
         } else if (lw.is_sliding && !has_messages) {
             AttnResParams ap{M, D, static_cast<uint32_t>(n_closed), 1u, 1u, closed_stride, rms_eps_, inv_sqrt_D};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ink_attn_res_norm1_];
@@ -1383,8 +1582,14 @@ void Inkling2Model::encode_chunk(
             barrier();
         }
         if (capture_mtp) {
-            encode_copy(enc, buf_read_out_, 0, buf_mtp_cap_[3], 0, MD);
-            barrier();
+            bool copied_final = false;
+            for (int c = 0; c < 4; ++c) {
+                if (target_capture_ids_[c] == static_cast<int>(visit_order_.size())) {
+                    encode_copy(enc, buf_read_out_, 0, buf_mtp_cap_[c], 0, MD);
+                    copied_final = true;
+                }
+            }
+            if (copied_final) barrier();
         }
 
         if (verify_all_logits) {
@@ -1661,7 +1866,7 @@ void Inkling2Model::encode_mtp_propose(id enc_id, int /*anchor_token*/, int coun
 
     for (int s = 0; s < count; ++s) {
         uint32_t step_u = static_cast<uint32_t>(s);
-        MarkovPrepParams mpp{rank, D, step_u, step_u, markov_V};
+        MarkovPrepParams mpp{rank, D, step_u, step_u, markov_V, static_cast<uint32_t>(mtp_block_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_markov_prep_];
         [enc setBuffer:(id<MTLBuffer>)buf_mtp_rnn_state_ offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)mtp_markov_w1_.buffer offset:mtp_markov_w1_.offset atIndex:1];
@@ -1809,14 +2014,23 @@ int Inkling2Model::forward_greedy(int token, StepStats* stats) {
 }
 
 void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats) {
-    if (!mtp_loaded_ || mtp_depth_ + 1 > max_seq_len_ - pos_) {
+    int K = mtp_depth_; // 1..3 draft tokens; verify M = K + 1 <= 4
+    if (max_spec_tokens_ > 0) {
+        K = std::min(K, max_spec_tokens_ - 1);
+    }
+    const int rem_seq = max_seq_len_ - pos_;
+    if (rem_seq > 1) {
+        K = std::min(K, rem_seq - 1);
+    } else {
+        K = 0;
+    }
+    if (!mtp_loaded_ || K <= 0 || K + 1 > rem_seq) {
         int nxt = forward_greedy(anchor_token, stats);
         out_tokens.push_back(nxt);
         return;
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    int K = mtp_depth_; // 1..3 draft tokens; verify M = K + 1 <= 4
     int M = K + 1;
     int pre_pos = pos_;
 

@@ -10,8 +10,8 @@ namespace mi {
 
 struct AneShareLayer {
     bool ready = false;
-    id hwx_buf = nil;          // Zero-copy MTLBuffer over compiled model.hwx (shared physical pages with ANE!)
-    void* mmap_ptr = nullptr;
+    id hwx_buf = nil;          // Zero-copy MTLBuffer over compiled model.hwx (deallocator owns munmap lifetime!)
+    void* mmap_ptr = nullptr;  // Non-owning diagnostic pointer (unmapped automatically by hwx_buf deallocator)
     size_t mapped_size = 0;
     id buf_scales_offs = nil;  // float2[2*INTER + 2*n_subblocks*HID] = {scale, 1032.0f + offset} (0.0f for nf4)
     id buf_folded_norm = nil;  // bf16[HID] = post_attn_norm * inv1 (or nil if inv1 == 1.0)

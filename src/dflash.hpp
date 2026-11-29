@@ -6,10 +6,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace mi {
+
+struct DFlashMmapOwner;
 
 struct DFlashConfig {
     int num_layers = 5;
@@ -78,8 +81,8 @@ struct DFlashGpuLmHeadArgs {
     size_t   out_cands_off   = 0;
     uint32_t num_rows        = 0;   // 0 -> cfg.block_size - 1
     uint32_t v_eff           = 0;   // 0 -> cfg.vocab_size (or bounded e.g. 32768 / draft_row_count_)
-    uint32_t max_part_chunks = 122; // capacity of part_cands_buf per row (matches ceil_div(248320, 2048))
-    uint32_t top_k           = 0;   // 0 -> cfg.selector_top_k
+    uint32_t max_part_chunks = 256; // capacity of part_cands_buf per row (supports wide Max/Ultra & K=32!)
+    uint32_t top_k           = 0;   // 0 -> cfg.selector_top_k (supports 1..32, e.g. 32 for KH-BTV/CanOT2-BTV)
 };
 
 struct DFlashGpuShortlistArgs {
@@ -130,6 +133,7 @@ struct DFlashGpuSelectArgs {
     float    presence_penalty    = 0.0f;
     uint32_t fixed_mask          = 0u;  // Bidirectional inpaint: bit (pos+1) clamps proposal pos to fixed_tokens[pos+1]
     int      fixed_tokens[32]    = {};  // pre-filled token IDs indexed by block position b in [0..B-1]
+    uint32_t cand_k              = 0u;  // 0 -> cfg.selector_top_k (override e.g. 32 for K_sel=32 KH-BTV/CanOT2-BTV!)
 };
 
 class DFlashEngine {
@@ -165,7 +169,86 @@ public:
 
     // Single-CB GPU DFlash Helpers (zero CPU sync between DFlash draft, lm_head top-k, and selector!):
     static uint32_t recommended_lmhead_tgs(uint32_t v_eff, uint32_t top_k,
-                                           uint32_t max_part_chunks = 122u, int gpu_cores = 16);
+                                           uint32_t max_part_chunks = 256u, int gpu_cores = 16);
+
+    // Required scratch bytes for high-occupancy parallel RMSNorm partial sum-of-squares (can alias buf_df_o_!).
+    static size_t part_sq_bytes(uint32_t max_rows, uint32_t hidden_size) {
+        return static_cast<size_t>(max_rows) * ((static_cast<size_t>(hidden_size) + 31u) >> 5) * sizeof(float);
+    }
+
+    // Fused kernel_projection (Q4_g64 [4*G, H]) + stage=0 conv_prepare -> writes dyn [M, 4*G] & y [M, H].
+    //   Eliminates 10 dispatches & 10 barriers/round and lifts occupancy 4x (40 -> 160 TGs)!
+    //   pso_kp_conv: pipeline("dflash", "dflash_kernel_proj_conv_prep_f16")
+    void encode_kernel_proj_conv_prep(id enc,
+                                      id pso_kp_conv,
+                                      const DFlashQ4Weight& kernel_proj,
+                                      const TensorView& base_kernel,
+                                      id x_f16_buf, size_t x_f16_off,
+                                      id dyn_f32_buf, size_t dyn_f32_off,
+                                      id y_f16_buf, size_t y_f16_off,
+                                      uint32_t M) const;
+
+    // Unified 1-grid Q4_g64 Q+K+V (or KV-only when q_proj == nullptr) projection -> eliminates 10 dispatches/round!
+    //   pso_qkv_fused: pipeline("dflash", "dflash_qkv_fused_q4_f16x")
+    void encode_qkv_fused(id enc,
+                          id pso_qkv_fused,
+                          const DFlashQ4Weight* q_proj,
+                          const DFlashQ4Weight& k_proj,
+                          const DFlashQ4Weight& v_proj,
+                          id x_f16_buf, size_t x_f16_off,
+                          id yq_f32_buf, size_t yq_off,
+                          id yk_f32_buf, size_t yk_off,
+                          id yv_f32_buf, size_t yv_off,
+                          uint32_t M) const;
+
+    // Fused o_proj + stage=1 attn_conv finish + residual add + high-occupancy (160-TG) RMSNorm!
+    //   Eliminates buf_df_o_ DRAM round-trip and 8-TG norm starvation (part_sq_buf can alias buf_df_o_!).
+    //   pso_oproj_conv: pipeline("dflash", "dflash_o_proj_conv_fin_add_f16x")
+    //   pso_norm_apply: pipeline("dflash", "dflash_rmsnorm_apply_f16")
+    void encode_o_proj_conv_fin_norm(id enc,
+                                     id pso_oproj_conv,
+                                     id pso_norm_apply,
+                                     const DFlashQ4Weight& o_proj,
+                                     const TensorView& base_kernel,
+                                     const TensorView& next_norm_w,
+                                     id attn_out_f16_buf, size_t attn_out_off,
+                                     id dyn_f32_buf, size_t dyn_off,
+                                     id h_f32_buf, size_t h_off,
+                                     id part_sq_buf, size_t part_sq_off,
+                                     id y_f16_buf, size_t y_off,
+                                     uint32_t M,
+                                     uint32_t norm_row_start = 0u) const;
+
+    // High-occupancy (160-TG) Split-K reduce (1x read of partY!) + mlp_conv finish + residual add + RMSNorm!
+    //   pso_sk_conv:    pipeline("dflash", "dflash_sk_reduce_conv_fin_add_p1")
+    //   pso_norm_apply: pipeline("dflash", "dflash_rmsnorm_apply_f16")
+    void encode_sk_reduce_conv_fin_norm(id enc,
+                                        id pso_sk_conv,
+                                        id pso_norm_apply,
+                                        const TensorView& base_kernel,
+                                        const TensorView& next_norm_w,
+                                        id part_y_buf, size_t part_y_off,
+                                        id dyn_f32_buf, size_t dyn_off,
+                                        id h_f32_buf, size_t h_off,
+                                        id part_sq_buf, size_t part_sq_off,
+                                        id y_f16_buf, size_t y_off,
+                                        uint32_t M,
+                                        uint32_t sk,
+                                        uint32_t norm_row_start = 0u) const;
+
+    // High-occupancy (160-TG) Split-K reduce + RMSNorm for fc context commit (replaces 1..8-TG reducer!).
+    //   pso_sk_sq:      pipeline("dflash", "dflash_sk_reduce_sq_p1")
+    //   pso_norm_apply: pipeline("dflash", "dflash_rmsnorm_apply_f16")
+    void encode_sk_reduce_rmsnorm(id enc,
+                                  id pso_sk_sq,
+                                  id pso_norm_apply,
+                                  const TensorView& norm_w,
+                                  id part_y_buf, size_t part_y_off,
+                                  id tmp_h_f32_buf, size_t tmp_h_off,
+                                  id part_sq_buf, size_t part_sq_off,
+                                  id y_f16_buf, size_t y_off,
+                                  uint32_t M,
+                                  uint32_t sk) const;
 
     // Zero-spill full-BW bounded-V_eff / row_map Q4_g64 lm_head + exact Top-K (32k: ~0.29 ms, 248k: 1.82 ms!)
     //   pso_lmhead_q4:       pipeline("dflash", "dflash_lmhead_q4_f16x")
@@ -239,7 +322,8 @@ public:
                        const uint8_t* seen_mask = nullptr,
                        size_t seen_mask_len = 0,
                        uint32_t fixed_mask = 0u,
-                       const int* fixed_tokens = nullptr) const;
+                       const int* fixed_tokens = nullptr,
+                       int cand_k = 0) const;
 
     // Sampled CandidateSelector (T > 0):
     //   Samples n_pos draft tokens autoregressively via top_k/top_p-filtered, 0.85x-sharpened
@@ -260,7 +344,8 @@ public:
                         const uint8_t* seen_mask = nullptr,
                         size_t seen_mask_len = 0,
                         uint32_t fixed_mask = 0u,
-                        const int* fixed_tokens = nullptr) const;
+                        const int* fixed_tokens = nullptr,
+                        int cand_k = 0) const;
 
     // Optional FP32 sel_h overloads in case caller outputs float32 from hidden_proj
     void select_greedy_f32(int anchor_token,
@@ -272,7 +357,8 @@ public:
                            const uint8_t* seen_mask = nullptr,
                            size_t seen_mask_len = 0,
                            uint32_t fixed_mask = 0u,
-                           const int* fixed_tokens = nullptr) const;
+                           const int* fixed_tokens = nullptr,
+                           int cand_k = 0) const;
     void select_sampled_f32(int anchor_token,
                             const LogitCand* topk_cands,
                             const float* sel_h_f32,
@@ -287,7 +373,8 @@ public:
                             const uint8_t* seen_mask = nullptr,
                             size_t seen_mask_len = 0,
                             uint32_t fixed_mask = 0u,
-                            const int* fixed_tokens = nullptr) const;
+                            const int* fixed_tokens = nullptr,
+                            int cand_k = 0) const;
 
 private:
     bool ready_ = false;
@@ -314,14 +401,11 @@ private:
     TensorView succ_cb_tv_;
     std::vector<DFlashLayerWeights> layers_;
 
-    // Read-only CPU mmap of model.safetensors (page-aligned length for zero-copy Metal sub-range binding).
-    // BF16 projection ranges are MADV_DONTNEED'd when using cached/in-memory Q4; codebooks stay 0 B Metal wired!
-    void* mmap_ptr_ = nullptr;
-    size_t mmap_size_ = 0;      // page-aligned mmap length
-    size_t mmap_file_size_ = 0; // exact file st.st_size
+    // RAII mmap owners (shared with Metal newBufferWithBytesNoCopy deallocator blocks so ::munmap
+    // never runs while any MTLBuffer / in-flight command buffer still references backing pages).
+    std::vector<std::shared_ptr<DFlashMmapOwner>> shard_mmaps_;
     // Optional read-only MAP_SHARED mmap of disk-cached 256B-aligned Q4 arena (~/.cache/mometal/dflash/*.q4bin)
-    void* q4_mmap_ptr_ = nullptr;
-    size_t q4_mmap_size_ = 0;
+    std::shared_ptr<DFlashMmapOwner> q4_mmap_;
     const uint8_t* pred_cb_bytes_ = nullptr; // [vocab_size, selector_rank] BF16 (unaligned-safe byte ptr)
     const uint8_t* succ_cb_bytes_ = nullptr; // [vocab_size, selector_rank] BF16 (unaligned-safe byte ptr)
     uint64_t fingerprint_ = 0;

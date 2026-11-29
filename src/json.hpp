@@ -142,7 +142,6 @@ struct Json {
     }
 
     static void escape_string_into(std::string& out, std::string_view s) {
-        out.reserve(out.size() + s.size() + 2);
         out.push_back('"');
         const char* data = s.data();
         const size_t n = s.size();
@@ -174,6 +173,7 @@ struct Json {
 
     static std::string escape_string(std::string_view s) {
         std::string out;
+        out.reserve(s.size() + 2);
         escape_string_into(out, s);
         return out;
     }
@@ -494,11 +494,14 @@ private:
                         break;
                 }
                 seg_start = p_;
-                // Jump straight to next '"' or '\\' via memchr
-                const char* nq = static_cast<const char*>(std::memchr(p_, '"', static_cast<size_t>(end_ - p_)));
-                if (!nq) throw std::runtime_error("JSON: unterminated string");
-                const char* nbs = static_cast<const char*>(std::memchr(p_, '\\', static_cast<size_t>(nq - p_)));
-                p_ = nbs ? nbs : nq;
+                // Re-scan for next '"' ONLY when p_ has advanced past cached `q` (i.e. after an escaped `\"`);
+                // otherwise `q` is still the exact next quote, keeping scanning strictly O(N) instead of O(N^2)!
+                if (p_ > q) {
+                    q = static_cast<const char*>(std::memchr(p_, '"', static_cast<size_t>(end_ - p_)));
+                    if (!q) throw std::runtime_error("JSON: unterminated string");
+                }
+                const char* nbs = static_cast<const char*>(std::memchr(p_, '\\', static_cast<size_t>(q - p_)));
+                p_ = nbs ? nbs : q;
             } else {
                 ++p_;
             }
@@ -539,12 +542,18 @@ private:
             while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
         }
         std::string tmp(start, static_cast<size_t>(p_ - start));
-        if (is_float) return Json(std::strtod(tmp.c_str(), nullptr));
+        if (is_float) {
+            double d = std::strtod(tmp.c_str(), nullptr);
+            if (!std::isfinite(d)) throw std::runtime_error("JSON: number out of range");
+            return Json(d);
+        }
         errno = 0;
         char* ep = nullptr;
         long long v = std::strtoll(tmp.c_str(), &ep, 10);
         if (errno == ERANGE || ep != tmp.c_str() + tmp.size()) {
-            return Json(std::strtod(tmp.c_str(), nullptr));
+            double d = std::strtod(tmp.c_str(), nullptr);
+            if (!std::isfinite(d)) throw std::runtime_error("JSON: number out of range");
+            return Json(d);
         }
         return Json(static_cast<int64_t>(v));
     }
