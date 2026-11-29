@@ -66,7 +66,7 @@ static void print_usage() {
         "  --ane-rows N           ANE MLP batch rows per dispatch: 64|256|32 (default: auto-prefer unified r64-c4d when present)\n"
         "  --ane-layout MODE      ANE MLP tensor layout: conv4d|linear2d (default: conv4d for build-ane; alias: --ane-conv4d / --ane-linear2d)\n"
         "  --ane-share            Enable single-copy ANE-Share (default: on; auto-builds .mlmodelc natively in C++ if missing)\n"
-        "  --no-ane-share         Disable single-copy ANE-Share (GPU-only fallback without /Library/Caches/com.apple.aned)\n"
+        "  --no-ane-share         Disable single-copy ANE-Share (falls back to standard CoreML ANE; use --ane-models off --no-ane-share for pure GPU)\n"
         "  --cache-dir DIR        Enable disk-backed prefix/state cache in DIR\n"
         "  --max-disk-cache-gb N  Disk prefix cache size cap in GiB (default: 6; 0 = unlimited)\n"
         "  --model-name ID        Model ID reported by HTTP server (default: basename of --model)\n"
@@ -423,6 +423,56 @@ int main(int argc, char** argv) {
                 std::error_code ec;
                 return std::filesystem::is_directory(p, ec) && !ec;
             };
+            // When an explicit --ane-models <dir> is given with --ane-tag auto, adopt an already-built
+            // L0_mlp_p0_<tag>.mlmodelc pack in <dir> (nf4 -> lut4 -> hf4 -> any other tag) instead of
+            // ignoring it and silently building hf4 into the user's directory.
+            if (!ane_models_dir.empty() && ane_models_dir != "auto" &&
+                ane_models_dir != "off" && ane_models_dir != "none" &&
+                (ane_tag == "auto" || ane_tag.empty()) && is_dir_safe(ane_models_dir)) {
+                auto has_p0 = [&](const std::string& t) {
+                    return is_dir_safe(ane_models_dir + "/L0_mlp_p0_" + t + ".mlmodelc");
+                };
+                auto has_p1 = [&](const std::string& t) {
+                    return is_dir_safe(ane_models_dir + "/L0_mlp_p1_" + t + ".mlmodelc");
+                };
+                std::string detected_tag;
+                const char* preferred_tags[] = {"nf4", "lut4", "hf4"};
+                for (const char* t : preferred_tags) {
+                    if (has_p0(t) && has_p1(t)) { detected_tag = t; break; }
+                }
+                if (detected_tag.empty()) {
+                    for (const char* t : preferred_tags) {
+                        if (has_p0(t)) { detected_tag = t; break; }
+                    }
+                }
+                if (detected_tag.empty()) {
+                    std::vector<std::string> found_tags;
+                    std::error_code ec;
+                    const std::string pfx = "L0_mlp_p0_";
+                    const std::string sfx = ".mlmodelc";
+                    for (const auto& entry : std::filesystem::directory_iterator(ane_models_dir, ec)) {
+                        if (ec) break;
+                        std::error_code dec;
+                        if (!entry.is_directory(dec) || dec) continue;
+                        std::string fn = entry.path().filename().string();
+                        if (fn.size() > pfx.size() + sfx.size() &&
+                            fn.compare(0, pfx.size(), pfx) == 0 &&
+                            fn.compare(fn.size() - sfx.size(), sfx.size(), sfx) == 0) {
+                            found_tags.push_back(fn.substr(pfx.size(), fn.size() - pfx.size() - sfx.size()));
+                        }
+                    }
+                    std::sort(found_tags.begin(), found_tags.end());
+                    for (const auto& t : found_tags) {
+                        if (has_p1(t)) { detected_tag = t; break; }
+                    }
+                    if (detected_tag.empty() && !found_tags.empty()) {
+                        detected_tag = found_tags.front();
+                    }
+                }
+                if (!detected_tag.empty()) {
+                    ane_tag = detected_tag;
+                }
+            }
             if (!ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 &&
                 !(ane_conv4d_explicit && !ane_conv4d)) {
                 std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);

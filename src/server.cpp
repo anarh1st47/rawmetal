@@ -83,14 +83,16 @@ ssize_t recv_some_interruptible(int fd, char* buf, size_t cap,
     }
 }
 
-bool is_client_disconnected(int fd) {
+bool is_client_disconnected(int fd, bool detect_fin = false) {
     if (fd < 0) return true;
-    // Poll POLLOUT + SO_ERROR so valid TCP half-close (client shutdown(SHUT_WR) -> read-side FIN)
-    // is NOT misclassified as a dead connection. On macOS, POLLOUT sets POLLHUP/POLLERR/POLLNVAL
-    // only when the write direction is actually broken (RST / EPIPE / ECONNRESET).
+    // Always poll POLLOUT + SO_ERROR so write-side RST / EPIPE / ECONNRESET is detected immediately
+    // without misclassifying valid TCP half-close (SHUT_WR -> read-side FIN) on Connection: close sockets.
+    // When detect_fin is true (non-streaming HTTP/1.1 Connection: keep-alive requests where the client
+    // will never half-close before receiving a response), also check POLLIN + recv(MSG_PEEK) == 0 so
+    // a normal client close() (TCP FIN) is detected immediately during prefill/decode.
     pollfd pfd{};
     pfd.fd = fd;
-    pfd.events = POLLOUT;
+    pfd.events = detect_fin ? static_cast<short>(POLLOUT | POLLIN) : static_cast<short>(POLLOUT);
     pfd.revents = 0;
     int pr = poll(&pfd, 1, 0);
     if (pr < 0) {
@@ -103,6 +105,12 @@ bool is_client_disconnected(int fd) {
     socklen_t err_len = sizeof(so_err);
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) == 0 && so_err != 0) {
         return true;
+    }
+    if (detect_fin && pr > 0 && (pfd.revents & POLLIN)) {
+        char peek_byte = 0;
+        ssize_t n = recv(fd, &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
     }
     return false;
 }
@@ -248,12 +256,13 @@ bool parse_strict_chunk_hex(std::string_view line, size_t& out) {
 }
 
 bool read_http_request(int fd, std::string& method, std::string& path, std::string& body,
-                       int& err_status, std::string& err_msg) {
+                       int& err_status, std::string& err_msg, bool& client_keep_alive) {
     err_status = 0;
     err_msg.clear();
     method.clear();
     path.clear();
     body.clear();
+    client_keep_alive = false;
 
     const auto hdr_deadline = SteadyClock::now() + std::chrono::seconds(15);
     const auto body_deadline = SteadyClock::now() + std::chrono::seconds(120);
@@ -271,13 +280,31 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
             }
             return false;
         }
-        const size_t search_from = (buf.size() >= 3) ? (buf.size() - 3) : 0;
+        const size_t prev_len = buf.size();
+        const size_t search_from = (prev_len >= 3) ? (prev_len - 3) : 0;
         buf.append(tmp.data(), static_cast<size_t>(n));
         hdr_end = buf.find("\r\n\r\n", search_from);
-        if (hdr_end == std::string::npos && buf.size() > MAX_HEADER_BYTES) {
-            err_status = 431;
-            err_msg = "Request header fields too large";
-            return false;
+        if (hdr_end == std::string::npos) {
+            // Still inside request-line/headers: immediately reject bare LF (incl. \n\n smuggling)
+            // and non-trailing bare CR without waiting for \r\n\r\n, EOF, or the 15s header timeout.
+            const size_t scan_start = (prev_len > 0) ? (prev_len - 1) : 0;
+            for (size_t k = scan_start; k < buf.size(); ++k) {
+                if (buf[k] == '\n' && (k == 0 || buf[k - 1] != '\r')) {
+                    err_status = 400;
+                    err_msg = "Bare LF in HTTP request header";
+                    return false;
+                }
+                if (buf[k] == '\r' && k + 1 < buf.size() && buf[k + 1] != '\n') {
+                    err_status = 400;
+                    err_msg = "Bare CR in HTTP request header";
+                    return false;
+                }
+            }
+            if (buf.size() > MAX_HEADER_BYTES) {
+                err_status = 431;
+                err_msg = "Request header fields too large";
+                return false;
+            }
         }
     }
     if (hdr_end > MAX_HEADER_BYTES) {
@@ -333,6 +360,8 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
     size_t content_len = 0;
     bool chunked = false;
     bool expect_100 = false;
+    bool saw_conn_close = false;
+    bool saw_conn_keep_alive = false;
 
     if (first_nl != std::string_view::npos) {
         size_t pos = first_nl + 2;
@@ -398,6 +427,20 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                     err_msg = "Unsupported Expect header";
                     return false;
                 }
+            } else if (name == "connection") {
+                std::string lv = to_lower_ascii(val);
+                size_t tok_start = 0;
+                while (tok_start <= lv.size()) {
+                    size_t comma = lv.find(',', tok_start);
+                    std::string_view part = (comma == std::string::npos)
+                        ? std::string_view(lv).substr(tok_start)
+                        : std::string_view(lv).substr(tok_start, comma - tok_start);
+                    std::string tok = trim_ows(part);
+                    if (tok == "close") saw_conn_close = true;
+                    else if (tok == "keep-alive") saw_conn_keep_alive = true;
+                    if (comma == std::string::npos) break;
+                    tok_start = comma + 1;
+                }
             }
             if (nl == std::string_view::npos) break;
             pos = nl + 2;
@@ -408,6 +451,7 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
             return false;
         }
     }
+    client_keep_alive = is_http11 ? !saw_conn_close : (saw_conn_keep_alive && !saw_conn_close);
 
     const size_t body_start = hdr_end + 4;
     const size_t initial_body = buf.size() - body_start;
@@ -1926,7 +1970,8 @@ const float* run_prefill_segment(Model& model, const int* toks, int n,
 // Preemptible shadow pre-prefill handler for POST /v1/messages/prewarm (Anthropic) and POST /v1/prewarm (OpenAI).
 // Prefills in preemptible 256-token chunks while yielding immediately to any urgent inference request or disconnect,
 // saving the resulting (full or partial) prefix into the 6-slot RAM snapshot ring without evicting pinned system prefixes.
-void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bool is_anthropic) {
+void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bool is_anthropic,
+                            bool client_keep_alive = false) {
     auto send_err = [&](int status, const char* status_text, const char* anth_type, const std::string& msg) {
         if (is_anthropic) {
             Json::Object eo;
@@ -1995,7 +2040,7 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
 
     auto should_cancel = [&]() -> bool {
         return st.urgent_requests.load(std::memory_order_acquire) > 0 ||
-               is_client_disconnected(fd) ||
+               is_client_disconnected(fd, client_keep_alive) ||
                g_shutdown_requested.load(std::memory_order_relaxed);
     };
 
@@ -2344,7 +2389,8 @@ void handle_connection(ServerState& st, int fd) {
 
     std::string method, path, body, err_msg;
     int err_status = 0;
-    if (!read_http_request(fd, method, path, body, err_status, err_msg)) {
+    bool client_keep_alive = false;
+    if (!read_http_request(fd, method, path, body, err_status, err_msg, client_keep_alive)) {
         if (err_status != 0) {
             const char* stxt = (err_status == 413) ? "Payload Too Large"
                              : (err_status == 431) ? "Request Header Fields Too Large"
@@ -2476,7 +2522,7 @@ void handle_connection(ServerState& st, int fd) {
 
     // Preemptible shadow pre-prefill endpoints (Anthropic + OpenAI schemas)
     if (method == "POST" && (route == "/v1/messages/prewarm" || route == "/v1/prewarm")) {
-        handle_prewarm_request(st, fd, body, route == "/v1/messages/prewarm");
+        handle_prewarm_request(st, fd, body, route == "/v1/messages/prewarm", client_keep_alive);
         return;
     }
 
@@ -2753,6 +2799,8 @@ void handle_connection(ServerState& st, int fd) {
     AnthBlock anth_open_out = AnthBlock::NONE;
     int anth_block_idx_out = 0;
 
+    const bool detect_fin = (!stream && client_keep_alive);
+
     {
         // Serialize all GPU/Metal/vision/state access across concurrent HTTP connections
         std::unique_lock<std::mutex> infer_lk(st.infer_mtx);
@@ -2766,7 +2814,7 @@ void handle_connection(ServerState& st, int fd) {
                                          std::memory_order_relaxed);
             }
         } req_end_guard{st};
-        if (is_client_disconnected(fd) || g_shutdown_requested.load(std::memory_order_relaxed)) {
+        if (is_client_disconnected(fd, detect_fin) || g_shutdown_requested.load(std::memory_order_relaxed)) {
             return;
         }
         bool model_dirty = false;
@@ -2888,44 +2936,97 @@ void handle_connection(ServerState& st, int fd) {
 
                         const int img_tok = st.model.image_token_id();
 
-                        // Register mid-prefill disconnect/shutdown cancel hook so long prefills abort cleanly between chunks
-                        st.model.set_prefill_cancel_check([&]() -> bool {
-                            return is_client_disconnected(fd) || g_shutdown_requested.load(std::memory_order_relaxed);
-                        });
                         auto salvage_prefill_prefix = [&](int done_pos) {
                             done_pos = std::clamp(done_pos, 0, static_cast<int>(prompt_ids.size()));
+                            int salvaged_toks = 0;
                             // Never pin or keep a mid-image cut (rope_delta/image count would be misaligned); reset live state cleanly
                             if (is_mid_image_cut(prompt_ids, img_tok, done_pos)) {
                                 st.model.reset();
                                 st.state_tokens.clear();
                                 st.state_image_hashes.clear();
                                 st.cached_position.store(0, std::memory_order_relaxed);
-                                model_dirty = false;
-                                return;
-                            }
-                            const size_t done_imgs = std::min(req_image_hashes.size(),
-                                                              reused_images + count_images_in_span(prompt_ids, req_image_hashes, img_tok, start_idx, done_pos));
-                            st.state_tokens.assign(prompt_ids.begin(), prompt_ids.begin() + done_pos);
-                            st.state_image_hashes.assign(req_image_hashes.begin(), req_image_hashes.begin() + done_imgs);
-                            st.cached_position.store(st.model.position(), std::memory_order_relaxed);
-                            if (done_pos >= 32 && done_pos == st.model.position()) {
-                                st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
+                            } else {
+                                const size_t done_imgs = std::min(req_image_hashes.size(),
+                                                                  reused_images + count_images_in_span(prompt_ids, req_image_hashes, img_tok, start_idx, done_pos));
+                                st.state_tokens.assign(prompt_ids.begin(), prompt_ids.begin() + done_pos);
+                                st.state_image_hashes.assign(req_image_hashes.begin(), req_image_hashes.begin() + done_imgs);
+                                st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+                                if (done_pos >= 32 && done_pos == st.model.position()) {
+                                    st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
+                                }
+                                salvaged_toks = done_pos;
                             }
                             model_dirty = false;
+                            std::fprintf(stderr, "[req] prefill cancelled salvaged=%d tok (prompt=%zu, cached=%d[%s], api=%s)\n",
+                                         salvaged_toks, prompt_ids.size(), start_idx, restore_src,
+                                         is_anthropic ? "anthropic" : (is_chat ? "openai" : "completions"));
+                            std::fflush(stderr);
                         };
 
-                        const size_t new_pf_toks = prompt_ids.size() - static_cast<size_t>(start_idx);
-                        std::fprintf(stderr, "[req] prefill prompt=%zu (cached=%d[%s], new=%zu, tools=%zu, stream=%d, api=%s)...\n",
-                                     prompt_ids.size(), start_idx, restore_src, new_pf_toks, tools_json.size(),
-                                     stream ? 1 : 0, is_anthropic ? "anthropic" : (is_chat ? "openai" : "completions"));
-                        std::fflush(stderr);
+                        // Flush HTTP 200 SSE headers BEFORE prefill starts (all validation/tokenization/images
+                        // have already succeeded) so periodic `: keep-alive\n\n` pings during long prefills
+                        // immediately elicit TCP RST/EPIPE on normal client close() (TCP FIN) while keeping
+                        // valid SHUT_WR half-closed streaming clients and reverse proxies alive.
+                        auto last_sse_send = SteadyClock::now();
+                        bool prefill_aborted = false;
+                        if (is_client_disconnected(fd, detect_fin) || g_shutdown_requested.load(std::memory_order_relaxed)) {
+                            conn_ok = false;
+                            salvage_prefill_prefix(start_idx);
+                            prefill_aborted = true;
+                        } else if (stream && !headers_sent) {
+                            std::string sse_hdr =
+                                "HTTP/1.1 200 OK\r\n"
+                                "Content-Type: text/event-stream\r\n"
+                                "Cache-Control: no-cache\r\n";
+                            if (!st.cfg.cors_origin.empty()) {
+                                sse_hdr += "Access-Control-Allow-Origin: " + st.cfg.cors_origin + "\r\n";
+                            }
+                            sse_hdr += "Connection: close\r\n\r\n";
+                            if (!send_all_timeout(fd, sse_hdr.data(), sse_hdr.size(), 5000)) {
+                                conn_ok = false;
+                                salvage_prefill_prefix(start_idx);
+                                prefill_aborted = true;
+                            } else {
+                                headers_sent = true;
+                                last_sse_send = SteadyClock::now();
+                            }
+                        }
+
+                        // Register mid-prefill disconnect/shutdown cancel hook so long prefills abort cleanly
+                        // on both TCP RST and normal client close() (TCP FIN) without breaking SHUT_WR.
+                        auto check_prefill_cancel = [&]() -> bool {
+                            if (g_shutdown_requested.load(std::memory_order_relaxed)) return true;
+                            if (is_client_disconnected(fd, detect_fin)) {
+                                conn_ok = false;
+                                return true;
+                            }
+                            if (stream && headers_sent) {
+                                auto now = SteadyClock::now();
+                                if (now - last_sse_send >= std::chrono::milliseconds(200)) {
+                                    if (!send_all_timeout(fd, ": keep-alive\n\n", 14, 50)) {
+                                        conn_ok = false;
+                                        return true;
+                                    }
+                                    last_sse_send = now;
+                                }
+                            }
+                            return false;
+                        };
+                        st.model.set_prefill_cancel_check(check_prefill_cancel);
 
                         int cur_pos = start_idx;
                         int max_cache_created_pos = start_idx;
                         size_t img_cursor = 0;
-                        bool prefill_aborted = false;
+                        if (!prefill_aborted) {
+                            const size_t new_pf_toks = prompt_ids.size() - static_cast<size_t>(start_idx);
+                            std::fprintf(stderr, "[req] prefill prompt=%zu (cached=%d[%s], new=%zu, tools=%zu, stream=%d, api=%s)...\n",
+                                         prompt_ids.size(), start_idx, restore_src, new_pf_toks, tools_json.size(),
+                                         stream ? 1 : 0, is_anthropic ? "anthropic" : (is_chat ? "openai" : "completions"));
+                            std::fflush(stderr);
+                        }
                         for (const auto& cut : merged_cuts) {
-                            if (is_client_disconnected(fd) || g_shutdown_requested.load(std::memory_order_relaxed)) {
+                            if (prefill_aborted) break;
+                            if (check_prefill_cancel()) {
                                 salvage_prefill_prefix(cur_pos);
                                 prefill_aborted = true;
                                 break;
@@ -2957,7 +3058,7 @@ void handle_connection(ServerState& st, int fd) {
                             }
                         }
 
-                        if (!prefill_aborted && (is_client_disconnected(fd) || g_shutdown_requested.load(std::memory_order_relaxed))) {
+                        if (!prefill_aborted && check_prefill_cancel()) {
                             salvage_prefill_prefix(cur_pos);
                             prefill_aborted = true;
                         }
@@ -3012,8 +3113,7 @@ void handle_connection(ServerState& st, int fd) {
                                 std::chrono::system_clock::now().time_since_epoch()).count();
 
                             conn_ok = true;
-                            auto last_sse_send = SteadyClock::now();
-                            if (stream) {
+                            if (stream && !headers_sent) {
                                 std::string sse_hdr =
                                     "HTTP/1.1 200 OK\r\n"
                                     "Content-Type: text/event-stream\r\n"
@@ -3095,7 +3195,7 @@ void handle_connection(ServerState& st, int fd) {
                             auto send_anth_event = [&](const char* event_name, Json::Object payload) -> bool {
                                 if (!conn_ok) return false;
                                 if (!stream) {
-                                    if (is_client_disconnected(fd)) {
+                                    if (is_client_disconnected(fd, detect_fin)) {
                                         conn_ok = false;
                                         return false;
                                     }
@@ -3132,7 +3232,7 @@ void handle_connection(ServerState& st, int fd) {
                             auto send_sse_delta = [&](Json::Object delta) -> bool {
                                 if (!conn_ok) return false;
                                 if (!stream) {
-                                    if (is_client_disconnected(fd)) {
+                                    if (is_client_disconnected(fd, detect_fin)) {
                                         conn_ok = false;
                                         return false;
                                     }
@@ -3566,7 +3666,7 @@ void handle_connection(ServerState& st, int fd) {
                             };
 
                             bool first_emitted = false;
-                            if (conn_ok && is_client_disconnected(fd)) {
+                            if (conn_ok && is_client_disconnected(fd, detect_fin)) {
                                 conn_ok = false;
                             }
                             bool keep_going = (conn_ok && eff_max_tokens > 0) ? emit_tok(next_tok, first_emitted) : false;
@@ -3574,7 +3674,7 @@ void handle_connection(ServerState& st, int fd) {
                             const int spec_max_batch = std::max(8, st.model.mtp_depth() + 1);
                             while (keep_going) {
                                 if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
-                                if (is_client_disconnected(fd)) {
+                                if (is_client_disconnected(fd, detect_fin)) {
                                     conn_ok = false;
                                     break;
                                 }
@@ -3582,7 +3682,7 @@ void handle_connection(ServerState& st, int fd) {
                                 if (stream && (mode == OutMode::TOOL_CALL || !stop_buf.empty() || !pending.empty())) {
                                     auto now = SteadyClock::now();
                                     if (now - last_sse_send >= std::chrono::seconds(1)) {
-                                        if (!send_str(fd, ": keep-alive\n\n")) {
+                                        if (!send_all_timeout(fd, ": keep-alive\n\n", 14, 250)) {
                                             conn_ok = false;
                                             break;
                                         }
@@ -3841,7 +3941,7 @@ void handle_connection(ServerState& st, int fd) {
 
                 conn_ok = send_str(fd, deferred_final_sse);
             }
-        } else if (conn_ok && !is_client_disconnected(fd)) {
+        } else if (conn_ok && !is_client_disconnected(fd, detect_fin)) {
             Json::Array content_blocks;
             for (const auto& blk : anth_blocks_out) {
                 if (blk.kind == AnthOutBlock::Kind::THINKING) {
@@ -3941,7 +4041,7 @@ void handle_connection(ServerState& st, int fd) {
                 deferred_final_sse += "data: [DONE]\n\n";
                 conn_ok = send_str(fd, deferred_final_sse);
             }
-        } else if (conn_ok && !is_client_disconnected(fd)) {
+        } else if (conn_ok && !is_client_disconnected(fd, detect_fin)) {
             Json::Object ch;
             ch["index"] = 0;
             ch["finish_reason"] = finish_reason_out;
