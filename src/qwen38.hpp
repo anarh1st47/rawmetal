@@ -795,7 +795,7 @@ private:
     void encode_dflash_draft_step(id enc, int start_pos, const DFlashInpaintArgs* inpaint = nullptr);
     void begin_decode_turn_if_needed();
     void forward_dflash_impl(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats);
-    void ensure_wide_dag_buffers(uint32_t cap_m, bool need_cands, bool need_boundary);
+    void ensure_wide_dag_buffers(uint32_t cap_m, bool need_cands, bool need_boundary, bool need_logits = true);
     void encode_wide_dag_attn_gdn_subdag(id enc, int layer_idx, id hid_buf, const WideDag& dag,
                                          const HlDfsPlan& hl_plan, uint32_t node_start, uint32_t node_count,
                                          int pre_pos, uint32_t sub_min_q, uint32_t sub_max_kv, bool skip_input_norm);

@@ -2714,10 +2714,20 @@ public:
             OnlineTempCalibrator::apply_beta_rescaling(q0, temp_cal->get(0), q0);
             q0_can_reuse_sampled = false;
         }
+        float q0_pre_hpyp_top1 = 0.0f;
+        if (has_q0) {
+            int pre_id[1]{};
+            float pre_p[1]{};
+            if (extract_sorted_modes(q0, pre_id, pre_p, 1) > 0) {
+                q0_pre_hpyp_top1 = pre_p[0];
+            }
+        }
+        bool h0_trusted_for_sizing = false;
         if (suffix_cache != nullptr && token_history != nullptr) {
             const HpypSuffixDist h0 = suffix_cache->lookup_hpyp_dist(
                 *token_history, root_tok, nullptr, 0, cursor_hint, cursor_from_sess, 16);
             if (h0.n_cands > 0 && h0.best_match_len >= 4) {
+                h0_trusted_for_sizing = (h0.best_match_len >= 8 || h0.cursor_locked);
                 if (has_q0) {
                     res.root_hpyp_weight = fuse_dflash_hpyp_dist(
                         q0, h0, q0, (sampled && sampler) ? sampler : nullptr, 4);
@@ -2750,6 +2760,12 @@ public:
         if (n_q0_modes <= 0) return res;
         const float q0_top1 = q0_probs[0];
         const float q0_top2 = (n_q0_modes >= 2) ? q0_probs[1] : 0.0f;
+        // Gate root HPYP top-1 inflation in M_budget sizing unless match >= 8 tokens or cursor-locked
+        // (prevents spurious 4-7 tok repo boilerplate collisions at 128k from forcing M=8!).
+        const float q0_sizing_top1 =
+            (res.root_hpyp_weight > 0.0f && q0_pre_hpyp_top1 > 0.0f && !h0_trusted_for_sizing)
+                ? std::min(q0_top1, q0_pre_hpyp_top1)
+                : q0_top1;
 
         // 2. Exact BTV-Sequoia M_budget selection across [M_min .. M_max] with BTV depth pricing bonus.
         //    CRITICAL LOSSLESSNESS INVARIANT (T > 0): When `sampled == true`, NEVER read
@@ -2757,20 +2773,32 @@ public:
         //    conditioned on the realized draw `X_0 = dflash_dists[0].sampled_id`! Root `M_budget`,
         //    `mode`, and `root_k` MUST depend solely on pre-draw `q0`, `extra_det_toks`, `T_ms`,
         //    and prior-round `est_accept_rate` (0.0000 statistical bias).
+        const bool is_greedy_pq = (!sampled || !sampler || forced_mode == BtvTreeMode::GREEDY_PQ);
         const bool has_est_alpha = (est_accept_rate > 0.02f && est_accept_rate < 0.99f && std::isfinite(est_accept_rate));
+        const float cal_scale_greedy = (!sampled && has_est_alpha)
+            ? std::clamp(est_accept_rate / std::max(q0_sizing_top1, 0.15f), 0.45f, 1.0f)
+            : 1.0f;
         double alpha_d[16]{};
         for (int d = 0; d < len; ++d) {
-            float qm = (d == 0) ? q0_top1
+            float qm = (d == 0) ? q0_sizing_top1
                 : ((!sampled && dflash_dists && dflash_dists[d].count > 0u)
                        ? static_cast<float>(safe_clamp(static_cast<double>(dflash_dists[d].q_top1), 0.05, 0.99))
-                       : static_cast<float>(std::max(0.10, static_cast<double>(q0_top1) * std::pow(0.92, static_cast<double>(d)))));
+                       : static_cast<float>(std::max(0.10, static_cast<double>(q0_sizing_top1) * std::pow(0.92, static_cast<double>(d)))));
             double a = sampled ? safe_clamp(1.0 - 0.45 * (1.0 - static_cast<double>(qm)), 0.08, 0.98)
                                : safe_clamp(static_cast<double>(qm), 0.05, 0.99);
-            if (sampled && has_est_alpha) {
-                // Blend caller's online empirical acceptance rate with observable pre-draw q0 sharpness!
-                const double depth_decay = std::pow(0.97, static_cast<double>(d));
-                const double emp_a = safe_clamp(static_cast<double>(est_accept_rate) * depth_decay, 0.05, 0.98);
-                a = 0.70 * emp_a + 0.30 * a;
+            if (has_est_alpha) {
+                if (sampled) {
+                    // Blend caller's online empirical acceptance rate with observable pre-draw q0 sharpness!
+                    const double depth_decay = std::pow(0.97, static_cast<double>(d));
+                    const double emp_a = safe_clamp(static_cast<double>(est_accept_rate) * depth_decay, 0.05, 0.98);
+                    a = 0.70 * emp_a + 0.30 * a;
+                } else {
+                    // T == 0: cap optimistic d>=0 probs using online empirical acceptance rate!
+                    const double depth_decay = std::pow(0.96, static_cast<double>(d));
+                    const double emp_a = safe_clamp(static_cast<double>(est_accept_rate) * depth_decay, 0.05, 0.98);
+                    const double scaled_a = safe_clamp(a * static_cast<double>(cal_scale_greedy), 0.05, 0.98);
+                    a = (d == 0) ? scaled_a : std::min(scaled_a, 0.65 * emp_a + 0.35 * scaled_a);
+                }
             }
             if (sampled && d >= 1) {
                 // BTV downstream rescue bonus prevents premature depth 7 -> 5 truncation
@@ -2805,12 +2833,12 @@ public:
             out_ot2 = out_lin;
             if (m < 3u || n_q0_modes < 2) return;
             const double a0 = alpha_d[0];
-            const double q1m = static_cast<double>(q0_top1);
+            const double q1m = static_cast<double>(q0_sizing_top1);
             // KH-BTV: mode s_0 (len = 1 + extra_p) + residual X_K (len = 1 + extra_s)
             const int rem_kh = rem - 2;
             const int extra_p = (rem_kh <= 1) ? rem_kh : std::min(len - 1, (rem_kh * 2 + 2) / 3);
             const int extra_s = rem_kh - extra_p;
-            const double p_s0 = sampled ? q1m : q1m;
+            const double p_s0 = q1m;
             const double p_xk = sampled ? std::min(1.0 - p_s0, (1.0 - q1m) * std::min(0.98, a0 + 0.12 * q1m))
                                         : static_cast<double>(q0_top2);
             out_kh = 1.0 + p_s0 * chain_tail_yield(extra_p, 1.0) + p_xk * chain_tail_yield(extra_s, 0.92);
@@ -2825,7 +2853,7 @@ public:
         };
 
         uint32_t M_budget = cap;
-        if (T_ms != nullptr) {
+        if (T_ms != nullptr && !is_greedy_pq) {
             double best_tp = -1.0;
             double best_el = 1.0;
             uint32_t best_m = lo;
@@ -2834,7 +2862,7 @@ public:
                 if (!(tm > 1e-9)) continue;
                 double e_lin = 1.0, e_kh = 1.0, e_ot2 = 1.0;
                 eval_mode_yields(m, e_lin, e_kh, e_ot2);
-                const double el = sampled ? std::max({e_lin, e_kh, e_ot2}) : std::max(e_lin, e_kh);
+                const double el = std::max({e_lin, e_kh, e_ot2});
                 const double tp = el / tm;
                 if (tp > best_tp + 1e-12 || (std::fabs(tp - best_tp) <= 1e-12 && m > best_m)) {
                     best_tp = tp;
@@ -2850,7 +2878,7 @@ public:
             res.dp.best_m = cap;
         }
 
-        if (M_budget <= 1u) {
+        if (!is_greedy_pq && M_budget <= 1u) {
             return res; // Zero-waste M=1 skip!
         }
 
@@ -2923,14 +2951,17 @@ public:
             return ok && out_q.count > 0u;
         };
 
-        // 3. T == 0 Dynamic Best-First PQ Tree Expansion
-        if (!sampled || !sampler || forced_mode == BtvTreeMode::GREEDY_PQ) {
+        // 3. T == 0 Dynamic Best-First PQ Tree Expansion + Exact Post-PQ Submodular M* Selection!
+        //    Expands the best-first PQ up to `cap` using empirically calibrated joint probabilities,
+        //    tracks exact cumulative expected tokens `cum_el[m]`, selects `M* = argmax_{m in [lo..n]} cum_el[m]/T_ms[m]`,
+        //    and truncates `dst.n_nodes = M*` (exact SubmodularTreeDP::solve optimality for M=4 vs M=8!).
+        if (is_greedy_pq) {
             res.selected_mode = BtvTreeMode::GREEDY_PQ;
             struct Frontier {
                 int16_t parent_dag;
                 int32_t tok;
                 int     depth;       // DAG depth of candidate (1..len)
-                float   joint_p;
+                float   joint_p;     // Empirically calibrated reach probability for PQ order & cum_el
                 uint8_t bid;
                 bool    is_spine;
             };
@@ -2949,21 +2980,36 @@ public:
                 front[n_front++] = Frontier{par, tok, depth, jp, bid, sp};
             };
 
+            // Root probability calibration: prevent untrusted 4-7 tok HPYP hits or overconfident q0
+            // from inflating cum_el[m] and biasing M_budget toward M=8 at 128k.
+            const float hpyp_root_cap =
+                (res.root_hpyp_weight > 0.0f && q0_pre_hpyp_top1 > 0.0f && !h0_trusted_for_sizing && q0_top1 > 1e-6f)
+                    ? std::min(1.0f, q0_pre_hpyp_top1 / q0_top1)
+                    : 1.0f;
+            const float root_jp_scale = cal_scale_greedy * hpyp_root_cap;
+
             // Seed root frontier from extra_det_toks + q0 top modes
             int seed_bid = 0;
             if (extra_det_toks && num_extra_det > 0) {
+                const float det_base = h0_trusted_for_sizing
+                    ? 0.90f
+                    : std::clamp(q0_sizing_top1 * cal_scale_greedy + 0.03f, 0.35f, 0.85f);
                 for (int i = 0; i < num_extra_det && i < 4; ++i) {
                     if (extra_det_toks[i] >= 0) {
-                        push_front(0, extra_det_toks[i], 1, 0.95f - 0.05f * static_cast<float>(i),
+                        push_front(0, extra_det_toks[i], 1,
+                                   std::max(0.10f, det_base - 0.05f * static_cast<float>(i)),
                                    static_cast<uint8_t>(seed_bid++), i == 0);
                     }
                 }
             }
             for (int i = 0; i < std::min(n_q0_modes, 6); ++i) {
-                push_front(0, q0_ids[i], 1, q0_probs[i], static_cast<uint8_t>(i), i == 0);
+                push_front(0, q0_ids[i], 1, q0_probs[i] * root_jp_scale, static_cast<uint8_t>(i), i == 0);
             }
 
-            while (dst.n_nodes < M_budget && n_front > 0) {
+            double cum_el[WIDE_DAG_MAX_NODES + 1]{};
+            cum_el[1] = 1.0;
+
+            while (dst.n_nodes < cap && n_front > 0) {
                 int best_i = 0;
                 for (int i = 1; i < n_front; ++i) {
                     if (front[i].joint_p > front[best_i].joint_p) best_i = i;
@@ -2975,22 +3021,59 @@ public:
                 const int32_t nid = dst.add_node(
                     cur.tok, cur.parent_dag, false, -1, cur.bid, cur.joint_p, DRAFT_NODE_DET, 0u);
                 if (nid < 0) break;
+                cum_el[dst.n_nodes] = cum_el[dst.n_nodes - 1u] + static_cast<double>(cur.joint_p);
 
-                if (cur.depth < len && dst.n_nodes < M_budget) {
+                if (cur.depth < len && dst.n_nodes < cap) {
                     DraftDist cq{};
                     bool dummy_reuse = false;
                     if (fetch_child_dist(cur.depth, nid, cur.is_spine, false, cq, dummy_reuse)) {
                         int c_ids[4]{};
                         float c_probs[4]{};
                         const int nc = extract_sorted_modes(cq, c_ids, c_probs, 4);
+                        // Empirically calibrate depth >= 1 step probabilities so overconfident rollouts
+                        // cannot over-estimate marginal value of nodes 5..8 at 128k!
+                        float step_scale = 1.0f;
+                        if (nc > 0 && has_est_alpha) {
+                            const float d_emp = std::clamp(
+                                est_accept_rate * std::pow(0.96f, static_cast<float>(cur.depth)), 0.05f, 0.98f);
+                            const float c_top = std::max(c_probs[0], 0.10f);
+                            const float target_top = std::min(
+                                c_top * cal_scale_greedy,
+                                0.65f * d_emp + 0.35f * c_top * cal_scale_greedy);
+                            step_scale = std::clamp(target_top / c_top, 0.35f, 1.0f);
+                        }
                         for (int k = 0; k < nc; ++k) {
                             push_front(static_cast<int16_t>(nid), c_ids[k], cur.depth + 1,
-                                       cur.joint_p * c_probs[k], cur.bid, cur.is_spine && (k == 0));
+                                       cur.joint_p * c_probs[k] * step_scale, cur.bid, cur.is_spine && (k == 0));
                         }
                     }
                 }
             }
+
+            const uint32_t n_built = dst.n_nodes;
+            uint32_t best_m = n_built;
+            double best_el = cum_el[n_built];
+            double best_tp = (T_ms && T_ms[n_built] > 0.0f) ? (best_el / static_cast<double>(T_ms[n_built])) : best_el;
+            if (T_ms != nullptr && n_built >= 1u) {
+                const uint32_t m_lo = std::min(lo, n_built);
+                best_tp = -1.0;
+                best_m = m_lo;
+                for (uint32_t m = m_lo; m <= n_built; ++m) {
+                    const double tm = static_cast<double>(T_ms[m]);
+                    if (!(tm > 1e-9)) continue;
+                    const double tp = cum_el[m] / tm;
+                    if (tp > best_tp + 1e-12 || (std::fabs(tp - best_tp) <= 1e-12 && m > best_m)) {
+                        best_tp = tp;
+                        best_el = cum_el[m];
+                        best_m = m;
+                    }
+                }
+                // Prefix [0..best_m-1] is strictly topologically closed (parent[u] < u, mask64 bits <= u).
+                dst.n_nodes = best_m;
+            }
             res.dp.best_m = dst.n_nodes;
+            res.dp.best_expected_emit = best_el;
+            res.dp.best_tps = best_tp;
             return res;
         }
 

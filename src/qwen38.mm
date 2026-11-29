@@ -207,6 +207,8 @@ static inline uint32_t choose_split_kv(
     const uint32_t S_hard_max = std::min({128u, S_ws_max, S_tile_max});
     if (S_hard_max <= 1u) return 1u;
 
+    // 4 TGs/core (160 slots on M4 Max -> ns=40) is empirically optimal for both BQ=24 and BQ=48
+    // (live M4 Max bq48 128k sweep: ns=40 = 39.3 ms/16L vs ns=20 = 60.7 ms/16L, 1.54x faster).
     const uint32_t target_slots = 4u * std::max(1u, gpu_cores);
     if (G_q >= 2u * target_slots) return 1u;
 
@@ -4508,7 +4510,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
                 double t24 = static_cast<double>((g + 23) / 24) * 68.0;
                 return (std::min(t16, t24) + 4.0) * gpu_mlp_bw_scale;
             }
-            return static_cast<double>((g + 31) / 32) * 106.0 * gpu_mlp_tile_scale;
+            return static_cast<double>((g + 31) / 32) * 78.0 * gpu_mlp_tile_scale;
         };
         auto pick_best_ane = [&](int m, bool is_gdn) -> int {
             if (ane_prefill_thermal_throttled_ && m <= ane_max_half) {
@@ -4517,7 +4519,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
             const int q_max = std::min(max_q, (m + blk - 1) / blk);
             const double frac = is_gdn ? gdn_frac : fa_frac;
             const double t_nonmlp = is_gdn
-                ? ((140.0 + 0.72 * static_cast<double>(m)) * gdn_scale)
+                ? ((120.0 + 0.57 * static_cast<double>(m)) * gdn_scale)
                 : ((15.0 + 0.29 * static_cast<double>(m)) * fa_lin_scale + 0.034 * static_cast<double>(m) * pos_k * fa_quad_scale);
             double best_wall = 1e18;
             int best_a = std::min(m, ane_max_half);
@@ -4525,7 +4527,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
                 const int a = std::min(m, q * blk);
                 const int g = m - a;
                 if (g > 128) continue;
-                const double t_ane = frac * static_cast<double>(q) * 137.5 * ane_scale;
+                const double t_ane = frac * static_cast<double>(q) * (130.0 + 4.5 * static_cast<double>(q)) * ane_scale;
                 const double t_gpu = t_nonmlp + frac * est_tail_mlp_h(g);
                 const double wall  = std::max(t_ane, t_gpu);
                 if (wall + 0.5 < best_wall) {
@@ -5083,7 +5085,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
         for (int L = 0; L < num_layers_; ++L) {
             if (layers_[L].is_linear) { L_gdn0 = L; break; }
         }
-        const double gdn_thresh_ms = ane_->chip_profile().scaled_thermal_guard_gdn_ms(num_lin_layers_, hidden_size_);
+        const double gdn_thresh_ms = 1.08 * ane_->chip_profile().scaled_thermal_guard_gdn_ms(num_lin_layers_, hidden_size_);
         if (!ane_prefill_thermal_throttled_) {
             if ((gpu_m_L[L_gdn0][0] > 0 || gpu_m_L[L_gdn0][1] > 0) && gdn_gpu_ms > gdn_thresh_ms) {
                 if (++ane_thermal_over_streak_ >= 3) {
@@ -9584,7 +9586,7 @@ void Qwen38Model::init_suffix_delimiters(const Tokenizer& tok) {
     suffix_cache_.set_delimiter_table(std::move(delim_tbl));
 }
 
-void Qwen38Model::ensure_wide_dag_buffers(uint32_t cap_m, bool need_cands, bool need_boundary) {
+void Qwen38Model::ensure_wide_dag_buffers(uint32_t cap_m, bool need_cands, bool need_boundary, bool need_logits) {
     const uint32_t target_cap = (cap_m <= 64u) ? 64u : ((cap_m <= 128u) ? 128u : WIDE_DAG_MAX_NODES);
     if (wide_rec_cap_ < target_cap) {
         wide_rec_qkv_.resize(static_cast<size_t>(num_layers_), nil);
@@ -9603,7 +9605,7 @@ void Qwen38Model::ensure_wide_dag_buffers(uint32_t cap_m, bool need_cands, bool 
             static_cast<size_t>(lin_num_v_heads_) * lin_head_v_dim_ * lin_head_k_dim_ * sizeof(uint16_t);
         buf_wide_boundary_ = ctx_.alloc_private(bnd_bytes);
     }
-    if (buf_wide_logits_ == nil) {
+    if (need_logits && buf_wide_logits_ == nil) {
         buf_wide_logits_ = ctx_.alloc_shared(static_cast<size_t>(WIDE_LM_STRIPE) * vocab_size_ * sizeof(float));
     }
     if (buf_wide_am_parts_ == nil) {
@@ -10062,6 +10064,10 @@ void Qwen38Model::encode_wide_dag_lmhead_verify(
     if (!is_greedy && compact_margin <= 0.0f && M > WIDE_LM_STRIPE) {
         return;
     }
+    // Lazy-allocate buf_wide_logits_ (60.6 MiB) only when striped LM-head actually runs
+    if (buf_wide_logits_ == nil) {
+        buf_wide_logits_ = ctx_.alloc_shared(static_cast<size_t>(WIDE_LM_STRIPE) * vocab_size_ * sizeof(float));
+    }
     const uint32_t n_tg_am = 128u;
     for (uint32_t r0 = 0u; r0 < M; r0 += WIDE_LM_STRIPE) {
         const uint32_t rm = std::min(WIDE_LM_STRIPE, M - r0);
@@ -10138,19 +10144,20 @@ double Qwen38Model::estimate_verify_ms(int M, bool is_wide) const {
 
     if (!is_wide && M <= 8) {
         const bool attn_2d_on = (pso_unified_attn_p1_2d_ != nil);
+        const int gqa_est     = num_heads_ / std::max(1, num_kv_heads_);
+        const bool bq48_on    = (head_dim_ == 256 && M * gqa_est > 24 && pso_unified_attn_p1_2d_bq48_ != nil);
         if (M == 1) {
-            const double base1 = (ema_df_base_ms_[1] > 0.1f)
-                ? (static_cast<double>(ema_df_base_ms_[1]) * (32.0 / 40.1))
-                : ((ema_df_base_ms_[0] > 0.1f)
-                    ? (static_cast<double>(ema_df_base_ms_[0]) * (32.0 / 39.3))
+            const double base1 = (ema_df_base_ms_[0] > 0.1f)
+                ? (static_cast<double>(ema_df_base_ms_[0]) * (32.0 / 39.3))
+                : ((ema_df_base_ms_[1] > 0.1f)
+                    ? (static_cast<double>(ema_df_base_ms_[1]) * (32.0 / 40.1))
                     : (32.0 * mem_hw_scale));
             return base1 + 0.091 * attn_hw_scale * ctx_k;
         }
+        // Keep base4 isolated from ema_df_base_ms_[1] so M=8 excess latency never leaks into M=4!
         const double base4 = (ema_df_base_ms_[0] > 0.1f)
             ? static_cast<double>(ema_df_base_ms_[0])
-            : ((ema_df_base_ms_[1] > 0.1f)
-                ? (static_cast<double>(ema_df_base_ms_[1]) * (39.3 / 40.1))
-                : (39.3 * mem_hw_scale));
+            : (39.3 * mem_hw_scale);
         const double base8 = (ema_df_base_ms_[1] > 0.1f)
             ? static_cast<double>(ema_df_base_ms_[1])
             : ((ema_df_base_ms_[0] > 0.1f)
@@ -10159,7 +10166,9 @@ double Qwen38Model::estimate_verify_ms(int M, bool is_wide) const {
         if (M <= 4) {
             return base4 + (attn_2d_on ? 0.175 : 0.193) * attn_hw_scale * ctx_k;
         }
-        return base8 + (attn_2d_on ? 0.334 : 0.365) * attn_hw_scale * ctx_k;
+        // Calibrated for bq48 mask_mode==1u 256-thr KV8 fast path (~0.310 ms/k live on M4 Max @ 64k-128k)
+        const double m8_slope = bq48_on ? 0.310 : (attn_2d_on ? 0.334 : 0.365);
+        return base8 + m8_slope * attn_hw_scale * ctx_k;
     }
 
     double ane_tier_scale = 1.0;
@@ -10505,34 +10514,6 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
     const bool ane_wide_ready  = (ane_ && ane_->ready() && (ane_->block_rows() == 32 || ane_->block_rows() == 64));
     const uint32_t ane_rows    = (ane_ && ane_->ready()) ? static_cast<uint32_t>(ane_->block_rows()) : 256u;
 
-    const bool has_direct_patch = (last_suffix_src_pos_ >= 0 && wide_inpaint_cooldown_ == 0 &&
-                                   pr.n_cands >= 1 && pr.c[0].bridge_len == 0 &&
-                                   pr.pre_edit_match_len >= 8 && pr.c[0].suffix_len >= 40);
-    const bool has_inpaint_patch = (!has_direct_patch && last_suffix_src_pos_ >= 0 &&
-                                    wide_inpaint_cooldown_ == 0 &&
-                                    pr.n_cands >= 1 && pr.c[0].bridge_len == 1 &&
-                                    pr.pre_edit_match_len >= 10 && pr.c[0].suffix_len >= 48);
-
-    const bool ambiguous_unlocked = (sr.n_branches >= 1 && sr.b[0].count > 1 && !cursor_locked);
-    const int min_match_entry = ane_wide_ready
-        ? ((wide_last_acc_ >= 24) ? 8 : 12)
-        : ((wide_last_acc_ >= 24) ? 10 : 16);
-    const bool exact_wide_ok = (!exact_short &&
-                                suffix_match_len >= min_match_entry &&
-                                suffix_cont_len >= 32 &&
-                                !(ambiguous_unlocked && (!ane_wide_ready || suffix_match_len < 20)));
-
-    if (!exact_wide_ok && !(ane_wide_ready && (has_direct_patch || has_inpaint_patch))) {
-        wide_last_acc_ = 0;
-        return false;
-    }
-
-    const bool use_patch_src = !exact_wide_ok;
-
-    uint32_t target_nodes = 32u;
-    bool use_two_subdag_ane = false;
-    bool enable_patch_inpaint = false;
-
     const uint32_t max_r64_nodes = 128u;
     uint32_t M_cap = ane_wide_ready ? ((ane_rows == 64u) ? max_r64_nodes : 96u) : 128u;
     M_cap = std::min<uint32_t>(M_cap, static_cast<uint32_t>(max_seq_len_ - pos_));
@@ -10547,14 +10528,54 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
         return false;
     }
 
+    // Lower ANE Mode-B entry thresholds (12 / unlocked >= 20 / patch >= 8) are ONLY valid when M >= ane_rows
+    // can actually dispatch ANE Mode B; GPU Mode-A (M < ane_rows or non-ANE) keeps strict >= 16 entry!
+    const bool can_ane_mode_b = ane_wide_ready && (buf_hidden_alt_ != nil) && (M_cap >= ane_rows);
+
+    const uint32_t patch_direct_min_suf  = std::max<uint32_t>(40u, ane_rows - 1u);
+    const uint32_t patch_inpaint_min_suf = std::max<uint32_t>(48u, ane_rows - 1u);
+    const bool has_direct_patch = (can_ane_mode_b && last_suffix_src_pos_ >= 0 && wide_inpaint_cooldown_ == 0 &&
+                                   pr.n_cands >= 1 && pr.c[0].bridge_len == 0 &&
+                                   pr.pre_edit_match_len >= 8 &&
+                                   pr.c[0].suffix_len >= static_cast<int>(patch_direct_min_suf));
+    const bool has_inpaint_patch = (!has_direct_patch && can_ane_mode_b && last_suffix_src_pos_ >= 0 &&
+                                    wide_inpaint_cooldown_ == 0 &&
+                                    pr.n_cands >= 1 && pr.c[0].bridge_len == 1 &&
+                                    pr.pre_edit_match_len >= 10 &&
+                                    pr.c[0].suffix_len >= static_cast<int>(patch_inpaint_min_suf));
+
+    const bool ambiguous_unlocked = (sr.n_branches >= 1 && sr.b[0].count > 1 && !cursor_locked);
+    const int gpu_min_match = (wide_last_acc_ >= 24) ? 10 : 16;
+    const int ane_min_match = (wide_last_acc_ >= 24) ? 8 : 12;
+    const bool gpu_exact_wide_ok = (!exact_short &&
+                                    suffix_match_len >= gpu_min_match &&
+                                    suffix_cont_len >= 32 &&
+                                    !ambiguous_unlocked);
+    const bool ane_exact_wide_ok = (can_ane_mode_b && !exact_short &&
+                                    suffix_match_len >= ane_min_match &&
+                                    suffix_cont_len >= static_cast<int>(ane_rows - 1u) &&
+                                    !(ambiguous_unlocked && suffix_match_len < 20));
+    const bool exact_wide_ok = gpu_exact_wide_ok || ane_exact_wide_ok;
+
+    if (!exact_wide_ok && !(has_direct_patch || has_inpaint_patch)) {
+        wide_last_acc_ = 0;
+        return false;
+    }
+
+    const bool use_patch_src = !exact_wide_ok;
+
+    uint32_t target_nodes = 32u;
+    bool use_two_subdag_ane = false;
+    bool enable_patch_inpaint = false;
+
     // 2. Exact Submodular PQ-DP Optimal Budget & Topology (driven by estimate_verify_ms)
     bool pq_built_dag = false;
     WideDag dag;
     int planned_spine_len = 0;
 
     if (use_patch_src) {
-        target_nodes = std::min<uint32_t>(32u, M_cap);
-        use_two_subdag_ane = false;
+        target_nodes = std::min<uint32_t>(std::max<uint32_t>(ane_rows, 32u), M_cap);
+        use_two_subdag_ane = can_ane_mode_b && (target_nodes >= ane_rows);
         enable_patch_inpaint = !has_direct_patch;
     } else {
         float T_ms[WIDE_DAG_MAX_NODES + 1] = {};
@@ -10574,7 +10595,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
             p_step = std::max(p_step, 0.996f);
         } else if (((wide_last_acc_ >= 7 || cursor_locked) || wide_last_acc_ >= 24) &&
                    suffix_match_len >= 12 && suffix_cont_len >= 64 && clean_window) {
-            p_step = std::max(p_step, ane_wide_ready ? 0.991f : 0.986f);
+            p_step = std::max(p_step, can_ane_mode_b ? 0.991f : 0.986f);
         }
         const bool solo_primary = (sr.n_branches == 1) || cursor_locked ||
                                   (sr.b[0].match_len >= sr.b[1].match_len + 4 &&
@@ -10597,15 +10618,16 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
         }
 
         const DpSolveResult sol = dp.solve(T_ms, M_cap, 1u);
-        if (sol.best_m < 16u) {
-            // Fast narrow M=8 beats all Wide-DAG sizes -> avoid dense-edit regression
+        const bool sol_uses_mode_b = can_ane_mode_b && (sol.best_m >= ane_rows);
+        if (sol.best_m < 16u || (!sol_uses_mode_b && !gpu_exact_wide_ok)) {
+            // Fast narrow M=8 beats Wide-DAG, OR DP chose M < ane_rows without meeting strict GPU Mode-A gate
             wide_last_acc_ = 0;
             return false;
         }
         dp.materialize(sol, dag, static_cast<uint32_t>(pos_));
         pq_built_dag = true;
         target_nodes = dag.n_nodes;
-        use_two_subdag_ane = ane_wide_ready && (dag.n_nodes >= static_cast<uint32_t>(ane_->block_rows()));
+        use_two_subdag_ane = sol_uses_mode_b;
         enable_patch_inpaint = false;
         for (uint32_t u = 1u; u < dag.n_nodes; ++u) {
             if (dag.branch_id[u] == 0u) ++planned_spine_len;
@@ -10891,12 +10913,23 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
         }
     }
     if (!use_mode_b) {
+        if (use_patch_src || !gpu_exact_wide_ok) {
+            // Never fall back to GPU Mode-A when entry relied on lowered ANE Mode-B thresholds
+            wide_last_acc_ = 0;
+            return false;
+        }
         full_plan = compile_heavy_light_dfs(dag, 0u, dag.n_nodes);
         if (!full_plan.valid) return false;
     }
 
     const uint32_t M = dag.n_nodes;
-    ensure_wide_dag_buffers(M, (!is_greedy && v_margin > 0.0f), use_mode_b);
+    const uint32_t m_rem64 = M & 63u;
+    const bool aligned_for_fused64 = (M >= 49u) && (m_rem64 == 0u || m_rem64 >= 49u);
+    const bool lmh_a16 = q4_is_aligned16(lm_head_);
+    id lmh_tiled_pso = lmh_a16 ? pso_qmm_q4_tiled_lmhead_max_f16x_a16_ : pso_qmm_q4_tiled_lmhead_max_f16x_;
+    const bool uses_fused64_greedy = is_greedy && (lmh_tiled_pso != nil) && aligned_for_fused64;
+    const bool skip_wide_logits = uses_fused64_greedy || (!is_greedy && v_margin <= 0.0f && M > WIDE_LM_STRIPE);
+    ensure_wide_dag_buffers(M, (!is_greedy && v_margin > 0.0f), use_mode_b, /*need_logits=*/!skip_wide_logits);
 
     // Prepare COW Radix KV writable range for [pre_pos .. pre_pos + M - 1]
     // CoW page copies are fused directly into the first verify CB (zero standalone sync bubble!).
@@ -12064,12 +12097,8 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
     } else if (wide_inpaint_cooldown_ > 0) {
         --wide_inpaint_cooldown_;
     }
-    if (!ane_wide_ready) {
-        // Mode A breakeven cooldown: back off to fast M=8 after a <75% acceptance miss
-        wide_miss_cooldown_ = (accepted * 4 < static_cast<int>(M) * 3) ? 3 : 0;
-    } else {
-        wide_miss_cooldown_ = 0;
-    }
+    // Breakeven miss cooldown: back off to fast M=8 after a <75% acceptance miss (both Mode A and ANE Mode B)
+    wide_miss_cooldown_ = (accepted * 4 < static_cast<int>(M) * 3) ? 3 : 0;
     // Maintain exact sequential cursor invariant: `last_suffix_src_pos_` == arena index of `hist.back()`,
     // so next `anchor_token` is expected at `last_suffix_src_pos_ + 1`.
     // Guard against session compaction triggered by `push_history_tokens_batch()` above!
@@ -12518,7 +12547,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             const int capped_B = std::min(B, spec_cap);
             const float m_ratio = t8_tot / std::max(t4_tot, 1.0f);
             const bool allow_pre_cb2 = (buf_tree_params_ != nil) && (buf_dag_masks_ != nil);
-            const bool dual_pre_cb2 = allow_pre_cb2 && (capped_B == B) && (m_ratio >= 1.12f && m_ratio <= 1.40f);
+            const bool dual_pre_cb2 = allow_pre_cb2 && (capped_B == B) && (m_ratio >= 1.12f && m_ratio <= 1.50f);
             const bool pre_uses_wy = (lin_head_k_dim_ <= 128 && lin_head_v_dim_ == 128 &&
                                       buf_rec_wy_k_[0] != nil && buf_gdn_tree_wy_params_ != nil &&
                                       pso_gdn_tree_wy_verify_m8_ != nil && pso_gdn_tree_wy_commit_ != nil);
@@ -12527,7 +12556,8 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 ? capped_B
                 : ((last_m8_chosen_ == 4 || last_m8_chosen_ == B)
                       ? last_m8_chosen_
-                      : ((m_ratio >= 1.22f && df_ema_acc_ < 0.42f) ? 4 : B));
+                      : (((m_ratio >= 1.25f && df_ema_acc_ < 0.55f) ||
+                          (m_ratio >= 1.22f && df_ema_acc_ < 0.42f)) ? 4 : B));
 
             auto restore_pre_meta = [&]() {
                 rec_slot_ = saved_rec_slot;
@@ -12815,9 +12845,12 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 const double fa_gs = (static_cast<double>(num_layers_ / std::max(1, full_attn_interval_)) / 16.0) *
                                      (static_cast<double>(num_kv_heads_) * static_cast<double>(head_dim_) / (4.0 * 256.0));
                 const bool attn_2d_on = (pso_unified_attn_p1_2d_ != nil);
+                const int gqa_ema     = num_heads_ / std::max(1, num_kv_heads_);
+                const bool bq48_on    = (head_dim_ == 256 && M8 * gqa_ema > 24 && pso_unified_attn_p1_2d_bq48_ != nil);
+                const double m8_slope = bq48_on ? 0.310 : (attn_2d_on ? 0.334 : 0.365);
                 const double attn_slope = ((M8 <= 4)
                     ? (attn_2d_on ? 0.175 : 0.193)
-                    : (attn_2d_on ? 0.334 : 0.365)) * fa_gs * kv_bs * bw_scale;
+                    : m8_slope) * fa_gs * kv_bs * bw_scale;
                 const double gdn_sub = (M8 <= 4) ? static_cast<double>(gdn4_ms) : static_cast<double>(gdn8_ms);
                 const double prior_b = ((M8 <= 4) ? 39.3 : 40.1) * static_cast<double>(mem_scale);
                 const double obs_base = std::clamp(cb2_gpu_ms - attn_slope * ctx_k_ema - gdn_sub, 0.4 * prior_b, 2.5 * prior_b);

@@ -11839,13 +11839,16 @@ inline void unified_attn_p1_2d_bq48_impl(
     const device KvSlabTableRO* slabs = is_paged_slabs ? (const device KvSlabTableRO*)K_cache : nullptr;
     const device uint* phys_pt        = is_paged_slabs ? (const device uint*)V_cache : nullptr;
 
-    // Branchless interior fast path (D==256 paged COW dense causal, window_size==0):
+    // Branchless interior fast path (D==256 paged COW dense causal OR tree/DAG prefix, window_size==0):
+    // All tokens < prefix_end are 100% unmasked (for mask_mode==1u, every tree/DAG node attends to all
+    // prefix tokens < p.mask_base_pos; boundary/tree tiles >= prefix_end run the exact masked tail below).
     // True simdgroup_half8x8 inner P@V MMA + periodic FP32 flush (CHUNK_K=512, exact al==0 zero-guard),
     // 32B-aligned KV_STRIDE=256/P_STRIDE=16, and hybrid 256-thr KV8 / 128-thr KV4 loader!
     uint v_cur = v_start0;
     bool have_prev_tile = false;
-    if (D == 256u && p.use_page_table == 2u && p.mask_mode == 0u && p.window_size == 0u) {
-        const uint interior_lim = min(eff_kv_len, p.q_start_pos + qt_min + 1u) / BK;
+    if (D == 256u && p.use_page_table == 2u && (p.mask_mode == 0u || p.mask_mode == 1u) && p.window_size == 0u) {
+        const uint prefix_end   = (p.mask_mode == 0u) ? (p.q_start_pos + qt_min + 1u) : p.mask_base_pos;
+        const uint interior_lim = min(eff_kv_len, prefix_end) / BK;
         const uint v_fast_end   = min(v_end0, interior_lim);
         if (v_cur < v_fast_end) {
             for (; v_cur < v_fast_end; ++v_cur) {
@@ -12626,13 +12629,14 @@ inline void unified_attn_p1_m1_reg_impl(
     const device KvSlabTableRO* slabs = is_paged_slabs ? (const device KvSlabTableRO*)K_cache : nullptr;
     const device uint* phys_pt        = is_paged_slabs ? (const device uint*)V_cache : nullptr;
 
-    // Branchless interior fast path (D==256 paged COW dense causal, window_size==0):
-    // Processes ALL 100%-interior tiles [v_start0, v_fast_end) with ZERO masking/bounds checks;
-    // any final boundary tile falls through cleanly to the generic loop below.
+    // Branchless interior fast path (D==256 paged COW dense causal OR tree/DAG prefix, window_size==0):
+    // Processes ALL 100%-interior prefix tiles [v_start0, v_fast_end) with ZERO masking/bounds checks;
+    // any boundary/tree tile >= prefix_end falls through cleanly to the exact masked generic loop below.
     uint v_cur = v_start0;
     bool have_prev_tile = false;
-    if (D == 256u && p.use_page_table == 2u && p.mask_mode == 0u && p.window_size == 0u) {
-        const uint interior_lim = min(eff_kv_len, p.q_start_pos + qt_min + 1u) / BK;
+    if (D == 256u && p.use_page_table == 2u && (p.mask_mode == 0u || p.mask_mode == 1u) && p.window_size == 0u) {
+        const uint prefix_end   = (p.mask_mode == 0u) ? (p.q_start_pos + qt_min + 1u) : p.mask_base_pos;
+        const uint interior_lim = min(eff_kv_len, prefix_end) / BK;
         const uint v_fast_end   = min(v_end0, interior_lim);
         if (v_cur < v_fast_end) {
             for (; v_cur < v_fast_end; ++v_cur) {
@@ -12703,8 +12707,8 @@ inline void unified_attn_p1_m1_reg_impl(
                 if (simd_any(al != 1.0f)) {
                     #pragma clang loop unroll(full)
                     for (uint di = 0u; di < N_D8; ++di) {
-                        O_acc[di].thread_elements()[0] *= al;
-                        O_acc[di].thread_elements()[1] *= al;
+                        O_acc[di].thread_elements()[0] = (al == 0.0f) ? 0.0f : (O_acc[di].thread_elements()[0] * al);
+                        O_acc[di].thread_elements()[1] = (al == 0.0f) ? 0.0f : (O_acc[di].thread_elements()[1] * al);
                     }
                 }
                 #pragma clang loop unroll(full)
