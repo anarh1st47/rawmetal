@@ -7343,6 +7343,13 @@ EncodedImage Qwen38Model::encode_image_url(const std::string& url, int max_edge)
     return vision_->encode_url(url, max_edge);
 }
 
+int Qwen38Model::count_image_tokens_url(const std::string& url, int max_edge) const {
+    if (!has_vision()) {
+        throw std::runtime_error("Model does not have vision tower weights loaded");
+    }
+    return vision_->count_image_tokens_url(url, max_edge);
+}
+
 const float* Qwen38Model::forward_multimodal(
     const int* tokens, int n_tokens, const std::vector<EncodedImage>& images,
     int* out_argmax, StepStats* stats

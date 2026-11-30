@@ -10,6 +10,7 @@
 #include "qwen38.hpp"
 #include "prefix_cache.hpp"
 #include "sampler.hpp"
+#include "server.hpp"
 #include "tokenizer.hpp"
 #include "json.hpp"
 
@@ -25,6 +26,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -842,6 +845,133 @@ static bool test_ane_builder_and_pack_verification(const std::string& model_dir,
     return true;
 }
 
+static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::string& model_dir) {
+    Qwen38Model m(ctx, model_dir, /*max_seq=*/1024, /*mtp_dir=*/"off", /*mtp_depth=*/0,
+                  /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
+                  /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
+                  /*dflash_dir=*/"off", /*ane_rows=*/64);
+    Tokenizer tok;
+    tok.load(model_dir, "qwen38");
+
+    ServerConfig scfg{};
+    scfg.model_id = "tiny-qwen38";
+    scfg.enable_keep_warm = false;
+
+    auto send_http = [&](const std::string& raw_req) -> std::string {
+        int fds[2] = {-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+            throw std::runtime_error("socketpair failed");
+        }
+        std::thread srv_thr([&]() {
+            serve_single_http_connection(m, tok, scfg, fds[0]);
+        });
+        size_t sent = 0;
+        while (sent < raw_req.size()) {
+            ssize_t w = ::send(fds[1], raw_req.data() + sent, raw_req.size() - sent, 0);
+            if (w <= 0) break;
+            sent += static_cast<size_t>(w);
+        }
+        std::string resp;
+        char buf[4096];
+        while (true) {
+            ssize_t r = ::recv(fds[1], buf, sizeof(buf), 0);
+            if (r <= 0) break;
+            resp.append(buf, static_cast<size_t>(r));
+        }
+        ::close(fds[1]);
+        srv_thr.join();
+        return resp;
+    };
+
+    // 1. GET /health -> 200 OK
+    {
+        std::string r = send_http("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r.find("HTTP/1.1 200 OK") == 0 && r.find("\"status\":\"ok\"") != std::string::npos,
+              "GET /health failed: %s", r.c_str());
+    }
+
+    // 2. HTTP/1.0 + Transfer-Encoding: chunked MUST be rejected with 400 Bad Request
+    {
+        std::string r = send_http(
+            "POST /v1/messages HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n");
+        CHECK(r.find("HTTP/1.1 400 Bad Request") == 0,
+              "HTTP/1.0 Transfer-Encoding was NOT rejected: %s", r.c_str());
+    }
+
+    // 3. Chunked TE with bare CR in extension & malformed trailer MUST be rejected with 400
+    {
+        std::string r1 = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "2;ext=\rbad\r\n{}\r\n0\r\n\r\n");
+        CHECK(r1.find("HTTP/1.1 400 Bad Request") == 0,
+              "Chunked extension with bare CR was NOT rejected: %s", r1.c_str());
+        std::string r2 = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "2\r\n{}\r\n0\r\nBadTrailerNoColon\r\n\r\n");
+        CHECK(r2.find("HTTP/1.1 400 Bad Request") == 0,
+              "Malformed chunked trailer was NOT rejected: %s", r2.c_str());
+    }
+
+    // 4. Unknown message role & invalid JSON escape MUST be rejected with 400
+    {
+        std::string b_role = R"({"model":"tiny-qwen38","max_tokens":4,"messages":[{"role":"hacker","content":"hi"}]})";
+        std::string r_role = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b_role.size()) + "\r\n\r\n" + b_role);
+        CHECK(r_role.find("HTTP/1.1 400 Bad Request") == 0,
+              "Unknown role was NOT rejected: %s", r_role.c_str());
+
+        std::string b_esc = "{\"model\":\"tiny-qwen38\",\"messages\":[{\"role\":\"user\",\"content\":\"\\x41\"}]}";
+        std::string r_esc = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b_esc.size()) + "\r\n\r\n" + b_esc);
+        CHECK(r_esc.find("HTTP/1.1 400 Bad Request") == 0,
+              "Invalid JSON escape \\x was NOT rejected: %s", r_esc.c_str());
+    }
+
+    // 5. Anthropic /v1/messages WITHOUT cache_control (>260 tok prompt triggers auto N-1 snapshot):
+    //    MUST report cache_creation_input_tokens == 0 and full input_tokens!
+    {
+        std::string long_user;
+        for (int k = 0; k < 100; ++k) long_user += "hello ";
+        Json::Object umsg; umsg["role"] = "user"; umsg["content"] = long_user;
+        Json::Array msgs; msgs.push_back(Json(std::move(umsg)));
+        Json::Object body_o;
+        body_o["model"] = "tiny-qwen38";
+        body_o["max_tokens"] = 4;
+        body_o["temperature"] = 0.0;
+        body_o["messages"] = std::move(msgs);
+        std::string body_s = Json(std::move(body_o)).dump();
+        std::string r = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(body_s.size()) + "\r\n\r\n" + body_s);
+        CHECK(r.find("HTTP/1.1 200 OK") == 0, "Anthropic non-stream failed: %s", r.c_str());
+        size_t sep = r.find("\r\n\r\n");
+        CHECK(sep != std::string::npos, "Missing HTTP header/body separator");
+        Json resp_j = parse_json(r.substr(sep + 4));
+        const int64_t in_toks = resp_j["usage"]["input_tokens"].as_int(-1);
+        const int64_t cc_toks = resp_j["usage"]["cache_creation_input_tokens"].as_int(-1);
+        CHECK(in_toks > 100 && cc_toks == 0,
+              "Anthropic usage without cache_control wrong: input_tokens=%lld, cache_creation_input_tokens=%lld",
+              static_cast<long long>(in_toks), static_cast<long long>(cc_toks));
+    }
+
+    // 6. Anthropic SSE streaming via lock-decoupled AsyncSseWriter
+    {
+        std::string b = R"({"model":"tiny-qwen38","max_tokens":4,"temperature":0.0,"stream":true,"messages":[{"role":"user","content":"hello world"}]})";
+        std::string r = send_http(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
+            std::to_string(b.size()) + "\r\n\r\n" + b);
+        CHECK(r.find("HTTP/1.1 200 OK") == 0 &&
+              r.find("event: message_start") != std::string::npos &&
+              r.find("event: message_stop") != std::string::npos,
+              "Anthropic SSE AsyncSseWriter stream failed: %s", r.c_str());
+    }
+
+    std::printf("    HTTP server (health, HTTP/1.0 TE & chunk smuggling, role/JSON reject, Anthropic usage, AsyncSseWriter SSE) OK\n");
+    return true;
+}
+
 int main() {
     std::printf("=== End-to-End Synthetic Qwen3.8 Engine Suite ===\n");
     TempDirGuard tmp;
@@ -899,6 +1029,9 @@ int main() {
         });
         run_test("7. ANE builder partial-build guard & pack fingerprint verification", [&]() {
             return test_ane_builder_and_pack_verification(model_dir, tmp.path);
+        });
+        run_test("8. HTTP server protocol, chunked framing, Anthropic usage, and AsyncSseWriter SSE", [&]() {
+            return test_http_server_protocol_and_sse(ctx, model_dir);
         });
     }
 

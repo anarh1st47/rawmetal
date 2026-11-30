@@ -379,8 +379,10 @@ inline std::pair<Json::Object::iterator, bool> Json::Object::insert_or_assign(st
 class JsonParser {
 public:
     static constexpr int MAX_DEPTH = 128;
+    static constexpr size_t DEFAULT_MAX_VALUES = 2000000u;
 
-    explicit JsonParser(std::string_view src) : data_(src.data()), end_(src.data() + src.size()), p_(src.data()) {}
+    explicit JsonParser(std::string_view src, size_t max_values = DEFAULT_MAX_VALUES)
+        : data_(src.data()), end_(src.data() + src.size()), p_(src.data()), max_values_(max_values) {}
 
     Json parse() {
         skip_ws();
@@ -395,6 +397,8 @@ private:
     const char* end_;
     const char* p_;
     int depth_ = 0;
+    size_t value_count_ = 0;
+    size_t max_values_ = DEFAULT_MAX_VALUES;
 
     struct DepthGuard {
         int& depth;
@@ -440,6 +444,14 @@ private:
         return v;
     }
 
+    static void check_no_unescaped_ctl(const char* a, const char* b) {
+        for (const char* s = a; s < b; ++s) {
+            if (static_cast<unsigned char>(*s) < 0x20u) {
+                throw std::runtime_error("JSON: unescaped control character in string");
+            }
+        }
+    }
+
     std::string parse_string() {
         if (p_ >= end_ || *p_ != '"') throw std::runtime_error("JSON: expected '\"'");
         ++p_;
@@ -449,6 +461,7 @@ private:
         if (!q) throw std::runtime_error("JSON: unterminated string");
         const char* bs = static_cast<const char*>(std::memchr(p_, '\\', static_cast<size_t>(q - p_)));
         if (!bs) {
+            check_no_unescaped_ctl(seg_start, q);
             p_ = q + 1;
             return std::string(seg_start, static_cast<size_t>(q - seg_start));
         }
@@ -459,12 +472,18 @@ private:
         while (p_ < end_) {
             unsigned char c = static_cast<unsigned char>(*p_);
             if (c == '"') {
-                if (p_ > seg_start) out.append(seg_start, static_cast<size_t>(p_ - seg_start));
+                if (p_ > seg_start) {
+                    check_no_unescaped_ctl(seg_start, p_);
+                    out.append(seg_start, static_cast<size_t>(p_ - seg_start));
+                }
                 ++p_;
                 return out;
             }
             if (c == '\\') {
-                if (p_ > seg_start) out.append(seg_start, static_cast<size_t>(p_ - seg_start));
+                if (p_ > seg_start) {
+                    check_no_unescaped_ctl(seg_start, p_);
+                    out.append(seg_start, static_cast<size_t>(p_ - seg_start));
+                }
                 ++p_;
                 if (p_ >= end_) throw std::runtime_error("JSON: truncated escape");
                 char esc = *p_++;
@@ -501,8 +520,7 @@ private:
                         break;
                     }
                     default:
-                        out.push_back(esc);
-                        break;
+                        throw std::runtime_error("JSON: invalid escape character");
                 }
                 seg_start = p_;
                 // Re-scan for next '"' ONLY when p_ has advanced past cached `q` (i.e. after an escaped `\"`);
@@ -609,6 +627,9 @@ private:
     }
 
     Json parse_value() {
+        if (++value_count_ > max_values_) {
+            throw std::runtime_error("JSON: maximum value count exceeded");
+        }
         skip_ws();
         if (p_ >= end_) throw std::runtime_error("JSON: unexpected EOF");
         char c = *p_;
@@ -623,8 +644,8 @@ private:
     }
 };
 
-inline Json parse_json(std::string_view src) {
-    return JsonParser(src).parse();
+inline Json parse_json(std::string_view src, size_t max_values = JsonParser::DEFAULT_MAX_VALUES) {
+    return JsonParser(src, max_values).parse();
 }
 
 } // namespace mi

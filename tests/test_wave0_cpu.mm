@@ -521,6 +521,34 @@ bool test_json_regressions() {
         Json ok = parse_json("1e308");
         CHECK(ok.is_double() && std::isfinite(ok.as_double()), "valid 1e308 rejected");
     }
+
+    // 2d. RFC 8259 strict string checks (control chars < 0x20, invalid escapes), MAX_VALUES cap, & spaced dump
+    {
+        auto expect_throw = [](std::string_view src, size_t max_vals = JsonParser::DEFAULT_MAX_VALUES) -> bool {
+            try {
+                (void)parse_json(src, max_vals);
+                return false;
+            } catch (const std::runtime_error&) {
+                return true;
+            }
+        };
+        // Unescaped control chars < 0x20 on fast-path AND escaped path
+        CHECK(expect_throw(std::string_view("\"a\x01""b\"", 5)), "unescaped 0x01 in fast-path string not rejected");
+        CHECK(expect_throw("\"a\nb\""), "unescaped newline in fast-path string not rejected");
+        CHECK(expect_throw(std::string_view("\"a\\nb\x07""c\"", 8)), "unescaped 0x07 in escaped string not rejected");
+        CHECK(expect_throw(std::string_view("\"a\0b\"", 5)), "unescaped NUL in string not rejected");
+        // Invalid backslash escapes
+        CHECK(expect_throw("\"\\a\""), "invalid escape \\a not rejected");
+        CHECK(expect_throw("\"\\x41\""), "invalid escape \\x not rejected");
+        // MAX_VALUES DoS node cap
+        CHECK(expect_throw("[0,0,0,0,0]", 4u), "MAX_VALUES cap did not reject 6-node array when max_values=4");
+        Json ok_cap = parse_json("[0,0,0]", 4u); // 1 array + 3 ints = 4 nodes
+        CHECK(ok_cap.is_array() && ok_cap.as_array().size() == 3u, "exact MAX_VALUES boundary failed");
+        // Spaced dump matches Python/HF | tojson (", ", ": ")
+        Json obj = parse_json(R"({"a":1,"b":[2,3],"c":"hi"})");
+        CHECK(obj.dump(false, true) == R"({"a": 1, "b": [2, 3], "c": "hi"})",
+              "spaced dump mismatch: %s", obj.dump(false, true).c_str());
+    }
     return true;
 }
 

@@ -102,6 +102,10 @@ public:
         (void)url; (void)max_edge;
         throw std::runtime_error("This model does not support vision inputs");
     }
+    virtual int count_image_tokens_url(const std::string& url, int max_edge = 1280) const {
+        (void)url; (void)max_edge;
+        throw std::runtime_error("This model does not support vision inputs");
+    }
     virtual const float* forward_multimodal(
         const int* tokens, int n_tokens, const std::vector<EncodedImage>& images,
         int* out_argmax = nullptr, StepStats* stats = nullptr

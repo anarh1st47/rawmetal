@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -156,6 +157,86 @@ bool send_str(int fd, const std::string& s) {
     return send_all(fd, s.data(), s.size());
 }
 
+// Lock-decoupled bounded asynchronous SSE socket writer:
+// Enqueueing SSE deltas under infer_mtx NEVER blocks on TCP send(); a stalled/trickle client
+// hits either the 5s background write timeout or the 4 MiB queue cap and aborts cleanly without
+// stalling global infer_mtx for other requests.
+struct AsyncSseWriter {
+    static constexpr size_t MAX_QUEUED_BYTES = 4ull * 1024ull * 1024ull;
+    int fd = -1;
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<std::string> queue;
+    size_t queued_bytes = 0;
+    bool closing = false;
+    std::atomic<bool> broken{false};
+    std::thread worker;
+
+    void start(int client_fd) {
+        if (worker.joinable() || client_fd < 0) return;
+        fd = client_fd;
+        worker = std::thread([this]() {
+            while (true) {
+                std::string chunk;
+                {
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv.wait(lk, [&]() {
+                        return !queue.empty() || closing || broken.load(std::memory_order_relaxed);
+                    });
+                    if (broken.load(std::memory_order_relaxed)) break;
+                    if (queue.empty()) {
+                        if (closing) break;
+                        continue;
+                    }
+                    chunk = std::move(queue.front());
+                    queue.pop_front();
+                    while (!queue.empty() && chunk.size() < 65536u) {
+                        chunk += queue.front();
+                        queue.pop_front();
+                    }
+                    queued_bytes = (queued_bytes >= chunk.size()) ? (queued_bytes - chunk.size()) : 0u;
+                }
+                if (!chunk.empty() && !send_all_timeout(fd, chunk.data(), chunk.size(), 5000)) {
+                    broken.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        });
+    }
+
+    bool enqueue(std::string data) {
+        if (broken.load(std::memory_order_acquire)) return false;
+        if (data.empty()) return true;
+        if (!worker.joinable()) return false;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (closing || queued_bytes + data.size() > MAX_QUEUED_BYTES) {
+                broken.store(true, std::memory_order_release);
+                cv.notify_one();
+                return false;
+            }
+            queued_bytes += data.size();
+            queue.push_back(std::move(data));
+        }
+        cv.notify_one();
+        return true;
+    }
+
+    bool ok() const noexcept { return !broken.load(std::memory_order_acquire); }
+
+    void finish() {
+        if (!worker.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            closing = true;
+        }
+        cv.notify_one();
+        worker.join();
+    }
+
+    ~AsyncSseWriter() { finish(); }
+};
+
 void drain_and_halfclose_on_error(int fd) {
     if (fd < 0) return;
     // Send TCP FIN and drain already-buffered unread request bytes so macOS doesn't emit TCP RST
@@ -235,12 +316,18 @@ bool parse_strict_u64_dec(const std::string& s, size_t& out) {
 }
 
 bool parse_strict_chunk_hex(std::string_view line, size_t& out) {
-    // Reject leading OWS before chunk-size per RFC 9112 §7.1.1
+    // Reject leading OWS before chunk-size and any bare CR/LF/CTL anywhere in line (including chunk extensions)
+    // per RFC 9112 §7.1.1 (blocks chunk-extension request smuggling).
     if (line.empty() || line[0] == ' ' || line[0] == '\t') return false;
-    // Strip optional chunk extension ";..." (BWS allowed only before ';')
+    for (unsigned char c : line) {
+        if ((c < 0x20u && c != '\t') || c == 0x7Fu) return false;
+    }
+    // Strip optional chunk extension ";..." (BWS allowed ONLY immediately before ';', not on bare chunk-size!)
     size_t semi = line.find(';');
-    if (semi != std::string_view::npos) line = line.substr(0, semi);
-    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+    if (semi != std::string_view::npos) {
+        line = line.substr(0, semi);
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+    }
     if (line.empty()) return false;
     std::string s(line);
     for (unsigned char c : s) {
@@ -412,6 +499,11 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                 has_content_len = true;
                 content_len = parsed_cl;
             } else if (name == "transfer-encoding") {
+                if (!is_http11) {
+                    err_status = 400;
+                    err_msg = "Transfer-Encoding is not permitted in HTTP/1.0";
+                    return false;
+                }
                 if (has_transfer_enc || to_lower_ascii(val) != "chunked") {
                     err_status = 400;
                     err_msg = "Unsupported or invalid Transfer-Encoding header";
@@ -510,6 +602,28 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
                         pos += 2; // Final empty line "\r\n"
                         break;
                     }
+                    // Strictly validate chunked trailer field syntax (reject bare CR/LF/CTLs & malformed headers)
+                    std::string_view tline(raw.data() + pos, tl_end - pos);
+                    size_t tcolon = tline.find(':');
+                    if (tcolon == std::string_view::npos || tcolon == 0) {
+                        err_status = 400;
+                        err_msg = "Malformed chunked trailer header";
+                        return false;
+                    }
+                    for (unsigned char c : tline.substr(0, tcolon)) {
+                        if (!is_valid_http_token_char(c)) {
+                            err_status = 400;
+                            err_msg = "Invalid chunked trailer header name";
+                            return false;
+                        }
+                    }
+                    for (unsigned char c : tline.substr(tcolon + 1)) {
+                        if ((c < 0x20u && c != '\t') || c == 0x7Fu) {
+                            err_status = 400;
+                            err_msg = "Invalid control character in chunked trailer";
+                            return false;
+                        }
+                    }
                     trailer_bytes += (tl_end - pos) + 2;
                     if (trailer_bytes > MAX_TRAILER_BYTES) {
                         err_status = 400;
@@ -573,7 +687,8 @@ bool read_http_request(int fd, std::string& method, std::string& path, std::stri
         return false;
     }
     if (content_len > 0) {
-        body.reserve(content_len);
+        // Cap upfront reservation to 256 KiB before bytes arrive (prevents 32x64 MiB header-only RAM DoS!)
+        body.reserve(std::min<size_t>(content_len, 262144u));
         const size_t copy_n = std::min(initial_body, content_len);
         body.assign(buf.data() + body_start, copy_n);
     }
@@ -1322,6 +1437,10 @@ bool parse_anthropic_messages_payload(
         }
         std::string role = jm["role"].as_string();
         if (role == "developer") role = "system";
+        if (role != "user" && role != "assistant" && role != "system") {
+            err_msg = "Unsupported message role: " + role;
+            return false;
+        }
         const bool msg_cc = has_cache_control_field(jm);
 
         if (!jm.contains("content") || jm["content"].is_null()) {
@@ -1633,6 +1752,10 @@ bool parse_openai_chat_payload(
         ChatMessage cm;
         cm.role = jm["role"].as_string();
         if (cm.role == "developer") cm.role = "system";
+        if (cm.role != "system" && cm.role != "user" && cm.role != "assistant" && cm.role != "tool") {
+            err_msg = "Unsupported message role: " + cm.role;
+            return false;
+        }
         if (has_cache_control_field(jm)) {
             cm.cache_breakpoint = true;
         }
@@ -1848,12 +1971,27 @@ PrefixRestoreResult restore_prefix_state(
         return out;
     }
 
+    auto live_img_spans_valid = [&](size_t prefix_len) -> bool {
+        const int img_tok = st.model.image_token_id();
+        if (img_tok < 0 || (req_image_hashes.empty() && st.state_image_hashes.empty())) return true;
+        if (prefix_len > 0 && prefix_len < prompt_ids.size() &&
+            prompt_ids[prefix_len - 1] == img_tok && prompt_ids[prefix_len] == img_tok) {
+            return false; // Never split an <|image_pad|> span!
+        }
+        size_t spans = 0;
+        for (size_t k = 0; k < prefix_len; ++k) {
+            if (prompt_ids[k] == img_tok && (k == 0 || prompt_ids[k - 1] != img_tok)) ++spans;
+        }
+        return spans == st.state_image_hashes.size();
+    };
+
     const bool can_reuse = live_synced &&
                            prompt_ids.size() > st.state_tokens.size() &&
                            std::equal(st.state_tokens.begin(), st.state_tokens.end(), prompt_ids.begin()) &&
                            req_image_hashes.size() >= st.state_image_hashes.size() &&
                            std::equal(st.state_image_hashes.begin(), st.state_image_hashes.end(),
-                                      req_image_hashes.begin());
+                                      req_image_hashes.begin()) &&
+                           live_img_spans_valid(st.state_tokens.size());
 
     model_dirty = true;
     if (can_reuse) {
@@ -1992,7 +2130,7 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
 
     Json req;
     try {
-        req = parse_json(body);
+        req = parse_json(body, 200000u);
     } catch (const std::exception& ex) {
         send_err(400, "Bad Request", "invalid_request_error", std::string("Invalid JSON: ") + ex.what());
         return;
@@ -2462,17 +2600,19 @@ void handle_connection(ServerState& st, int fd) {
         return;
     }
 
-    // Exact Anthropic token counting endpoint (zero GPU lock for text-only & cached-image payloads)
+    // Exact Anthropic token counting endpoint (zero GPU lock & header-only image dimensions!)
     if (method == "POST" && route == "/v1/messages/count_tokens") {
         Json req;
         try {
-            req = parse_json(body);
+            req = parse_json(body, 200000u);
         } catch (const std::exception& ex) {
             Json::Object eo; eo["type"] = "invalid_request_error"; eo["message"] = std::string("Invalid JSON: ") + ex.what();
             Json::Object wrap; wrap["type"] = "error"; wrap["error"] = std::move(eo);
             send_json_response(fd, 400, "Bad Request", Json(std::move(wrap)).dump(), st.cfg.cors_origin);
             return;
         }
+        body.clear();
+        body.shrink_to_fit();
         if (!req.is_object()) {
             send_json_response(fd, 400, "Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"JSON body must be an object\"}}", st.cfg.cors_origin);
             return;
@@ -2498,19 +2638,19 @@ void handle_connection(ServerState& st, int fd) {
             ResolvedImagesState cnt_img_state;
             pre_resolve_cached_image_meta(st, cnt_imgs, cnt_msgs, cnt_img_state);
             if (!cnt_img_state.all_meta_known) {
-                std::string img_err;
-                double dummy_vis_ms = 0.0;
-                bool ok_imgs = true;
-                {
-                    std::lock_guard<std::mutex> infer_lk(st.infer_mtx);
-                    ok_imgs = encode_missing_image_meta(st, cnt_imgs, cnt_msgs, cnt_img_state,
-                                                        dummy_vis_ms, img_err);
-                } // infer_lk RELEASED BEFORE sending any error response!
-                if (!ok_imgs) {
-                    Json::Object eo; eo["type"] = "invalid_request_error"; eo["message"] = img_err;
-                    Json::Object wrap; wrap["type"] = "error"; wrap["error"] = std::move(eo);
-                    send_json_response(fd, 400, "Bad Request", Json(std::move(wrap)).dump(), st.cfg.cors_origin);
-                    return;
+                // Header-only image token counting completely OUTSIDE infer_mtx (0 GPU dispatch, 0 ViT weight load!)
+                for (size_t i = 0; i < cnt_imgs.size(); ++i) {
+                    if (cnt_img_state.meta_known[i]) continue;
+                    try {
+                        int n_toks = st.model.count_image_tokens_url(cnt_imgs[i].url, 1280);
+                        cnt_msgs[cnt_imgs[i].msg_idx].parts[cnt_imgs[i].part_idx].image_tokens = n_toks;
+                    } catch (const std::exception& ex) {
+                        Json::Object eo; eo["type"] = "invalid_request_error";
+                        eo["message"] = std::string("Image decode failed: ") + ex.what();
+                        Json::Object wrap; wrap["type"] = "error"; wrap["error"] = std::move(eo);
+                        send_json_response(fd, 400, "Bad Request", Json(std::move(wrap)).dump(), st.cfg.cors_origin);
+                        return;
+                    }
                 }
             }
         }
@@ -2558,11 +2698,14 @@ void handle_connection(ServerState& st, int fd) {
     // Parse and validate request JSON OUTSIDE infer_mtx so malformed requests fail fast with 400
     Json req;
     try {
-        req = parse_json(body);
+        req = parse_json(body, 200000u);
     } catch (const std::exception& ex) {
         send_api_error(400, "Bad Request", "invalid_request_error", std::string("Invalid JSON: ") + ex.what());
         return;
     }
+    // Release raw HTTP request body immediately after parsing (prevents pinning up to 64 MiB during inference!)
+    body.clear();
+    body.shrink_to_fit();
     if (!req.is_object()) {
         send_api_error(400, "Bad Request", "invalid_request_error", "JSON body must be an object");
         return;
@@ -2781,6 +2924,9 @@ void handle_connection(ServerState& st, int fd) {
     bool conn_ok = true;
     bool completed_ok = false;
     bool want_disk_save = false;
+    // Declared before infer_lk and after ConnGuard so background SSE socket writes never block infer_mtx
+    // and always drain/join cleanly before ConnGuard closes fd!
+    AsyncSseWriter sse_writer;
 
     size_t prompt_len_out = 0;
     int start_idx_out = 0;
@@ -2903,17 +3049,18 @@ void handle_connection(ServerState& st, int fd) {
                             int pos = 0;
                             bool save_disk = false;
                             int pin_priority = 2;
+                            bool explicit_cache_control = false;
                         };
                         std::vector<PrefillCut> cuts;
                         if (is_chat && sys_prefix_len >= 128 && sys_prefix_len < prompt_ids.size() &&
                             static_cast<int>(sys_prefix_len) > start_idx) {
                             bool save_sys_disk = st.disk_cache.enabled() &&
                                                  static_cast<int>(sys_prefix_len) >= st.cfg.min_disk_cache_tokens;
-                            cuts.push_back(PrefillCut{static_cast<int>(sys_prefix_len), save_sys_disk, 2});
+                            cuts.push_back(PrefillCut{static_cast<int>(sys_prefix_len), save_sys_disk, 2, false});
                         }
                         for (size_t bp : cache_breakpoints) {
                             if (bp >= 16 && bp < prompt_ids.size() && static_cast<int>(bp) > start_idx) {
-                                cuts.push_back(PrefillCut{static_cast<int>(bp), false, 2});
+                                cuts.push_back(PrefillCut{static_cast<int>(bp), false, 2, true});
                             }
                         }
                         std::sort(cuts.begin(), cuts.end(), [](const PrefillCut& a, const PrefillCut& b) { return a.pos < b.pos; });
@@ -2922,8 +3069,12 @@ void handle_connection(ServerState& st, int fd) {
                             if (!merged_cuts.empty() && c.pos == merged_cuts.back().pos) {
                                 merged_cuts.back().save_disk = merged_cuts.back().save_disk || c.save_disk;
                                 merged_cuts.back().pin_priority = std::max(merged_cuts.back().pin_priority, c.pin_priority);
+                                merged_cuts.back().explicit_cache_control =
+                                    merged_cuts.back().explicit_cache_control || c.explicit_cache_control;
                             } else if (!merged_cuts.empty() && (c.pos - merged_cuts.back().pos) < 64) {
+                                const bool merge_cc = merged_cuts.back().explicit_cache_control || c.explicit_cache_control;
                                 if (c.save_disk && !merged_cuts.back().save_disk) merged_cuts.back() = c;
+                                merged_cuts.back().explicit_cache_control = merge_cc;
                             } else {
                                 merged_cuts.push_back(c);
                             }
@@ -2986,7 +3137,8 @@ void handle_connection(ServerState& st, int fd) {
                                 sse_hdr += "Access-Control-Allow-Origin: " + st.cfg.cors_origin + "\r\n";
                             }
                             sse_hdr += "Connection: close\r\n\r\n";
-                            if (!send_all_timeout(fd, sse_hdr.data(), sse_hdr.size(), 5000)) {
+                            sse_writer.start(fd);
+                            if (!sse_writer.enqueue(std::move(sse_hdr))) {
                                 conn_ok = false;
                                 salvage_prefill_prefix(start_idx);
                                 prefill_aborted = true;
@@ -3005,9 +3157,13 @@ void handle_connection(ServerState& st, int fd) {
                                 return true;
                             }
                             if (stream && headers_sent) {
+                                if (!sse_writer.ok()) {
+                                    conn_ok = false;
+                                    return true;
+                                }
                                 auto now = SteadyClock::now();
                                 if (now - last_sse_send >= std::chrono::milliseconds(200)) {
-                                    if (!send_all_timeout(fd, ": keep-alive\n\n", 14, 50)) {
+                                    if (!sse_writer.enqueue(": keep-alive\n\n")) {
                                         conn_ok = false;
                                         return true;
                                     }
@@ -3057,7 +3213,7 @@ void handle_connection(ServerState& st, int fd) {
                                 cut_disk_saved = st.disk_cache.save(st.model, seg_toks, seg_hashes,
                                                                     /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
                             }
-                            if (cut_ram_saved || cut_disk_saved) {
+                            if (cut.explicit_cache_control && (cut_ram_saved || cut_disk_saved)) {
                                 max_cache_created_pos = std::max(max_cache_created_pos, cur_pos);
                             }
                         }
@@ -3094,15 +3250,10 @@ void handle_connection(ServerState& st, int fd) {
                                 } else {
                                     if (static_cast<int>(prompt_ids.size() - 1) == st.model.position()) {
                                         std::vector<int> pre_toks(prompt_ids.begin(), prompt_ids.end() - 1);
-                                        bool pre_ram = st.model.save_ram_snapshot(pre_toks, req_image_hashes, /*pin_priority=*/1);
-                                        bool pre_disk = false;
+                                        (void)st.model.save_ram_snapshot(pre_toks, req_image_hashes, /*pin_priority=*/1);
                                         if (st.disk_cache.enabled() && tail_len >= st.cfg.min_disk_cache_tokens) {
-                                            pre_disk = st.disk_cache.save(st.model, pre_toks, req_image_hashes,
-                                                                          /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
-                                        }
-                                        if (pre_ram || pre_disk) {
-                                            max_cache_created_pos = std::max(max_cache_created_pos,
-                                                                             static_cast<int>(pre_toks.size()));
+                                            (void)st.disk_cache.save(st.model, pre_toks, req_image_hashes,
+                                                                     /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
                                         }
                                         saved_n_minus_1 = true;
                                     }
@@ -3182,7 +3333,8 @@ void handle_connection(ServerState& st, int fd) {
                                     sse_hdr += "Access-Control-Allow-Origin: " + st.cfg.cors_origin + "\r\n";
                                 }
                                 sse_hdr += "Connection: close\r\n\r\n";
-                                if (!send_str(fd, sse_hdr)) {
+                                sse_writer.start(fd);
+                                if (!sse_writer.enqueue(std::move(sse_hdr))) {
                                     conn_ok = false;
                                 } else {
                                     headers_sent = true;
@@ -3242,12 +3394,14 @@ void handle_connection(ServerState& st, int fd) {
                                     sse_buf.clear();
                                     return false;
                                 }
-                                if (!send_str(fd, sse_buf)) {
+                                // Non-blocking handoff to AsyncSseWriter (0 ms TCP wait while holding infer_mtx!)
+                                std::string payload;
+                                payload.swap(sse_buf);
+                                sse_buf.reserve(4096);
+                                if (!sse_writer.enqueue(std::move(payload))) {
                                     conn_ok = false;
-                                    sse_buf.clear();
                                     return false;
                                 }
-                                sse_buf.clear();
                                 last_sse_send = SteadyClock::now();
                                 return true;
                             };
@@ -3732,9 +3886,13 @@ void handle_connection(ServerState& st, int fd) {
                             bool keep_going = (conn_ok && eff_max_tokens > 0) ? emit_tok(next_tok, first_emitted) : false;
                             std::vector<int> mtp_batch;
                             const int spec_max_batch = std::max(8, st.model.mtp_depth() + 1);
+                            bool aborted_by_shutdown = false;
                             while (keep_going) {
-                                if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
-                                if (is_client_disconnected(fd, detect_fin)) {
+                                if (g_shutdown_requested.load(std::memory_order_relaxed)) {
+                                    aborted_by_shutdown = true;
+                                    break;
+                                }
+                                if (is_client_disconnected(fd, detect_fin) || (stream && !sse_writer.ok())) {
                                     conn_ok = false;
                                     break;
                                 }
@@ -3742,7 +3900,7 @@ void handle_connection(ServerState& st, int fd) {
                                 if (stream && (mode == OutMode::TOOL_CALL || !stop_buf.empty() || !pending.empty())) {
                                     auto now = SteadyClock::now();
                                     if (now - last_sse_send >= std::chrono::seconds(1)) {
-                                        if (!send_all_timeout(fd, ": keep-alive\n\n", 14, 250)) {
+                                        if (!sse_writer.enqueue(": keep-alive\n\n")) {
                                             conn_ok = false;
                                             break;
                                         }
@@ -3870,23 +4028,32 @@ void handle_connection(ServerState& st, int fd) {
                             }
 
                             model_dirty = false;
-                            completed_ok = true;
-                            prompt_len_out = prompt_ids.size();
-                            start_idx_out = start_idx;
-                            max_cache_created_pos_out = max_cache_created_pos;
-                            gen_count_out = gen_count;
-                            req_id_out = std::move(req_id);
-                            created_out = created;
-                            finish_reason_out = std::move(finish_reason);
-                            hit_stop_out = hit_stop;
-                            matched_stop_seq_out = std::move(matched_stop_seq);
-                            full_reasoning_out = std::move(full_reasoning);
-                            full_content_out = std::move(full_content);
-                            emitted_tools_out = std::move(emitted_tools);
-                            anth_blocks_out = std::move(anth_blocks);
-                            deferred_final_sse = std::move(sse_buf);
-                            anth_open_out = anth_open;
-                            anth_block_idx_out = anth_block_idx;
+                            if (aborted_by_shutdown) {
+                                // Never emit a truncated 200 OK / finish_reason="length" on SIGTERM mid-decode!
+                                has_deferred_error = true;
+                                deferred_err_status = 503;
+                                deferred_err_status_text = "Service Unavailable";
+                                deferred_err_anth_type = "overloaded_error";
+                                deferred_err_msg = "Server shutting down";
+                            } else {
+                                completed_ok = true;
+                                prompt_len_out = prompt_ids.size();
+                                start_idx_out = start_idx;
+                                max_cache_created_pos_out = max_cache_created_pos;
+                                gen_count_out = gen_count;
+                                req_id_out = std::move(req_id);
+                                created_out = created;
+                                finish_reason_out = std::move(finish_reason);
+                                hit_stop_out = hit_stop;
+                                matched_stop_seq_out = std::move(matched_stop_seq);
+                                full_reasoning_out = std::move(full_reasoning);
+                                full_content_out = std::move(full_content);
+                                emitted_tools_out = std::move(emitted_tools);
+                                anth_blocks_out = std::move(anth_blocks);
+                                deferred_final_sse = std::move(sse_buf);
+                                anth_open_out = anth_open;
+                                anth_block_idx_out = anth_block_idx;
+                            }
                         }
                     }
                 }
@@ -3906,6 +4073,18 @@ void handle_connection(ServerState& st, int fd) {
             deferred_err_msg = ex.what();
         }
     } // infer_lk RELEASED BEFORE JSON serialization & blocking TCP send()!
+
+    // Drain & join AsyncSseWriter OUTSIDE infer_mtx before sending final frames or errors on fd!
+    if (stream && headers_sent) {
+        if (!deferred_final_sse.empty() && sse_writer.ok()) {
+            sse_writer.enqueue(std::move(deferred_final_sse));
+        }
+        deferred_final_sse.clear();
+        sse_writer.finish();
+        if (!sse_writer.ok()) conn_ok = false;
+    } else {
+        sse_writer.finish();
+    }
 
     if (has_deferred_error) {
         if (headers_sent) {
@@ -4407,6 +4586,19 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     model.wait_pending_save();
     shutdown_guard.completed = true;
     std::fprintf(stderr, "[mometal] Shutdown complete.\n");
+}
+
+void serve_single_http_connection(Model& model, const Tokenizer& tok, const ServerConfig& cfg, int client_fd) {
+    if (client_fd < 0) return;
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+    std::string model_id = cfg.model_id.empty() ? "mometal" : cfg.model_id;
+    ServerState st(model, tok, cfg, model_id);
+    st.active_conns.fetch_add(1, std::memory_order_acq_rel);
+    handle_connection(st, client_fd);
+    model.wait_pending_save();
 }
 
 } // namespace mi

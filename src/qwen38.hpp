@@ -53,6 +53,7 @@ public:
     bool has_vision() const override { return vision_ && vision_->ready(); }
     int image_token_id() const override { return image_token_id_; }
     EncodedImage encode_image_url(const std::string& url, int max_edge = 1280) override;
+    int count_image_tokens_url(const std::string& url, int max_edge = 1280) const override;
     const float* forward_multimodal(
         const int* tokens, int n_tokens, const std::vector<EncodedImage>& images,
         int* out_argmax = nullptr, StepStats* stats = nullptr

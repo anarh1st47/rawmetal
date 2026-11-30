@@ -21,4 +21,7 @@ struct ServerConfig {
 
 void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg);
 
+// Handle a single HTTP connection on `client_fd` (takes ownership and closes `client_fd`).
+void serve_single_http_connection(Model& model, const Tokenizer& tok, const ServerConfig& cfg, int client_fd);
+
 } // namespace mi
