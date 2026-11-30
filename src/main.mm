@@ -69,6 +69,7 @@ static void print_usage() {
         "  --no-ane-share         Disable single-copy ANE-Share (falls back to standard CoreML ANE; use --ane-models off --no-ane-share for pure GPU)\n"
         "  --cache-dir DIR        Enable disk-backed prefix/state cache in DIR\n"
         "  --max-disk-cache-gb N  Disk prefix cache size cap in GiB (default: 6; 0 = unlimited)\n"
+        "  --min-cache-tokens N   Minimum prompt/turn tokens before saving a .micache checkpoint to SSD (default: 1024)\n"
         "  --model-name ID        Model ID reported by HTTP server (default: basename of --model)\n"
         "  --cors-origin ORIGIN   CORS Access-Control-Allow-Origin header in serve mode (default: '*'; empty to omit)\n"
         "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
@@ -208,6 +209,7 @@ int main(int argc, char** argv) {
     std::string cors_origin = "*";
     bool enable_keep_warm = true;
     int max_disk_cache_gb = 6;
+    int min_disk_cache_tokens = 1024;
     std::vector<std::string> suffix_dirs;
     int mtp_depth = 0; // 0 = auto per arch (5 Qwen, 3 Inkling)
     int port = 8089;
@@ -297,6 +299,7 @@ int main(int argc, char** argv) {
             else if (a == "--sparse-kv-budget") sparse_kv_budget = parse_strict_int(next(), a);
             else if (a == "--cache-dir") cache_dir = next();
             else if (a == "--max-disk-cache-gb") max_disk_cache_gb = parse_strict_int(next(), a);
+            else if (a == "--min-cache-tokens") min_disk_cache_tokens = parse_strict_int(next(), a);
             else if (a == "--model-name") model_name = next();
             else if (a == "--cors-origin") cors_origin = next();
             else if (a == "--no-keep-warm") enable_keep_warm = false;
@@ -379,6 +382,10 @@ int main(int argc, char** argv) {
     }
     if (max_disk_cache_gb < 0) {
         std::fprintf(stderr, "Error: --max-disk-cache-gb must be >= 0 (got %d).\n", max_disk_cache_gb);
+        return 1;
+    }
+    if (min_disk_cache_tokens < 0) {
+        std::fprintf(stderr, "Error: --min-cache-tokens must be >= 0 (got %d).\n", min_disk_cache_tokens);
         return 1;
     }
     if (cors_origin.find('\r') != std::string::npos || cors_origin.find('\n') != std::string::npos) {
@@ -1070,6 +1077,7 @@ int main(int argc, char** argv) {
             srv_cfg.model_id = model_name.empty() ? default_model_id(model_dir) : model_name;
             srv_cfg.cache_dir = cache_dir;
             srv_cfg.cache_max_bytes = cache_max_bytes;
+            srv_cfg.min_disk_cache_tokens = min_disk_cache_tokens;
             srv_cfg.enable_keep_warm = enable_keep_warm;
             srv_cfg.cors_origin = cors_origin;
             run_http_server(*model, tok, srv_cfg);
@@ -1264,6 +1272,9 @@ int main(int argc, char** argv) {
                                 cached_ids = std::move(restored);
                                 start_idx = n_ram;
                                 ram_hit = true;
+                                if (disk_cache.enabled()) {
+                                    disk_cache.touch_prefix(*model, cached_ids);
+                                }
                             }
                         }
                         if (!ram_hit) {

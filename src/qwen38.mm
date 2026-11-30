@@ -38,6 +38,11 @@ static inline bool mometal_profile_enabled() {
     return enabled;
 }
 
+static inline uint32_t clamp_tg_width(id pso_id, uint32_t desired) {
+    const uint32_t max_tg = static_cast<uint32_t>([(id<MTLComputePipelineState>)pso_id maxTotalThreadsPerThreadgroup]);
+    return std::max<uint32_t>(32u, std::min<uint32_t>(desired, max_tg & ~31u));
+}
+
 struct QmmParams { uint32_t M, N, K, add_residual; };
 struct QmmSkParams { uint32_t M, N, K, add_residual, sk; };
 struct QmmSkNormParams { uint32_t M, N, K, add_residual, sk; float eps; };
@@ -3031,8 +3036,9 @@ void Qwen38Model::encode_sk_reduce_norm_mt(
         return;
     }
 
+    id reduce_pso = (dual_out_f32 != nil) ? pso_mma_sk_reduce_dual_norm_f16_ : pso_mma_sk_reduce_norm_f16_;
     if (dual_out_f32 != nil) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_dual_norm_f16_];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)reduce_pso];
         [enc setBuffer:(id<MTLBuffer>)part_y_buf offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)next_norm.buffer offset:next_norm.offset atIndex:2];
@@ -3040,14 +3046,15 @@ void Qwen38Model::encode_sk_reduce_norm_mt(
         [enc setBuffer:(id<MTLBuffer>)out_f16_buf offset:0 atIndex:4];
         [enc setBytes:&sp length:sizeof(sp) atIndex:5];
     } else {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_norm_f16_];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)reduce_pso];
         [enc setBuffer:(id<MTLBuffer>)part_y_buf offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)next_norm.buffer offset:next_norm.offset atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)out_f16_buf offset:0 atIndex:3];
         [enc setBytes:&sp length:sizeof(sp) atIndex:4];
     }
-    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(reduce_pso, 1024u), 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
@@ -3254,7 +3261,8 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
                     [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:3];
                     [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:4];
                     [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_mma_sk_reduce_dual_norm_f16_, 1024u), 1, 1)];
                 } else {
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_norm_f16_];
                     [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:0];
@@ -3262,7 +3270,8 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
                     [enc setBuffer:(id<MTLBuffer>)next_norm->buffer offset:next_norm->offset atIndex:2];
                     [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
                     [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_mma_sk_reduce_norm_f16_, 1024u), 1, 1)];
                 }
             } else {
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_];
@@ -3326,7 +3335,8 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
                     [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:3];
                     [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:4];
                     [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_mma_sk_reduce_dual_norm_f16_, 1024u), 1, 1)];
                 } else {
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_norm_f16_];
                     [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:0];
@@ -3334,7 +3344,8 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
                     [enc setBuffer:(id<MTLBuffer>)next_norm->buffer offset:next_norm->offset atIndex:2];
                     [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
                     [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_mma_sk_reduce_norm_f16_, 1024u), 1, 1)];
                 }
             } else {
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_];
@@ -3498,7 +3509,8 @@ void Qwen38Model::encode_unified_attn(
     id pso_p1_bq48   = is_mtp ? pso_mtp_unified_attn_p1_2d_bq48_ : pso_unified_attn_p1_2d_bq48_;
     id pso_p1_2d     = is_mtp ? pso_mtp_unified_attn_p1_2d_      : pso_unified_attn_p1_2d_;
     id pso_p1_m1_reg = is_mtp ? pso_mtp_unified_attn_p1_m1_reg_  : pso_unified_attn_p1_m1_reg_;
-    const bool use_bq48   = (D == 256u && Q_batch * gqa > 24u && pso_p1_bq48 != nil);
+    const bool use_bq48   = (D == 256u && Q_batch * gqa > 24u && pso_p1_bq48 != nil &&
+                             [(id<MTLComputePipelineState>)pso_p1_bq48 maxTotalThreadsPerThreadgroup] >= 384u);
     const bool use_m1_reg = (!use_bq48 && D == 256u && Q_batch == 1u && pso_p1_m1_reg != nil);
     const bool use_2d     = (!use_bq48 && !use_m1_reg && D == 256u && Q_batch * gqa > 8u && pso_p1_2d != nil);
     const uint32_t BQ     = use_bq48 ? 48u : (use_m1_reg ? 8u : ((D == 256u) ? 24u : 16u));
@@ -6424,7 +6436,8 @@ void Qwen38Model::encode_chunk(
                     [enc setBuffer:(id<MTLBuffer>)buf_mtp_verify_hid_ offset:0 atIndex:2];
                     [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
                     [enc setBytes:&np length:sizeof(np) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_rmsnorm_dual_, 1024u), 1, 1)];
                 } else {
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
                     [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
@@ -6463,7 +6476,8 @@ void Qwen38Model::encode_chunk(
                 [enc setBuffer:(id<MTLBuffer>)buf_mtp_verify_hid_ offset:0 atIndex:2];
                 [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
                 [enc setBytes:&np length:sizeof(np) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_rmsnorm_dual_, 1024u), 1, 1)];
             } else {
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
                 [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
@@ -6986,7 +7000,8 @@ void Qwen38Model::encode_mtp_steps(
         [enc setBuffer:(id<MTLBuffer>)buf_mtp_seed_hid_ offset:0 atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
         [enc setBytes:&np length:sizeof(np) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_rmsnorm_dual_, 1024u), 1, 1)];
         barrier();
     }
 
@@ -8089,7 +8104,8 @@ void Qwen38Model::encode_mtp_tree_expand(
             [enc setBuffer:(id<MTLBuffer>)buf_mtp_seed_hid_ offset:dst_off atIndex:2];
             [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
             [enc setBytes:&np length:sizeof(np) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_rmsnorm_dual_, 1024u), 1, 1)];
         } else {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_dual_scatter_f16_];
             [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
@@ -9751,7 +9767,8 @@ void Qwen38Model::encode_wide_dag_attn_gdn_subdag(
         const uint32_t Hkv = static_cast<uint32_t>(num_kv_heads_);
         const uint32_t D   = static_cast<uint32_t>(head_dim_);
         const uint32_t gqa = Hq / std::max(1u, Hkv);
-        const bool use_bq48 = (D == 256u && M * gqa > 24u && pso_unified_attn_p1_2d_bq48_ != nil);
+        const bool use_bq48 = (D == 256u && M * gqa > 24u && pso_unified_attn_p1_2d_bq48_ != nil &&
+                               [(id<MTLComputePipelineState>)pso_unified_attn_p1_2d_bq48_ maxTotalThreadsPerThreadgroup] >= 384u);
         const bool use_2d   = (!use_bq48 && D == 256u && M * gqa > 8u && pso_unified_attn_p1_2d_ != nil);
         const uint32_t BQ   = use_bq48 ? 48u : ((D == 256u) ? 24u : 16u);
         const uint32_t tg_p1 = use_bq48 ? 384u : (use_2d ? 192u : 128u);

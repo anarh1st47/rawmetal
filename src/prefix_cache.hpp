@@ -414,6 +414,20 @@ public:
         return ok;
     }
 
+    // Refresh on-disk mtime (true LRU) without scanning dir_ when a prefix is served from RAM snapshots
+    bool touch_prefix(const Model& model, const std::vector<int>& tokens,
+                      const std::vector<uint64_t>& image_hashes = {}) const {
+        if (dir_.empty() || tokens.empty()) return false;
+        const uint64_t mhash = compute_model_hash(model.info());
+        const std::string path = dir_ + "/" + token_prefix_filename(mhash, tokens, image_hashes);
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec) || ec) return false;
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+        if (ec) return false;
+        record_saved_ckpt(mhash, tokens, image_hashes, path);
+        return true;
+    }
+
 private:
     struct SavedBranchCkpt {
         uint64_t model_hash = 0;
@@ -491,6 +505,10 @@ private:
             }
             uint64_t th = fnv1a_64(tokens.data(), e.len * sizeof(int));
             if (th == e.tok_hash) {
+                if (exists_on_disk) {
+                    std::error_code tec;
+                    std::filesystem::last_write_time(e.path, std::filesystem::file_time_type::clock::now(), tec);
+                }
                 best_len = e.len;
                 break;
             }

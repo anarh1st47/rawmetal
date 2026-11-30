@@ -1895,6 +1895,9 @@ PrefixRestoreResult restore_prefix_state(
             out.src = "ram";
             ram_hit = true;
             st.cached_position.store(st.model.position(), std::memory_order_relaxed);
+            if (st.disk_cache.enabled()) {
+                st.disk_cache.touch_prefix(st.model, st.state_tokens, st.state_image_hashes);
+            }
         }
     }
 
@@ -2904,7 +2907,8 @@ void handle_connection(ServerState& st, int fd) {
                         std::vector<PrefillCut> cuts;
                         if (is_chat && sys_prefix_len >= 128 && sys_prefix_len < prompt_ids.size() &&
                             static_cast<int>(sys_prefix_len) > start_idx) {
-                            bool save_sys_disk = st.disk_cache.enabled() && prompt_ids.size() >= 192;
+                            bool save_sys_disk = st.disk_cache.enabled() &&
+                                                 static_cast<int>(sys_prefix_len) >= st.cfg.min_disk_cache_tokens;
                             cuts.push_back(PrefillCut{static_cast<int>(sys_prefix_len), save_sys_disk, 2});
                         }
                         for (size_t bp : cache_breakpoints) {
@@ -3805,7 +3809,8 @@ void handle_connection(ServerState& st, int fd) {
                                 if (st.state_tokens.size() >= 32) {
                                     st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
                                 }
-                                want_disk_save = st.disk_cache.enabled() && st.state_tokens.size() >= 256;
+                                want_disk_save = st.disk_cache.enabled() &&
+                                                 static_cast<int>(st.state_tokens.size()) >= st.cfg.min_disk_cache_tokens;
                             }
 
                             model_dirty = false;
@@ -4096,7 +4101,7 @@ void handle_connection(ServerState& st, int fd) {
         if (dlk.owns_lock() &&
             st.urgent_requests.load(std::memory_order_acquire) == 0 &&
             !g_shutdown_requested.load(std::memory_order_relaxed) &&
-            st.state_tokens.size() >= 256 &&
+            static_cast<int>(st.state_tokens.size()) >= st.cfg.min_disk_cache_tokens &&
             static_cast<int>(st.state_tokens.size()) == st.model.position()) {
             try {
                 st.disk_cache.save(st.model, st.state_tokens, st.state_image_hashes,
@@ -4166,7 +4171,8 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     auto worker_gate = std::make_shared<WorkerGate>();
     auto st = std::make_shared<ServerState>(model, tok, cfg, model_id);
     if (st->disk_cache.enabled()) {
-        std::fprintf(stderr, "[mometal] Disk prefix cache enabled: %s\n", cfg.cache_dir.c_str());
+        std::fprintf(stderr, "[mometal] Disk prefix cache enabled: %s (min %d tokens)\n",
+                     cfg.cache_dir.c_str(), cfg.min_disk_cache_tokens);
     }
 
     struct KeepWarmControl {

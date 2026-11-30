@@ -279,6 +279,21 @@ struct DFlashQkvFusedParams {
     uint32_t _pad;
 };
 
+struct QmmSkNormParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t add_residual;
+    uint32_t sk;
+    float    eps;
+};
+
+struct DualNormParams {
+    uint32_t M;
+    uint32_t D;
+    float    eps;
+};
+
 // Helper: pack FP32 KV [kv_len, Hkv, D=256] into KV_QUANT mode (0=FP16, 1=KV8, 2=KV4)
 // and also return exact dequantized FP64 values matching `unified_load_kv_tile`!
 struct QuantKvPack {
@@ -1649,6 +1664,261 @@ bool test_ane_buf_and_dflash_fused_parity(
     return true;
 }
 
+// ============================================================================
+// Test 7: Apple7/Apple8 Clamped-TG Parity (mma_qmm8_sk_reduce_rmsnorm_f16,
+//         mma_qmm8_sk_reduce_dual_norm_f16, rmsnorm_f32_bf16w_dual)
+// ============================================================================
+bool test_clamped_tg_sk_reduce_and_dual_norm(
+    id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common
+) {
+    id<MTLComputePipelineState> pso_sk_norm = make_pso(dev, lib_common, "mma_qmm8_sk_reduce_rmsnorm_f16");
+    id<MTLComputePipelineState> pso_sk_dual = make_pso(dev, lib_common, "mma_qmm8_sk_reduce_dual_norm_f16");
+    id<MTLComputePipelineState> pso_rmsnorm = make_pso(dev, lib_common, "rmsnorm_f32_bf16w_dual");
+    CHECK(pso_sk_norm != nil && pso_sk_dual != nil && pso_rmsnorm != nil,
+          "Failed to create PSOs for clamped-TG parity test");
+
+    constexpr uint32_t SK = 8u;
+    constexpr float EPS = 1e-6f;
+    const uint32_t dims[2] = {5120u, 2048u};
+    const uint32_t ms[2]   = {1u, 4u};
+    const uint32_t desired_tgs[5] = {1024u, 896u, 832u, 512u, 256u};
+
+    std::mt19937 rng(707601u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::uniform_real_distribution<float> wd(0.5f, 1.5f);
+
+    double worst_f32_ref = 0.0;
+    double worst_f16_ref = 0.0;
+    double worst_f32_tg  = 0.0;
+    double worst_f16_tg  = 0.0;
+
+    auto clamped_tg = [](id<MTLComputePipelineState> pso, uint32_t desired) -> uint32_t {
+        const uint32_t max_tg = static_cast<uint32_t>(pso.maxTotalThreadsPerThreadgroup);
+        const uint32_t cap = std::max<uint32_t>(32u, max_tg & ~31u);
+        return std::min<uint32_t>(desired, cap);
+    };
+
+    auto check_f32 = [&](const float* got, const std::vector<double>& ref,
+                         const std::vector<float>* base, const char* tag,
+                         uint32_t D, uint32_t M, uint32_t tg) -> bool {
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(std::isfinite(got[i]), "%s non-finite FP32 at %zu (D=%u M=%u TG=%u)", tag, i, D, M, tg);
+            const double d_ref = std::fabs(static_cast<double>(got[i]) - ref[i]);
+            worst_f32_ref = std::max(worst_f32_ref, d_ref);
+            CHECK(d_ref <= 1e-4, "%s FP32 ref diff %.3e > 1e-4 at %zu (D=%u M=%u TG=%u)", tag, d_ref, i, D, M, tg);
+            if (base != nullptr) {
+                const double d_tg = std::fabs(static_cast<double>(got[i]) - static_cast<double>((*base)[i]));
+                worst_f32_tg = std::max(worst_f32_tg, d_tg);
+                CHECK(d_tg <= 1e-4, "%s FP32 cross-TG diff %.3e > 1e-4 at %zu (D=%u M=%u TG=%u)", tag, d_tg, i, D, M, tg);
+            }
+        }
+        return true;
+    };
+
+    auto check_f16 = [&](const uint16_t* got, const std::vector<double>& ref,
+                         const std::vector<float>* base, const char* tag,
+                         uint32_t D, uint32_t M, uint32_t tg) -> bool {
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float v = f16_to_f32(got[i]);
+            CHECK(std::isfinite(v), "%s non-finite FP16 at %zu (D=%u M=%u TG=%u)", tag, i, D, M, tg);
+            const double d_ref = std::fabs(static_cast<double>(v) - ref[i]);
+            worst_f16_ref = std::max(worst_f16_ref, d_ref);
+            CHECK(d_ref <= 5e-3, "%s FP16 ref diff %.3e > 5e-3 at %zu (D=%u M=%u TG=%u)", tag, d_ref, i, D, M, tg);
+            if (base != nullptr) {
+                const double d_tg = std::fabs(static_cast<double>(v) - static_cast<double>((*base)[i]));
+                worst_f16_tg = std::max(worst_f16_tg, d_tg);
+                CHECK(d_tg <= 5e-3, "%s FP16 cross-TG diff %.3e > 5e-3 at %zu (D=%u M=%u TG=%u)", tag, d_tg, i, D, M, tg);
+            }
+        }
+        return true;
+    };
+
+    for (uint32_t D : dims) {
+        std::vector<uint16_t> norm_w(D);
+        for (uint16_t& w : norm_w) w = f32_to_bf16(wd(rng));
+        id<MTLBuffer> b_nw = [dev newBufferWithBytes:norm_w.data()
+                                              length:norm_w.size() * sizeof(uint16_t)
+                                             options:MTLResourceStorageModeShared];
+
+        for (uint32_t M : ms) {
+            const size_t n_el = static_cast<size_t>(M) * D;
+            std::vector<float> partY(static_cast<size_t>(SK) * n_el);
+            std::vector<float> hid_init(n_el);
+            std::vector<float> x_dual(n_el);
+            for (float& v : partY)    v = 0.25f * nd(rng);
+            for (float& v : hid_init) v = nd(rng);
+            for (float& v : x_dual)   v = nd(rng);
+
+            // Exact FP64 references
+            std::vector<double> ref_hid(n_el, 0.0);
+            std::vector<double> ref_sk_norm(n_el, 0.0);
+            std::vector<double> ref_dual(n_el, 0.0);
+            for (uint32_t r = 0; r < M; ++r) {
+                double sq_sk = 0.0, sq_du = 0.0;
+                for (uint32_t c = 0; c < D; ++c) {
+                    const size_t idx = static_cast<size_t>(r) * D + c;
+                    double acc = static_cast<double>(hid_init[idx]);
+                    for (uint32_t s = 0; s < SK; ++s) {
+                        acc += static_cast<double>(partY[static_cast<size_t>(s) * n_el + idx]);
+                    }
+                    ref_hid[idx] = acc;
+                    sq_sk += acc * acc;
+                    const double xd = static_cast<double>(x_dual[idx]);
+                    sq_du += xd * xd;
+                }
+                const double inv_sk = 1.0 / std::sqrt(sq_sk / static_cast<double>(D) + static_cast<double>(EPS));
+                const double inv_du = 1.0 / std::sqrt(sq_du / static_cast<double>(D) + static_cast<double>(EPS));
+                for (uint32_t c = 0; c < D; ++c) {
+                    const size_t idx = static_cast<size_t>(r) * D + c;
+                    const double wf = static_cast<double>(bf16_to_f32(norm_w[c]));
+                    ref_sk_norm[idx] = ref_hid[idx] * inv_sk * wf;
+                    ref_dual[idx]    = static_cast<double>(x_dual[idx]) * inv_du * wf;
+                }
+            }
+
+            id<MTLBuffer> b_partY = [dev newBufferWithBytes:partY.data()
+                                                     length:partY.size() * sizeof(float)
+                                                    options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_hid   = [dev newBufferWithLength:n_el * sizeof(float)
+                                                     options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_x     = [dev newBufferWithBytes:x_dual.data()
+                                                     length:x_dual.size() * sizeof(float)
+                                                    options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_out32 = [dev newBufferWithLength:n_el * sizeof(float)
+                                                     options:MTLResourceStorageModeShared];
+            id<MTLBuffer> b_out16 = [dev newBufferWithLength:n_el * sizeof(uint16_t)
+                                                     options:MTLResourceStorageModeShared];
+
+            QmmSkNormParams skp{M, D, D, 1u, SK, EPS};
+            DualNormParams  dnp{M, D, EPS};
+
+            // (1) mma_qmm8_sk_reduce_rmsnorm_f16
+            {
+                std::vector<float> base_hid(n_el), base_nrm(n_el);
+                for (int ti = 0; ti < 5; ++ti) {
+                    const uint32_t tg = clamped_tg(pso_sk_norm, desired_tgs[ti]);
+                    std::memcpy(b_hid.contents, hid_init.data(), n_el * sizeof(float));
+                    std::fill_n(reinterpret_cast<uint16_t*>(b_out16.contents), n_el, static_cast<uint16_t>(0x7E00u));
+
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_sk_norm];
+                    [enc setBuffer:b_partY offset:0 atIndex:0];
+                    [enc setBuffer:b_hid offset:0 atIndex:1];
+                    [enc setBuffer:b_nw offset:0 atIndex:2];
+                    [enc setBuffer:b_out16 offset:0 atIndex:3];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    CHECK(cb.status == MTLCommandBufferStatusCompleted,
+                          "mma_qmm8_sk_reduce_rmsnorm_f16 CB failed (D=%u M=%u TG=%u)", D, M, tg);
+
+                    const float* gh = reinterpret_cast<const float*>(b_hid.contents);
+                    const uint16_t* gn = reinterpret_cast<const uint16_t*>(b_out16.contents);
+                    if (!check_f32(gh, ref_hid, (ti == 0) ? nullptr : &base_hid,
+                                   "sk_reduce_rmsnorm.hid", D, M, tg)) return false;
+                    if (!check_f16(gn, ref_sk_norm, (ti == 0) ? nullptr : &base_nrm,
+                                   "sk_reduce_rmsnorm.normed", D, M, tg)) return false;
+                    if (ti == 0) {
+                        std::memcpy(base_hid.data(), gh, n_el * sizeof(float));
+                        for (size_t i = 0; i < n_el; ++i) base_nrm[i] = f16_to_f32(gn[i]);
+                    }
+                }
+            }
+
+            // (2) mma_qmm8_sk_reduce_dual_norm_f16
+            {
+                std::vector<float> base_hid(n_el), base_o32(n_el), base_o16(n_el);
+                for (int ti = 0; ti < 5; ++ti) {
+                    const uint32_t tg = clamped_tg(pso_sk_dual, desired_tgs[ti]);
+                    std::memcpy(b_hid.contents, hid_init.data(), n_el * sizeof(float));
+                    std::fill_n(reinterpret_cast<float*>(b_out32.contents), n_el,
+                                std::numeric_limits<float>::quiet_NaN());
+                    std::fill_n(reinterpret_cast<uint16_t*>(b_out16.contents), n_el, static_cast<uint16_t>(0x7E00u));
+
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_sk_dual];
+                    [enc setBuffer:b_partY offset:0 atIndex:0];
+                    [enc setBuffer:b_hid offset:0 atIndex:1];
+                    [enc setBuffer:b_nw offset:0 atIndex:2];
+                    [enc setBuffer:b_out32 offset:0 atIndex:3];
+                    [enc setBuffer:b_out16 offset:0 atIndex:4];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    CHECK(cb.status == MTLCommandBufferStatusCompleted,
+                          "mma_qmm8_sk_reduce_dual_norm_f16 CB failed (D=%u M=%u TG=%u)", D, M, tg);
+
+                    const float* gh = reinterpret_cast<const float*>(b_hid.contents);
+                    const float* g32 = reinterpret_cast<const float*>(b_out32.contents);
+                    const uint16_t* g16 = reinterpret_cast<const uint16_t*>(b_out16.contents);
+                    if (!check_f32(gh, ref_hid, (ti == 0) ? nullptr : &base_hid,
+                                   "sk_reduce_dual.hid", D, M, tg)) return false;
+                    if (!check_f32(g32, ref_sk_norm, (ti == 0) ? nullptr : &base_o32,
+                                   "sk_reduce_dual.out_f32", D, M, tg)) return false;
+                    if (!check_f16(g16, ref_sk_norm, (ti == 0) ? nullptr : &base_o16,
+                                   "sk_reduce_dual.out_f16", D, M, tg)) return false;
+                    if (ti == 0) {
+                        std::memcpy(base_hid.data(), gh, n_el * sizeof(float));
+                        std::memcpy(base_o32.data(), g32, n_el * sizeof(float));
+                        for (size_t i = 0; i < n_el; ++i) base_o16[i] = f16_to_f32(g16[i]);
+                    }
+                }
+            }
+
+            // (3) rmsnorm_f32_bf16w_dual
+            {
+                std::vector<float> base_o32(n_el), base_o16(n_el);
+                for (int ti = 0; ti < 5; ++ti) {
+                    const uint32_t tg = clamped_tg(pso_rmsnorm, desired_tgs[ti]);
+                    std::fill_n(reinterpret_cast<float*>(b_out32.contents), n_el,
+                                std::numeric_limits<float>::quiet_NaN());
+                    std::fill_n(reinterpret_cast<uint16_t*>(b_out16.contents), n_el, static_cast<uint16_t>(0x7E00u));
+
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso_rmsnorm];
+                    [enc setBuffer:b_x offset:0 atIndex:0];
+                    [enc setBuffer:b_nw offset:0 atIndex:1];
+                    [enc setBuffer:b_out32 offset:0 atIndex:2];
+                    [enc setBuffer:b_out16 offset:0 atIndex:3];
+                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    CHECK(cb.status == MTLCommandBufferStatusCompleted,
+                          "rmsnorm_f32_bf16w_dual CB failed (D=%u M=%u TG=%u)", D, M, tg);
+
+                    const float* g32 = reinterpret_cast<const float*>(b_out32.contents);
+                    const uint16_t* g16 = reinterpret_cast<const uint16_t*>(b_out16.contents);
+                    if (!check_f32(g32, ref_dual, (ti == 0) ? nullptr : &base_o32,
+                                   "rmsnorm_dual.out_f32", D, M, tg)) return false;
+                    if (!check_f16(g16, ref_dual, (ti == 0) ? nullptr : &base_o16,
+                                   "rmsnorm_dual.out_f16", D, M, tg)) return false;
+                    if (ti == 0) {
+                        std::memcpy(base_o32.data(), g32, n_el * sizeof(float));
+                        for (size_t i = 0; i < n_el; ++i) base_o16[i] = f16_to_f32(g16[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    std::printf("    clamped-TG parity (3 kernels x D={5120,2048} x M={1,4} x TG={1024,896,832,512,256}): "
+                "ref_f32=%.2e ref_f16=%.2e tg_f32=%.2e tg_f16=%.2e, 0 NaNs\n",
+                worst_f32_ref, worst_f16_ref, worst_f32_tg, worst_f16_tg);
+    return true;
+}
+
 template <typename Fn>
 void run_test(const char* name, Fn&& fn) {
     std::printf("[RUN ] %s\n", name);
@@ -1707,9 +1977,12 @@ int main(int argc, char** argv) {
             run_test("6. qwen_ane_add_rmsnorm_conv4d_buf + dflash_kp_conv_prep + dflash_qkv_fused parity", [&]() {
                 return test_ane_buf_and_dflash_fused_parity(dev, q, lib_qwen38, lib_dflash);
             });
+            run_test("7. Apple7/Apple8 clamped-TG parity (sk_reduce_rmsnorm, sk_reduce_dual_norm, rmsnorm_dual)", [&]() {
+                return test_clamped_tg_sk_reduce_and_dual_norm(dev, q, lib_common);
+            });
         } else {
             std::fprintf(stderr, "Skipping kernel execution tests due to shader compile failure.\n");
-            g_failed += 5;
+            g_failed += 6;
         }
 
         std::printf("=== GPU Summary: %d PASSED, %d FAILED ===\n", g_passed, g_failed);

@@ -9,12 +9,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
+#include "prefix_cache.hpp"
 #include "sampler.hpp"
 #include "suffix_cache.hpp"
 #include "wide_dag.hpp"
@@ -1371,6 +1375,194 @@ bool test_bayes_risk_m1_gate_and_online_temp_calibrator() {
     return true;
 }
 
+// ============================================================================
+// Test 8: PrefixCacheManager True-LRU Regression (Disk try_restore + RAM touch_prefix)
+// ============================================================================
+bool test_prefix_cache_true_lru() {
+    namespace fs = std::filesystem;
+
+    struct TempDirGuard {
+        fs::path root;
+        explicit TempDirGuard(fs::path p) : root(std::move(p)) {
+            std::error_code ec;
+            fs::remove_all(root, ec);
+            fs::create_directories(root, ec);
+        }
+        ~TempDirGuard() {
+            std::error_code ec;
+            fs::remove_all(root, ec);
+        }
+    };
+
+    static constexpr uint64_t kLruPayloadBytes = 256ull * 1024ull;
+
+    class LruStubModel final : public Model {
+    public:
+        LruStubModel() {
+            info_.arch = "qwen38_test_lru";
+            info_.model_dir = "/tmp/mometal_lru_stub_model";
+            info_.quant_desc = "Q4 + KV4";
+            info_.vocab_size = 1024;
+            info_.hidden_size = 256;
+            info_.num_layers = 1;
+            info_.num_visits = 0;
+            info_.max_seq_len = 4096;
+            info_.mapped_weight_bytes = 1024;
+        }
+
+        const ModelInfo& info() const override { return info_; }
+        void reset() override { pos_ = 0; }
+        int position() const override { return pos_; }
+        const float* forward(const int*, int n_tokens, int*, StepStats*) override {
+            pos_ += n_tokens;
+            return nullptr;
+        }
+        int forward_greedy(int, StepStats*) override {
+            ++pos_;
+            return 0;
+        }
+
+        bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) override {
+            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+            if (!ofs) return false;
+            PrefixCacheHeader hdr{};
+            std::memcpy(hdr.magic, "MICACHE1", 8);
+            hdr.model_hash = compute_model_hash(info_);
+            hdr.pos = static_cast<uint32_t>(tokens.size());
+            hdr.reserved = 0u;
+            hdr.state_bytes = kLruPayloadBytes;
+            ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            ofs.write(reinterpret_cast<const char*>(tokens.data()),
+                      static_cast<std::streamsize>(tokens.size() * sizeof(int)));
+            std::vector<uint8_t> payload(static_cast<size_t>(kLruPayloadBytes), 0xA5u);
+            ofs.write(reinterpret_cast<const char*>(payload.data()),
+                      static_cast<std::streamsize>(payload.size()));
+            return ofs.good();
+        }
+
+        bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) override {
+            std::ifstream ifs(path, std::ios::binary);
+            if (!ifs) return false;
+            PrefixCacheHeader hdr{};
+            ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+            if (!ifs || std::memcmp(hdr.magic, "MICACHE1", 8) != 0) return false;
+            if (hdr.model_hash != compute_model_hash(info_) || hdr.pos == 0u) return false;
+            out_tokens.resize(hdr.pos);
+            ifs.read(reinterpret_cast<char*>(out_tokens.data()),
+                     static_cast<std::streamsize>(static_cast<size_t>(hdr.pos) * sizeof(int)));
+            if (!ifs) return false;
+            ifs.seekg(0, std::ios::end);
+            const std::streamoff fsz = ifs.tellg();
+            const uint64_t need = sizeof(PrefixCacheHeader) +
+                                  static_cast<uint64_t>(hdr.pos) * sizeof(int) + hdr.state_bytes;
+            if (fsz < 0 || static_cast<uint64_t>(fsz) < need) return false;
+            pos_ = static_cast<int>(hdr.pos);
+            return true;
+        }
+
+    private:
+        ModelInfo info_{};
+        int pos_ = 0;
+    };
+
+    const fs::path base_tmp = fs::path("/tmp") / ("mometal_test_lru_" + std::to_string(static_cast<long>(getpid())));
+    TempDirGuard tmp_guard(base_tmp);
+
+    LruStubModel model;
+    constexpr size_t kTokLen = 64u;
+    const uint64_t file_size = sizeof(PrefixCacheHeader) +
+                               static_cast<uint64_t>(kTokLen) * sizeof(int) +
+                               kLruPayloadBytes;
+
+    // Exact match to PrefixCacheManager::estimate_checkpoint_bytes(info_, kTokLen, 0):
+    //   num_layers=1, quant_desc="Q4 + KV4" -> fixed_state=2 MiB, per_tok_kv=max(4096, 20480*1/64)=4096 B/tok.
+    const uint64_t est_incoming =
+        (sizeof(PrefixCacheHeader) + sizeof(MultimodalCacheMeta) + sizeof(MicacheV3Ext) +
+         static_cast<uint64_t>(kTokLen) * sizeof(int) + 16ull) +
+        (1ull * 2ull * 1024ull * 1024ull) +
+        (static_cast<uint64_t>(kTokLen) * 4096ull);
+    // Budget after subtracting est_incoming = 1.5 * file_size: holds 1 existing file, evicts 1 of 2 on save C!
+    const uint64_t max_bytes = est_incoming + file_size + (file_size / 2ull);
+
+    std::vector<int> toks_A(kTokLen), toks_B(kTokLen), toks_C(kTokLen);
+    for (size_t i = 0; i < kTokLen; ++i) {
+        toks_A[i] = 1000 + static_cast<int>(i);
+        toks_B[i] = 2000 + static_cast<int>(i);
+        toks_C[i] = 3000 + static_cast<int>(i);
+    }
+
+    const uint64_t mhash = compute_model_hash(model.info());
+    auto ckpt_path = [&](const fs::path& dir, const std::vector<int>& toks) -> fs::path {
+        return dir / token_prefix_filename(mhash, toks);
+    };
+
+    // (a) Disk-hit LRU via try_restore()
+    {
+        const fs::path dir_a = base_tmp / "disk_hit";
+        PrefixCacheManager cache(dir_a.string(), max_bytes);
+
+        CHECK(cache.save(model, toks_A), "Case (a): failed to save checkpoint A");
+        CHECK(cache.save(model, toks_B), "Case (a): failed to save checkpoint B");
+        const fs::path pA = ckpt_path(dir_a, toks_A);
+        const fs::path pB = ckpt_path(dir_a, toks_B);
+        const fs::path pC = ckpt_path(dir_a, toks_C);
+        CHECK(fs::exists(pA) && fs::exists(pB), "Case (a): A and B must both exist before backdating");
+        CHECK(fs::file_size(pA) == file_size, "Case (a): unexpected A size %llu vs %llu",
+              static_cast<unsigned long long>(fs::file_size(pA)),
+              static_cast<unsigned long long>(file_size));
+
+        const auto now = fs::file_time_type::clock::now();
+        fs::last_write_time(pA, now - std::chrono::seconds(120));
+        fs::last_write_time(pB, now - std::chrono::seconds(60));
+        CHECK(fs::last_write_time(pA) < fs::last_write_time(pB), "Case (a): backdate A < B failed");
+
+        std::vector<int> prompt_A = toks_A;
+        prompt_A.push_back(9999); // try_restore requires cached prefix strictly shorter than prompt
+        std::vector<int> restored;
+        const int n_rest = cache.try_restore(model, prompt_A, restored);
+        CHECK(n_rest == static_cast<int>(kTokLen) && restored == toks_A,
+              "Case (a): try_restore expected %zu tokens matching A, got %d", kTokLen, n_rest);
+        CHECK(fs::last_write_time(pA) > fs::last_write_time(pB),
+              "Case (a): try_restore did not refresh A mtime above B");
+
+        CHECK(cache.save(model, toks_C), "Case (a): failed to save checkpoint C");
+        CHECK(fs::exists(pA), "Case (a): MRU checkpoint A was evicted!");
+        CHECK(!fs::exists(pB), "Case (a): LRU checkpoint B should have been evicted!");
+        CHECK(fs::exists(pC), "Case (a): newly saved checkpoint C missing!");
+    }
+
+    // (b) RAM-hit LRU via touch_prefix() (no try_restore() call!)
+    {
+        const fs::path dir_b = base_tmp / "ram_touch";
+        PrefixCacheManager cache(dir_b.string(), max_bytes);
+
+        CHECK(cache.save(model, toks_A), "Case (b): failed to save checkpoint A");
+        CHECK(cache.save(model, toks_B), "Case (b): failed to save checkpoint B");
+        const fs::path pA = ckpt_path(dir_b, toks_A);
+        const fs::path pB = ckpt_path(dir_b, toks_B);
+        const fs::path pC = ckpt_path(dir_b, toks_C);
+        CHECK(fs::exists(pA) && fs::exists(pB), "Case (b): A and B must both exist before backdating");
+
+        const auto now = fs::file_time_type::clock::now();
+        fs::last_write_time(pA, now - std::chrono::seconds(120));
+        fs::last_write_time(pB, now - std::chrono::seconds(60));
+        CHECK(fs::last_write_time(pA) < fs::last_write_time(pB), "Case (b): backdate A < B failed");
+
+        CHECK(!cache.touch_prefix(model, toks_C), "Case (b): touch_prefix should return false for unsaved C");
+        CHECK(cache.touch_prefix(model, toks_A), "Case (b): touch_prefix should return true for saved A");
+        CHECK(fs::last_write_time(pA) > fs::last_write_time(pB),
+              "Case (b): touch_prefix did not refresh A mtime above B");
+
+        CHECK(cache.save(model, toks_C), "Case (b): failed to save checkpoint C");
+        CHECK(fs::exists(pA), "Case (b): RAM-touched MRU checkpoint A was evicted!");
+        CHECK(!fs::exists(pB), "Case (b): LRU checkpoint B should have been evicted!");
+        CHECK(fs::exists(pC), "Case (b): newly saved checkpoint C missing!");
+    }
+
+    std::printf("  [OK] PrefixCacheManager true-LRU: disk try_restore & RAM touch_prefix both kept A and evicted B\n");
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::printf("[RUN ] %s\n", name);
     const auto t0 = std::chrono::steady_clock::now();
@@ -1396,6 +1588,7 @@ int main() {
     run_test("5. #142 Adversarial X_0-conditioned dflash_dists[1..6] (200k MC)", test_adversarial_x0_conditioned_dflash_dists_142);
     run_test("6. SuffixCache O(1) cursor fast-path + lookup_hpyp_dist (<1 us)", test_suffix_cache_hpyp_cursor_and_latency);
     run_test("7. BayesRiskM1Gate + OnlineTempCalibrator causality & stability", test_bayes_risk_m1_gate_and_online_temp_calibrator);
+    run_test("8. PrefixCacheManager true-LRU (disk try_restore + RAM touch_prefix)", test_prefix_cache_true_lru);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

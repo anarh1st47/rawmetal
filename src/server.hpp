@@ -14,6 +14,7 @@ struct ServerConfig {
     std::string model_id;
     std::string cache_dir;
     uint64_t cache_max_bytes = 6ull * 1024 * 1024 * 1024;
+    int min_disk_cache_tokens = 1024;
     bool enable_keep_warm = true;
     std::string cors_origin = "*";
 };

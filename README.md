@@ -12,7 +12,7 @@ A zero-dependency C++20, Objective-C++, Metal 3.0+, and Apple Neural Engine (ANE
   - Optional opt-in **Quest** query-aware block-sparse decode (`--sparse-kv-budget 8192` / `12288`, `59.3 tok/s` at `128k` with `7/7` non-sink needles recalled and `KL=0.0070` at `32k` Quest-12k).
   - 6-slot in-RAM GDN/KV/DFlash snapshot ring (`0.8–2.9 ms` rollback/fork across agent turns) + 16-byte-aligned zero-copy `mmap` checksummed **`MICACHE3`** disk prefix caching (`--cache-dir`, backward-compatible with `MICACHE1/2`, `142 ms` restore for `18.2k` tokens / `721 MiB`, configurable `--max-disk-cache-gb`).
 - **Built-In OpenAI & Anthropic HTTP Server (`mometal serve`) & Native Tokenizer**: Native C++20 UTF-8 / UAX#15 NFC tokenizer (`2.56 ms` cold on `132k` tokens; `0/8,728` mismatches vs HuggingFace across `4.1M` tokens). Supports OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`), native Anthropic (`/v1/messages`, `/v1/messages/count_tokens` in `0.4–0.5 ms`, `thinking`, `tool_use`/`tool_result`, `cache_control` breakpoints, vision with cached ViT embeddings), preemptible shadow pre-prefill (`/v1/messages/prewarm`, `/v1/prewarm`, `~24 ms` preemption), mid-prefill disconnect cancellation (`TCP FIN` & `RST`) with partial prefix salvage, coalesced RFC 3629 UTF-8 streaming SSE, and `/health`.
-- **Zero External Runtime Dependencies & Regression Suite**: Pure C++20 + Objective-C++ + Apple frameworks (`Metal`, `Foundation`, `CoreML`, `ImageIO`). No Python, no MLX, no external JSON/HTTP libraries. Verified by a 29-check CPU/GPU `ctest` regression and numerical-parity suite (`ctest --test-dir build --output-on-failure`).
+- **Zero External Runtime Dependencies & Regression Suite**: Pure C++20 + Objective-C++ + Apple frameworks (`Metal`, `Foundation`, `CoreML`, `ImageIO`). No Python, no MLX, no external JSON/HTTP libraries. Verified by a 31-check CPU/GPU `ctest` regression and numerical-parity suite (`ctest --test-dir build --output-on-failure`).
 
 ## How Single-Copy ANE Weight Sharing Works
 
@@ -26,7 +26,7 @@ Offloading 27B dense MLP prefill to Apple's Neural Engine more than doubles prom
 
 ## Verified Benchmarks (Apple M4 Max 48 GiB, AC Power)
 
-Measured on `Qwen3.8-27B` 4-bit (`qwen38-pi-adapted-mlx4`) + `DFlash 2` (`incoai-dflash2-4bit`), `KV8` dense default, single-copy ANE-Share (`64/64` verified), `0.00 MiB` swap added across all runs (verified at `4a4b3e5`, Release ThinLTO, `29/29` CTest pass).
+Measured on `Qwen3.8-27B` 4-bit (`qwen38-pi-adapted-mlx4`) + `DFlash 2` (`incoai-dflash2-4bit`), `KV8` dense default, single-copy ANE-Share (`64/64` verified), `0.00 MiB` swap added across all runs (verified at `4a4b3e5`, Release ThinLTO, `31/31` CTest pass).
 
 ### Dense `KV8` Mid-Context Needle & Memory Sweep (`256 → 128k`, `--ane-rows 256` `r256-c4d`, `T=0`)
 
@@ -88,7 +88,7 @@ Requires macOS 15+ on Apple Silicon (M1–M5), Xcode Command Line Tools, and CMa
 # Build Release binary (ThinLTO, zero runtime dependencies)
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
-# Run the 29-check CPU/GPU regression & numerical-parity suite
+# Run the 31-check CPU/GPU regression & numerical-parity suite
 ctest --test-dir build --output-on-failure
 
 # Optional: install binary and Metal shaders (resolved relative to the executable)
@@ -155,6 +155,7 @@ Download any compatible 4-bit MLX checkpoint (e.g., [`mlx-community/Qwen3.8-27B-
 | `--ane-rows 64\|256\|32` | ANE batch rows per dispatch (default: unified `r64-c4d`; `256` for peak long prefill) |
 | `--cache-dir <dir>` | Enable checksummed disk-backed `MICACHE3` prefix cache (reads legacy `MICACHE1/2`) |
 | `--max-disk-cache-gb <N>` | Disk prefix cache cap in GiB (default: `6`; `0` = unlimited) |
+| `--min-cache-tokens <N>` | Minimum token length before writing a `.micache` checkpoint to SSD when `--cache-dir` is set (default: `1024`; prevents SSD wear from short one-off prompts while RAM snapshots still cache `>=32`-token turns) |
 | `--cors-origin <origin>` | CORS `Access-Control-Allow-Origin` header in `serve` mode (default: `*`; empty omits header) |
 | `--no-keep-warm` | Disable periodic idle GPU/ANE keep-warm pings in `serve` mode |
 | `--seed <N>` | Deterministic RNG seed for stochastic sampling (default: `42`) |
