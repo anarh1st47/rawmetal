@@ -655,8 +655,11 @@ bool test_bf16_stochastic_rounding_decay(GpuCtx& g) {
     constexpr float G_DECAY = 0.9995f;
     const double exact_decay = std::pow(static_cast<double>(G_DECAY), static_cast<double>(N_STEPS));
 
-    id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_qwen38, "qwen_gdn_recurrence");
-    CHECK(pso != nil, "failed to create qwen_gdn_recurrence PSO");
+    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+    bool is_f16 = false;
+    [fcv setConstantValue:&is_f16 type:MTLDataTypeBool atIndex:5];
+    id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_qwen38, "qwen_gdn_recurrence_unified", fcv);
+    CHECK(pso != nil, "failed to create qwen_gdn_recurrence_unified PSO");
 
     const size_t st_elems = static_cast<size_t>(Hv) * Dv * Dk; // 65,536 BF16 elements
     std::vector<uint16_t> init_st(st_elems, f32_to_bf16(1.0f));

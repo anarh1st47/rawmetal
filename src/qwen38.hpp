@@ -578,13 +578,9 @@ private:
     id pso_rmsnorm_dual_ = nil;
     id pso_swiglu_f16_ = nil;
     id pso_copy_ = nil;
-    id pso_gdn_conv_ = nil;
-    id pso_gdn_conv_pf_ = nil;
     id pso_gdn_conv_qknorm_gates_pf_ = nil;
     id pso_gdn_conv_qknorm_gates_pf_f16_ = nil;
     id pso_gdn_conv_upd_ = nil;
-    id pso_gdn_qknorm_ = nil;
-    id pso_gdn_gates_ = nil;
     id pso_gdn_prework_fused_ = nil;
     id pso_gdn_prework_tree_ = nil;
     id pso_gdn_prework_replay_path_ = nil;

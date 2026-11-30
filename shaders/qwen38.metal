@@ -27,17 +27,22 @@ inline bool qwen_is_finite_f32(float x) {
 // ============================================================================
 // Function Constants & Forward Structs for Unified Q-Prep, KV-Prep, and Quest
 // ============================================================================
-constant uint FC_QWEN_KV_BITS  [[function_constant(0)]]; // 16, 8, or 4
-constant uint FC_QWEN_POS_MODE [[function_constant(1)]]; // 0=seq, 1=mrope, 2=tree(<=16), 3=wide_tree(<=192)
-constant bool FC_QWEN_KV_PAGED [[function_constant(2)]]; // false=flat, true=paged
-constant bool FC_QWEN_Q_HIER   [[function_constant(3)]]; // false=FP32 [M,Hq,D], true=FP16 pre-scaled [Hq,M_pad,D]
-constant uint FC_QWEN_GDN_SLOTS [[function_constant(4)]]; // GDN tree SRAM stack slots (1/2/4 for lazy, 4/7 for HL)
+constant uint FC_QWEN_KV_BITS     [[function_constant(0)]]; // 16, 8, or 4
+constant uint FC_QWEN_POS_MODE    [[function_constant(1)]]; // 0=seq, 1=mrope, 2=tree(<=16), 3=wide_tree(<=192)
+constant bool FC_QWEN_KV_PAGED    [[function_constant(2)]]; // false=flat, true=paged
+constant bool FC_QWEN_Q_HIER      [[function_constant(3)]]; // false=FP32 [M,Hq,D], true=FP16 pre-scaled [Hq,M_pad,D]
+constant uint FC_QWEN_GDN_SLOTS   [[function_constant(4)]]; // GDN tree SRAM stack slots (1/2/4 for lazy, 4/7 for HL)
+constant bool FC_QWEN_GDN_F16     [[function_constant(5)]]; // false=FP32 GDN intermediates, true=FP16 GDN intermediates
+constant bool FC_QWEN_GDN_PREFILL [[function_constant(6)]]; // false=decode (t=0..M, writes conv_state_out), true=prefill BT=8
+constant bool FC_QWEN_GDN_WIDE    [[function_constant(7)]]; // false=narrow (<=16), true=wide (<=192)
 
-constant bool FC_QWEN_IS_FLAT   = !FC_QWEN_KV_PAGED;
-constant bool FC_QWEN_IS_FLAT_Q = !FC_QWEN_KV_PAGED && (FC_QWEN_KV_BITS != 16u);
-constant bool FC_QWEN_POS_MROPE = (FC_QWEN_POS_MODE == 1u);
-constant bool FC_QWEN_POS_TREE  = (FC_QWEN_POS_MODE == 2u);
-constant bool FC_QWEN_POS_WIDE  = (FC_QWEN_POS_MODE == 3u);
+constant bool FC_QWEN_IS_FLAT      = !FC_QWEN_KV_PAGED;
+constant bool FC_QWEN_IS_FLAT_Q    = !FC_QWEN_KV_PAGED && (FC_QWEN_KV_BITS != 16u);
+constant bool FC_QWEN_POS_MROPE    = (FC_QWEN_POS_MODE == 1u);
+constant bool FC_QWEN_POS_TREE     = (FC_QWEN_POS_MODE == 2u);
+constant bool FC_QWEN_POS_WIDE     = (FC_QWEN_POS_MODE == 3u);
+constant bool FC_QWEN_GDN_WRITE_CS = !FC_QWEN_GDN_PREFILL;
+constant bool FC_QWEN_GDN_NARROW   = !FC_QWEN_GDN_WIDE;
 
 struct TreeParams {
     uint is_tree;
@@ -87,81 +92,6 @@ struct GdnConvParams {
     uint C;
 };
 
-kernel void qwen_gdn_conv1d_silu(
-    const device float*  qkv_in         [[buffer(0)]],
-    const device ushort* conv_w         [[buffer(1)]],
-    const device float*  conv_state_in  [[buffer(2)]],
-    device float*        qkv_out        [[buffer(3)]],
-    constant GdnConvParams& p           [[buffer(4)]],
-    device float*        conv_state_out [[buffer(5)]],
-    uint c                              [[thread_position_in_grid]]
-) {
-    if (c >= p.C) return;
-
-    float w0 = bf16_to_f32(conv_w[c * 4u + 0u]);
-    float w1 = bf16_to_f32(conv_w[c * 4u + 1u]);
-    float w2 = bf16_to_f32(conv_w[c * 4u + 2u]);
-    float w3 = bf16_to_f32(conv_w[c * 4u + 3u]);
-
-    float s0 = conv_state_in[0u * p.C + c];
-    float s1 = conv_state_in[1u * p.C + c];
-    float s2 = conv_state_in[2u * p.C + c];
-
-    for (uint t = 0; t < p.M; t++) {
-        float x = qkv_in[(ulong)t * p.C + c];
-        float acc = fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3)));
-        qkv_out[(ulong)t * p.C + c] = silu_f32(acc);
-        s0 = s1;
-        s1 = s2;
-        s2 = x;
-    }
-
-    conv_state_out[0u * p.C + c] = s0;
-    conv_state_out[1u * p.C + c] = s1;
-    conv_state_out[2u * p.C + c] = s2;
-}
-
-// Parallel prefill Conv1d (K=4) + SiLU: 64x more parallelism over (C, ceil_div(M, 8))!
-// Reads conv_state_in read-only (100% race-free); conv_state_out updated concurrently behind existing barrier!
-kernel void qwen_gdn_conv1d_silu_prefill(
-    const device float*  qkv_in        [[buffer(0)]],
-    const device ushort* conv_w        [[buffer(1)]],
-    const device float*  conv_state_in [[buffer(2)]],
-    device float*        qkv_out       [[buffer(3)]],
-    constant GdnConvParams& p          [[buffer(4)]],
-    uint2 gid                          [[thread_position_in_grid]]
-) {
-    uint c  = gid.x;
-    uint t0 = gid.y * 8u;
-    if (c >= p.C || t0 >= p.M) return;
-
-    float w0 = bf16_to_f32(conv_w[c * 4u + 0u]);
-    float w1 = bf16_to_f32(conv_w[c * 4u + 1u]);
-    float w2 = bf16_to_f32(conv_w[c * 4u + 2u]);
-    float w3 = bf16_to_f32(conv_w[c * 4u + 3u]);
-
-    float s0, s1, s2;
-    if (t0 == 0u) {
-        s0 = conv_state_in[0u * p.C + c];
-        s1 = conv_state_in[1u * p.C + c];
-        s2 = conv_state_in[2u * p.C + c];
-    } else {
-        s0 = qkv_in[(ulong)(t0 - 3u) * p.C + c];
-        s1 = qkv_in[(ulong)(t0 - 2u) * p.C + c];
-        s2 = qkv_in[(ulong)(t0 - 1u) * p.C + c];
-    }
-
-    uint t_end = min(t0 + 8u, p.M);
-    for (uint t = t0; t < t_end; t++) {
-        float x = qkv_in[(ulong)t * p.C + c];
-        float acc = fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3)));
-        qkv_out[(ulong)t * p.C + c] = silu_f32(acc);
-        s0 = s1;
-        s1 = s2;
-        s2 = x;
-    }
-}
-
 kernel void qwen_gdn_conv_state_update(
     const device float* qkv_in         [[buffer(0)]],
     device float*       conv_state_out [[buffer(1)]],
@@ -188,10 +118,10 @@ kernel void qwen_gdn_conv_state_update(
 }
 
 // ============================================================================
-// 2. GatedDeltaNet: Q/K Unweighted RMSNorm + Scaling + Beta/G Computation
-//    qkv_conv: [M, 2*key_dim + value_dim]  (key_dim = Hk*Dk = 2048, value_dim = Hv*Dv = 6144)
-//    q_out:    [M, Hk, Dk]  q = (1/Dk) * rmsnorm(q)
-//    k_out:    [M, Hk, Dk]  k = (1/sqrt(Dk)) * rmsnorm(k)
+// 2. Unified GDN Prework (Decode M<=8 + Prefill BT=8 x FP32/FP16)
+//    Replaces 7 entry points (conv1d_silu[_prefill], qknorm, gates, prework_fused,
+//    conv_qknorm_gates_prefill[_f16]). Specialized via FC_QWEN_GDN_F16 (5) & FC_QWEN_GDN_PREFILL (6).
+//    Grid: (2*Hk + Hv, FC_QWEN_GDN_PREFILL ? ceil_div(M, 8) : 1, 1), TG: (128, 1, 1)
 // ============================================================================
 
 struct GdnPrepParams {
@@ -203,85 +133,14 @@ struct GdnPrepParams {
     float eps;
 };
 
-kernel void qwen_gdn_qknorm(
-    const device float* qkv_conv [[buffer(0)]],
-    device float*       q_out    [[buffer(1)]],
-    device float*       k_out    [[buffer(2)]],
-    constant GdnPrepParams& p    [[buffer(3)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint  lane                   [[thread_index_in_simdgroup]]
-) {
-    // Grid: (Hk * 2, M) threadgroups, each 1 simdgroup (32 threads)
-    uint h_idx = tgid.x;
-    uint t = tgid.y;
-    if (t >= p.M || h_idx >= p.Hk * 2u) return;
-
-    bool is_k = (h_idx >= p.Hk);
-    uint hk = is_k ? (h_idx - p.Hk) : h_idx;
-    uint key_dim = p.Hk * p.Dk;
-    const device float* src = qkv_conv + (ulong)t * p.C + (is_k ? key_dim : 0u) + hk * p.Dk;
-    device float* dst = (is_k ? k_out : q_out) + ((ulong)t * p.Hk + hk) * p.Dk;
-
-    // Support any Dk <= 256 (multiple of 32 or general)
-    float v[8];
-    const uint n_vec = min((p.Dk + 31u) >> 5, 8u);
-    float sq = 0.0f;
-    for (uint i = 0u; i < n_vec; ++i) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.Dk) ? src[idx] : 0.0f;
-        v[i] = x;
-        sq = fma(x, x, sq);
-    }
-    sq = simd_sum(sq);
-
-    float inv_rms = rsqrt(sq / float(p.Dk) + p.eps);
-    float inv_scale = rsqrt(float(p.Dk));
-    float mul = is_k ? (inv_rms * inv_scale) : (inv_rms * inv_scale * inv_scale);
-
-    for (uint i = 0u; i < n_vec; ++i) {
-        uint idx = i * 32u + lane;
-        if (idx < p.Dk) dst[idx] = v[i] * mul;
-    }
-}
-
-kernel void qwen_gdn_gates(
-    const device float*  a_in    [[buffer(0)]],
-    const device float*  b_in    [[buffer(1)]],
-    const device ushort* A_log   [[buffer(2)]],
-    const device ushort* dt_bias [[buffer(3)]],
-    device float*        g_out   [[buffer(4)]],
-    device float*        beta_out[[buffer(5)]],
-    constant GdnPrepParams& p    [[buffer(6)]],
-    uint2 gid                    [[thread_position_in_grid]]
-) {
-    uint hv = gid.x;
-    uint t  = gid.y;
-    if (hv >= p.Hv || t >= p.M) return;
-
-    ulong idx = (ulong)t * p.Hv + hv;
-    float av = a_in[idx];
-    float bv = b_in[idx];
-    float alog = bf16_to_f32(A_log[hv]);
-    float dtb  = bf16_to_f32(dt_bias[hv]);
-
-    g_out[idx]    = exp(-exp(alog) * softplus_f32(av + dtb));
-    beta_out[idx] = sigmoid_f32(bv);
-}
-
-// ============================================================================
-// 2b. Fused GDN Decode Prework (M = 1..8, 128 threads/TG = 1 ch/thread!)
-//     Fuses conv1d + SiLU + conv_state_update + Q/K RMSNorm/scaling + gates (g, beta)
-//     into ONE single dispatch (80 TGs x 128 threads = 10,240 threads, 7 regs/thread)
-//     with ZERO Q/K buf_qkv_conv_ traffic!
-// ============================================================================
-kernel void qwen_gdn_prework_fused(
+kernel void qwen_gdn_prework_unified(
     const device float*  qkv_in         [[buffer(0)]],
     const device ushort* conv_w         [[buffer(1)]],
     const device float*  conv_state_in  [[buffer(2)]],
-    device float*        conv_state_out [[buffer(3)]],
-    device float*        qkv_conv_out   [[buffer(4)]], // only V channels written
-    device float*        q_out          [[buffer(5)]],
-    device float*        k_out          [[buffer(6)]],
+    device float*        conv_state_out [[buffer(3), function_constant(FC_QWEN_GDN_WRITE_CS)]],
+    device uchar*        v_out_raw      [[buffer(4)]], // FP32 [M,C] (V channels) or FP16 [M,Hv,Dv]
+    device uchar*        q_out_raw      [[buffer(5)]], // FP32 or FP16 [M,Hk,Dk]
+    device uchar*        k_out_raw      [[buffer(6)]], // FP32 or FP16 [M,Hk,Dk]
     const device float*  a_in           [[buffer(7)]],
     const device float*  b_in           [[buffer(8)]],
     const device ushort* A_log          [[buffer(9)]],
@@ -289,172 +148,159 @@ kernel void qwen_gdn_prework_fused(
     device float*        g_out          [[buffer(11)]],
     device float*        beta_out       [[buffer(12)]],
     constant GdnPrepParams& p           [[buffer(13)]],
-    uint tgid                           [[threadgroup_position_in_grid]],
-    uint tid                            [[thread_position_in_threadgroup]],
-    uint lane                           [[thread_index_in_simdgroup]],
-    uint sg                             [[simdgroup_index_in_threadgroup]]
-) {
-    const uint key_dim = p.Hk * p.Dk;
-    if (tgid < 2u * p.Hk) {
-        bool is_k = (tgid >= p.Hk);
-        uint hk = is_k ? (tgid - p.Hk) : tgid;
-        bool active = (tid < p.Dk);
-        uint c  = (is_k ? key_dim : 0u) + hk * p.Dk + tid;
-
-        float w0 = active ? bf16_to_f32(conv_w[c * 4u + 0u]) : 0.0f;
-        float w1 = active ? bf16_to_f32(conv_w[c * 4u + 1u]) : 0.0f;
-        float w2 = active ? bf16_to_f32(conv_w[c * 4u + 2u]) : 0.0f;
-        float w3 = active ? bf16_to_f32(conv_w[c * 4u + 3u]) : 0.0f;
-        float s0 = active ? conv_state_in[0u * p.C + c] : 0.0f;
-        float s1 = active ? conv_state_in[1u * p.C + c] : 0.0f;
-        float s2 = active ? conv_state_in[2u * p.C + c] : 0.0f;
-
-        const float inv_scale = rsqrt(float(p.Dk));
-        const float qk_scale  = is_k ? inv_scale : (inv_scale * inv_scale);
-        device float* out_base = is_k ? k_out : q_out;
-        threadgroup float smem[4];
-
-        for (uint t = 0; t < p.M; t++) {
-            float sv = 0.0f;
-            if (active) {
-                float x = qkv_in[(ulong)t * p.C + c];
-                sv = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
-                s0 = s1; s1 = s2; s2 = x;
-            }
-
-            float sq = simd_sum(sv * sv);
-            if (lane == 0u) smem[sg] = sq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float tot = smem[0] + smem[1] + smem[2] + smem[3];
-            float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
-            if (active) {
-                out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = sv * mul;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        if (active) {
-            conv_state_out[0u * p.C + c] = s0;
-            conv_state_out[1u * p.C + c] = s1;
-            conv_state_out[2u * p.C + c] = s2;
-        }
-        return;
-    }
-
-    uint hv = tgid - 2u * p.Hk;
-    if (hv >= p.Hv) return;
-
-    const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
-    if (tid >= Dv) return;
-    uint c = 2u * key_dim + hv * Dv + tid;
-    float w0 = bf16_to_f32(conv_w[c * 4u + 0u]);
-    float w1 = bf16_to_f32(conv_w[c * 4u + 1u]);
-    float w2 = bf16_to_f32(conv_w[c * 4u + 2u]);
-    float w3 = bf16_to_f32(conv_w[c * 4u + 3u]);
-    float s0 = conv_state_in[0u * p.C + c];
-    float s1 = conv_state_in[1u * p.C + c];
-    float s2 = conv_state_in[2u * p.C + c];
-
-    float neg_ea = 0.0f, dtb = 0.0f;
-    if (tid == 0u) {
-        neg_ea = -exp(bf16_to_f32(A_log[hv]));
-        dtb    = bf16_to_f32(dt_bias[hv]);
-    }
-
-    for (uint t = 0; t < p.M; t++) {
-        float x = qkv_in[(ulong)t * p.C + c];
-        qkv_conv_out[(ulong)t * p.C + c] = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
-        s0 = s1; s1 = s2; s2 = x;
-        if (tid == 0u) {
-            ulong gi = (ulong)t * p.Hv + hv;
-            g_out[gi]    = exp(neg_ea * softplus_f32(a_in[gi] + dtb));
-            beta_out[gi] = sigmoid_f32(b_in[gi]);
-        }
-    }
-
-    conv_state_out[0u * p.C + c] = s0;
-    conv_state_out[1u * p.C + c] = s1;
-    conv_state_out[2u * p.C + c] = s2;
-}
-
-// ============================================================================
-// 2c. Fused GDN Prefill Prework (M > 8, Dk == Dv == 128, BT=8, 128 threads/TG)
-//     Fuses conv1d_silu_prefill + Q/K RMSNorm/scaling + gates (g, beta) into ONE dispatch!
-//     Eliminates ~2.0 GB FP32 Q/K buf_qkv_conv_ R+W + 48 barriers + 96 launches across 48 layers (1.56x faster!).
-//     Reads conv_state_in read-only (100% race-free with in-place st.conv_state);
-//     caller runs lightweight qwen_gdn_conv_state_update behind the existing barrier.
-//     Grid: (2*Hk + Hv, ceil_div(M, 8), 1), TG: (128, 1, 1)
-// ============================================================================
-kernel void qwen_gdn_conv_qknorm_gates_prefill(
-    const device float*  qkv_in        [[buffer(0)]],
-    const device ushort* conv_w        [[buffer(1)]],
-    const device float*  conv_state_in [[buffer(2)]],
-    device float*        qkv_conv_out  [[buffer(3)]], // only V channels written
-    device float*        q_out         [[buffer(4)]],
-    device float*        k_out         [[buffer(5)]],
-    const device float*  a_in          [[buffer(6)]],
-    const device float*  b_in          [[buffer(7)]],
-    const device ushort* A_log         [[buffer(8)]],
-    const device ushort* dt_bias       [[buffer(9)]],
-    device float*        g_out         [[buffer(10)]],
-    device float*        beta_out      [[buffer(11)]],
-    constant GdnPrepParams& p          [[buffer(12)]],
-    uint2 tgid                         [[threadgroup_position_in_grid]],
-    uint  tid                          [[thread_index_in_threadgroup]],
-    uint  lane                         [[thread_index_in_simdgroup]],
-    uint  sg                           [[simdgroup_index_in_threadgroup]]
+    uint2 tgid                          [[threadgroup_position_in_grid]],
+    uint  tid                           [[thread_index_in_threadgroup]],
+    uint  lane                          [[thread_index_in_simdgroup]],
+    uint  sg                            [[simdgroup_index_in_threadgroup]]
 ) {
     constexpr uint BT = 8u;
-    uint t0 = tgid.y * BT;
+    const uint t0 = FC_QWEN_GDN_PREFILL ? (tgid.y * BT) : 0u;
     if (t0 >= p.M) return;
-    uint t_end = min(t0 + BT, p.M);
+    const uint t_end = FC_QWEN_GDN_PREFILL ? min(t0 + BT, p.M) : p.M;
     const uint key_dim = p.Hk * p.Dk;
 
     if (tgid.x < 2u * p.Hk) {
         bool is_k = (tgid.x >= p.Hk);
         uint hk = is_k ? (tgid.x - p.Hk) : tgid.x;
-        bool active = (tid < p.Dk);
-        uint c  = (is_k ? key_dim : 0u) + hk * p.Dk + tid;
-
-        float w0 = active ? bf16_to_f32(conv_w[c * 4u + 0u]) : 0.0f;
-        float w1 = active ? bf16_to_f32(conv_w[c * 4u + 1u]) : 0.0f;
-        float w2 = active ? bf16_to_f32(conv_w[c * 4u + 2u]) : 0.0f;
-        float w3 = active ? bf16_to_f32(conv_w[c * 4u + 3u]) : 0.0f;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-        if (active) {
-            if (t0 == 0u) {
-                s0 = conv_state_in[0u * p.C + c];
-                s1 = conv_state_in[1u * p.C + c];
-                s2 = conv_state_in[2u * p.C + c];
-            } else {
-                s0 = qkv_in[(ulong)(t0 - 3u) * p.C + c];
-                s1 = qkv_in[(ulong)(t0 - 2u) * p.C + c];
-                s2 = qkv_in[(ulong)(t0 - 1u) * p.C + c];
-            }
-        }
-
         const float inv_scale = rsqrt(float(p.Dk));
         const float qk_scale  = is_k ? inv_scale : (inv_scale * inv_scale);
-        device float* out_base = is_k ? k_out : q_out;
+        device uchar* out_raw = is_k ? k_out_raw : q_out_raw;
         threadgroup float smem[4];
 
-        for (uint t = t0; t < t_end; t++) {
-            float sv = 0.0f;
+        if (p.Dk <= 128u) {
+            bool active = (tid < p.Dk);
+            uint c  = (is_k ? key_dim : 0u) + hk * p.Dk + tid;
+
+            float w0 = active ? bf16_to_f32(conv_w[c * 4u + 0u]) : 0.0f;
+            float w1 = active ? bf16_to_f32(conv_w[c * 4u + 1u]) : 0.0f;
+            float w2 = active ? bf16_to_f32(conv_w[c * 4u + 2u]) : 0.0f;
+            float w3 = active ? bf16_to_f32(conv_w[c * 4u + 3u]) : 0.0f;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
             if (active) {
-                float x = qkv_in[(ulong)t * p.C + c];
-                sv = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
-                s0 = s1; s1 = s2; s2 = x;
+                if (!FC_QWEN_GDN_PREFILL || t0 == 0u) {
+                    s0 = conv_state_in[0u * p.C + c];
+                    s1 = conv_state_in[1u * p.C + c];
+                    s2 = conv_state_in[2u * p.C + c];
+                } else {
+                    s0 = qkv_in[(ulong)(t0 - 3u) * p.C + c];
+                    s1 = qkv_in[(ulong)(t0 - 2u) * p.C + c];
+                    s2 = qkv_in[(ulong)(t0 - 1u) * p.C + c];
+                }
             }
 
-            float sq = simd_sum(sv * sv);
-            if (lane == 0u) smem[sg] = sq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float tot = (smem[0] + smem[1]) + (smem[2] + smem[3]);
-            float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
-            if (active) {
-                out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = sv * mul;
+            for (uint t = t0; t < t_end; t++) {
+                float sv = 0.0f;
+                if (active) {
+                    float x = qkv_in[(ulong)t * p.C + c];
+                    sv = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
+                    s0 = s1; s1 = s2; s2 = x;
+                }
+
+                float sq = simd_sum(sv * sv);
+                if (lane == 0u) smem[sg] = sq;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float tot = (smem[0] + smem[1]) + (smem[2] + smem[3]);
+                float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
+                if (active) {
+                    ulong oi = ((ulong)t * p.Hk + hk) * p.Dk + tid;
+                    if (FC_QWEN_GDN_F16) {
+                        ((device half*)out_raw)[oi] = f32_to_f16_clamped(sv * mul);
+                    } else {
+                        ((device float*)out_raw)[oi] = sv * mul;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (FC_QWEN_GDN_WRITE_CS && active) {
+                conv_state_out[0u * p.C + c] = s0;
+                conv_state_out[1u * p.C + c] = s1;
+                conv_state_out[2u * p.C + c] = s2;
+            }
+        } else {
+            // General fallback for 128 < Dk <= 256 (2 channels per thread).
+            uint d0 = tid;
+            uint d1 = tid + 128u;
+            bool act0 = (d0 < p.Dk);
+            bool act1 = (d1 < p.Dk);
+            uint c0 = (is_k ? key_dim : 0u) + hk * p.Dk + d0;
+            uint c1 = (is_k ? key_dim : 0u) + hk * p.Dk + d1;
+
+            float w0_0 = act0 ? bf16_to_f32(conv_w[c0 * 4u + 0u]) : 0.0f;
+            float w1_0 = act0 ? bf16_to_f32(conv_w[c0 * 4u + 1u]) : 0.0f;
+            float w2_0 = act0 ? bf16_to_f32(conv_w[c0 * 4u + 2u]) : 0.0f;
+            float w3_0 = act0 ? bf16_to_f32(conv_w[c0 * 4u + 3u]) : 0.0f;
+            float w0_1 = act1 ? bf16_to_f32(conv_w[c1 * 4u + 0u]) : 0.0f;
+            float w1_1 = act1 ? bf16_to_f32(conv_w[c1 * 4u + 1u]) : 0.0f;
+            float w2_1 = act1 ? bf16_to_f32(conv_w[c1 * 4u + 2u]) : 0.0f;
+            float w3_1 = act1 ? bf16_to_f32(conv_w[c1 * 4u + 3u]) : 0.0f;
+
+            float s0_0 = 0.0f, s1_0 = 0.0f, s2_0 = 0.0f;
+            float s0_1 = 0.0f, s1_1 = 0.0f, s2_1 = 0.0f;
+            if (act0) {
+                if (!FC_QWEN_GDN_PREFILL || t0 == 0u) {
+                    s0_0 = conv_state_in[0u * p.C + c0];
+                    s1_0 = conv_state_in[1u * p.C + c0];
+                    s2_0 = conv_state_in[2u * p.C + c0];
+                } else {
+                    s0_0 = qkv_in[(ulong)(t0 - 3u) * p.C + c0];
+                    s1_0 = qkv_in[(ulong)(t0 - 2u) * p.C + c0];
+                    s2_0 = qkv_in[(ulong)(t0 - 1u) * p.C + c0];
+                }
+            }
+            if (act1) {
+                if (!FC_QWEN_GDN_PREFILL || t0 == 0u) {
+                    s0_1 = conv_state_in[0u * p.C + c1];
+                    s1_1 = conv_state_in[1u * p.C + c1];
+                    s2_1 = conv_state_in[2u * p.C + c1];
+                } else {
+                    s0_1 = qkv_in[(ulong)(t0 - 3u) * p.C + c1];
+                    s1_1 = qkv_in[(ulong)(t0 - 2u) * p.C + c1];
+                    s2_1 = qkv_in[(ulong)(t0 - 1u) * p.C + c1];
+                }
+            }
+
+            for (uint t = t0; t < t_end; t++) {
+                float sv0 = 0.0f, sv1 = 0.0f;
+                if (act0) {
+                    float x = qkv_in[(ulong)t * p.C + c0];
+                    sv0 = silu_f32(fma(s0_0, w0_0, fma(s1_0, w1_0, fma(s2_0, w2_0, x * w3_0))));
+                    s0_0 = s1_0; s1_0 = s2_0; s2_0 = x;
+                }
+                if (act1) {
+                    float x = qkv_in[(ulong)t * p.C + c1];
+                    sv1 = silu_f32(fma(s0_1, w0_1, fma(s1_1, w1_1, fma(s2_1, w2_1, x * w3_1))));
+                    s0_1 = s1_1; s1_1 = s2_1; s2_1 = x;
+                }
+                float sq = simd_sum(fma(sv0, sv0, sv1 * sv1));
+                if (lane == 0u) smem[sg] = sq;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float tot = (smem[0] + smem[1]) + (smem[2] + smem[3]);
+                float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
+                ulong row_base = ((ulong)t * p.Hk + hk) * p.Dk;
+                if (act0) {
+                    if (FC_QWEN_GDN_F16) ((device half*)out_raw)[row_base + d0] = f32_to_f16_clamped(sv0 * mul);
+                    else                 ((device float*)out_raw)[row_base + d0] = sv0 * mul;
+                }
+                if (act1) {
+                    if (FC_QWEN_GDN_F16) ((device half*)out_raw)[row_base + d1] = f32_to_f16_clamped(sv1 * mul);
+                    else                 ((device float*)out_raw)[row_base + d1] = sv1 * mul;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (FC_QWEN_GDN_WRITE_CS) {
+                if (act0) {
+                    conv_state_out[0u * p.C + c0] = s0_0;
+                    conv_state_out[1u * p.C + c0] = s1_0;
+                    conv_state_out[2u * p.C + c0] = s2_0;
+                }
+                if (act1) {
+                    conv_state_out[0u * p.C + c1] = s0_1;
+                    conv_state_out[1u * p.C + c1] = s1_1;
+                    conv_state_out[2u * p.C + c1] = s2_1;
+                }
+            }
         }
         return;
     }
@@ -463,37 +309,49 @@ kernel void qwen_gdn_conv_qknorm_gates_prefill(
     if (hv >= p.Hv) return;
 
     const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
-    if (tid >= Dv) return;
-    uint c = 2u * key_dim + hv * Dv + tid;
-    float w0 = bf16_to_f32(conv_w[c * 4u + 0u]);
-    float w1 = bf16_to_f32(conv_w[c * 4u + 1u]);
-    float w2 = bf16_to_f32(conv_w[c * 4u + 2u]);
-    float w3 = bf16_to_f32(conv_w[c * 4u + 3u]);
-    float s0, s1, s2;
-    if (t0 == 0u) {
-        s0 = conv_state_in[0u * p.C + c];
-        s1 = conv_state_in[1u * p.C + c];
-        s2 = conv_state_in[2u * p.C + c];
-    } else {
-        s0 = qkv_in[(ulong)(t0 - 3u) * p.C + c];
-        s1 = qkv_in[(ulong)(t0 - 2u) * p.C + c];
-        s2 = qkv_in[(ulong)(t0 - 1u) * p.C + c];
-    }
-
     float neg_ea = 0.0f, dtb = 0.0f;
     if (tid == 0u) {
         neg_ea = -exp(bf16_to_f32(A_log[hv]));
         dtb    = bf16_to_f32(dt_bias[hv]);
     }
 
-    for (uint t = t0; t < t_end; t++) {
-        float x = qkv_in[(ulong)t * p.C + c];
-        qkv_conv_out[(ulong)t * p.C + c] = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
-        s0 = s1; s1 = s2; s2 = x;
-        if (tid == 0u) {
-            ulong gi = (ulong)t * p.Hv + hv;
-            g_out[gi]    = exp(neg_ea * softplus_f32(a_in[gi] + dtb));
-            beta_out[gi] = sigmoid_f32(b_in[gi]);
+    for (uint d = tid; d < Dv; d += 128u) {
+        uint c = 2u * key_dim + hv * Dv + d;
+        float w0 = bf16_to_f32(conv_w[c * 4u + 0u]);
+        float w1 = bf16_to_f32(conv_w[c * 4u + 1u]);
+        float w2 = bf16_to_f32(conv_w[c * 4u + 2u]);
+        float w3 = bf16_to_f32(conv_w[c * 4u + 3u]);
+        float s0, s1, s2;
+        if (!FC_QWEN_GDN_PREFILL || t0 == 0u) {
+            s0 = conv_state_in[0u * p.C + c];
+            s1 = conv_state_in[1u * p.C + c];
+            s2 = conv_state_in[2u * p.C + c];
+        } else {
+            s0 = qkv_in[(ulong)(t0 - 3u) * p.C + c];
+            s1 = qkv_in[(ulong)(t0 - 2u) * p.C + c];
+            s2 = qkv_in[(ulong)(t0 - 1u) * p.C + c];
+        }
+
+        for (uint t = t0; t < t_end; t++) {
+            float x = qkv_in[(ulong)t * p.C + c];
+            float sv = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
+            if (FC_QWEN_GDN_F16) {
+                ((device half*)v_out_raw)[((ulong)t * p.Hv + hv) * Dv + d] = f32_to_f16_clamped(sv);
+            } else {
+                ((device float*)v_out_raw)[(ulong)t * p.C + c] = sv;
+            }
+            s0 = s1; s1 = s2; s2 = x;
+            if (d == 0u) {
+                ulong gi = (ulong)t * p.Hv + hv;
+                g_out[gi]    = exp(neg_ea * softplus_f32(a_in[gi] + dtb));
+                beta_out[gi] = sigmoid_f32(b_in[gi]);
+            }
+        }
+
+        if (FC_QWEN_GDN_WRITE_CS) {
+            conv_state_out[0u * p.C + c] = s0;
+            conv_state_out[1u * p.C + c] = s1;
+            conv_state_out[2u * p.C + c] = s2;
         }
     }
 }
@@ -561,16 +419,17 @@ inline ushort4 f32x4_to_bf16x4_sr(float4 v, uint seed) {
     return ushort4(select(sr, special, is_high) >> 16u);
 }
 
-// BF16 ssm_state (exact FP32 exponent range, 2x smaller state & 2x bandwidth, FP32 register math!)
-// Bit 31 of p.C (0x80000000u) enables state-only replay (skips q_in reads, dot(s, q), and y_out writes!)
-kernel void qwen_gdn_recurrence(
-    const device float*  q_in      [[buffer(0)]],
-    const device float*  k_in      [[buffer(1)]],
-    const device float*  qkv_conv  [[buffer(2)]],
+// Unified GDN Recurrence (FP32 & FP16 intermediates, BF16 ssm_state with unbiased SR!).
+// Replaces qwen_gdn_recurrence + qwen_gdn_recurrence_f16 via FC_QWEN_GDN_F16 (5).
+// In FP32 mode, bit 31 of p.C (0x80000000u) enables state-only replay (skips q_in reads & y_out writes).
+kernel void qwen_gdn_recurrence_unified(
+    const device uchar*  q_in_raw  [[buffer(0)]],
+    const device uchar*  k_in_raw  [[buffer(1)]],
+    const device uchar*  v_in_raw  [[buffer(2)]], // FP32 [M,C] (V at v_offset) or FP16 [M,Hv,Dv]
     const device float*  g_in      [[buffer(3)]],
     const device float*  beta_in   [[buffer(4)]],
     const device ushort* state_in  [[buffer(5)]],
-    device float*        y_out     [[buffer(6)]],
+    device uchar*        y_out_raw [[buffer(6)]], // FP32 or FP16 [M,Hv,Dv]
     constant GdnRecParams& p       [[buffer(7)]],
     device ushort*       state_out [[buffer(8)]],
     uint3 gid                      [[thread_position_in_grid]],
@@ -580,7 +439,7 @@ kernel void qwen_gdn_recurrence(
     uint hv  = gid.z;
     if (dv0 >= p.Dv || hv >= p.Hv) return;
 
-    const bool skip_y = (p.C & 0x80000000u) != 0u;
+    const bool skip_y = !FC_QWEN_GDN_F16 && ((p.C & 0x80000000u) != 0u);
     const uint C      = p.C & 0x7FFFFFFFu;
     uint hk = hv / (p.Hv / p.Hk);
     uint v_offset = 2u * p.Hk * p.Dk + hv * p.Dv + dv0;
@@ -598,8 +457,14 @@ kernel void qwen_gdn_recurrence(
         float g    = g_in[(ulong)t * p.Hv + hv];
         float beta = beta_in[(ulong)t * p.Hv + hv];
 
-        float4 kv = k_ok ? *((const device float4*)(k_in + ((ulong)t * p.Hk + hk) * p.Dk + base_k)) : float4(0.0f);
-        float4 vv = *((const device float4*)(qkv_conv + (ulong)t * C + v_offset));
+        float4 kv, vv;
+        if (FC_QWEN_GDN_F16) {
+            kv = k_ok ? float4(*((const device half4*)((const device half*)k_in_raw + ((ulong)t * p.Hk + hk) * p.Dk + base_k))) : float4(0.0f);
+            vv = float4(*((const device half4*)((const device half*)v_in_raw + ((ulong)t * p.Hv + hv) * p.Dv + dv0)));
+        } else {
+            kv = k_ok ? *((const device float4*)((const device float*)k_in_raw + ((ulong)t * p.Hk + hk) * p.Dk + base_k)) : float4(0.0f);
+            vv = *((const device float4*)((const device float*)v_in_raw + (ulong)t * C + v_offset));
+        }
         if (t + 1u == p.M) sr_seed = qwen_sr_step_seed(g, beta, kv, vv);
 
         s0 *= g; s1 *= g; s2 *= g; s3 *= g;
@@ -620,204 +485,27 @@ kernel void qwen_gdn_recurrence(
         s3 = fma(kv, float4(del3), s3);
 
         if (!skip_y) {
-            float4 qv = k_ok ? *((const device float4*)(q_in + ((ulong)t * p.Hk + hk) * p.Dk + base_k)) : float4(0.0f);
+            float4 qv;
+            if (FC_QWEN_GDN_F16) {
+                qv = k_ok ? float4(*((const device half4*)((const device half*)q_in_raw + ((ulong)t * p.Hk + hk) * p.Dk + base_k))) : float4(0.0f);
+            } else {
+                qv = k_ok ? *((const device float4*)((const device float*)q_in_raw + ((ulong)t * p.Hk + hk) * p.Dk + base_k)) : float4(0.0f);
+            }
             float o0 = simd_sum(dot(s0, qv));
             float o1 = simd_sum(dot(s1, qv));
             float o2 = simd_sum(dot(s2, qv));
             float o3 = simd_sum(dot(s3, qv));
 
             if (lane == 0u) {
-                *((device float4*)(y_out + ((ulong)t * p.Hv + hv) * p.Dv + dv0)) = float4(o0, o1, o2, o3);
+                ulong y_idx = ((ulong)t * p.Hv + hv) * p.Dv + dv0;
+                if (FC_QWEN_GDN_F16) {
+                    *((device half4*)((device half*)y_out_raw + y_idx)) = half4(
+                        f32_to_f16_clamped(o0), f32_to_f16_clamped(o1),
+                        f32_to_f16_clamped(o2), f32_to_f16_clamped(o3));
+                } else {
+                    *((device float4*)((device float*)y_out_raw + y_idx)) = float4(o0, o1, o2, o3);
+                }
             }
-        }
-    }
-
-    if (k_ok) {
-        uint row_seed = sr_seed ^ (((hv * 131u + dv0) * 257u + base_k) << 2u);
-        *((device ushort4*)(state_out + st_base + 0u * p.Dk)) = f32x4_to_bf16x4_sr(s0, row_seed ^ 0u);
-        *((device ushort4*)(state_out + st_base + 1u * p.Dk)) = f32x4_to_bf16x4_sr(s1, row_seed ^ 1u);
-        *((device ushort4*)(state_out + st_base + 2u * p.Dk)) = f32x4_to_bf16x4_sr(s2, row_seed ^ 2u);
-        *((device ushort4*)(state_out + st_base + 3u * p.Dk)) = f32x4_to_bf16x4_sr(s3, row_seed ^ 3u);
-    }
-}
-
-// Prefill FP16-intermediate GDN pipeline (cuts recurrence working set 33.5 MB -> 10.5 MB < 16 MiB L2!)
-kernel void qwen_gdn_conv_qknorm_gates_prefill_f16(
-    const device float*  qkv_in        [[buffer(0)]],
-    const device ushort* conv_w        [[buffer(1)]],
-    const device float*  conv_state_in [[buffer(2)]],
-    device half*         v_out         [[buffer(3)]], // contiguous [M, Hv, Dv] FP16
-    device half*         q_out         [[buffer(4)]], // [M, Hk, Dk] FP16
-    device half*         k_out         [[buffer(5)]], // [M, Hk, Dk] FP16
-    const device float*  a_in          [[buffer(6)]],
-    const device float*  b_in          [[buffer(7)]],
-    const device ushort* A_log         [[buffer(8)]],
-    const device ushort* dt_bias       [[buffer(9)]],
-    device float*        g_out         [[buffer(10)]],
-    device float*        beta_out      [[buffer(11)]],
-    constant GdnPrepParams& p          [[buffer(12)]],
-    uint2 tgid                         [[threadgroup_position_in_grid]],
-    uint  tid                          [[thread_index_in_threadgroup]],
-    uint  lane                         [[thread_index_in_simdgroup]],
-    uint  sg                           [[simdgroup_index_in_threadgroup]]
-) {
-    constexpr uint BT = 8u;
-    uint t0 = tgid.y * BT;
-    if (t0 >= p.M) return;
-    uint t_end = min(t0 + BT, p.M);
-    const uint key_dim = p.Hk * p.Dk;
-
-    if (tgid.x < 2u * p.Hk) {
-        bool is_k = (tgid.x >= p.Hk);
-        uint hk = is_k ? (tgid.x - p.Hk) : tgid.x;
-        bool active = (tid < p.Dk);
-        uint c  = (is_k ? key_dim : 0u) + hk * p.Dk + tid;
-
-        float w0 = active ? bf16_to_f32(conv_w[c * 4u + 0u]) : 0.0f;
-        float w1 = active ? bf16_to_f32(conv_w[c * 4u + 1u]) : 0.0f;
-        float w2 = active ? bf16_to_f32(conv_w[c * 4u + 2u]) : 0.0f;
-        float w3 = active ? bf16_to_f32(conv_w[c * 4u + 3u]) : 0.0f;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-        if (active) {
-            if (t0 == 0u) {
-                s0 = conv_state_in[0u * p.C + c];
-                s1 = conv_state_in[1u * p.C + c];
-                s2 = conv_state_in[2u * p.C + c];
-            } else {
-                s0 = qkv_in[(ulong)(t0 - 3u) * p.C + c];
-                s1 = qkv_in[(ulong)(t0 - 2u) * p.C + c];
-                s2 = qkv_in[(ulong)(t0 - 1u) * p.C + c];
-            }
-        }
-
-        const float inv_scale = rsqrt(float(p.Dk));
-        const float qk_scale  = is_k ? inv_scale : (inv_scale * inv_scale);
-        device half* out_base = is_k ? k_out : q_out;
-        threadgroup float smem[4];
-
-        for (uint t = t0; t < t_end; t++) {
-            float sv = 0.0f;
-            if (active) {
-                float x = qkv_in[(ulong)t * p.C + c];
-                sv = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
-                s0 = s1; s1 = s2; s2 = x;
-            }
-
-            float sq = simd_sum(sv * sv);
-            if (lane == 0u) smem[sg] = sq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float tot = (smem[0] + smem[1]) + (smem[2] + smem[3]);
-            float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
-            if (active) {
-                out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = f32_to_f16_clamped(sv * mul);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        return;
-    }
-
-    uint hv = tgid.x - 2u * p.Hk;
-    if (hv >= p.Hv) return;
-
-    const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
-    if (tid >= Dv) return;
-    uint c = 2u * key_dim + hv * Dv + tid;
-    float w0 = bf16_to_f32(conv_w[c * 4u + 0u]);
-    float w1 = bf16_to_f32(conv_w[c * 4u + 1u]);
-    float w2 = bf16_to_f32(conv_w[c * 4u + 2u]);
-    float w3 = bf16_to_f32(conv_w[c * 4u + 3u]);
-    float s0, s1, s2;
-    if (t0 == 0u) {
-        s0 = conv_state_in[0u * p.C + c];
-        s1 = conv_state_in[1u * p.C + c];
-        s2 = conv_state_in[2u * p.C + c];
-    } else {
-        s0 = qkv_in[(ulong)(t0 - 3u) * p.C + c];
-        s1 = qkv_in[(ulong)(t0 - 2u) * p.C + c];
-        s2 = qkv_in[(ulong)(t0 - 1u) * p.C + c];
-    }
-
-    float neg_ea = 0.0f, dtb = 0.0f;
-    if (tid == 0u) {
-        neg_ea = -exp(bf16_to_f32(A_log[hv]));
-        dtb    = bf16_to_f32(dt_bias[hv]);
-    }
-
-    for (uint t = t0; t < t_end; t++) {
-        float x = qkv_in[(ulong)t * p.C + c];
-        v_out[((ulong)t * p.Hv + hv) * Dv + tid] = f32_to_f16_clamped(silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3)))));
-        s0 = s1; s1 = s2; s2 = x;
-        if (tid == 0u) {
-            ulong gi = (ulong)t * p.Hv + hv;
-            g_out[gi]    = exp(neg_ea * softplus_f32(a_in[gi] + dtb));
-            beta_out[gi] = sigmoid_f32(b_in[gi]);
-        }
-    }
-}
-
-kernel void qwen_gdn_recurrence_f16(
-    const device half*   q_in      [[buffer(0)]],
-    const device half*   k_in      [[buffer(1)]],
-    const device half*   v_in      [[buffer(2)]], // contiguous [M, Hv, Dv] FP16
-    const device float*  g_in      [[buffer(3)]],
-    const device float*  beta_in   [[buffer(4)]],
-    const device ushort* state_in  [[buffer(5)]],
-    device half*         y_out     [[buffer(6)]], // [M, Hv, Dv] FP16
-    constant GdnRecParams& p       [[buffer(7)]],
-    device ushort*       state_out [[buffer(8)]],
-    uint3 gid                      [[thread_position_in_grid]],
-    uint  lane                     [[thread_index_in_simdgroup]]
-) {
-    uint dv0 = gid.y * 4u;
-    uint hv  = gid.z;
-    if (dv0 >= p.Dv || hv >= p.Hv) return;
-
-    uint hk = hv / (p.Hv / p.Hk);
-    uint base_k = lane * 4u;
-    const bool k_ok = (base_k + 3u < p.Dk);
-
-    ulong st_base = ((ulong)hv * p.Dv + dv0) * p.Dk + base_k;
-    float4 s0 = k_ok ? bf16x4_to_f32x4(*((const device ushort4*)(state_in + st_base + 0u * p.Dk))) : float4(0.0f);
-    float4 s1 = k_ok ? bf16x4_to_f32x4(*((const device ushort4*)(state_in + st_base + 1u * p.Dk))) : float4(0.0f);
-    float4 s2 = k_ok ? bf16x4_to_f32x4(*((const device ushort4*)(state_in + st_base + 2u * p.Dk))) : float4(0.0f);
-    float4 s3 = k_ok ? bf16x4_to_f32x4(*((const device ushort4*)(state_in + st_base + 3u * p.Dk))) : float4(0.0f);
-
-    uint sr_seed = 0u;
-    for (uint t = 0; t < p.M; t++) {
-        float g    = g_in[(ulong)t * p.Hv + hv];
-        float beta = beta_in[(ulong)t * p.Hv + hv];
-
-        float4 kv = k_ok ? float4(*((const device half4*)(k_in + ((ulong)t * p.Hk + hk) * p.Dk + base_k))) : float4(0.0f);
-        float4 qv = k_ok ? float4(*((const device half4*)(q_in + ((ulong)t * p.Hk + hk) * p.Dk + base_k))) : float4(0.0f);
-        float4 vv = float4(*((const device half4*)(v_in + ((ulong)t * p.Hv + hv) * p.Dv + dv0)));
-        if (t + 1u == p.M) sr_seed = qwen_sr_step_seed(g, beta, kv, vv);
-
-        s0 *= g; s1 *= g; s2 *= g; s3 *= g;
-
-        float d0 = simd_sum(dot(s0, kv));
-        float d1 = simd_sum(dot(s1, kv));
-        float d2 = simd_sum(dot(s2, kv));
-        float d3 = simd_sum(dot(s3, kv));
-
-        float del0 = (vv.x - d0) * beta;
-        float del1 = (vv.y - d1) * beta;
-        float del2 = (vv.z - d2) * beta;
-        float del3 = (vv.w - d3) * beta;
-
-        s0 = fma(kv, float4(del0), s0);
-        s1 = fma(kv, float4(del1), s1);
-        s2 = fma(kv, float4(del2), s2);
-        s3 = fma(kv, float4(del3), s3);
-
-        float o0 = simd_sum(dot(s0, qv));
-        float o1 = simd_sum(dot(s1, qv));
-        float o2 = simd_sum(dot(s2, qv));
-        float o3 = simd_sum(dot(s3, qv));
-
-        if (lane == 0u) {
-            *((device half4*)(y_out + ((ulong)t * p.Hv + hv) * p.Dv + dv0)) = half4(
-                f32_to_f16_clamped(o0), f32_to_f16_clamped(o1),
-                f32_to_f16_clamped(o2), f32_to_f16_clamped(o3));
         }
     }
 
@@ -831,7 +519,8 @@ kernel void qwen_gdn_recurrence_f16(
 }
 
 // ============================================================================
-// 4. GatedDeltaNet: Gated RMSNorm (rmsnorm(y, weight) * silu(z))
+// 4. GatedDeltaNet: Gated RMSNorm (rmsnorm(y, weight) * silu(z)) -> FP16
+//    Replaces qwen_gdn_rmsnorm_gated_f16 + _in via FC_QWEN_GDN_F16 (5).
 //    1 simdgroup (32 threads) per (hv, t), Dv=128 -> 4 elements/lane
 // ============================================================================
 
@@ -842,22 +531,20 @@ struct GdnNormParams {
     float eps;
 };
 
-// FP16-output variant feeding 13.5 TFLOPS qmm_q4_g64_tiled_f16x directly (halves output bandwidth!)
-kernel void qwen_gdn_rmsnorm_gated_f16(
-    const device float*  y_in   [[buffer(0)]],
-    const device float*  z_in   [[buffer(1)]],
-    const device ushort* weight [[buffer(2)]],
-    device half*         out    [[buffer(3)]],
-    constant GdnNormParams& p   [[buffer(4)]],
-    uint2 tgid                  [[threadgroup_position_in_grid]],
-    uint  lane                  [[thread_index_in_simdgroup]]
+kernel void qwen_gdn_rmsnorm_gated_f16_unified(
+    const device uchar*  y_in_raw [[buffer(0)]], // FP32 or FP16 [M, Hv, Dv]
+    const device float*  z_in     [[buffer(1)]],
+    const device ushort* weight   [[buffer(2)]],
+    device half*         out      [[buffer(3)]],
+    constant GdnNormParams& p     [[buffer(4)]],
+    uint2 tgid                    [[threadgroup_position_in_grid]],
+    uint  lane                    [[thread_index_in_simdgroup]]
 ) {
     uint hv = tgid.x;
     uint t  = tgid.y;
     if (hv >= p.Hv || t >= p.M) return;
 
     ulong off = ((ulong)t * p.Hv + hv) * p.Dv;
-    const device float* yp = y_in + off;
     const device float* zp = z_in + off;
     device half* op = out + off;
 
@@ -866,45 +553,11 @@ kernel void qwen_gdn_rmsnorm_gated_f16(
     float sq = 0.0f;
     for (uint i = 0u; i < n_vec; ++i) {
         uint idx = i * 32u + lane;
-        float y = (idx < p.Dv) ? yp[idx] : 0.0f;
-        yv[i] = y;
-        sq = fma(y, y, sq);
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.Dv) + p.eps);
-
-    for (uint i = 0u; i < n_vec; ++i) {
-        uint idx = i * 32u + lane;
+        float y = 0.0f;
         if (idx < p.Dv) {
-            op[idx] = f32_to_f16_clamped(yv[i] * inv_rms * bf16_to_f32(weight[idx]) * silu_f32(zp[idx]));
+            y = FC_QWEN_GDN_F16 ? float(((const device half*)y_in_raw)[off + idx])
+                                : ((const device float*)y_in_raw)[off + idx];
         }
-    }
-}
-
-// FP16-input + FP16-output gated RMSNorm paired with qwen_gdn_recurrence_f16
-kernel void qwen_gdn_rmsnorm_gated_f16_in(
-    const device half*   y_in   [[buffer(0)]],
-    const device float*  z_in   [[buffer(1)]],
-    const device ushort* weight [[buffer(2)]],
-    device half*         out    [[buffer(3)]],
-    constant GdnNormParams& p   [[buffer(4)]],
-    uint2 tgid                  [[threadgroup_position_in_grid]],
-    uint  lane                  [[thread_index_in_simdgroup]]
-) {
-    uint hv = tgid.x;
-    uint t  = tgid.y;
-    if (hv >= p.Hv || t >= p.M) return;
-
-    ulong off = ((ulong)t * p.Hv + hv) * p.Dv;
-    const device half*  yp = y_in + off;
-    const device float* zp = z_in + off;
-    device half* op = out + off;
-
-    float yv[8];
-    const uint n_vec = min((p.Dv + 31u) >> 5, 8u);
-    float sq = 0.0f;
-    for (uint i = 0u; i < n_vec; ++i) {
-        uint idx = i * 32u + lane;
-        float y = (idx < p.Dv) ? float(yp[idx]) : 0.0f;
         yv[i] = y;
         sq = fma(y, y, sq);
     }
@@ -1880,40 +1533,70 @@ struct PathReplayParams {
     uint path[16];
 };
 
-kernel void qwen_gdn_prework_tree(
-    const device float*  qkv_in         [[buffer(0)]],
-    const device ushort* conv_w         [[buffer(1)]],
-    const device float*  conv_state_in  [[buffer(2)]],
-    device float*        conv_state_out [[buffer(3)]],
-    device float*        qkv_conv_out   [[buffer(4)]],
-    device float*        q_out          [[buffer(5)]],
-    device float*        k_out          [[buffer(6)]],
-    const device float*  a_in           [[buffer(7)]],
-    const device float*  b_in           [[buffer(8)]],
-    const device ushort* A_log          [[buffer(9)]],
-    const device ushort* dt_bias        [[buffer(10)]],
-    device float*        g_out          [[buffer(11)]],
-    device float*        beta_out       [[buffer(12)]],
-    constant GdnPrepParams& p           [[buffer(13)]],
-    constant TreeParams& tp             [[buffer(14)]],
-    uint tgid                           [[threadgroup_position_in_grid]],
-    uint tid                            [[thread_position_in_threadgroup]],
-    uint lane                           [[thread_index_in_simdgroup]],
-    uint sg                             [[simdgroup_index_in_threadgroup]]
+// 400 bytes (fits < 4 KiB setBytes: limit; matches src/wide_dag.hpp WideTreePreworkParams verbatim!)
+struct WideTreePreworkParams {
+    uint  start_node;
+    uint  num_nodes;
+    uint  total_nodes;
+    uint  pad0;
+    short parent[192]; // global parent[0..total_nodes-1] (-1 = conv_state_in)
+};
+
+// 416 bytes (fits < 4 KiB setBytes: limit; matches src/wide_dag.hpp WidePathReplayParams verbatim!)
+struct WidePathReplayParams {
+    uint   len;     // winning path length (<= 192)
+    uint   pre_pos; // base logical KV position before tree nodes
+    uint   Hkv;
+    uint   D;
+    uint   kv_bits; // 16, 8, or 4
+    uint   pad0;
+    uint   pad1;
+    uint   pad2;
+    ushort path[192];
+};
+
+// Unified Tree GDN Prework (narrow <=16 via TreeParams@14 & wide <=192 BT=8 via WideTreePreworkParams@15).
+// Replaces qwen_gdn_prework_tree + qwen_gdn_prework_tree_wide via FC_QWEN_GDN_WIDE (7).
+kernel void qwen_gdn_prework_tree_unified(
+    const device float*             qkv_in         [[buffer(0)]],
+    const device ushort*            conv_w         [[buffer(1)]],
+    const device float*             conv_state_in  [[buffer(2)]],
+    device float*                   conv_state_out [[buffer(3)]],
+    device float*                   qkv_conv_out   [[buffer(4)]],
+    device float*                   q_out          [[buffer(5)]],
+    device float*                   k_out          [[buffer(6)]],
+    const device float*             a_in           [[buffer(7)]],
+    const device float*             b_in           [[buffer(8)]],
+    const device ushort*            A_log          [[buffer(9)]],
+    const device ushort*            dt_bias        [[buffer(10)]],
+    device float*                   g_out          [[buffer(11)]],
+    device float*                   beta_out       [[buffer(12)]],
+    constant GdnPrepParams&         p              [[buffer(13)]],
+    constant TreeParams&            tp             [[buffer(14), function_constant(FC_QWEN_GDN_NARROW)]],
+    constant WideTreePreworkParams& wp             [[buffer(15), function_constant(FC_QWEN_GDN_WIDE)]],
+    uint2 tgid                                     [[threadgroup_position_in_grid]],
+    uint  tid                                      [[thread_index_in_threadgroup]],
+    uint  lane                                     [[thread_index_in_simdgroup]],
+    uint  sg                                       [[simdgroup_index_in_threadgroup]]
 ) {
     (void)conv_state_out;
+    const uint t_begin = FC_QWEN_GDN_WIDE ? (wp.start_node + tgid.y * 8u) : 0u;
+    const uint t_end   = FC_QWEN_GDN_WIDE ? min(min(wp.start_node + wp.num_nodes, 192u), t_begin + 8u)
+                                          : min(p.M, 16u);
+    if (t_begin >= t_end) return;
+
     const uint key_dim = p.Hk * p.Dk;
-    const uint n_m = min(p.M, 16u);
-    if (tgid < 2u * p.Hk) {
-        bool is_k = (tgid >= p.Hk);
-        uint hk = is_k ? (tgid - p.Hk) : tgid;
-        bool active = (tid < p.Dk);
+    const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
+    if (tgid.x < 2u * p.Hk) {
+        bool is_k = (tgid.x >= p.Hk);
+        uint hk = is_k ? (tgid.x - p.Hk) : tgid.x;
+        const bool active = (tid < p.Dk);
         uint c  = (is_k ? key_dim : 0u) + hk * p.Dk + tid;
 
-        float w0 = active ? bf16_to_f32(conv_w[c * 4u + 0u]) : 0.0f;
-        float w1 = active ? bf16_to_f32(conv_w[c * 4u + 1u]) : 0.0f;
-        float w2 = active ? bf16_to_f32(conv_w[c * 4u + 2u]) : 0.0f;
-        float w3 = active ? bf16_to_f32(conv_w[c * 4u + 3u]) : 0.0f;
+        float w0  = active ? bf16_to_f32(conv_w[c * 4u + 0u]) : 0.0f;
+        float w1  = active ? bf16_to_f32(conv_w[c * 4u + 1u]) : 0.0f;
+        float w2  = active ? bf16_to_f32(conv_w[c * 4u + 2u]) : 0.0f;
+        float w3  = active ? bf16_to_f32(conv_w[c * 4u + 3u]) : 0.0f;
         float cs0 = active ? conv_state_in[0u * p.C + c] : 0.0f;
         float cs1 = active ? conv_state_in[1u * p.C + c] : 0.0f;
         float cs2 = active ? conv_state_in[2u * p.C + c] : 0.0f;
@@ -1923,12 +1606,19 @@ kernel void qwen_gdn_prework_tree(
         device float* out_base = is_k ? k_out : q_out;
         threadgroup float smem[4];
 
-        for (uint t = 0; t < n_m; t++) {
+        for (uint t = t_begin; t < t_end; ++t) {
+            int p1, p2, p3;
+            if (FC_QWEN_GDN_WIDE) {
+                p1 = int(wp.parent[t]);
+                p2 = (p1 >= 0 && p1 < 192) ? int(wp.parent[p1]) : (p1 - 1);
+                p3 = (p2 >= 0 && p2 < 192) ? int(wp.parent[p2]) : (p2 - 1);
+            } else {
+                p1 = tp.parent[t];
+                p2 = (p1 >= 0) ? tp.parent[p1] : (p1 - 1);
+                p3 = (p2 >= 0) ? tp.parent[p2] : (p2 - 1);
+            }
             float sv = 0.0f;
             if (active) {
-                int p1 = tp.parent[t];
-                int p2 = (p1 >= 0) ? tp.parent[p1] : (p1 - 1);
-                int p3 = (p2 >= 0) ? tp.parent[p2] : (p2 - 1);
                 float x3 = (p3 >= 0) ? qkv_in[(ulong)p3 * p.C + c] : ((p3 == -3) ? cs0 : ((p3 == -2) ? cs1 : cs2));
                 float x2 = (p2 >= 0) ? qkv_in[(ulong)p2 * p.C + c] : ((p2 == -2) ? cs1 : cs2);
                 float x1 = (p1 >= 0) ? qkv_in[(ulong)p1 * p.C + c] : cs2;
@@ -1941,24 +1631,20 @@ kernel void qwen_gdn_prework_tree(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float tot = smem[0] + smem[1] + smem[2] + smem[3];
             float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
-            if (active) {
-                out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = sv * mul;
-            }
+            if (active) out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = sv * mul;
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         return;
     }
 
-    uint hv = tgid - 2u * p.Hk;
-    if (hv >= p.Hv) return;
+    uint hv = tgid.x - 2u * p.Hk;
+    if (hv >= p.Hv || tid >= Dv) return;
 
-    const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
-    if (tid >= Dv) return;
     uint c = 2u * key_dim + hv * Dv + tid;
-    float w0 = bf16_to_f32(conv_w[c * 4u + 0u]);
-    float w1 = bf16_to_f32(conv_w[c * 4u + 1u]);
-    float w2 = bf16_to_f32(conv_w[c * 4u + 2u]);
-    float w3 = bf16_to_f32(conv_w[c * 4u + 3u]);
+    float w0  = bf16_to_f32(conv_w[c * 4u + 0u]);
+    float w1  = bf16_to_f32(conv_w[c * 4u + 1u]);
+    float w2  = bf16_to_f32(conv_w[c * 4u + 2u]);
+    float w3  = bf16_to_f32(conv_w[c * 4u + 3u]);
     float cs0 = conv_state_in[0u * p.C + c];
     float cs1 = conv_state_in[1u * p.C + c];
     float cs2 = conv_state_in[2u * p.C + c];
@@ -1969,10 +1655,17 @@ kernel void qwen_gdn_prework_tree(
         dtb    = bf16_to_f32(dt_bias[hv]);
     }
 
-    for (uint t = 0; t < n_m; t++) {
-        int p1 = tp.parent[t];
-        int p2 = (p1 >= 0) ? tp.parent[p1] : (p1 - 1);
-        int p3 = (p2 >= 0) ? tp.parent[p2] : (p2 - 1);
+    for (uint t = t_begin; t < t_end; ++t) {
+        int p1, p2, p3;
+        if (FC_QWEN_GDN_WIDE) {
+            p1 = int(wp.parent[t]);
+            p2 = (p1 >= 0 && p1 < 192) ? int(wp.parent[p1]) : (p1 - 1);
+            p3 = (p2 >= 0 && p2 < 192) ? int(wp.parent[p2]) : (p2 - 1);
+        } else {
+            p1 = tp.parent[t];
+            p2 = (p1 >= 0) ? tp.parent[p1] : (p1 - 1);
+            p3 = (p2 >= 0) ? tp.parent[p2] : (p2 - 1);
+        }
         float x3 = (p3 >= 0) ? qkv_in[(ulong)p3 * p.C + c] : ((p3 == -3) ? cs0 : ((p3 == -2) ? cs1 : cs2));
         float x2 = (p2 >= 0) ? qkv_in[(ulong)p2 * p.C + c] : ((p2 == -2) ? cs1 : cs2);
         float x1 = (p1 >= 0) ? qkv_in[(ulong)p1 * p.C + c] : cs2;
@@ -1986,35 +1679,43 @@ kernel void qwen_gdn_prework_tree(
     }
 }
 
-kernel void qwen_gdn_prework_replay_path(
-    const device float*  qkv_in         [[buffer(0)]],
-    const device ushort* conv_w         [[buffer(1)]],
-    const device float*  conv_state_in  [[buffer(2)]],
-    device float*        conv_state_out [[buffer(3)]],
-    device float*        qkv_conv_out   [[buffer(4)]],
-    device float*        q_out          [[buffer(5)]],
-    device float*        k_out          [[buffer(6)]],
-    const device float*  a_in           [[buffer(7)]],
-    const device float*  b_in           [[buffer(8)]],
-    const device ushort* A_log          [[buffer(9)]],
-    const device ushort* dt_bias        [[buffer(10)]],
-    device float*        g_out          [[buffer(11)]],
-    device float*        beta_out       [[buffer(12)]],
-    constant GdnPrepParams& p           [[buffer(13)]],
-    constant PathReplayParams& pr       [[buffer(14)]],
-    uint tgid                           [[threadgroup_position_in_grid]],
-    uint tid                            [[thread_position_in_threadgroup]],
-    uint lane                           [[thread_index_in_simdgroup]],
-    uint sg                             [[simdgroup_index_in_threadgroup]]
+// Unified Winning-Path GDN Replay Prework (narrow <=16 via PathReplayParams@14 & wide <=192 via WidePathReplayParams@15).
+// Replaces qwen_gdn_prework_replay_path + qwen_gdn_prework_replay_wide via FC_QWEN_GDN_WIDE (7).
+kernel void qwen_gdn_prework_replay_unified(
+    const device float*            qkv_in         [[buffer(0)]],
+    const device ushort*           conv_w         [[buffer(1)]],
+    const device float*            conv_state_in  [[buffer(2)]],
+    device float*                  conv_state_out [[buffer(3)]],
+    device float*                  qkv_conv_out   [[buffer(4)]],
+    device float*                  q_out          [[buffer(5)]],
+    device float*                  k_out          [[buffer(6)]],
+    const device float*            a_in           [[buffer(7)]],
+    const device float*            b_in           [[buffer(8)]],
+    const device ushort*           A_log          [[buffer(9)]],
+    const device ushort*           dt_bias        [[buffer(10)]],
+    device float*                  g_out          [[buffer(11)]],
+    device float*                  beta_out       [[buffer(12)]],
+    constant GdnPrepParams&        p              [[buffer(13)]],
+    constant PathReplayParams&     pr             [[buffer(14), function_constant(FC_QWEN_GDN_NARROW)]],
+    constant WidePathReplayParams& wpr            [[buffer(15), function_constant(FC_QWEN_GDN_WIDE)]],
+    uint tgid                                     [[threadgroup_position_in_grid]],
+    uint tid                                      [[thread_index_in_threadgroup]],
+    uint lane                                     [[thread_index_in_simdgroup]],
+    uint sg                                       [[simdgroup_index_in_threadgroup]]
 ) {
+    const uint M_len = FC_QWEN_GDN_WIDE
+        ? ((wpr.len > 0u) ? min(wpr.len, 192u) : min(p.M, 192u))
+        : min(p.M, 16u);
     const uint key_dim = p.Hk * p.Dk;
-    const uint n_m = min(p.M, 16u);
-    const bool skip_q    = ((pr.pad0 & GDN_REPLAY_FLAG_SKIP_Q_OUT) != 0u);
-    const bool conv_only = ((pr.pad0 & GDN_REPLAY_FLAG_CONV_STATE_ONLY) != 0u);
+    const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
+    const uint flags = FC_QWEN_GDN_WIDE ? wpr.pad0 : pr.pad0;
+    const bool skip_q    = ((flags & GDN_REPLAY_FLAG_SKIP_Q_OUT) != 0u);
+    const bool conv_only = ((flags & GDN_REPLAY_FLAG_CONV_STATE_ONLY) != 0u);
+#define REPLAY_PATH_AT(IDX) (FC_QWEN_GDN_WIDE ? uint(wpr.path[(IDX)]) : pr.path[(IDX)])
     if (tgid < 2u * p.Hk) {
         bool is_k = (tgid >= p.Hk);
         uint hk = is_k ? (tgid - p.Hk) : tgid;
-        bool active = (tid < p.Dk);
+        const bool active = (tid < p.Dk);
         uint c  = (is_k ? key_dim : 0u) + hk * p.Dk + tid;
 
         float s0 = active ? conv_state_in[0u * p.C + c] : 0.0f;
@@ -2023,18 +1724,18 @@ kernel void qwen_gdn_prework_replay_path(
 
         if (conv_only || (!is_k && skip_q)) {
             if (active) {
-                if (n_m >= 3u) {
-                    s0 = qkv_in[(ulong)pr.path[n_m - 3u] * p.C + c];
-                    s1 = qkv_in[(ulong)pr.path[n_m - 2u] * p.C + c];
-                    s2 = qkv_in[(ulong)pr.path[n_m - 1u] * p.C + c];
-                } else if (n_m == 2u) {
+                if (M_len >= 3u) {
+                    s0 = qkv_in[(ulong)REPLAY_PATH_AT(M_len - 3u) * p.C + c];
+                    s1 = qkv_in[(ulong)REPLAY_PATH_AT(M_len - 2u) * p.C + c];
+                    s2 = qkv_in[(ulong)REPLAY_PATH_AT(M_len - 1u) * p.C + c];
+                } else if (M_len == 2u) {
                     s0 = s2;
-                    s1 = qkv_in[(ulong)pr.path[0u] * p.C + c];
-                    s2 = qkv_in[(ulong)pr.path[1u] * p.C + c];
-                } else if (n_m == 1u) {
+                    s1 = qkv_in[(ulong)REPLAY_PATH_AT(0u) * p.C + c];
+                    s2 = qkv_in[(ulong)REPLAY_PATH_AT(1u) * p.C + c];
+                } else if (M_len == 1u) {
                     s0 = s1;
                     s1 = s2;
-                    s2 = qkv_in[(ulong)pr.path[0u] * p.C + c];
+                    s2 = qkv_in[(ulong)REPLAY_PATH_AT(0u) * p.C + c];
                 }
                 conv_state_out[0u * p.C + c] = s0;
                 conv_state_out[1u * p.C + c] = s1;
@@ -2053,10 +1754,10 @@ kernel void qwen_gdn_prework_replay_path(
         device float* out_base = is_k ? k_out : q_out;
         threadgroup float smem[4];
 
-        for (uint t = 0; t < n_m; t++) {
+        for (uint t = 0u; t < M_len; ++t) {
+            uint src_t = REPLAY_PATH_AT(t);
             float sv = 0.0f;
             if (active) {
-                uint src_t = pr.path[t];
                 float x = qkv_in[(ulong)src_t * p.C + c];
                 sv = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
                 s0 = s1; s1 = s2; s2 = x;
@@ -2067,9 +1768,7 @@ kernel void qwen_gdn_prework_replay_path(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float tot = smem[0] + smem[1] + smem[2] + smem[3];
             float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
-            if (active) {
-                out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = sv * mul;
-            }
+            if (active) out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = sv * mul;
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
@@ -2082,27 +1781,25 @@ kernel void qwen_gdn_prework_replay_path(
     }
 
     uint hv = tgid - 2u * p.Hk;
-    if (hv >= p.Hv) return;
+    if (hv >= p.Hv || tid >= Dv) return;
 
-    const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
-    if (tid >= Dv) return;
     uint c = 2u * key_dim + hv * Dv + tid;
     float s0 = conv_state_in[0u * p.C + c];
     float s1 = conv_state_in[1u * p.C + c];
     float s2 = conv_state_in[2u * p.C + c];
     if (conv_only) {
-        if (n_m >= 3u) {
-            s0 = qkv_in[(ulong)pr.path[n_m - 3u] * p.C + c];
-            s1 = qkv_in[(ulong)pr.path[n_m - 2u] * p.C + c];
-            s2 = qkv_in[(ulong)pr.path[n_m - 1u] * p.C + c];
-        } else if (n_m == 2u) {
+        if (M_len >= 3u) {
+            s0 = qkv_in[(ulong)REPLAY_PATH_AT(M_len - 3u) * p.C + c];
+            s1 = qkv_in[(ulong)REPLAY_PATH_AT(M_len - 2u) * p.C + c];
+            s2 = qkv_in[(ulong)REPLAY_PATH_AT(M_len - 1u) * p.C + c];
+        } else if (M_len == 2u) {
             s0 = s2;
-            s1 = qkv_in[(ulong)pr.path[0u] * p.C + c];
-            s2 = qkv_in[(ulong)pr.path[1u] * p.C + c];
-        } else if (n_m == 1u) {
+            s1 = qkv_in[(ulong)REPLAY_PATH_AT(0u) * p.C + c];
+            s2 = qkv_in[(ulong)REPLAY_PATH_AT(1u) * p.C + c];
+        } else if (M_len == 1u) {
             s0 = s1;
             s1 = s2;
-            s2 = qkv_in[(ulong)pr.path[0u] * p.C + c];
+            s2 = qkv_in[(ulong)REPLAY_PATH_AT(0u) * p.C + c];
         }
         conv_state_out[0u * p.C + c] = s0;
         conv_state_out[1u * p.C + c] = s1;
@@ -2120,8 +1817,8 @@ kernel void qwen_gdn_prework_replay_path(
         dtb    = bf16_to_f32(dt_bias[hv]);
     }
 
-    for (uint t = 0; t < n_m; t++) {
-        uint src_t = pr.path[t];
+    for (uint t = 0u; t < M_len; ++t) {
+        uint src_t = REPLAY_PATH_AT(t);
         float x = qkv_in[(ulong)src_t * p.C + c];
         qkv_conv_out[(ulong)t * p.C + c] = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
         s0 = s1; s1 = s2; s2 = x;
@@ -2136,6 +1833,7 @@ kernel void qwen_gdn_prework_replay_path(
     conv_state_out[0u * p.C + c] = s0;
     conv_state_out[1u * p.C + c] = s1;
     conv_state_out[2u * p.C + c] = s2;
+#undef REPLAY_PATH_AT
 }
 
 // 4-slot on-chip BF16 checkpoint stack in threadgroup SRAM (16 KB -> 2 TGs/core, ZERO DRAM cost, ZERO barriers!)
@@ -3924,29 +3622,7 @@ struct TreeGdnHlParams {
     HlDfsStep steps[192];
 };
 
-// 400 bytes (fits < 4 KiB setBytes: limit; matches src/wide_dag.hpp WideTreePreworkParams verbatim!)
-struct WideTreePreworkParams {
-    uint  start_node;
-    uint  num_nodes;
-    uint  total_nodes;
-    uint  pad0;
-    short parent[192]; // global parent[0..total_nodes-1] (-1 = conv_state_in)
-};
-
-// (WideTreeRoPEParams is forward-declared near top of file.)
-
-// 416 bytes (fits < 4 KiB setBytes: limit; matches src/wide_dag.hpp WidePathReplayParams verbatim!)
-struct WidePathReplayParams {
-    uint   len;     // winning path length (<= 192)
-    uint   pre_pos; // base logical KV position before tree nodes
-    uint   Hkv;
-    uint   D;
-    uint   kv_bits; // 16, 8, or 4
-    uint   pad0;
-    uint   pad1;
-    uint   pad2;
-    ushort path[192];
-};
+// (WideTreePreworkParams, WideTreeRoPEParams, and WidePathReplayParams are declared above.)
 
 // ----------------------------------------------------------------------------
 // 13. Heavy-Light SRAM Tree-GDN — Exact BF16 Stack (ZERO quantization error!)
@@ -4104,269 +3780,7 @@ kernel void qwen_gdn_recurrence_tree_hl_bf16_unified(
     }
 }
 
-// ----------------------------------------------------------------------------
-// 13c. Wide Tree GDN Prework (M <= 192, BT=8 parallel over nodes, 2-Sub-DAG ready!)
-//      Grid: (2*Hk + Hv, ceil_div(wp.num_nodes, 8), 1), TG: (128, 1, 1)
-//      Buffers 0..13 identical to qwen_gdn_prework_tree + WideTreePreworkParams at buffer(14)!
-// ----------------------------------------------------------------------------
-kernel void qwen_gdn_prework_tree_wide(
-    const device float*             qkv_in         [[buffer(0)]],
-    const device ushort*            conv_w         [[buffer(1)]],
-    const device float*             conv_state_in  [[buffer(2)]],
-    device float*                   conv_state_out [[buffer(3)]],
-    device float*                   qkv_conv_out   [[buffer(4)]],
-    device float*                   q_out          [[buffer(5)]],
-    device float*                   k_out          [[buffer(6)]],
-    const device float*             a_in           [[buffer(7)]],
-    const device float*             b_in           [[buffer(8)]],
-    const device ushort*            A_log          [[buffer(9)]],
-    const device ushort*            dt_bias        [[buffer(10)]],
-    device float*                   g_out          [[buffer(11)]],
-    device float*                   beta_out       [[buffer(12)]],
-    constant GdnPrepParams&         p              [[buffer(13)]],
-    constant WideTreePreworkParams& wp             [[buffer(14)]],
-    uint2 tgid                                     [[threadgroup_position_in_grid]],
-    uint  tid                                      [[thread_index_in_threadgroup]],
-    uint  lane                                     [[thread_index_in_simdgroup]],
-    uint  sg                                       [[simdgroup_index_in_threadgroup]]
-) {
-    (void)conv_state_out;
-    const uint t_begin = wp.start_node + tgid.y * 8u;
-    const uint t_end   = min(min(wp.start_node + wp.num_nodes, 192u), t_begin + 8u);
-    if (t_begin >= t_end) return;
-
-    const uint key_dim = p.Hk * p.Dk;
-    const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
-    if (tgid.x < 2u * p.Hk) {
-        bool is_k = (tgid.x >= p.Hk);
-        uint hk = is_k ? (tgid.x - p.Hk) : tgid.x;
-        const bool active = (tid < p.Dk);
-        uint c  = (is_k ? key_dim : 0u) + hk * p.Dk + tid;
-
-        float w0  = active ? bf16_to_f32(conv_w[c * 4u + 0u]) : 0.0f;
-        float w1  = active ? bf16_to_f32(conv_w[c * 4u + 1u]) : 0.0f;
-        float w2  = active ? bf16_to_f32(conv_w[c * 4u + 2u]) : 0.0f;
-        float w3  = active ? bf16_to_f32(conv_w[c * 4u + 3u]) : 0.0f;
-        float cs0 = active ? conv_state_in[0u * p.C + c] : 0.0f;
-        float cs1 = active ? conv_state_in[1u * p.C + c] : 0.0f;
-        float cs2 = active ? conv_state_in[2u * p.C + c] : 0.0f;
-
-        const float inv_scale = rsqrt(float(p.Dk));
-        const float qk_scale  = is_k ? inv_scale : (inv_scale * inv_scale);
-        device float* out_base = is_k ? k_out : q_out;
-        threadgroup float smem[4];
-
-        for (uint t = t_begin; t < t_end; ++t) {
-            int p1 = int(wp.parent[t]);
-            int p2 = (p1 >= 0 && p1 < 192) ? int(wp.parent[p1]) : (p1 - 1);
-            int p3 = (p2 >= 0 && p2 < 192) ? int(wp.parent[p2]) : (p2 - 1);
-            float sv = 0.0f;
-            if (active) {
-                float x3 = (p3 >= 0) ? qkv_in[(ulong)p3 * p.C + c] : ((p3 == -3) ? cs0 : ((p3 == -2) ? cs1 : cs2));
-                float x2 = (p2 >= 0) ? qkv_in[(ulong)p2 * p.C + c] : ((p2 == -2) ? cs1 : cs2);
-                float x1 = (p1 >= 0) ? qkv_in[(ulong)p1 * p.C + c] : cs2;
-                float x0 = qkv_in[(ulong)t * p.C + c];
-                sv = silu_f32(fma(x3, w0, fma(x2, w1, fma(x1, w2, x0 * w3))));
-            }
-
-            float sq = simd_sum(sv * sv);
-            if (lane == 0u) smem[sg] = sq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float tot = smem[0] + smem[1] + smem[2] + smem[3];
-            float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
-            if (active) out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = sv * mul;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        return;
-    }
-
-    uint hv = tgid.x - 2u * p.Hk;
-    if (hv >= p.Hv || tid >= Dv) return;
-
-    uint c = 2u * key_dim + hv * Dv + tid;
-    float w0  = bf16_to_f32(conv_w[c * 4u + 0u]);
-    float w1  = bf16_to_f32(conv_w[c * 4u + 1u]);
-    float w2  = bf16_to_f32(conv_w[c * 4u + 2u]);
-    float w3  = bf16_to_f32(conv_w[c * 4u + 3u]);
-    float cs0 = conv_state_in[0u * p.C + c];
-    float cs1 = conv_state_in[1u * p.C + c];
-    float cs2 = conv_state_in[2u * p.C + c];
-
-    float neg_ea = 0.0f, dtb = 0.0f;
-    if (tid == 0u) {
-        neg_ea = -exp(bf16_to_f32(A_log[hv]));
-        dtb    = bf16_to_f32(dt_bias[hv]);
-    }
-
-    for (uint t = t_begin; t < t_end; ++t) {
-        int p1 = int(wp.parent[t]);
-        int p2 = (p1 >= 0 && p1 < 192) ? int(wp.parent[p1]) : (p1 - 1);
-        int p3 = (p2 >= 0 && p2 < 192) ? int(wp.parent[p2]) : (p2 - 1);
-        float x3 = (p3 >= 0) ? qkv_in[(ulong)p3 * p.C + c] : ((p3 == -3) ? cs0 : ((p3 == -2) ? cs1 : cs2));
-        float x2 = (p2 >= 0) ? qkv_in[(ulong)p2 * p.C + c] : ((p2 == -2) ? cs1 : cs2);
-        float x1 = (p1 >= 0) ? qkv_in[(ulong)p1 * p.C + c] : cs2;
-        float x0 = qkv_in[(ulong)t * p.C + c];
-        qkv_conv_out[(ulong)t * p.C + c] = silu_f32(fma(x3, w0, fma(x2, w1, fma(x1, w2, x0 * w3))));
-        if (tid == 0u) {
-            ulong gi = (ulong)t * p.Hv + hv;
-            g_out[gi]    = exp(neg_ea * softplus_f32(a_in[gi] + dtb));
-            beta_out[gi] = sigmoid_f32(b_in[gi]);
-        }
-    }
-}
-
-// Wide winning-path GDN replay prework (len <= 192, updates conv_state_out + outputs linear k/v/g/beta!)
-// Buffers 0..14 drop-in mirror of qwen_gdn_prework_replay_path using WidePathReplayParams (416 B)!
-// Grid: (2*Hk + Hv, 1, 1), TG: (128, 1, 1)
-kernel void qwen_gdn_prework_replay_wide(
-    const device float*            qkv_in         [[buffer(0)]],
-    const device ushort*           conv_w         [[buffer(1)]],
-    const device float*            conv_state_in  [[buffer(2)]],
-    device float*                  conv_state_out [[buffer(3)]],
-    device float*                  qkv_conv_out   [[buffer(4)]],
-    device float*                  q_out          [[buffer(5)]],
-    device float*                  k_out          [[buffer(6)]],
-    const device float*            a_in           [[buffer(7)]],
-    const device float*            b_in           [[buffer(8)]],
-    const device ushort*           A_log          [[buffer(9)]],
-    const device ushort*           dt_bias        [[buffer(10)]],
-    device float*                  g_out          [[buffer(11)]],
-    device float*                  beta_out       [[buffer(12)]],
-    constant GdnPrepParams&        p              [[buffer(13)]],
-    constant WidePathReplayParams& pr             [[buffer(14)]],
-    uint tgid                                     [[threadgroup_position_in_grid]],
-    uint tid                                      [[thread_index_in_threadgroup]],
-    uint lane                                     [[thread_index_in_simdgroup]],
-    uint sg                                       [[simdgroup_index_in_threadgroup]]
-) {
-    const uint M_len = (pr.len > 0u) ? min(pr.len, 192u) : min(p.M, 192u);
-    const uint key_dim = p.Hk * p.Dk;
-    const uint Dv = (p.Hv > 0u && p.C > 2u * key_dim) ? ((p.C - 2u * key_dim) / p.Hv) : p.Dk;
-    const bool skip_q    = ((pr.pad0 & GDN_REPLAY_FLAG_SKIP_Q_OUT) != 0u);
-    const bool conv_only = ((pr.pad0 & GDN_REPLAY_FLAG_CONV_STATE_ONLY) != 0u);
-    if (tgid < 2u * p.Hk) {
-        bool is_k = (tgid >= p.Hk);
-        uint hk = is_k ? (tgid - p.Hk) : tgid;
-        const bool active = (tid < p.Dk);
-        uint c  = (is_k ? key_dim : 0u) + hk * p.Dk + tid;
-
-        float s0 = active ? conv_state_in[0u * p.C + c] : 0.0f;
-        float s1 = active ? conv_state_in[1u * p.C + c] : 0.0f;
-        float s2 = active ? conv_state_in[2u * p.C + c] : 0.0f;
-
-        if (conv_only || (!is_k && skip_q)) {
-            if (active) {
-                if (M_len >= 3u) {
-                    s0 = qkv_in[(ulong)uint(pr.path[M_len - 3u]) * p.C + c];
-                    s1 = qkv_in[(ulong)uint(pr.path[M_len - 2u]) * p.C + c];
-                    s2 = qkv_in[(ulong)uint(pr.path[M_len - 1u]) * p.C + c];
-                } else if (M_len == 2u) {
-                    s0 = s2;
-                    s1 = qkv_in[(ulong)uint(pr.path[0u]) * p.C + c];
-                    s2 = qkv_in[(ulong)uint(pr.path[1u]) * p.C + c];
-                } else if (M_len == 1u) {
-                    s0 = s1;
-                    s1 = s2;
-                    s2 = qkv_in[(ulong)uint(pr.path[0u]) * p.C + c];
-                }
-                conv_state_out[0u * p.C + c] = s0;
-                conv_state_out[1u * p.C + c] = s1;
-                conv_state_out[2u * p.C + c] = s2;
-            }
-            return;
-        }
-
-        float w0 = active ? bf16_to_f32(conv_w[c * 4u + 0u]) : 0.0f;
-        float w1 = active ? bf16_to_f32(conv_w[c * 4u + 1u]) : 0.0f;
-        float w2 = active ? bf16_to_f32(conv_w[c * 4u + 2u]) : 0.0f;
-        float w3 = active ? bf16_to_f32(conv_w[c * 4u + 3u]) : 0.0f;
-
-        const float inv_scale = rsqrt(float(p.Dk));
-        const float qk_scale  = is_k ? inv_scale : (inv_scale * inv_scale);
-        device float* out_base = is_k ? k_out : q_out;
-        threadgroup float smem[4];
-
-        for (uint t = 0u; t < M_len; ++t) {
-            uint src_t = uint(pr.path[t]);
-            float sv = 0.0f;
-            if (active) {
-                float x = qkv_in[(ulong)src_t * p.C + c];
-                sv = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
-                s0 = s1; s1 = s2; s2 = x;
-            }
-
-            float sq = simd_sum(sv * sv);
-            if (lane == 0u) smem[sg] = sq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float tot = smem[0] + smem[1] + smem[2] + smem[3];
-            float mul = rsqrt(tot / float(p.Dk) + p.eps) * qk_scale;
-            if (active) out_base[((ulong)t * p.Hk + hk) * p.Dk + tid] = sv * mul;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        if (active) {
-            conv_state_out[0u * p.C + c] = s0;
-            conv_state_out[1u * p.C + c] = s1;
-            conv_state_out[2u * p.C + c] = s2;
-        }
-        return;
-    }
-
-    uint hv = tgid - 2u * p.Hk;
-    if (hv >= p.Hv || tid >= Dv) return;
-
-    uint c = 2u * key_dim + hv * Dv + tid;
-    float s0 = conv_state_in[0u * p.C + c];
-    float s1 = conv_state_in[1u * p.C + c];
-    float s2 = conv_state_in[2u * p.C + c];
-    if (conv_only) {
-        if (M_len >= 3u) {
-            s0 = qkv_in[(ulong)uint(pr.path[M_len - 3u]) * p.C + c];
-            s1 = qkv_in[(ulong)uint(pr.path[M_len - 2u]) * p.C + c];
-            s2 = qkv_in[(ulong)uint(pr.path[M_len - 1u]) * p.C + c];
-        } else if (M_len == 2u) {
-            s0 = s2;
-            s1 = qkv_in[(ulong)uint(pr.path[0u]) * p.C + c];
-            s2 = qkv_in[(ulong)uint(pr.path[1u]) * p.C + c];
-        } else if (M_len == 1u) {
-            s0 = s1;
-            s1 = s2;
-            s2 = qkv_in[(ulong)uint(pr.path[0u]) * p.C + c];
-        }
-        conv_state_out[0u * p.C + c] = s0;
-        conv_state_out[1u * p.C + c] = s1;
-        conv_state_out[2u * p.C + c] = s2;
-        return;
-    }
-    float w0 = bf16_to_f32(conv_w[c * 4u + 0u]);
-    float w1 = bf16_to_f32(conv_w[c * 4u + 1u]);
-    float w2 = bf16_to_f32(conv_w[c * 4u + 2u]);
-    float w3 = bf16_to_f32(conv_w[c * 4u + 3u]);
-
-    float neg_ea = 0.0f, dtb = 0.0f;
-    if (tid == 0u) {
-        neg_ea = -exp(bf16_to_f32(A_log[hv]));
-        dtb    = bf16_to_f32(dt_bias[hv]);
-    }
-
-    for (uint t = 0u; t < M_len; ++t) {
-        uint src_t = uint(pr.path[t]);
-        float x = qkv_in[(ulong)src_t * p.C + c];
-        qkv_conv_out[(ulong)t * p.C + c] = silu_f32(fma(s0, w0, fma(s1, w1, fma(s2, w2, x * w3))));
-        s0 = s1; s1 = s2; s2 = x;
-        if (tid == 0u) {
-            ulong sgi = (ulong)src_t * p.Hv + hv;
-            ulong dgi = (ulong)t * p.Hv + hv;
-            g_out[dgi]    = exp(neg_ea * softplus_f32(a_in[sgi] + dtb));
-            beta_out[dgi] = sigmoid_f32(b_in[sgi]);
-        }
-    }
-
-    conv_state_out[0u * p.C + c] = s0;
-    conv_state_out[1u * p.C + c] = s1;
-    conv_state_out[2u * p.C + c] = s2;
-}
-
+// (Wide-tree GDN prework & winning-path replay unified in qwen_gdn_prework_tree_unified & qwen_gdn_prework_replay_unified above.)
 // (Wide-tree Q/KV prep unified in qwen_full_attn_q_prep_unified & qwen_full_attn_kv_prep_unified above.)
 
 // Wide paged tree winning-path KV compaction (len <= 192, cross-page/slab safe; path[j] >= j strictly increasing)

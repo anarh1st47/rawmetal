@@ -479,21 +479,17 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     pso_logit_max2_      = ctx_.pipeline("common", "logit_max_stage2");
     pso_logit_compact_   = ctx_.pipeline("common", "logit_compact_scan");
 
-    pso_gdn_conv_     = ctx_.pipeline("qwen38", "qwen_gdn_conv1d_silu");
-    pso_gdn_conv_pf_  = ctx_.pipeline("qwen38", "qwen_gdn_conv1d_silu_prefill");
-    pso_gdn_conv_qknorm_gates_pf_ = ctx_.pipeline("qwen38", "qwen_gdn_conv_qknorm_gates_prefill");
-    pso_gdn_conv_qknorm_gates_pf_f16_ = ctx_.pipeline("qwen38", "qwen_gdn_conv_qknorm_gates_prefill_f16");
-    pso_gdn_conv_upd_ = ctx_.pipeline("qwen38", "qwen_gdn_conv_state_update");
-    pso_gdn_qknorm_   = ctx_.pipeline("qwen38", "qwen_gdn_qknorm");
-    pso_gdn_gates_    = ctx_.pipeline("qwen38", "qwen_gdn_gates");
-    pso_gdn_prework_fused_ = ctx_.pipeline("qwen38", "qwen_gdn_prework_fused");
-    pso_gdn_prework_tree_  = ctx_.pipeline("qwen38", "qwen_gdn_prework_tree");
-    pso_gdn_prework_replay_path_ = ctx_.pipeline("qwen38", "qwen_gdn_prework_replay_path");
-    pso_gdn_rec_      = ctx_.pipeline("qwen38", "qwen_gdn_recurrence");
-    pso_gdn_rec_f16_  = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_f16");
-    pso_gdn_rec_tree_ = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree");
-    pso_gdn_norm_f16_ = ctx_.pipeline("qwen38", "qwen_gdn_rmsnorm_gated_f16");
-    pso_gdn_norm_f16_in_ = ctx_.pipeline("qwen38", "qwen_gdn_rmsnorm_gated_f16_in");
+    pso_gdn_prework_fused_            = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_unified", "dec_f32", {}, {{5u, false}, {6u, false}});
+    pso_gdn_conv_qknorm_gates_pf_     = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_unified", "pf_f32",  {}, {{5u, false}, {6u, true}});
+    pso_gdn_conv_qknorm_gates_pf_f16_ = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_unified", "pf_f16",  {}, {{5u, true},  {6u, true}});
+    pso_gdn_conv_upd_                 = ctx_.pipeline("qwen38", "qwen_gdn_conv_state_update");
+    pso_gdn_prework_tree_             = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_tree_unified",   "narrow", {}, {{7u, false}});
+    pso_gdn_prework_replay_path_      = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_replay_unified", "narrow", {}, {{7u, false}});
+    pso_gdn_rec_                      = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_unified",     "f32",    {}, {{5u, false}});
+    pso_gdn_rec_f16_                  = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_unified",     "f16",    {}, {{5u, true}});
+    pso_gdn_rec_tree_                 = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree");
+    pso_gdn_norm_f16_                 = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_rmsnorm_gated_f16_unified", "f32_in", {}, {{5u, false}});
+    pso_gdn_norm_f16_in_              = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_rmsnorm_gated_f16_unified", "f16_in", {}, {{5u, true}});
     auto make_q_prep = [&](bool hier, uint32_t pos_mode) {
         std::string key = "h" + std::to_string(hier ? 1 : 0) + "_p" + std::to_string(pos_mode);
         return ctx_.pipeline_u32_constants("qwen38", "qwen_full_attn_q_prep_unified", key,
@@ -1501,10 +1497,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_gdn_rec_tree_lazy_s2_ = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_lazy_unified", "s2", {{4u, 2u}});
         }
         if (dflash_loaded_ && pld_enabled_) {
-            pso_gdn_prework_tree_wide_      = ctx_.pipeline("qwen38", "qwen_gdn_prework_tree_wide");
+            pso_gdn_prework_tree_wide_      = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_tree_unified", "wide", {}, {{7u, true}});
             pso_gdn_rec_tree_hl_bf16_s4_    = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_hl_bf16_unified", "s4", {{4u, 4u}});
             pso_gdn_rec_tree_hl_bf16_       = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_hl_bf16_unified", "s7", {{4u, 7u}});
-            pso_gdn_prework_replay_wide_    = ctx_.pipeline("qwen38", "qwen_gdn_prework_replay_wide");
+            pso_gdn_prework_replay_wide_    = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_replay_unified", "wide", {}, {{7u, true}});
             pso_fa_q_prep_[0][3]            = make_q_prep(false, 3u);
             pso_fa_kv_prep_paged_[3]        = make_kv_prep(static_cast<uint32_t>(kv_bits_), 3u, true);
             pso_kv_compact_paged_wide_      = ctx_.pipeline("qwen38", "qwen_kv_compact_paged_wide");
@@ -3889,7 +3885,7 @@ void Qwen38Model::encode_layer_attn_only(
         id cs_out = st.conv_state;
         GdnPrepParams pp{M, static_cast<uint32_t>(lin_num_k_heads_), static_cast<uint32_t>(lin_head_k_dim_),
                          static_cast<uint32_t>(lin_num_v_heads_), static_cast<uint32_t>(lin_conv_dim_), rms_eps_};
-        if (M <= 8u && lin_head_k_dim_ == lin_head_v_dim_) {
+        if (M <= 8u) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_prework_fused_];
             [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
@@ -3908,110 +3904,36 @@ void Qwen38Model::encode_layer_attn_only(
             [enc dispatchThreadgroups:MTLSizeMake(2 * lin_num_k_heads_ + lin_num_v_heads_, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier();
-        } else if (use_gdn_f16) {
-            // FP16-intermediate GDN prefill (shrinks working set ~3.2x into L2; y_out uses upper half of buf_qkv_conv_,
-            // strictly disjoint from buf_qkv_ so conv_state_update runs concurrently with recurrence!)
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_qknorm_gates_pf_f16_];
-            [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)a_dst offset:0 atIndex:6];
-            [enc setBuffer:(id<MTLBuffer>)b_dst offset:0 atIndex:7];
-            [enc setBuffer:(id<MTLBuffer>)lw.A_log.buffer offset:lw.A_log.offset atIndex:8];
-            [enc setBuffer:(id<MTLBuffer>)lw.dt_bias.buffer offset:lw.dt_bias.offset atIndex:9];
-            [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:10];
-            [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:11];
-            [enc setBytes:&pp length:sizeof(pp) atIndex:12];
-            [enc dispatchThreadgroups:MTLSizeMake(2u * lin_num_k_heads_ + lin_num_v_heads_, ceil_div(M, 8u), 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            barrier();
-
-            GdnConvParams cp{M, static_cast<uint32_t>(lin_conv_dim_)};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_upd_];
-            [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)cs_out offset:0 atIndex:1];
-            [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (M > 8u && lin_head_k_dim_ == 128 && lin_head_v_dim_ == 128) {
-            // Fused Prefill Conv1d+SiLU + QK-RMSNorm + Gates (1.56x faster, eliminates ~2.0 GB FP32 Q/K DRAM R+W!)
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_qknorm_gates_pf_];
-            [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)a_dst offset:0 atIndex:6];
-            [enc setBuffer:(id<MTLBuffer>)b_dst offset:0 atIndex:7];
-            [enc setBuffer:(id<MTLBuffer>)lw.A_log.buffer offset:lw.A_log.offset atIndex:8];
-            [enc setBuffer:(id<MTLBuffer>)lw.dt_bias.buffer offset:lw.dt_bias.offset atIndex:9];
-            [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:10];
-            [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:11];
-            [enc setBytes:&pp length:sizeof(pp) atIndex:12];
-            [enc dispatchThreadgroups:MTLSizeMake(2u * lin_num_k_heads_ + lin_num_v_heads_, ceil_div(M, 8u), 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            barrier();
-
-            // Update st.conv_state BEFORE pso_gdn_rec_ writes buf_attn_out_ (which aliases buf_qkv_ at heap offset 0!)
-            GdnConvParams cp{M, static_cast<uint32_t>(lin_conv_dim_)};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_upd_];
-            [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)cs_out offset:0 atIndex:1];
-            [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            barrier();
         } else {
+            // Fused Prefill Conv1d+SiLU + QK-RMSNorm + Gates (FP16 or FP32 intermediate via qwen_gdn_prework_unified)
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_gdn_f16 ? pso_gdn_conv_qknorm_gates_pf_f16_ : pso_gdn_conv_qknorm_gates_pf_)];
+            [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)a_dst offset:0 atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)b_dst offset:0 atIndex:8];
+            [enc setBuffer:(id<MTLBuffer>)lw.A_log.buffer offset:lw.A_log.offset atIndex:9];
+            [enc setBuffer:(id<MTLBuffer>)lw.dt_bias.buffer offset:lw.dt_bias.offset atIndex:10];
+            [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:11];
+            [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:12];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:13];
+            [enc dispatchThreadgroups:MTLSizeMake(2u * lin_num_k_heads_ + lin_num_v_heads_, ceil_div(M, 8u), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier();
+
             GdnConvParams cp{M, static_cast<uint32_t>(lin_conv_dim_)};
-            bool par_conv = (M >= 32u);
-            if (par_conv) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_pf_];
-                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:3];
-                [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, ceil_div(M, 8u), 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_];
-                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:3];
-                [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)cs_out offset:0 atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_upd_];
+            [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)cs_out offset:0 atIndex:1];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (!use_gdn_f16) {
+                // FP32 recurrence writes buf_attn_out_ (aliases buf_qkv_ at heap offset 0!)
+                barrier();
             }
-
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_gates_];
-            [enc setBuffer:(id<MTLBuffer>)a_dst offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)b_dst offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.A_log.buffer offset:lw.A_log.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)lw.dt_bias.buffer offset:lw.dt_bias.offset atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:5];
-            [enc setBytes:&pp length:sizeof(pp) atIndex:6];
-            [enc dispatchThreads:MTLSizeMake(lin_num_v_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            barrier();
-
-            if (par_conv) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_upd_];
-                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)cs_out offset:0 atIndex:1];
-                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
-
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_qknorm_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:2];
-            [enc setBytes:&pp length:sizeof(pp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(lin_num_k_heads_ * 2, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            barrier();
         }
     }
 
@@ -5932,7 +5854,7 @@ void Qwen38Model::encode_chunk(
     const bool fuse_decode_norms = (M >= 1u && M <= 8u) && mlp_can_fuse_norm;
     const bool fuse_final_dual   = (verify_all_logits && M >= 2u && M <= 8u && fuse_decode_norms);
     const bool fuse_final_m1     = (M == 1u && !verify_all_logits && !mtp_loaded_ && compute_logits && fuse_decode_norms);
-    const bool use_r7 = (M <= 8u && lin_head_k_dim_ == lin_head_v_dim_);
+    const bool use_r7 = (M <= 8u);
     const int prev_rec_slot = rec_slot_;
     const int cur_rec_slot  = 1 - rec_slot_;
     const bool use_tree_wy_m8 = record_gdn && (M >= 1u && M <= 8u) &&
@@ -6146,108 +6068,36 @@ void Qwen38Model::encode_chunk(
                 [enc dispatchThreadgroups:MTLSizeMake(2 * lin_num_k_heads_ + lin_num_v_heads_, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier();
-            } else if (use_gdn_f16) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_qknorm_gates_pf_f16_];
-                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:5];
-                [enc setBuffer:(id<MTLBuffer>)a_dst offset:0 atIndex:6];
-                [enc setBuffer:(id<MTLBuffer>)b_dst offset:0 atIndex:7];
-                [enc setBuffer:(id<MTLBuffer>)lw.A_log.buffer offset:lw.A_log.offset atIndex:8];
-                [enc setBuffer:(id<MTLBuffer>)lw.dt_bias.buffer offset:lw.dt_bias.offset atIndex:9];
-                [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:10];
-                [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:11];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:12];
-                [enc dispatchThreadgroups:MTLSizeMake(2u * lin_num_k_heads_ + lin_num_v_heads_, ceil_div(M, 8u), 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                barrier();
-
-                GdnConvParams cp{M, static_cast<uint32_t>(lin_conv_dim_)};
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_upd_];
-                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:1];
-                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            } else if (M > 8u && lin_head_k_dim_ == 128 && lin_head_v_dim_ == 128) {
-                // Fused Prefill Conv1d+SiLU + QK-RMSNorm + Gates (1.56x faster, eliminates ~2.0 GB FP32 Q/K DRAM R+W!)
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_qknorm_gates_pf_];
-                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:5];
-                [enc setBuffer:(id<MTLBuffer>)a_dst offset:0 atIndex:6];
-                [enc setBuffer:(id<MTLBuffer>)b_dst offset:0 atIndex:7];
-                [enc setBuffer:(id<MTLBuffer>)lw.A_log.buffer offset:lw.A_log.offset atIndex:8];
-                [enc setBuffer:(id<MTLBuffer>)lw.dt_bias.buffer offset:lw.dt_bias.offset atIndex:9];
-                [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:10];
-                [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:11];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:12];
-                [enc dispatchThreadgroups:MTLSizeMake(2u * lin_num_k_heads_ + lin_num_v_heads_, ceil_div(M, 8u), 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                barrier();
-
-                // Update st.conv_state BEFORE pso_gdn_rec_ writes buf_attn_out_ (which aliases buf_qkv_ at heap offset 0!)
-                GdnConvParams cp{M, static_cast<uint32_t>(lin_conv_dim_)};
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_upd_];
-                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:1];
-                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                barrier();
             } else {
+                // Fused Prefill Conv1d+SiLU + QK-RMSNorm + Gates (FP16 or FP32 intermediate via qwen_gdn_prework_unified)
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_gdn_f16 ? pso_gdn_conv_qknorm_gates_pf_f16_ : pso_gdn_conv_qknorm_gates_pf_)];
+                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)a_dst offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)b_dst offset:0 atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)lw.A_log.buffer offset:lw.A_log.offset atIndex:9];
+                [enc setBuffer:(id<MTLBuffer>)lw.dt_bias.buffer offset:lw.dt_bias.offset atIndex:10];
+                [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:11];
+                [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:12];
+                [enc setBytes:&pp length:sizeof(pp) atIndex:13];
+                [enc dispatchThreadgroups:MTLSizeMake(2u * lin_num_k_heads_ + lin_num_v_heads_, ceil_div(M, 8u), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier();
+
                 GdnConvParams cp{M, static_cast<uint32_t>(lin_conv_dim_)};
-                bool par_conv = (M >= 32u);
-                if (par_conv) {
-                    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_pf_];
-                    [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:3];
-                    [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                    [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, ceil_div(M, 8u), 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else {
-                    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_];
-                    [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)lw.conv1d_w.buffer offset:lw.conv1d_w.offset atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:3];
-                    [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:5];
-                    [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_upd_];
+                [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:1];
+                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (!use_gdn_f16) {
+                    // FP32 recurrence writes buf_attn_out_ (aliases buf_qkv_ at heap offset 0!)
+                    barrier();
                 }
-
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_gates_];
-                [enc setBuffer:(id<MTLBuffer>)a_dst offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)b_dst offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)lw.A_log.buffer offset:lw.A_log.offset atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)lw.dt_bias.buffer offset:lw.dt_bias.offset atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:5];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:6];
-                [enc dispatchThreads:MTLSizeMake(lin_num_v_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                barrier();
-
-                if (par_conv) {
-                    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_conv_upd_];
-                    [enc setBuffer:(id<MTLBuffer>)qkv_dst offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)st.conv_state offset:0 atIndex:1];
-                    [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(lin_conv_dim_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                }
-
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_qknorm_];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:2];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(lin_num_k_heads_ * 2, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                barrier();
             }
         }
 
@@ -9739,7 +9589,7 @@ void Qwen38Model::encode_wide_dag_attn_gdn_subdag(
         [enc setBuffer:(id<MTLBuffer>)buf_g_ offset:0 atIndex:11];
         [enc setBuffer:(id<MTLBuffer>)buf_beta_ offset:0 atIndex:12];
         [enc setBytes:&pp length:sizeof(pp) atIndex:13];
-        [enc setBytes:&wp length:sizeof(wp) atIndex:14];
+        [enc setBytes:&wp length:sizeof(wp) atIndex:15];
         [enc dispatchThreadgroups:MTLSizeMake(2u * lin_num_k_heads_ + lin_num_v_heads_, ceil_div(M, 8u), 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier();
@@ -11784,7 +11634,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
 
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_prework_replay_wide_];
             [enc setBytes:&pp length:sizeof(pp) atIndex:13];
-            [enc setBytes:&wpr_conv length:sizeof(wpr_conv) atIndex:14];
+            [enc setBytes:&wpr_conv length:sizeof(wpr_conv) atIndex:15];
             for (int L : wide_lin_layers) {
                 const LayerWeights& lw = layers_[L];
                 LayerState& st = states_[L];
@@ -11846,7 +11696,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
 
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_prework_replay_wide_];
                 [enc setBytes:&pp length:sizeof(pp) atIndex:13];
-                [enc setBytes:&wpr_skipq length:sizeof(wpr_skipq) atIndex:14];
+                [enc setBytes:&wpr_skipq length:sizeof(wpr_skipq) atIndex:15];
                 for (size_t bi = b0; bi < b1; ++bi) {
                     const int L = wide_lin_layers[bi];
                     const size_t slot = bi - b0;
