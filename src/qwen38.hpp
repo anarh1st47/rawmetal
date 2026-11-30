@@ -21,6 +21,9 @@
 
 namespace mi {
 
+struct FullAttnParams;
+struct QuestParams;
+
 class Qwen38Model : public Model {
 public:
     Qwen38Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len = 8192,
@@ -601,34 +604,22 @@ private:
     id pso_gdn_norm_ = nil;
     id pso_gdn_norm_f16_ = nil;
     id pso_gdn_norm_f16_in_ = nil;
-    id pso_fa_q_prep_ = nil;
-    id pso_fa_q_prep_hier_ = nil;
-    id pso_fa_q_prep_tree_ = nil;
-    id pso_fa_kv_prep_ = nil;
-    id pso_fa_kv_prep_tree_ = nil;
-    id pso_fa_q_prep_mrope_ = nil;
-    id pso_fa_q_prep_mrope_hier_ = nil;
-    id pso_fa_kv_prep_mrope_ = nil;
+    // Unified Q-prep ([is_hier 0..1][pos_mode 0=seq,1=mrope,2=tree,3=wide])
+    id pso_fa_q_prep_[2][4] = {};
+    // Unified KV-prep (paged target [pos_mode 0..3], flat MTP [pos_mode 0..2])
+    id pso_fa_kv_prep_paged_[4] = {};
+    id pso_fa_kv_prep_mtp_[3] = {};
     id pso_scatter_embeds_ = nil;
     id pso_fa_prefill_hier_f16_ = nil;
-    // Quantized KV (8-bit / 4-bit group-64 affine) pipelines
-    id pso_fa_kv_prep_q_ = nil;
-    id pso_fa_kv_prep_q_tree_ = nil;
-    id pso_fa_kv_prep_mrope_q_ = nil;
     id pso_fa_prefill_hier_q_f16_ = nil;
-    // Paged COW Radix KV pipelines (KV16 / KV8 / KV4)
-    id pso_fa_kv_prep_paged_ = nil;
-    id pso_fa_kv_prep_paged_mrope_ = nil;
-    id pso_fa_kv_prep_paged_tree_ = nil;
+    // Paged COW Radix KV utilities
     id pso_kv_copy_page_ = nil;
     id pso_kv_compact_paged_ = nil;
     id pso_kv_paged_transfer_ = nil;
     id pso_fa_prefill_hier_paged_f16_ = nil;
+    // Unified Quest bounds builders (paged target / flat MTP)
     id pso_quest_build_bounds_paged_ = nil;
-    // Dedicated lossless KV4 pipelines for 1-layer MTP drafter (independent of target kv_bits_!)
-    id pso_mtp_kv_prep_ = nil;
-    id pso_mtp_kv_prep_tree_ = nil;
-    id pso_mtp_kv_prep_mrope_ = nil;
+    id pso_quest_build_bounds_flat_ = nil;
     // Unified bucket-free FlashAttention / Split-KV PSOs (function-constant specialized on D, GQA, KV_QUANT)
     id pso_unified_attn_p1_ = nil;
     id pso_unified_attn_p1_2d_ = nil;
@@ -643,7 +634,6 @@ private:
     id pso_df_unified_attn_p1_ = nil;
     id pso_df_unified_attn_p2_ = nil;
     // Quest query-aware block-sparse decode pipelines (loaded ONLY when sparse_kv_budget_ > 0)
-    id pso_quest_build_bounds_ = nil;
     id pso_quest_score_pages_ = nil;
     id pso_quest_select_topk_ = nil;
     id pso_copy_hid_path_ = nil;
@@ -707,16 +697,24 @@ private:
     id pso_df_capture_hidden_ = nil;
     id pso_df_hidden_proj_f16_ = nil;
     id pso_df_embed_inpaint_q4_ = nil;
-    // Wide-DAG (M <= 192) Heavy-Light Tree-GDN, Wide Tree Q/KV/Replay/Compact & Per-m_block8 Quest
+    // Wide-DAG (M <= 192) Heavy-Light Tree-GDN, Wide Tree Replay/Compact & Per-m_block8 Quest
     id pso_gdn_prework_tree_wide_ = nil;
     id pso_gdn_rec_tree_hl_bf16_s4_ = nil;
     id pso_gdn_rec_tree_hl_bf16_ = nil;
     id pso_gdn_prework_replay_wide_ = nil;
-    id pso_fa_q_prep_tree_wide_ = nil;
-    id pso_fa_kv_prep_paged_tree_wide_ = nil;
     id pso_kv_compact_paged_wide_ = nil;
     id pso_quest_score_pages_mblock8_ = nil;
     id pso_quest_select_topk_mblock8_ = nil;
+
+    void encode_fa_q_prep(id enc, const TensorView& q_norm, const FullAttnParams& fp,
+                          bool is_hier, uint32_t pos_mode, bool use_tree_buf = false,
+                          const void* wide_rope_params = nullptr);
+    void encode_fa_kv_prep(id enc, const TensorView& k_norm, const FullAttnParams& fp,
+                           bool is_paged, int paged_layer_idx, id k_cache, id v_cache,
+                           id k_sb, id v_sb, uint32_t pos_mode, bool use_tree_buf = false,
+                           const void* wide_rope_params = nullptr);
+    void encode_quest_build_bounds(id enc, const QuestParams& qp, bool is_paged,
+                                   int paged_layer_idx, id k_cache, id k_sb, id k_bounds);
 
     id encode_draft_lm_head(id enc, uint32_t B, uint32_t& out_V, uint32_t& out_n_parts);
 

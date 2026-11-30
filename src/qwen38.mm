@@ -493,11 +493,27 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     pso_gdn_norm_     = ctx_.pipeline("qwen38", "qwen_gdn_rmsnorm_gated");
     pso_gdn_norm_f16_ = ctx_.pipeline("qwen38", "qwen_gdn_rmsnorm_gated_f16");
     pso_gdn_norm_f16_in_ = ctx_.pipeline("qwen38", "qwen_gdn_rmsnorm_gated_f16_in");
-    pso_fa_q_prep_        = ctx_.pipeline("qwen38", "qwen_full_attn_q_prep");
-    pso_fa_q_prep_hier_   = ctx_.pipeline("qwen38", "qwen_full_attn_q_prep_hier");
-    pso_fa_q_prep_tree_   = ctx_.pipeline("qwen38", "qwen_full_attn_q_prep_tree");
-    pso_fa_q_prep_mrope_  = ctx_.pipeline("qwen38", "qwen_full_attn_q_prep_mrope");
-    pso_fa_q_prep_mrope_hier_ = ctx_.pipeline("qwen38", "qwen_full_attn_q_prep_mrope_hier");
+    auto make_q_prep = [&](bool hier, uint32_t pos_mode) {
+        std::string key = "h" + std::to_string(hier ? 1 : 0) + "_p" + std::to_string(pos_mode);
+        return ctx_.pipeline_u32_constants("qwen38", "qwen_full_attn_q_prep_unified", key,
+                                           {{1u, pos_mode}}, {{3u, hier}});
+    };
+    auto make_kv_prep = [&](uint32_t bits, uint32_t pos_mode, bool paged) {
+        std::string key = "b" + std::to_string(bits) + "_p" + std::to_string(pos_mode) + (paged ? "_pg" : "_fl");
+        return ctx_.pipeline_u32_constants("qwen38", "qwen_full_attn_kv_prep_unified", key,
+                                           {{0u, bits}, {1u, pos_mode}}, {{2u, paged}});
+    };
+    auto make_quest_bounds = [&](uint32_t bits, bool paged) {
+        std::string key = "b" + std::to_string(bits) + (paged ? "_pg" : "_fl");
+        return ctx_.pipeline_u32_constants("qwen38", "qwen_quest_build_bounds_unified", key,
+                                           {{0u, bits}}, {{2u, paged}});
+    };
+
+    pso_fa_q_prep_[0][0]  = make_q_prep(false, 0u);
+    pso_fa_q_prep_[1][0]  = make_q_prep(true,  0u);
+    pso_fa_q_prep_[0][1]  = make_q_prep(false, 1u);
+    pso_fa_q_prep_[1][1]  = make_q_prep(true,  1u);
+    pso_fa_q_prep_[0][2]  = make_q_prep(false, 2u);
     pso_scatter_embeds_   = ctx_.pipeline("qwen38", "qwen_scatter_embeds");
     pso_kv_copy_page_     = ctx_.pipeline("qwen38", "qwen_kv_copy_page");
     pso_kv_compact_paged_ = ctx_.pipeline("qwen38", "qwen_kv_compact_paged");
@@ -505,13 +521,14 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     pso_copy_hid_path_    = ctx_.pipeline("qwen38", "qwen_copy_hid_path");
 
     {
+        const uint32_t kb = static_cast<uint32_t>(kv_bits_);
         const std::string pqs = (kv_bits_ == 16) ? "f16" : ((kv_bits_ == 8) ? "q8" : "q4");
-        pso_fa_kv_prep_paged_          = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_paged_" + pqs);
-        pso_fa_kv_prep_paged_mrope_    = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_paged_" + pqs + "_mrope");
-        pso_fa_kv_prep_paged_tree_     = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_paged_" + pqs + "_tree");
+        pso_fa_kv_prep_paged_[0]       = make_kv_prep(kb, 0u, true);
+        pso_fa_kv_prep_paged_[1]       = make_kv_prep(kb, 1u, true);
+        pso_fa_kv_prep_paged_[2]       = make_kv_prep(kb, 2u, true);
         pso_fa_prefill_hier_paged_f16_ = ctx_.pipeline("qwen38", "qwen_gqa_prefill_flash_hier_paged_" + pqs + "_f16");
         if (sparse_kv_budget_ > 0) {
-            pso_quest_build_bounds_paged_ = ctx_.pipeline("qwen38", "qwen_quest_build_bounds_paged_" + pqs);
+            pso_quest_build_bounds_paged_ = make_quest_bounds(kb, true);
         }
     }
     if (sparse_kv_budget_ > 0) {
@@ -1195,16 +1212,14 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
 
         // Lossless KV4 + 4k windowed attention for the 1-layer MTP drafter ONLY (independent of target kv_bits_!)
         mtp_kv_bits_ = (head_dim_ == 256) ? 4 : kv_bits_;
+        const uint32_t mkb = static_cast<uint32_t>(mtp_kv_bits_);
+        pso_fa_kv_prep_mtp_[0] = make_kv_prep(mkb, 0u, false);
+        pso_fa_kv_prep_mtp_[1] = make_kv_prep(mkb, 1u, false);
+        pso_fa_kv_prep_mtp_[2] = make_kv_prep(mkb, 2u, false);
         if (mtp_kv_bits_ < 16) {
             std::string mqs = (mtp_kv_bits_ == 8) ? "q8" : "q4";
-            pso_mtp_kv_prep_          = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_" + mqs);
-            pso_mtp_kv_prep_tree_     = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_" + mqs + "_tree");
-            pso_mtp_kv_prep_mrope_    = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_" + mqs + "_mrope");
             pso_fa_prefill_hier_q_f16_ = ctx_.pipeline("qwen38", "qwen_gqa_prefill_flash_hier_" + mqs + "_f16");
             if (mtp_kv_bits_ == kv_bits_) {
-                pso_fa_kv_prep_q_           = pso_mtp_kv_prep_;
-                pso_fa_kv_prep_q_tree_      = pso_mtp_kv_prep_tree_;
-                pso_fa_kv_prep_mrope_q_     = pso_mtp_kv_prep_mrope_;
                 pso_mtp_unified_attn_p1_        = pso_unified_attn_p1_;
                 pso_mtp_unified_attn_p1_2d_     = pso_unified_attn_p1_2d_;
                 pso_mtp_unified_attn_p1_2d_bq48_ = pso_unified_attn_p1_2d_bq48_;
@@ -1231,13 +1246,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 pso_mtp_unified_attn_p2_ = pso_unified_attn_p2_;
             }
         } else {
-            pso_fa_kv_prep_                 = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep");
-            pso_fa_kv_prep_tree_            = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_tree");
-            pso_fa_kv_prep_mrope_           = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_mrope");
             pso_fa_prefill_hier_f16_        = ctx_.pipeline("qwen38", "qwen_gqa_prefill_flash_hier_f16_f16");
-            pso_mtp_kv_prep_                = pso_fa_kv_prep_;
-            pso_mtp_kv_prep_tree_           = pso_fa_kv_prep_tree_;
-            pso_mtp_kv_prep_mrope_          = pso_fa_kv_prep_mrope_;
             pso_mtp_unified_attn_p1_        = pso_unified_attn_p1_;
             pso_mtp_unified_attn_p1_2d_     = pso_unified_attn_p1_2d_;
             pso_mtp_unified_attn_p1_2d_bq48_ = pso_unified_attn_p1_2d_bq48_;
@@ -1245,8 +1254,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_mtp_unified_attn_p2_        = pso_unified_attn_p2_;
         }
         if (sparse_kv_budget_ > 0) {
-            std::string mqs = (mtp_kv_bits_ == 16) ? "f16" : ((mtp_kv_bits_ == 8) ? "q8" : "q4");
-            pso_quest_build_bounds_ = ctx_.pipeline("qwen38", "qwen_quest_build_bounds_" + mqs);
+            pso_quest_build_bounds_flat_ = make_quest_bounds(mkb, false);
         }
 
         size_t mtp_elem_div = (mtp_kv_bits_ == 16) ? 1ull : ((mtp_kv_bits_ == 8) ? 2ull : 4ull);
@@ -1463,13 +1471,12 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_gdn_rec_tree_lazy_s2_ = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree_lazy_s2");
         }
         if (dflash_loaded_ && pld_enabled_) {
-            const std::string pqs = (kv_bits_ == 16) ? "f16" : ((kv_bits_ == 8) ? "q8" : "q4");
             pso_gdn_prework_tree_wide_      = ctx_.pipeline("qwen38", "qwen_gdn_prework_tree_wide");
             pso_gdn_rec_tree_hl_bf16_s4_    = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree_hl_bf16_s4");
             pso_gdn_rec_tree_hl_bf16_       = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree_hl_bf16");
             pso_gdn_prework_replay_wide_    = ctx_.pipeline("qwen38", "qwen_gdn_prework_replay_wide");
-            pso_fa_q_prep_tree_wide_        = ctx_.pipeline("qwen38", "qwen_full_attn_q_prep_tree_wide");
-            pso_fa_kv_prep_paged_tree_wide_ = ctx_.pipeline("qwen38", "qwen_full_attn_kv_prep_paged_" + pqs + "_tree_wide");
+            pso_fa_q_prep_[0][3]            = make_q_prep(false, 3u);
+            pso_fa_kv_prep_paged_[3]        = make_kv_prep(static_cast<uint32_t>(kv_bits_), 3u, true);
             pso_kv_compact_paged_wide_      = ctx_.pipeline("qwen38", "qwen_kv_compact_paged_wide");
             if (need_gdn_wy) {
                 pso_gdn_tree_wy_factor_m64_ = ctx_.pipeline("qwen38", "qwen_gdn_tree_wy_factor_m64");
@@ -3765,64 +3772,9 @@ void Qwen38Model::encode_layer_attn_only(
                               (static_cast<size_t>(M_pad) * num_heads_ * head_dim_ * 2u <= [(id<MTLBuffer>)buf_qkv_conv_ length]) &&
                               (static_cast<size_t>(M) * num_heads_ * head_dim_ * 4u <= [(id<MTLBuffer>)buf_split_o_ length]);
         use_kv_slab_resources(enc, layer_idx, /*write=*/true);
-        if (cur_mrope_buf_ != nil) {
-            if (use_hier) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_mrope_hier_];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-                [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M_pad, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            } else {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_mrope_];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-                [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            }
-
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_paged_mrope_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)st.buf_slab_table offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            if (use_hier) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_hier_];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-                [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M_pad, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            } else {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_];
-                [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-                [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            }
-
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_paged_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)st.buf_slab_table offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
+        const uint32_t pos_mode = (cur_mrope_buf_ != nil) ? 1u : 0u;
+        encode_fa_q_prep(enc, lw.q_norm, fp, use_hier, pos_mode);
+        encode_fa_kv_prep(enc, lw.k_norm, fp, /*is_paged=*/true, layer_idx, nil, nil, nil, nil, pos_mode);
         barrier();
 
         if (use_hier) {
@@ -5654,6 +5606,86 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
     }
 }
 
+void Qwen38Model::encode_fa_q_prep(
+    id enc_id, const TensorView& q_norm, const FullAttnParams& fp,
+    bool is_hier, uint32_t pos_mode, bool use_tree_buf, const void* wide_rope_params
+) {
+    id<MTLComputeCommandEncoder> enc = enc_id;
+    id pso = pso_fa_q_prep_[is_hier ? 1 : 0][pos_mode];
+    const uint32_t rows = is_hier ? ((fp.M + 63u) & ~63u) : fp.M;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)q_norm.buffer offset:q_norm.offset atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)(is_hier ? buf_qkv_conv_ : buf_q_) offset:0 atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
+    [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+    if (pos_mode == 1u) {
+        [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:5];
+    } else if (pos_mode == 2u) {
+        if (use_tree_buf) [enc setBuffer:(id<MTLBuffer>)buf_tree_params_ offset:0 atIndex:6];
+        else              [enc setBytes:&cur_tree_ length:sizeof(cur_tree_) atIndex:6];
+    } else if (pos_mode == 3u) {
+        [enc setBytes:wide_rope_params length:sizeof(WideTreeRoPEParams) atIndex:7];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(num_heads_, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+void Qwen38Model::encode_fa_kv_prep(
+    id enc_id, const TensorView& k_norm, const FullAttnParams& fp,
+    bool is_paged, int paged_layer_idx, id k_cache, id v_cache,
+    id k_sb, id v_sb, uint32_t pos_mode, bool use_tree_buf, const void* wide_rope_params
+) {
+    id<MTLComputeCommandEncoder> enc = enc_id;
+    id pso = is_paged ? pso_fa_kv_prep_paged_[pos_mode] : pso_fa_kv_prep_mtp_[pos_mode];
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)k_norm.buffer offset:k_norm.offset atIndex:2];
+    [enc setBytes:&fp length:sizeof(fp) atIndex:3];
+    if (is_paged) {
+        [enc setBuffer:(id<MTLBuffer>)states_[paged_layer_idx].buf_slab_table offset:0 atIndex:8];
+        [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:9];
+    } else {
+        [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:5];
+        if (k_sb != nil) {
+            [enc setBuffer:(id<MTLBuffer>)k_sb offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)v_sb offset:0 atIndex:7];
+        }
+    }
+    if (pos_mode == 1u) {
+        [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:10];
+    } else if (pos_mode == 2u) {
+        if (use_tree_buf) [enc setBuffer:(id<MTLBuffer>)buf_tree_params_ offset:0 atIndex:11];
+        else              [enc setBytes:&cur_tree_ length:sizeof(cur_tree_) atIndex:11];
+    } else if (pos_mode == 3u) {
+        [enc setBytes:wide_rope_params length:sizeof(WideTreeRoPEParams) atIndex:12];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, fp.M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+void Qwen38Model::encode_quest_build_bounds(
+    id enc_id, const QuestParams& qp, bool is_paged, int paged_layer_idx,
+    id k_cache, id k_sb, id k_bounds
+) {
+    id<MTLComputeCommandEncoder> enc = enc_id;
+    id pso = is_paged ? pso_quest_build_bounds_paged_ : pso_quest_build_bounds_flat_;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(id<MTLBuffer>)k_bounds offset:0 atIndex:0];
+    [enc setBytes:&qp length:sizeof(qp) atIndex:1];
+    if (is_paged) {
+        [enc setBuffer:(id<MTLBuffer>)states_[paged_layer_idx].buf_slab_table offset:0 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:5];
+    } else {
+        [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:2];
+        if (k_sb != nil) {
+            [enc setBuffer:(id<MTLBuffer>)k_sb offset:0 atIndex:3];
+        }
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, qp.end_page - qp.start_page, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void Qwen38Model::encode_full_attn_layer(
     id enc_id, const LayerWeights& lw, id k_cache, id v_cache, uint32_t M, int start_pos,
     id k_sb, id v_sb, bool skip_input_norm, const TensorView* next_norm, id dual_out_f32,
@@ -5663,10 +5695,6 @@ void Qwen38Model::encode_full_attn_layer(
     const bool is_paged = (paged_layer_idx >= 0);
     const bool use_f16 = true;
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
-    auto bind_tree = [&](uint32_t idx) {
-        if (use_tree_buf) [enc setBuffer:(id<MTLBuffer>)buf_tree_params_ offset:0 atIndex:idx];
-        else              [enc setBytes:&cur_tree_ length:sizeof(cur_tree_) atIndex:idx];
-    };
     auto qmm = [&](const Q4Weight& w, id xb, size_t xo, id yb, size_t yo, bool add_r) {
         if (use_f16) encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
         else         encode_qmm_q4(enc, w, xb, xo, yb, yo, M, add_r);
@@ -5724,153 +5752,9 @@ void Qwen38Model::encode_full_attn_layer(
     if (is_paged) {
         use_kv_slab_resources(enc, paged_layer_idx, /*write=*/true);
     }
-    if (cur_mrope_buf_ != nil) {
-        if (use_hier) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_mrope_hier_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M_pad, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_mrope_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
-
-        if (is_paged) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_paged_mrope_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)states_[paged_layer_idx].buf_slab_table offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else if (qkv) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(is_mtp ? pso_mtp_kv_prep_mrope_ : pso_fa_kv_prep_mrope_q_)];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)k_sb offset:0 atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)v_sb offset:0 atIndex:6];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-            [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_mrope_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
-    } else if (is_tree) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_tree_];
-        [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-        bind_tree(5u);
-        [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-        if (is_paged) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_paged_tree_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)states_[paged_layer_idx].buf_slab_table offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            bind_tree(6u);
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else if (qkv) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(is_mtp ? pso_mtp_kv_prep_tree_ : pso_fa_kv_prep_q_tree_)];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)k_sb offset:0 atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)v_sb offset:0 atIndex:6];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-            bind_tree(8u);
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_tree_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            bind_tree(6u);
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
-    } else {
-        if (use_hier) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_hier_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M_pad, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
-
-        if (is_paged) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_paged_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)states_[paged_layer_idx].buf_slab_table offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else if (qkv) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(is_mtp ? pso_mtp_kv_prep_ : pso_fa_kv_prep_q_)];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)k_sb offset:0 atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)v_sb offset:0 atIndex:6];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:4];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        }
-    }
+    const uint32_t pos_mode = (cur_mrope_buf_ != nil) ? 1u : (is_tree ? 2u : 0u);
+    encode_fa_q_prep(enc, lw.q_norm, fp, use_hier, pos_mode, use_tree_buf);
+    encode_fa_kv_prep(enc, lw.k_norm, fp, is_paged, paged_layer_idx, k_cache, v_cache, k_sb, v_sb, pos_mode, use_tree_buf);
     barrier();
 
     if (use_hier) {
@@ -5916,26 +5800,7 @@ void Qwen38Model::encode_full_attn_layer(
                 QUEST_SINK_PAGES, recent_start_page, budget_pages, QUEST_MAX_ACTIVE_PAGES, QUEST_SCORE_STRIDE
             };
             if (qp.end_page > qp.start_page) {
-                if (is_paged) {
-                    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_quest_build_bounds_paged_];
-                    [enc setBuffer:(id<MTLBuffer>)states_[paged_layer_idx].buf_slab_table offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)k_bounds offset:0 atIndex:2];
-                    [enc setBytes:&qp length:sizeof(qp) atIndex:3];
-                } else {
-                    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_quest_build_bounds_];
-                    [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:0];
-                    if (qkv) {
-                        [enc setBuffer:(id<MTLBuffer>)k_sb offset:0 atIndex:1];
-                        [enc setBuffer:(id<MTLBuffer>)k_bounds offset:0 atIndex:2];
-                        [enc setBytes:&qp length:sizeof(qp) atIndex:3];
-                    } else {
-                        [enc setBuffer:(id<MTLBuffer>)k_bounds offset:0 atIndex:1];
-                        [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-                    }
-                }
-                [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, qp.end_page - qp.start_page, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_quest_build_bounds(enc, qp, is_paged, paged_layer_idx, k_cache, k_sb, k_bounds);
                 barrier();
                 *quest_built_pages = static_cast<int>(qp.end_page);
             }
@@ -6849,30 +6714,9 @@ void Qwen38Model::encode_mtp_kv_prime(
         1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_,
         0u, 0u
     };
-    const bool qkv = (mtp_k_sb_ != nil);
-    const bool use_mrope = (cur_mrope_buf_ != nil);
-    if (qkv) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_mrope ? pso_mtp_kv_prep_mrope_ : pso_mtp_kv_prep_)];
-        [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)mtp_k_cache_ offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)mtp_v_cache_ offset:0 atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)mtp_k_sb_ offset:0 atIndex:5];
-        [enc setBuffer:(id<MTLBuffer>)mtp_v_sb_ offset:0 atIndex:6];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:7];
-        if (use_mrope) [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:8];
-    } else {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_mrope ? pso_fa_kv_prep_mrope_ : pso_fa_kv_prep_)];
-        [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)mtp_k_cache_ offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)mtp_v_cache_ offset:0 atIndex:4];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-        if (use_mrope) [enc setBuffer:(id<MTLBuffer>)cur_mrope_buf_ offset:cur_mrope_off_ atIndex:6];
-    }
-    [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    const uint32_t pos_mode = (cur_mrope_buf_ != nil) ? 1u : 0u;
+    encode_fa_kv_prep(enc, lw.k_norm, fp, /*is_paged=*/false, -1,
+                      mtp_k_cache_, mtp_v_cache_, mtp_k_sb_, mtp_v_sb_, pos_mode);
     barrier();
 }
 
@@ -6962,7 +6806,6 @@ void Qwen38Model::encode_mtp_steps(
 
         const uint32_t kv_len = static_cast<uint32_t>(start_pos + static_cast<int>(M));
         const uint32_t q_pos  = kv_len - 1u;
-        const bool qkv = (mtp_k_sb_ != nil);
 
         // Concurrent: fa_kv_prep on all M rows [start_pos..q_pos] + fa_q_prep on row M-1 at q_pos!
         FullAttnParams fp_kv{
@@ -6972,26 +6815,8 @@ void Qwen38Model::encode_mtp_steps(
             1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_,
             0u, 0u
         };
-        if (qkv) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_kv_prep_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)mtp_k_cache_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)mtp_v_cache_ offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)mtp_k_sb_ offset:0 atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)mtp_v_sb_ offset:0 atIndex:6];
-            [enc setBytes:&fp_kv length:sizeof(fp_kv) atIndex:7];
-        } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)mtp_k_cache_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)mtp_v_cache_ offset:0 atIndex:4];
-            [enc setBytes:&fp_kv length:sizeof(fp_kv) atIndex:5];
-        }
-        [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        encode_fa_kv_prep(enc, lw.k_norm, fp_kv, /*is_paged=*/false, -1,
+                          mtp_k_cache_, mtp_v_cache_, mtp_k_sb_, mtp_v_sb_, 0u);
 
         bool use_vsplit = (kv_len >= 128u && head_dim_ == 256 && (num_heads_ % num_kv_heads_ == 0));
         bool use_gqa6   = use_vsplit && (num_heads_ == num_kv_heads_ * 6) && (kv_len >= 1024u);
@@ -7011,13 +6836,7 @@ void Qwen38Model::encode_mtp_steps(
             1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_,
             win_sink, win_recent
         };
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_];
-        [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(num_heads_, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        encode_fa_q_prep(enc, lw.q_norm, fp, /*is_hier=*/false, 0u);
         barrier();
 
         if (use_quest) {
@@ -7028,18 +6847,7 @@ void Qwen38Model::encode_mtp_steps(
                 QUEST_SINK_PAGES, recent_start_page, budget_pages, QUEST_MAX_ACTIVE_PAGES, QUEST_SCORE_STRIDE
             };
             if (qp.end_page > qp.start_page) {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_quest_build_bounds_];
-                [enc setBuffer:(id<MTLBuffer>)mtp_k_cache_ offset:0 atIndex:0];
-                if (qkv) {
-                    [enc setBuffer:(id<MTLBuffer>)mtp_k_sb_ offset:0 atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)mtp_k_bounds_ offset:0 atIndex:2];
-                    [enc setBytes:&qp length:sizeof(qp) atIndex:3];
-                } else {
-                    [enc setBuffer:(id<MTLBuffer>)mtp_k_bounds_ offset:0 atIndex:1];
-                    [enc setBytes:&qp length:sizeof(qp) atIndex:2];
-                }
-                [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, qp.end_page - qp.start_page, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_quest_build_bounds(enc, qp, /*is_paged=*/false, -1, mtp_k_cache_, mtp_k_sb_, mtp_k_bounds_);
                 barrier();
                 mtp_quest_built_pages_ = static_cast<int>(qp.end_page);
             }
@@ -9786,24 +9594,8 @@ void Qwen38Model::encode_wide_dag_attn_gdn_subdag(
         std::memcpy(rp.depth, dag.depth, sizeof(rp.depth));
 
         use_kv_slab_resources(enc, layer_idx, /*write=*/true);
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_q_prep_tree_wide_];
-        [enc setBuffer:(id<MTLBuffer>)buf_qkv_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buffer offset:lw.q_norm.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:3];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:4];
-        [enc setBytes:&rp length:sizeof(rp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(num_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_kv_prep_paged_tree_wide_];
-        [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buffer offset:lw.k_norm.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)st.buf_slab_table offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:4];
-        [enc setBytes:&fp length:sizeof(fp) atIndex:5];
-        [enc setBytes:&rp length:sizeof(rp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        encode_fa_q_prep(enc, lw.q_norm, fp, /*is_hier=*/false, 3u, /*use_tree_buf=*/false, &rp);
+        encode_fa_kv_prep(enc, lw.k_norm, fp, /*is_paged=*/true, layer_idx, nil, nil, nil, nil, 3u, /*use_tree_buf=*/false, &rp);
         barrier();
 
         // Optional Per-m_block8 Quest-4k block-sparse scoring (eliminates RoPE smearing at M=32..192!)
@@ -9828,13 +9620,7 @@ void Qwen38Model::encode_wide_dag_attn_gdn_subdag(
             };
             if (qp.end_page > qp.start_page) {
                 use_kv_slab_resources(enc, layer_idx, /*write=*/false);
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_quest_build_bounds_paged_];
-                [enc setBuffer:(id<MTLBuffer>)st.buf_slab_table offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)st.k_bounds offset:0 atIndex:2];
-                [enc setBytes:&qp length:sizeof(qp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, qp.end_page - qp.start_page, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_quest_build_bounds(enc, qp, /*is_paged=*/true, layer_idx, nil, nil, st.k_bounds);
                 barrier();
                 st.quest_built_pages = static_cast<int>(qp.end_page);
             }

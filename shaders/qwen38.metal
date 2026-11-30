@@ -25,6 +25,55 @@ inline bool qwen_is_finite_f32(float x) {
 }
 
 // ============================================================================
+// Function Constants & Forward Structs for Unified Q-Prep, KV-Prep, and Quest
+// ============================================================================
+constant uint FC_QWEN_KV_BITS  [[function_constant(0)]]; // 16, 8, or 4
+constant uint FC_QWEN_POS_MODE [[function_constant(1)]]; // 0=seq, 1=mrope, 2=tree(<=16), 3=wide_tree(<=192)
+constant bool FC_QWEN_KV_PAGED [[function_constant(2)]]; // false=flat, true=paged
+constant bool FC_QWEN_Q_HIER   [[function_constant(3)]]; // false=FP32 [M,Hq,D], true=FP16 pre-scaled [Hq,M_pad,D]
+
+constant bool FC_QWEN_IS_FLAT   = !FC_QWEN_KV_PAGED;
+constant bool FC_QWEN_IS_FLAT_Q = !FC_QWEN_KV_PAGED && (FC_QWEN_KV_BITS != 16u);
+constant bool FC_QWEN_POS_MROPE = (FC_QWEN_POS_MODE == 1u);
+constant bool FC_QWEN_POS_TREE  = (FC_QWEN_POS_MODE == 2u);
+constant bool FC_QWEN_POS_WIDE  = (FC_QWEN_POS_MODE == 3u);
+
+struct TreeParams {
+    uint is_tree;
+    uint n_nodes;
+    uint mask_base_pos;
+    uint pad0;
+    uint mask[16];
+    uint depth[16];
+    int  parent[16];
+    int  gdn_load[16];
+    int  gdn_save[16];
+};
+
+struct KvSlabTableRO {
+    const device uchar* k_slab[16];
+    const device uchar* v_slab[16];
+    const device half2* ks_slab[16];
+    const device half2* vs_slab[16];
+};
+
+struct KvSlabTableRW {
+    device uchar* k_slab[16];
+    device uchar* v_slab[16];
+    device half2* ks_slab[16];
+    device half2* vs_slab[16];
+};
+
+// 400 bytes (fits < 4 KiB setBytes: limit; depth[192] matches WideDag::depth[192] uint16_t directly!)
+struct WideTreeRoPEParams {
+    uint   depth_base_pos; // base sequence position added to depth[node_start + t]
+    uint   node_start;     // offset into depth[] (0 for full/SubDAG-A, mA for SubDAG-B)
+    uint   pad0;
+    uint   pad1;
+    ushort depth[192];
+};
+
+// ============================================================================
 // 1. GatedDeltaNet: Causal Depthwise Conv1d (K=4) + SiLU + Conv State Update
 //    conv_state: [3, C] (oldest at row 0, newest at row 2)
 //    conv_w:     bf16 [C, 4] (taps 0..3 chronological: 0=oldest, 3=current)
@@ -989,25 +1038,50 @@ inline void qwen_apply_rope_regs(
     }
 }
 
-kernel void qwen_full_attn_q_prep(
-    const device float*  q_proj  [[buffer(0)]],
-    const device ushort* q_norm  [[buffer(1)]],
-    device float*        q_out   [[buffer(2)]],
-    device float*        gate_out[[buffer(3)]],
-    constant FullAttnParams& p   [[buffer(4)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint  lane                   [[thread_index_in_simdgroup]]
+// Unified Q-prep (standard, hier FP16 pre-scaled, M-RoPE, tree <=16, wide-tree <=192).
+// Specialized via FC_QWEN_POS_MODE (1) and FC_QWEN_Q_HIER (3).
+kernel void qwen_full_attn_q_prep_unified(
+    const device float*          q_proj   [[buffer(0)]],
+    const device ushort*         q_norm   [[buffer(1)]],
+    device uchar*                q_out    [[buffer(2)]],
+    device float*                gate_out [[buffer(3)]],
+    constant FullAttnParams&     p        [[buffer(4)]],
+    const device int*            pos3d    [[buffer(5), function_constant(FC_QWEN_POS_MROPE)]],
+    constant TreeParams&         tp       [[buffer(6), function_constant(FC_QWEN_POS_TREE)]],
+    constant WideTreeRoPEParams& rp       [[buffer(7), function_constant(FC_QWEN_POS_WIDE)]],
+    uint2 tgid                            [[threadgroup_position_in_grid]],
+    uint  lane                            [[thread_index_in_simdgroup]]
 ) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hq || t >= p.M) return;
+    const uint h = tgid.x;
+    const uint t = tgid.y;
+    const uint n_vec = min((p.D + 31u) >> 5, 8u);
+
+    uint M_pad = p.M;
+    if (FC_QWEN_Q_HIER) {
+        M_pad = (p.M + 63u) & ~63u;
+        if (h >= p.Hq || t >= M_pad) return;
+        if (t >= p.M) {
+            device half* qhdst = ((device half*)q_out) + ((ulong)h * M_pad + t) * p.D;
+            for (uint i = 0; i < n_vec; i++) {
+                uint idx = i * 32u + lane;
+                if (idx < p.D) qhdst[idx] = 0.0h;
+            }
+            return;
+        }
+    } else {
+        if (h >= p.Hq || t >= p.M) return;
+        if (FC_QWEN_POS_TREE) {
+            if (t >= 16u) return;
+        }
+        if (FC_QWEN_POS_WIDE) {
+            if ((rp.node_start + t) >= 192u) return;
+        }
+    }
 
     const device float* src = q_proj + ((ulong)t * p.Hq + h) * (2u * p.D);
-    device float* qdst = q_out + ((ulong)t * p.Hq + h) * p.D;
     device float* gdst = gate_out + ((ulong)t * p.Hq + h) * p.D;
 
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float v[8];
+    float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float sq = 0.0f;
     for (uint i = 0; i < n_vec; i++) {
         uint idx = i * 32u + lane;
@@ -1023,253 +1097,182 @@ kernel void qwen_full_attn_q_prep(
         if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(q_norm[idx]);
     }
 
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, int(p.pos + t) + p.rope_offset, nullptr, false, lane);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) qdst[idx] = v[i];
+    int rope_pos = int(p.pos + t) + p.rope_offset;
+    const device int* pos3d_row = nullptr;
+    if (FC_QWEN_POS_MROPE) {
+        pos3d_row = pos3d + (ulong)t * 3ul;
+    } else if (FC_QWEN_POS_TREE) {
+        rope_pos = int(tp.mask_base_pos + tp.depth[t]) + p.rope_offset;
+    } else if (FC_QWEN_POS_WIDE) {
+        rope_pos = int(rp.depth_base_pos + uint(rp.depth[rp.node_start + t])) + p.rope_offset;
     }
-}
+    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, rope_pos, pos3d_row, FC_QWEN_POS_MROPE, lane);
 
-// Fused Q-prep + pre-scaled (by scale_log2) FP16 packed [Hq, M_pad, D] output for hierarchical FA-2
-kernel void qwen_full_attn_q_prep_hier(
-    const device float*  q_proj  [[buffer(0)]],
-    const device ushort* q_norm  [[buffer(1)]],
-    device half*         q_h_out [[buffer(2)]],
-    device float*        gate_out[[buffer(3)]],
-    constant FullAttnParams& p   [[buffer(4)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint  lane                   [[thread_index_in_simdgroup]]
-) {
-    uint M_pad = (p.M + 63u) & ~63u;
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hq || t >= M_pad) return;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    device half* qhdst = q_h_out + ((ulong)h * M_pad + t) * p.D;
-    if (t >= p.M) {
+    if (FC_QWEN_Q_HIER) {
+        device half* qhdst = ((device half*)q_out) + ((ulong)h * M_pad + t) * p.D;
+        const float scale_log2 = p.scale * 1.4426950408889634f;
         for (uint i = 0; i < n_vec; i++) {
             uint idx = i * 32u + lane;
-            if (idx < p.D) qhdst[idx] = 0.0h;
+            if (idx < p.D) qhdst[idx] = f32_to_f16_clamped(v[i] * scale_log2);
         }
-        return;
-    }
-
-    const device float* src = q_proj + ((ulong)t * p.Hq + h) * (2u * p.D);
-    device float* gdst = gate_out + ((ulong)t * p.Hq + h) * p.D;
-
-    float v[8];
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? src[idx] : 0.0f;
-        v[i] = x;
-        sq = fma(x, x, sq);
-        if (idx < p.D) gdst[idx] = src[p.D + idx];
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(q_norm[idx]);
-    }
-
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, int(p.pos + t) + p.rope_offset, nullptr, false, lane);
-
-    const float scale_log2 = p.scale * 1.4426950408889634f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) qhdst[idx] = f32_to_f16_clamped(v[i] * scale_log2);
-    }
-}
-
-kernel void qwen_full_attn_q_prep_mrope_hier(
-    const device float*  q_proj  [[buffer(0)]],
-    const device ushort* q_norm  [[buffer(1)]],
-    device half*         q_h_out [[buffer(2)]],
-    device float*        gate_out[[buffer(3)]],
-    constant FullAttnParams& p   [[buffer(4)]],
-    const device int*    pos3d   [[buffer(5)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint  lane                   [[thread_index_in_simdgroup]]
-) {
-    uint M_pad = (p.M + 63u) & ~63u;
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hq || t >= M_pad) return;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    device half* qhdst = q_h_out + ((ulong)h * M_pad + t) * p.D;
-    if (t >= p.M) {
+    } else {
+        device float* qdst = ((device float*)q_out) + ((ulong)t * p.Hq + h) * p.D;
         for (uint i = 0; i < n_vec; i++) {
             uint idx = i * 32u + lane;
-            if (idx < p.D) qhdst[idx] = 0.0h;
+            if (idx < p.D) qdst[idx] = v[i];
         }
-        return;
-    }
-
-    const device float* src = q_proj + ((ulong)t * p.Hq + h) * (2u * p.D);
-    device float* gdst = gate_out + ((ulong)t * p.Hq + h) * p.D;
-
-    float v[8];
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? src[idx] : 0.0f;
-        v[i] = x;
-        sq = fma(x, x, sq);
-        if (idx < p.D) gdst[idx] = src[p.D + idx];
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(q_norm[idx]);
-    }
-
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, 0, pos3d + (ulong)t * 3ul, true, lane);
-
-    const float scale_log2 = p.scale * 1.4426950408889634f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) qhdst[idx] = f32_to_f16_clamped(v[i] * scale_log2);
     }
 }
 
-kernel void qwen_full_attn_kv_prep(
-    const device float*  k_proj   [[buffer(0)]],
-    const device float*  v_proj   [[buffer(1)]],
-    const device ushort* k_norm   [[buffer(2)]],
-    device half*         k_cache  [[buffer(3)]],  // [max_seq, Hkv, D]
-    device half*         v_cache  [[buffer(4)]],  // [max_seq, Hkv, D]
-    constant FullAttnParams& p    [[buffer(5)]],
-    uint2 tgid                    [[threadgroup_position_in_grid]],
-    uint  lane                    [[thread_index_in_simdgroup]]
+// Unified KV-prep (KV16/KV8/KV4 x flat/paged x seq/mrope/tree/wide-tree).
+// Replaces 21 copy-pasted KV-prep entry points; specialized via FC_QWEN_KV_BITS (0),
+// FC_QWEN_POS_MODE (1), and FC_QWEN_KV_PAGED (2).
+kernel void qwen_full_attn_kv_prep_unified(
+    const device float*          k_proj          [[buffer(0)]],
+    const device float*          v_proj          [[buffer(1)]],
+    const device ushort*         k_norm          [[buffer(2)]],
+    constant FullAttnParams&     p               [[buffer(3)]],
+    device uchar*                k_cache         [[buffer(4),  function_constant(FC_QWEN_IS_FLAT)]],
+    device uchar*                v_cache         [[buffer(5),  function_constant(FC_QWEN_IS_FLAT)]],
+    device half2*                k_sb            [[buffer(6),  function_constant(FC_QWEN_IS_FLAT_Q)]],
+    device half2*                v_sb            [[buffer(7),  function_constant(FC_QWEN_IS_FLAT_Q)]],
+    constant KvSlabTableRW&      slabs           [[buffer(8),  function_constant(FC_QWEN_KV_PAGED)]],
+    const device uint*           phys_page_table [[buffer(9),  function_constant(FC_QWEN_KV_PAGED)]],
+    const device int*            pos3d           [[buffer(10), function_constant(FC_QWEN_POS_MROPE)]],
+    constant TreeParams&         tp              [[buffer(11), function_constant(FC_QWEN_POS_TREE)]],
+    constant WideTreeRoPEParams& rp              [[buffer(12), function_constant(FC_QWEN_POS_WIDE)]],
+    uint2 tgid                                   [[threadgroup_position_in_grid]],
+    uint  lane                                   [[thread_index_in_simdgroup]]
 ) {
-    uint h = tgid.x;
-    uint t = tgid.y;
+    const uint h = tgid.x;
+    const uint t = tgid.y;
     if (h >= p.Hkv || t >= p.M) return;
+    if (FC_QWEN_POS_TREE) {
+        if (t >= 16u) return;
+    }
+    if (FC_QWEN_POS_WIDE) {
+        if ((rp.node_start + t) >= 192u) return;
+    }
 
     const device float* ksrc = k_proj + ((ulong)t * p.Hkv + h) * p.D;
     const device float* vsrc = v_proj + ((ulong)t * p.Hkv + h) * p.D;
-    ulong cache_off = ((ulong)(p.pos + t) * p.Hkv + h) * p.D;
-    device half* kdst = k_cache + cache_off;
-    device half* vdst = v_cache + cache_off;
 
     const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float v[8];
+    float kv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float vv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float sq = 0.0f;
     for (uint i = 0; i < n_vec; i++) {
         uint idx = i * 32u + lane;
         float x = (idx < p.D) ? ksrc[idx] : 0.0f;
-        v[i] = x;
+        kv[i] = x;
         sq = fma(x, x, sq);
-        if (idx < p.D) vdst[idx] = f32_to_f16_clamped(vsrc[idx]);
+        vv[i] = (idx < p.D) ? vsrc[idx] : 0.0f;
     }
     float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
 
     for (uint i = 0; i < n_vec; i++) {
         uint idx = i * 32u + lane;
-        if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(k_norm[idx]);
+        if (idx < p.D) kv[i] = kv[i] * inv_rms * bf16_to_f32(k_norm[idx]);
     }
 
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, int(p.pos + t) + p.rope_offset, nullptr, false, lane);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) kdst[idx] = f32_to_f16_clamped(v[i]);
+    int rope_pos = int(p.pos + t) + p.rope_offset;
+    const device int* pos3d_row = nullptr;
+    if (FC_QWEN_POS_MROPE) {
+        pos3d_row = pos3d + (ulong)t * 3ul;
+    } else if (FC_QWEN_POS_TREE) {
+        rope_pos = int(tp.mask_base_pos + tp.depth[t]) + p.rope_offset;
+    } else if (FC_QWEN_POS_WIDE) {
+        rope_pos = int(rp.depth_base_pos + uint(rp.depth[rp.node_start + t])) + p.rope_offset;
     }
-}
+    qwen_apply_rope_regs(kv, p.D, p.rotary_dim, p.rope_theta, rope_pos, pos3d_row, FC_QWEN_POS_MROPE, lane);
 
-// 3D Interleaved M-RoPE variants (mrope_section=[11, 11, 10] -> axis = j % 3!)
-// pos3d: int [M, 3] = (pos_t, pos_h, pos_w) per token in this chunk!
-kernel void qwen_full_attn_q_prep_mrope(
-    const device float*  q_proj  [[buffer(0)]],
-    const device ushort* q_norm  [[buffer(1)]],
-    device float*        q_out   [[buffer(2)]],
-    device float*        gate_out[[buffer(3)]],
-    constant FullAttnParams& p   [[buffer(4)]],
-    const device int*    pos3d   [[buffer(5)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint  lane                   [[thread_index_in_simdgroup]]
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hq || t >= p.M) return;
+    const ulong elem_bytes = (FC_QWEN_KV_BITS == 16u) ? ((ulong)p.D * 2ul)
+                           : ((FC_QWEN_KV_BITS == 8u) ? (ulong)p.D : (ulong)(p.D >> 1));
+    const ulong n_sb = (ulong)(p.D >> 6);
+    device uchar* kdst_raw = nullptr;
+    device uchar* vdst_raw = nullptr;
+    device half2* ksbd = nullptr;
+    device half2* vsbd = nullptr;
 
-    const device float* src = q_proj + ((ulong)t * p.Hq + h) * (2u * p.D);
-    device float* qdst = q_out + ((ulong)t * p.Hq + h) * p.D;
-    device float* gdst = gate_out + ((ulong)t * p.Hq + h) * p.D;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float v[8];
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? src[idx] : 0.0f;
-        v[i] = x;
-        sq = fma(x, x, sq);
-        if (idx < p.D) gdst[idx] = src[p.D + idx];
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(q_norm[idx]);
+    if (FC_QWEN_KV_PAGED) {
+        const uint log_tok = p.pos + t;
+        const uint entry   = phys_page_table[log_tok >> 5];
+        const uint sidx    = (entry >> 16) & 15u;
+        const uint pg_s    = entry & 0xFFFFu;
+        const uint tok_pg  = log_tok & 31u;
+        const ulong row    = ((ulong)pg_s * p.Hkv + h) * 32ul + tok_pg;
+        kdst_raw = slabs.k_slab[sidx] + row * elem_bytes;
+        vdst_raw = slabs.v_slab[sidx] + row * elem_bytes;
+        if (FC_QWEN_KV_BITS != 16u) {
+            ksbd = slabs.ks_slab[sidx] + row * n_sb;
+            vsbd = slabs.vs_slab[sidx] + row * n_sb;
+        }
+    } else {
+        const ulong row = (ulong)(p.pos + t) * p.Hkv + h;
+        kdst_raw = k_cache + row * elem_bytes;
+        vdst_raw = v_cache + row * elem_bytes;
+        if (FC_QWEN_IS_FLAT_Q) {
+            ksbd = k_sb + row * n_sb;
+            vsbd = v_sb + row * n_sb;
+        }
     }
 
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, 0, pos3d + (ulong)t * 3ul, true, lane);
+    if (FC_QWEN_KV_BITS == 16u) {
+        device half* kdst = (device half*)kdst_raw;
+        device half* vdst = (device half*)vdst_raw;
+        for (uint i = 0; i < n_vec; i++) {
+            uint idx = i * 32u + lane;
+            if (idx < p.D) {
+                kdst[idx] = f32_to_f16_clamped(kv[i]);
+                vdst[idx] = f32_to_f16_clamped(vv[i]);
+            }
+        }
+    } else {
+        const uint n_grp = min(p.D >> 6, 4u);
+        const float QMAX = (FC_QWEN_KV_BITS == 8u) ? 255.0f : 15.0f;
+        for (uint g = 0; g < n_grp; g++) {
+            // Quantize K group g (64 elements) against exact finite half2(scale, min)
+            float ka = clamp_f16_f32(kv[2u * g]);
+            float kb = clamp_f16_f32(kv[2u * g + 1u]);
+            float kmn = simd_min(min(ka, kb));
+            float kmx = simd_max(max(ka, kb));
+            half kmn_h = f32_to_f16_clamped(kmn);
+            float kmn_q = float(kmn_h);
+            float krng = max(0.0f, kmx - kmn_q);
+            half fs_kh = f32_to_f16_clamped((krng > 1e-12f) ? (krng / QMAX) : 0.0f);
+            float fs_kq = float(fs_kh);
+            float inv_k = (fs_kq > 0.0f && qwen_is_finite_f32(fs_kq)) ? (1.0f / fs_kq) : 0.0f;
+            if (lane == 0u) ksbd[g] = half2(fs_kh, kmn_h);
+            uint qk0 = uint(clamp(rint((ka - kmn_q) * inv_k), 0.0f, QMAX));
+            uint qk1 = uint(clamp(rint((kb - kmn_q) * inv_k), 0.0f, QMAX));
+            if (FC_QWEN_KV_BITS == 8u) {
+                kdst_raw[(2u * g) * 32u + lane]      = uchar(qk0);
+                kdst_raw[(2u * g + 1u) * 32u + lane] = uchar(qk1);
+            } else {
+                kdst_raw[g * 32u + lane] = uchar(qk0 | (qk1 << 4u));
+            }
 
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) qdst[idx] = v[i];
-    }
-}
-
-kernel void qwen_full_attn_kv_prep_mrope(
-    const device float*  k_proj   [[buffer(0)]],
-    const device float*  v_proj   [[buffer(1)]],
-    const device ushort* k_norm   [[buffer(2)]],
-    device half*         k_cache  [[buffer(3)]],
-    device half*         v_cache  [[buffer(4)]],
-    constant FullAttnParams& p    [[buffer(5)]],
-    const device int*    pos3d    [[buffer(6)]],
-    uint2 tgid                    [[threadgroup_position_in_grid]],
-    uint  lane                    [[thread_index_in_simdgroup]]
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hkv || t >= p.M) return;
-
-    const device float* ksrc = k_proj + ((ulong)t * p.Hkv + h) * p.D;
-    const device float* vsrc = v_proj + ((ulong)t * p.Hkv + h) * p.D;
-    ulong cache_off = ((ulong)(p.pos + t) * p.Hkv + h) * p.D;
-    device half* kdst = k_cache + cache_off;
-    device half* vdst = v_cache + cache_off;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float v[8];
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? ksrc[idx] : 0.0f;
-        v[i] = x;
-        sq = fma(x, x, sq);
-        if (idx < p.D) vdst[idx] = f32_to_f16_clamped(vsrc[idx]);
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(k_norm[idx]);
-    }
-
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, 0, pos3d + (ulong)t * 3ul, true, lane);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) kdst[idx] = f32_to_f16_clamped(v[i]);
+            // Quantize V group g
+            float va = clamp_f16_f32(vv[2u * g]);
+            float vb = clamp_f16_f32(vv[2u * g + 1u]);
+            float vmn = simd_min(min(va, vb));
+            float vmx = simd_max(max(va, vb));
+            half vmn_h = f32_to_f16_clamped(vmn);
+            float vmn_q = float(vmn_h);
+            float vrng = max(0.0f, vmx - vmn_q);
+            half fs_vh = f32_to_f16_clamped((vrng > 1e-12f) ? (vrng / QMAX) : 0.0f);
+            float fs_vq = float(fs_vh);
+            float inv_v = (fs_vq > 0.0f && qwen_is_finite_f32(fs_vq)) ? (1.0f / fs_vq) : 0.0f;
+            if (lane == 0u) vsbd[g] = half2(fs_vh, vmn_h);
+            uint qv0 = uint(clamp(rint((va - vmn_q) * inv_v), 0.0f, QMAX));
+            uint qv1 = uint(clamp(rint((vb - vmn_q) * inv_v), 0.0f, QMAX));
+            if (FC_QWEN_KV_BITS == 8u) {
+                vdst_raw[(2u * g) * 32u + lane]      = uchar(qv0);
+                vdst_raw[(2u * g + 1u) * 32u + lane] = uchar(qv1);
+            } else {
+                vdst_raw[g * 32u + lane] = uchar(qv0 | (qv1 << 4u));
+            }
+        }
     }
 }
 
@@ -2016,162 +2019,8 @@ kernel void qwen_ane_add_conv4d_tiled32(
 //           and elem (64*g + 32 + j) in high nibble -> zero-shuffle coalesced across all kernels!
 // ============================================================================
 
-template<int KV_BITS, bool USE_MROPE>
-inline void qwen_full_attn_kv_prep_quant_impl(
-    const device float*  k_proj,
-    const device float*  v_proj,
-    const device ushort* k_norm,
-    device uchar*        k_cache,
-    device uchar*        v_cache,
-    device half2*        k_sb,
-    device half2*        v_sb,
-    constant FullAttnParams& p,
-    const device int*    pos3d,
-    uint2 tgid,
-    uint  lane
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hkv || t >= p.M) return;
-
-    const device float* ksrc = k_proj + ((ulong)t * p.Hkv + h) * p.D;
-    const device float* vsrc = v_proj + ((ulong)t * p.Hkv + h) * p.D;
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    const uint n_grp = min(p.D >> 6, 4u);
-    const uint bytes_per_head = (KV_BITS == 8) ? p.D : (p.D >> 1);
-    ulong head_idx = (ulong)(p.pos + t) * p.Hkv + h;
-    device uchar* kdst = k_cache + head_idx * (ulong)bytes_per_head;
-    device uchar* vdst = v_cache + head_idx * (ulong)bytes_per_head;
-    device half2* ksbd = k_sb + head_idx * (ulong)n_grp;
-    device half2* vsbd = v_sb + head_idx * (ulong)n_grp;
-
-    float kv[8];
-    float vv[8];
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? ksrc[idx] : 0.0f;
-        kv[i] = x;
-        sq = fma(x, x, sq);
-        vv[i] = (idx < p.D) ? vsrc[idx] : 0.0f;
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) kv[i] = kv[i] * inv_rms * bf16_to_f32(k_norm[idx]);
-    }
-
-    qwen_apply_rope_regs(kv, p.D, p.rotary_dim, p.rope_theta, int(p.pos + t) + p.rope_offset,
-                         USE_MROPE ? (pos3d + (ulong)t * 3ul) : nullptr, USE_MROPE, lane);
-
-    constexpr float QMAX = (KV_BITS == 8) ? 255.0f : 15.0f;
-    for (uint g = 0; g < n_grp; g++) {
-        // Quantize K group g (64 elements) against exact finite half2(scale, min) for zero drift & zero NaN!
-        float ka = clamp_f16_f32(kv[2u * g]);
-        float kb = clamp_f16_f32(kv[2u * g + 1u]);
-        float kmn = simd_min(min(ka, kb));
-        float kmx = simd_max(max(ka, kb));
-        half kmn_h = f32_to_f16_clamped(kmn);
-        float kmn_q = float(kmn_h);
-        float krng = max(0.0f, kmx - kmn_q);
-        half fs_kh = f32_to_f16_clamped((krng > 1e-12f) ? (krng / QMAX) : 0.0f);
-        float fs_kq = float(fs_kh);
-        float inv_k = (fs_kq > 0.0f && qwen_is_finite_f32(fs_kq)) ? (1.0f / fs_kq) : 0.0f;
-        if (lane == 0u) ksbd[g] = half2(fs_kh, kmn_h);
-        uint qk0 = uint(clamp(rint((ka - kmn_q) * inv_k), 0.0f, QMAX));
-        uint qk1 = uint(clamp(rint((kb - kmn_q) * inv_k), 0.0f, QMAX));
-        if (KV_BITS == 8) {
-            kdst[(2u * g) * 32u + lane]      = uchar(qk0);
-            kdst[(2u * g + 1u) * 32u + lane] = uchar(qk1);
-        } else {
-            kdst[g * 32u + lane] = uchar(qk0 | (qk1 << 4u));
-        }
-
-        // Quantize V group g
-        float va = clamp_f16_f32(vv[2u * g]);
-        float vb = clamp_f16_f32(vv[2u * g + 1u]);
-        float vmn = simd_min(min(va, vb));
-        float vmx = simd_max(max(va, vb));
-        half vmn_h = f32_to_f16_clamped(vmn);
-        float vmn_q = float(vmn_h);
-        float vrng = max(0.0f, vmx - vmn_q);
-        half fs_vh = f32_to_f16_clamped((vrng > 1e-12f) ? (vrng / QMAX) : 0.0f);
-        float fs_vq = float(fs_vh);
-        float inv_v = (fs_vq > 0.0f && qwen_is_finite_f32(fs_vq)) ? (1.0f / fs_vq) : 0.0f;
-        if (lane == 0u) vsbd[g] = half2(fs_vh, vmn_h);
-        uint qv0 = uint(clamp(rint((va - vmn_q) * inv_v), 0.0f, QMAX));
-        uint qv1 = uint(clamp(rint((vb - vmn_q) * inv_v), 0.0f, QMAX));
-        if (KV_BITS == 8) {
-            vdst[(2u * g) * 32u + lane]      = uchar(qv0);
-            vdst[(2u * g + 1u) * 32u + lane] = uchar(qv1);
-        } else {
-            vdst[g * 32u + lane] = uchar(qv0 | (qv1 << 4u));
-        }
-    }
-}
-
-kernel void qwen_full_attn_kv_prep_q8(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], device uchar* k_cache [[buffer(3)]],
-    device uchar* v_cache [[buffer(4)]], device half2* k_sb [[buffer(5)]],
-    device half2* v_sb [[buffer(6)]], constant FullAttnParams& p [[buffer(7)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_quant_impl<8, false>(k_proj, v_proj, k_norm, k_cache, v_cache, k_sb, v_sb, p, nullptr, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_q8_mrope(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], device uchar* k_cache [[buffer(3)]],
-    device uchar* v_cache [[buffer(4)]], device half2* k_sb [[buffer(5)]],
-    device half2* v_sb [[buffer(6)]], constant FullAttnParams& p [[buffer(7)]],
-    const device int* pos3d [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_quant_impl<8, true>(k_proj, v_proj, k_norm, k_cache, v_cache, k_sb, v_sb, p, pos3d, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_q4(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], device uchar* k_cache [[buffer(3)]],
-    device uchar* v_cache [[buffer(4)]], device half2* k_sb [[buffer(5)]],
-    device half2* v_sb [[buffer(6)]], constant FullAttnParams& p [[buffer(7)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_quant_impl<4, false>(k_proj, v_proj, k_norm, k_cache, v_cache, k_sb, v_sb, p, nullptr, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_q4_mrope(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], device uchar* k_cache [[buffer(3)]],
-    device uchar* v_cache [[buffer(4)]], device half2* k_sb [[buffer(5)]],
-    device half2* v_sb [[buffer(6)]], constant FullAttnParams& p [[buffer(7)]],
-    const device int* pos3d [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_quant_impl<4, true>(k_proj, v_proj, k_norm, k_cache, v_cache, k_sb, v_sb, p, pos3d, tgid, lane);
-}
-
-// ============================================================================
-// 11. Stage 2: Arbitrary Speculative Tree Verification Kernels (M <= 16)
-//     Supports ANY multi-fork tree across all 48 GatedDeltaNet layers (4-slot
-//     on-chip BF16 checkpoint stack in threadgroup SRAM, zero DRAM traffic!)
-//     and all 16 Full-Attention layers (bitmask causal mask + depth-indexed RoPE
-//     + winning-path KV cache compaction & exact GDN path replay).
-// ============================================================================
-
-struct TreeParams {
-    uint is_tree;
-    uint n_nodes;
-    uint mask_base_pos;
-    uint pad0;
-    uint mask[16];
-    uint depth[16];
-    int  parent[16];
-    int  gdn_load[16];
-    int  gdn_save[16];
-};
+// (Flat & paged Q8/Q4/F16 KV prep unified in qwen_full_attn_kv_prep_unified above.)
+// (TreeParams is forward-declared near top of file.)
 
 // Bitflags in PathReplayParams::pad0 and WidePathReplayParams::pad0 (100% ABI-compatible: pad0==0 preserves legacy behavior!)
 constexpr constant uint GDN_REPLAY_FLAG_SKIP_Q_OUT      = 1u << 0; // skip Q SiLU/RMSNorm/q_out write; shift conv_state_out in O(1)
@@ -3009,203 +2858,7 @@ kernel void qwen_gdn_recurrence_tree_lazy(
     qwen_gdn_recurrence_tree_lazy_impl<4u>(q_in, k_in, qkv_conv, g_in, beta_in, state_io, y_out, p, pr, tp, gid, tid, lane, s_stack);
 }
 
-kernel void qwen_full_attn_q_prep_tree(
-    const device float*  q_proj  [[buffer(0)]],
-    const device ushort* q_norm  [[buffer(1)]],
-    device float*        q_out   [[buffer(2)]],
-    device float*        gate_out[[buffer(3)]],
-    constant FullAttnParams& p   [[buffer(4)]],
-    constant TreeParams& tp      [[buffer(5)]],
-    uint2 tgid                   [[threadgroup_position_in_grid]],
-    uint  lane                   [[thread_index_in_simdgroup]]
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hq || t >= p.M || t >= 16u) return;
-
-    const device float* src = q_proj + ((ulong)t * p.Hq + h) * (2u * p.D);
-    device float* qdst = q_out + ((ulong)t * p.Hq + h) * p.D;
-    device float* gdst = gate_out + ((ulong)t * p.Hq + h) * p.D;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float v[8];
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? src[idx] : 0.0f;
-        v[i] = x;
-        sq = fma(x, x, sq);
-        if (idx < p.D) gdst[idx] = src[p.D + idx];
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(q_norm[idx]);
-    }
-
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, int(tp.mask_base_pos + tp.depth[t]) + p.rope_offset, nullptr, false, lane);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) qdst[idx] = v[i];
-    }
-}
-
-kernel void qwen_full_attn_kv_prep_tree(
-    const device float*  k_proj   [[buffer(0)]],
-    const device float*  v_proj   [[buffer(1)]],
-    const device ushort* k_norm   [[buffer(2)]],
-    device half*         k_cache  [[buffer(3)]],
-    device half*         v_cache  [[buffer(4)]],
-    constant FullAttnParams& p    [[buffer(5)]],
-    constant TreeParams& tp       [[buffer(6)]],
-    uint2 tgid                    [[threadgroup_position_in_grid]],
-    uint  lane                    [[thread_index_in_simdgroup]]
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hkv || t >= p.M || t >= 16u) return;
-
-    const device float* ksrc = k_proj + ((ulong)t * p.Hkv + h) * p.D;
-    const device float* vsrc = v_proj + ((ulong)t * p.Hkv + h) * p.D;
-    ulong cache_off = ((ulong)(p.pos + t) * p.Hkv + h) * p.D;
-    device half* kdst = k_cache + cache_off;
-    device half* vdst = v_cache + cache_off;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float v[8];
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? ksrc[idx] : 0.0f;
-        v[i] = x;
-        sq = fma(x, x, sq);
-        if (idx < p.D) vdst[idx] = f32_to_f16_clamped(vsrc[idx]);
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(k_norm[idx]);
-    }
-
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, int(tp.mask_base_pos + tp.depth[t]) + p.rope_offset, nullptr, false, lane);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) kdst[idx] = f32_to_f16_clamped(v[i]);
-    }
-}
-
-template<int KV_BITS>
-inline void qwen_full_attn_kv_prep_quant_tree_impl(
-    const device float*  k_proj,
-    const device float*  v_proj,
-    const device ushort* k_norm,
-    device uchar*        k_cache,
-    device uchar*        v_cache,
-    device half2*        k_sb,
-    device half2*        v_sb,
-    constant FullAttnParams& p,
-    constant TreeParams& tp,
-    uint2 tgid,
-    uint  lane
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hkv || t >= p.M || t >= 16u) return;
-
-    const device float* ksrc = k_proj + ((ulong)t * p.Hkv + h) * p.D;
-    const device float* vsrc = v_proj + ((ulong)t * p.Hkv + h) * p.D;
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    const uint n_grp = min(p.D >> 6, 4u);
-    const uint bytes_per_head = (KV_BITS == 8) ? p.D : (p.D >> 1);
-    ulong head_idx = (ulong)(p.pos + t) * p.Hkv + h;
-    device uchar* kdst = k_cache + head_idx * (ulong)bytes_per_head;
-    device uchar* vdst = v_cache + head_idx * (ulong)bytes_per_head;
-    device half2* ksbd = k_sb + head_idx * (ulong)n_grp;
-    device half2* vsbd = v_sb + head_idx * (ulong)n_grp;
-
-    float kv[8], vv[8];
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? ksrc[idx] : 0.0f;
-        kv[i] = x;
-        sq = fma(x, x, sq);
-        vv[i] = (idx < p.D) ? vsrc[idx] : 0.0f;
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) kv[i] = kv[i] * inv_rms * bf16_to_f32(k_norm[idx]);
-    }
-
-    qwen_apply_rope_regs(kv, p.D, p.rotary_dim, p.rope_theta, int(tp.mask_base_pos + tp.depth[t]) + p.rope_offset, nullptr, false, lane);
-
-    constexpr float QMAX = (KV_BITS == 8) ? 255.0f : 15.0f;
-    for (uint g = 0; g < n_grp; g++) {
-        float ka = clamp_f16_f32(kv[2u * g]), kb = clamp_f16_f32(kv[2u * g + 1u]);
-        float kmn = simd_min(min(ka, kb)), kmx = simd_max(max(ka, kb));
-        half kmn_h = f32_to_f16_clamped(kmn);
-        float kmn_q = float(kmn_h);
-        float krng = max(0.0f, kmx - kmn_q);
-        half fs_kh = f32_to_f16_clamped((krng > 1e-12f) ? (krng / QMAX) : 0.0f);
-        float fs_kq = float(fs_kh);
-        float inv_k = (fs_kq > 0.0f && qwen_is_finite_f32(fs_kq)) ? (1.0f / fs_kq) : 0.0f;
-        if (lane == 0u) ksbd[g] = half2(fs_kh, kmn_h);
-        uint qk0 = uint(clamp(rint((ka - kmn_q) * inv_k), 0.0f, QMAX));
-        uint qk1 = uint(clamp(rint((kb - kmn_q) * inv_k), 0.0f, QMAX));
-        if (KV_BITS == 8) {
-            kdst[(2u * g) * 32u + lane]      = uchar(qk0);
-            kdst[(2u * g + 1u) * 32u + lane] = uchar(qk1);
-        } else {
-            kdst[g * 32u + lane] = uchar(qk0 | (qk1 << 4u));
-        }
-
-        float va = clamp_f16_f32(vv[2u * g]), vb = clamp_f16_f32(vv[2u * g + 1u]);
-        float vmn = simd_min(min(va, vb)), vmx = simd_max(max(va, vb));
-        half vmn_h = f32_to_f16_clamped(vmn);
-        float vmn_q = float(vmn_h);
-        float vrng = max(0.0f, vmx - vmn_q);
-        half fs_vh = f32_to_f16_clamped((vrng > 1e-12f) ? (vrng / QMAX) : 0.0f);
-        float fs_vq = float(fs_vh);
-        float inv_v = (fs_vq > 0.0f && qwen_is_finite_f32(fs_vq)) ? (1.0f / fs_vq) : 0.0f;
-        if (lane == 0u) vsbd[g] = half2(fs_vh, vmn_h);
-        uint qv0 = uint(clamp(rint((va - vmn_q) * inv_v), 0.0f, QMAX));
-        uint qv1 = uint(clamp(rint((vb - vmn_q) * inv_v), 0.0f, QMAX));
-        if (KV_BITS == 8) {
-            vdst[(2u * g) * 32u + lane]      = uchar(qv0);
-            vdst[(2u * g + 1u) * 32u + lane] = uchar(qv1);
-        } else {
-            vdst[g * 32u + lane] = uchar(qv0 | (qv1 << 4u));
-        }
-    }
-}
-
-kernel void qwen_full_attn_kv_prep_q8_tree(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], device uchar* k_cache [[buffer(3)]],
-    device uchar* v_cache [[buffer(4)]], device half2* k_sb [[buffer(5)]],
-    device half2* v_sb [[buffer(6)]], constant FullAttnParams& p [[buffer(7)]],
-    constant TreeParams& tp [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_quant_tree_impl<8>(k_proj, v_proj, k_norm, k_cache, v_cache, k_sb, v_sb, p, tp, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_q4_tree(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], device uchar* k_cache [[buffer(3)]],
-    device uchar* v_cache [[buffer(4)]], device half2* k_sb [[buffer(5)]],
-    device half2* v_sb [[buffer(6)]], constant FullAttnParams& p [[buffer(7)]],
-    constant TreeParams& tp [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_quant_tree_impl<4>(k_proj, v_proj, k_norm, k_cache, v_cache, k_sb, v_sb, p, tp, tgid, lane);
-}
+// (Tree Q/KV prep unified in qwen_full_attn_q_prep_unified & qwen_full_attn_kv_prep_unified above.)
 
 // Gather winning path hidden rows src_hid[path[j]] -> dst_hid[j] for exact MTP KV sync
 kernel void qwen_copy_hid_path(
@@ -3762,32 +3415,56 @@ kernel void qwen_gqa_prefill_flash_hier_q4_f16(
 // ============================================================================
 // QuestParams is defined in mometal_abi.h
 
-template<int KV_BITS>
-inline void qwen_quest_build_bounds_impl(
-    const device uchar*  kc,
-    const device half2*  ksb,
-    device half2*        k_bounds,
-    constant QuestParams& p,
-    uint2 tgid, uint tid
+// Unified Quest Bounds Builder (KV16/KV8/KV4 x flat/paged).
+// Replaces 6 entry points; specialized via FC_QWEN_KV_BITS (0) and FC_QWEN_KV_PAGED (2).
+kernel void qwen_quest_build_bounds_unified(
+    device half2*           k_bounds        [[buffer(0)]],
+    constant QuestParams&   p               [[buffer(1)]],
+    const device uchar*     kc_flat         [[buffer(2), function_constant(FC_QWEN_IS_FLAT)]],
+    const device half2*     ksb_flat        [[buffer(3), function_constant(FC_QWEN_IS_FLAT_Q)]],
+    constant KvSlabTableRO& slabs           [[buffer(4), function_constant(FC_QWEN_KV_PAGED)]],
+    const device uint*      phys_page_table [[buffer(5), function_constant(FC_QWEN_KV_PAGED)]],
+    uint2 tgid                              [[threadgroup_position_in_grid]],
+    uint  tid                               [[thread_index_in_threadgroup]]
 ) {
     uint hkv = tgid.x;
     uint pg  = p.start_page + tgid.y;
     if (hkv >= p.Hkv || pg >= p.end_page) return;
     uint d = tid; // 0..255
-    float mn = INFINITY, mx = -INFINITY;
     uint kb = pg * 32u;
     uint k_lim = (p.kv_len > 0u) ? ((kb < p.kv_len) ? min(32u, p.kv_len - kb) : 0u) : 32u;
     if (k_lim == 0u) {
         k_bounds[((ulong)pg * p.Hkv + hkv) * 256ul + d] = half2(0.0h, 0.0h);
         return;
     }
+
+    const device uchar* kc  = nullptr;
+    const device half2* ksb = nullptr;
+    ulong row_base = 0ul;
+    ulong row_stride = 1ul;
+    if (FC_QWEN_KV_PAGED) {
+        uint entry = phys_page_table[pg];
+        uint sidx  = (entry >> 16) & 15u;
+        uint pg_s  = entry & 0xFFFFu;
+        kc         = slabs.k_slab[sidx];
+        if (FC_QWEN_KV_BITS != 16u) ksb = slabs.ks_slab[sidx];
+        row_base   = ((ulong)pg_s * p.Hkv + hkv) * 32ul;
+        row_stride = 1ul;
+    } else {
+        kc         = kc_flat;
+        if (FC_QWEN_IS_FLAT_Q) ksb = ksb_flat;
+        row_base   = (ulong)kb * p.Hkv + hkv;
+        row_stride = (ulong)p.Hkv;
+    }
+
+    float mn = INFINITY, mx = -INFINITY;
     #pragma clang loop unroll_count(4)
     for (uint k = 0u; k < k_lim; k++) {
-        ulong row = (ulong)(kb + k) * p.Hkv + hkv;
+        ulong row = row_base + (ulong)k * row_stride;
         float v;
-        if (KV_BITS == 16) {
+        if (FC_QWEN_KV_BITS == 16u) {
             v = float(((const device half*)kc)[row * 256ul + d]);
-        } else if (KV_BITS == 8) {
+        } else if (FC_QWEN_KV_BITS == 8u) {
             float2 sb = float2(ksb[row * 4ul + (d >> 6)]);
             v = fma(float(kc[row * 256ul + d]), sb.x, sb.y);
         } else {
@@ -3802,21 +3479,6 @@ inline void qwen_quest_build_bounds_impl(
     }
     k_bounds[((ulong)pg * p.Hkv + hkv) * 256ul + d] = half2(f32_to_f16_clamped(mn), f32_to_f16_clamped(mx));
 }
-
-kernel void qwen_quest_build_bounds_f16(
-    const device half* kc [[buffer(0)]], device half2* kb [[buffer(1)]],
-    constant QuestParams& p [[buffer(2)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) { qwen_quest_build_bounds_impl<16>((const device uchar*)kc, nullptr, kb, p, tgid, tid); }
-
-kernel void qwen_quest_build_bounds_q8(
-    const device uchar* kc [[buffer(0)]], const device half2* ksb [[buffer(1)]], device half2* kb [[buffer(2)]],
-    constant QuestParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) { qwen_quest_build_bounds_impl<8>(kc, ksb, kb, p, tgid, tid); }
-
-kernel void qwen_quest_build_bounds_q4(
-    const device uchar* kc [[buffer(0)]], const device half2* ksb [[buffer(1)]], device half2* kb [[buffer(2)]],
-    constant QuestParams& p [[buffer(3)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) { qwen_quest_build_bounds_impl<4>(kc, ksb, kb, p, tgid, tid); }
 
 kernel void qwen_quest_score_pages(
     const device float*  q_in        [[buffer(0)]], // [M, Hq, 256]
@@ -4178,228 +3840,8 @@ kernel void qwen_quest_select_topk(
 //     phys_page_table[logical_pg] = (slab_idx << 16) | page_in_slab
 // ============================================================================
 
-struct KvSlabTableRO {
-    const device uchar* k_slab[16];
-    const device uchar* v_slab[16];
-    const device half2* ks_slab[16];
-    const device half2* vs_slab[16];
-};
-
-struct KvSlabTableRW {
-    device uchar* k_slab[16];
-    device uchar* v_slab[16];
-    device half2* ks_slab[16];
-    device half2* vs_slab[16];
-};
-
+// (KvSlabTableRO/RW are forward-declared near top of file; paged KV prep is unified in qwen_full_attn_kv_prep_unified.)
 // KvCopyPageParams & KvPagedTransferParams are defined in mometal_abi.h
-
-// ----------------------------------------------------------------------------
-// 12a. Paged KV Prep (KV16 / KV8 / KV4 x Standard / M-RoPE / Tree)
-//      Grid: (Hkv, M, 1), TG: (32, 1, 1)
-//      Buffers: k_proj[0], v_proj[1], k_norm[2], slabs(KvSlabTableRW)[3],
-//               phys_page_table[4], FullAttnParams[5] (+ pos3d[6] or TreeParams[6])
-// ----------------------------------------------------------------------------
-template<int KV_BITS, int MODE>
-inline void qwen_full_attn_kv_prep_paged_impl(
-    const device float*     k_proj,
-    const device float*     v_proj,
-    const device ushort*    k_norm,
-    constant KvSlabTableRW& slabs,
-    const device uint*      phys_page_table,
-    constant FullAttnParams& p,
-    const device int*       pos3d,
-    constant TreeParams*    tp,
-    uint2 tgid,
-    uint  lane
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hkv || t >= p.M || (MODE == 2 && t >= 16u)) return;
-
-    const device float* ksrc = k_proj + ((ulong)t * p.Hkv + h) * p.D;
-    const device float* vsrc = v_proj + ((ulong)t * p.Hkv + h) * p.D;
-
-    uint log_tok = p.pos + t;
-    uint entry   = phys_page_table[log_tok >> 5];
-    uint sidx    = (entry >> 16) & 15u;
-    uint pg_s    = entry & 0xFFFFu;
-    uint tok_pg  = log_tok & 31u;
-    ulong row    = ((ulong)pg_s * p.Hkv + h) * 32ul + tok_pg;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float kv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float vv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? ksrc[idx] : 0.0f;
-        kv[i] = x;
-        sq = fma(x, x, sq);
-        vv[i] = (idx < p.D) ? vsrc[idx] : 0.0f;
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) kv[i] = kv[i] * inv_rms * bf16_to_f32(k_norm[idx]);
-    }
-
-    int rope_pos = (MODE == 2) ? (int(tp->mask_base_pos + tp->depth[t]) + p.rope_offset)
-                               : (int(log_tok) + p.rope_offset);
-    const device int* pos3d_row = (MODE == 1) ? (pos3d + (ulong)t * 3ul) : nullptr;
-    qwen_apply_rope_regs(kv, p.D, p.rotary_dim, p.rope_theta, rope_pos, pos3d_row, (MODE == 1), lane);
-
-    if (KV_BITS == 16) {
-        device half* kdst = (device half*)(slabs.k_slab[sidx] + row * ((ulong)p.D * 2ul));
-        device half* vdst = (device half*)(slabs.v_slab[sidx] + row * ((ulong)p.D * 2ul));
-        for (uint i = 0; i < n_vec; i++) {
-            uint idx = i * 32u + lane;
-            if (idx < p.D) {
-                kdst[idx] = f32_to_f16_clamped(kv[i]);
-                vdst[idx] = f32_to_f16_clamped(vv[i]);
-            }
-        }
-    } else {
-        const ulong bytes_per_head = (KV_BITS == 8) ? (ulong)p.D : (ulong)(p.D >> 1);
-        const ulong n_sb = (ulong)(p.D >> 6);
-        const uint  n_grp = min(p.D >> 6, 4u);
-        constexpr float QMAX = (KV_BITS == 8) ? 255.0f : 15.0f;
-        device uchar* kdst = slabs.k_slab[sidx] + row * bytes_per_head;
-        device uchar* vdst = slabs.v_slab[sidx] + row * bytes_per_head;
-        device half2* ksbd = slabs.ks_slab[sidx] + row * n_sb;
-        device half2* vsbd = slabs.vs_slab[sidx] + row * n_sb;
-
-        for (uint g = 0; g < n_grp; g++) {
-            float ka = clamp_f16_f32(kv[2u * g]);
-            float kb = clamp_f16_f32(kv[2u * g + 1u]);
-            float kmn = simd_min(min(ka, kb));
-            float kmx = simd_max(max(ka, kb));
-            half kmn_h = f32_to_f16_clamped(kmn);
-            float kmn_q = float(kmn_h);
-            float krng = max(0.0f, kmx - kmn_q);
-            half fs_kh = f32_to_f16_clamped((krng > 1e-12f) ? (krng / QMAX) : 0.0f);
-            float fs_kq = float(fs_kh);
-            float inv_k = (fs_kq > 0.0f && qwen_is_finite_f32(fs_kq)) ? (1.0f / fs_kq) : 0.0f;
-            if (lane == 0u) ksbd[g] = half2(fs_kh, kmn_h);
-            uint qk0 = uint(clamp(rint((ka - kmn_q) * inv_k), 0.0f, QMAX));
-            uint qk1 = uint(clamp(rint((kb - kmn_q) * inv_k), 0.0f, QMAX));
-            if (KV_BITS == 8) {
-                kdst[(2u * g) * 32u + lane]      = uchar(qk0);
-                kdst[(2u * g + 1u) * 32u + lane] = uchar(qk1);
-            } else {
-                kdst[g * 32u + lane] = uchar(qk0 | (qk1 << 4u));
-            }
-
-            float va = clamp_f16_f32(vv[2u * g]);
-            float vb = clamp_f16_f32(vv[2u * g + 1u]);
-            float vmn = simd_min(min(va, vb));
-            float vmx = simd_max(max(va, vb));
-            half vmn_h = f32_to_f16_clamped(vmn);
-            float vmn_q = float(vmn_h);
-            float vrng = max(0.0f, vmx - vmn_q);
-            half fs_vh = f32_to_f16_clamped((vrng > 1e-12f) ? (vrng / QMAX) : 0.0f);
-            float fs_vq = float(fs_vh);
-            float inv_v = (fs_vq > 0.0f && qwen_is_finite_f32(fs_vq)) ? (1.0f / fs_vq) : 0.0f;
-            if (lane == 0u) vsbd[g] = half2(fs_vh, vmn_h);
-            uint qv0 = uint(clamp(rint((va - vmn_q) * inv_v), 0.0f, QMAX));
-            uint qv1 = uint(clamp(rint((vb - vmn_q) * inv_v), 0.0f, QMAX));
-            if (KV_BITS == 8) {
-                vdst[(2u * g) * 32u + lane]      = uchar(qv0);
-                vdst[(2u * g + 1u) * 32u + lane] = uchar(qv1);
-            } else {
-                vdst[g * 32u + lane] = uchar(qv0 | (qv1 << 4u));
-            }
-        }
-    }
-}
-
-kernel void qwen_full_attn_kv_prep_paged_f16(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<16, 0>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, nullptr, nullptr, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_paged_f16_mrope(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    const device int* pos3d [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<16, 1>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, pos3d, nullptr, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_paged_f16_tree(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    constant TreeParams& tp [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<16, 2>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, nullptr, &tp, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_paged_q8(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<8, 0>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, nullptr, nullptr, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_paged_q8_mrope(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    const device int* pos3d [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<8, 1>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, pos3d, nullptr, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_paged_q8_tree(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    constant TreeParams& tp [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<8, 2>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, nullptr, &tp, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_paged_q4(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<4, 0>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, nullptr, nullptr, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_paged_q4_mrope(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    const device int* pos3d [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<4, 1>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, pos3d, nullptr, tgid, lane);
-}
-
-kernel void qwen_full_attn_kv_prep_paged_q4_tree(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    constant TreeParams& tp [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) {
-    qwen_full_attn_kv_prep_paged_impl<4, 2>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, nullptr, &tp, tgid, lane);
-}
 
 // ----------------------------------------------------------------------------
 // 12b. COW Partial/Full Page Copy (across any two (slab, page_in_slab) entries)
@@ -4841,78 +4283,7 @@ kernel void qwen_gqa_prefill_flash_hier_paged_q4_f16(
                                               sKV, sP, sA, sMg, sLg, sAg, sAc);
 }
 
-// ----------------------------------------------------------------------------
-// 12e. Paged Quest Bounds Builder (KV16 / KV8 / KV4)
-//      Writes k_bounds indexed by logical page -> existing score_pages & select_topk work unchanged!
-//      Grid: (Hkv, end_page - start_page, 1), TG: (256, 1, 1)
-// ----------------------------------------------------------------------------
-template<int KV_BITS>
-inline void qwen_quest_build_bounds_paged_impl(
-    constant KvSlabTableRO& slabs,
-    const device uint*      phys_page_table,
-    device half2*           k_bounds,
-    constant QuestParams&   p,
-    uint2 tgid, uint tid
-) {
-    uint hkv = tgid.x;
-    uint pg  = p.start_page + tgid.y;
-    if (hkv >= p.Hkv || pg >= p.end_page) return;
-
-    uint d = tid; // 0..255
-    uint kb = pg * 32u;
-    uint k_lim = (p.kv_len > 0u) ? ((kb < p.kv_len) ? min(32u, p.kv_len - kb) : 0u) : 32u;
-    if (k_lim == 0u) {
-        k_bounds[((ulong)pg * p.Hkv + hkv) * 256ul + d] = half2(0.0h, 0.0h);
-        return;
-    }
-
-    uint entry = phys_page_table[pg];
-    uint sidx  = (entry >> 16) & 15u;
-    uint pg_s  = entry & 0xFFFFu;
-    const device uchar* kc  = slabs.k_slab[sidx];
-    const device half2* ksb = slabs.ks_slab[sidx];
-
-    float mn = INFINITY, mx = -INFINITY;
-    ulong row_base = ((ulong)pg_s * p.Hkv + hkv) * 32ul;
-    #pragma clang loop unroll_count(4)
-    for (uint k = 0u; k < k_lim; k++) {
-        ulong row = row_base + k;
-        float v;
-        if (KV_BITS == 16) {
-            v = float(((const device half*)kc)[row * 256ul + d]);
-        } else if (KV_BITS == 8) {
-            float2 sb = float2(ksb[row * 4ul + (d >> 6)]);
-            v = fma(float(kc[row * 256ul + d]), sb.x, sb.y);
-        } else {
-            float2 sb = float2(ksb[row * 4ul + (d >> 6)]);
-            uint grp = d >> 6, off = d & 63u;
-            uchar b = kc[row * 128ul + grp * 32u + (off & 31u)];
-            uint qv = (off < 32u) ? (b & 0x0Fu) : (b >> 4u);
-            v = fma(float(qv), sb.x, sb.y);
-        }
-        mn = min(mn, v);
-        mx = max(mx, v);
-    }
-    k_bounds[((ulong)pg * p.Hkv + hkv) * 256ul + d] = half2(f32_to_f16_clamped(mn), f32_to_f16_clamped(mx));
-}
-
-kernel void qwen_quest_build_bounds_paged_f16(
-    constant KvSlabTableRO& slabs [[buffer(0)]], const device uint* phys_page_table [[buffer(1)]],
-    device half2* kb [[buffer(2)]], constant QuestParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) { qwen_quest_build_bounds_paged_impl<16>(slabs, phys_page_table, kb, p, tgid, tid); }
-
-kernel void qwen_quest_build_bounds_paged_q8(
-    constant KvSlabTableRO& slabs [[buffer(0)]], const device uint* phys_page_table [[buffer(1)]],
-    device half2* kb [[buffer(2)]], constant QuestParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) { qwen_quest_build_bounds_paged_impl<8>(slabs, phys_page_table, kb, p, tgid, tid); }
-
-kernel void qwen_quest_build_bounds_paged_q4(
-    constant KvSlabTableRO& slabs [[buffer(0)]], const device uint* phys_page_table [[buffer(1)]],
-    device half2* kb [[buffer(2)]], constant QuestParams& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
-) { qwen_quest_build_bounds_paged_impl<4>(slabs, phys_page_table, kb, p, tgid, tid); }
+// (Paged Quest Bounds Builder unified in qwen_quest_build_bounds_unified above.)
 
 // ----------------------------------------------------------------------------
 // 12f. Bidirectional Paged <-> Flat Staging Transfer (for .micache Save/Load)
@@ -5033,14 +4404,7 @@ struct WideTreePreworkParams {
     short parent[192]; // global parent[0..total_nodes-1] (-1 = conv_state_in)
 };
 
-// 400 bytes (fits < 4 KiB setBytes: limit; depth[192] matches WideDag::depth[192] uint16_t directly!)
-struct WideTreeRoPEParams {
-    uint   depth_base_pos; // base sequence position added to depth[node_start + t]
-    uint   node_start;     // offset into depth[] (0 for full/SubDAG-A, mA for SubDAG-B)
-    uint   pad0;
-    uint   pad1;
-    ushort depth[192];
-};
+// (WideTreeRoPEParams is forward-declared near top of file.)
 
 // 416 bytes (fits < 4 KiB setBytes: limit; matches src/wide_dag.hpp WidePathReplayParams verbatim!)
 struct WidePathReplayParams {
@@ -5488,183 +4852,7 @@ kernel void qwen_gdn_prework_replay_wide(
     conv_state_out[2u * p.C + c] = s2;
 }
 
-// ----------------------------------------------------------------------------
-// 13d. Wide Tree Full-Attention Q/KV Prep & Paged Compaction (M <= 192, 2-Sub-DAG ready)
-// ----------------------------------------------------------------------------
-kernel void qwen_full_attn_q_prep_tree_wide(
-    const device float*          q_proj   [[buffer(0)]],
-    const device ushort*         q_norm   [[buffer(1)]],
-    device float*                q_out    [[buffer(2)]],
-    device float*                gate_out [[buffer(3)]],
-    constant FullAttnParams&     p        [[buffer(4)]],
-    constant WideTreeRoPEParams& rp       [[buffer(5)]],
-    uint2 tgid                            [[threadgroup_position_in_grid]],
-    uint  lane                            [[thread_index_in_simdgroup]]
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hq || t >= p.M || (rp.node_start + t) >= 192u) return;
-
-    const device float* src = q_proj + ((ulong)t * p.Hq + h) * (2u * p.D);
-    device float* qdst = q_out + ((ulong)t * p.Hq + h) * p.D;
-    device float* gdst = gate_out + ((ulong)t * p.Hq + h) * p.D;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? src[idx] : 0.0f;
-        v[i] = x;
-        sq = fma(x, x, sq);
-        if (idx < p.D) gdst[idx] = src[p.D + idx];
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) v[i] = v[i] * inv_rms * bf16_to_f32(q_norm[idx]);
-    }
-
-    int rope_pos = int(rp.depth_base_pos + uint(rp.depth[rp.node_start + t])) + p.rope_offset;
-    qwen_apply_rope_regs(v, p.D, p.rotary_dim, p.rope_theta, rope_pos, nullptr, false, lane);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) qdst[idx] = v[i];
-    }
-}
-
-template<int KV_BITS>
-inline void qwen_full_attn_kv_prep_paged_tree_wide_impl(
-    const device float*          k_proj,
-    const device float*          v_proj,
-    const device ushort*         k_norm,
-    constant KvSlabTableRW&      slabs,
-    const device uint*           phys_page_table,
-    constant FullAttnParams&     p,
-    constant WideTreeRoPEParams& rp,
-    uint2 tgid,
-    uint  lane
-) {
-    uint h = tgid.x;
-    uint t = tgid.y;
-    if (h >= p.Hkv || t >= p.M || (rp.node_start + t) >= 192u) return;
-
-    const device float* ksrc = k_proj + ((ulong)t * p.Hkv + h) * p.D;
-    const device float* vsrc = v_proj + ((ulong)t * p.Hkv + h) * p.D;
-
-    uint log_tok = p.pos + t;
-    uint entry   = phys_page_table[log_tok >> 5];
-    uint sidx    = (entry >> 16) & 15u;
-    uint pg_s    = entry & 0xFFFFu;
-    uint tok_pg  = log_tok & 31u;
-    ulong row    = ((ulong)pg_s * p.Hkv + h) * 32ul + tok_pg;
-
-    const uint n_vec = min((p.D + 31u) >> 5, 8u);
-    float kv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float vv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float sq = 0.0f;
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        float x = (idx < p.D) ? ksrc[idx] : 0.0f;
-        kv[i] = x;
-        sq = fma(x, x, sq);
-        vv[i] = (idx < p.D) ? vsrc[idx] : 0.0f;
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
-
-    for (uint i = 0; i < n_vec; i++) {
-        uint idx = i * 32u + lane;
-        if (idx < p.D) kv[i] = kv[i] * inv_rms * bf16_to_f32(k_norm[idx]);
-    }
-
-    int rope_pos = int(rp.depth_base_pos + uint(rp.depth[rp.node_start + t])) + p.rope_offset;
-    qwen_apply_rope_regs(kv, p.D, p.rotary_dim, p.rope_theta, rope_pos, nullptr, false, lane);
-
-    if (KV_BITS == 16) {
-        device half* kdst = (device half*)(slabs.k_slab[sidx] + row * ((ulong)p.D * 2ul));
-        device half* vdst = (device half*)(slabs.v_slab[sidx] + row * ((ulong)p.D * 2ul));
-        for (uint i = 0; i < n_vec; i++) {
-            uint idx = i * 32u + lane;
-            if (idx < p.D) {
-                kdst[idx] = f32_to_f16_clamped(kv[i]);
-                vdst[idx] = f32_to_f16_clamped(vv[i]);
-            }
-        }
-    } else {
-        const ulong bytes_per_head = (KV_BITS == 8) ? (ulong)p.D : (ulong)(p.D >> 1);
-        const ulong n_sb = (ulong)(p.D >> 6);
-        const uint  n_grp = min(p.D >> 6, 4u);
-        constexpr float QMAX = (KV_BITS == 8) ? 255.0f : 15.0f;
-        device uchar* kdst = slabs.k_slab[sidx] + row * bytes_per_head;
-        device uchar* vdst = slabs.v_slab[sidx] + row * bytes_per_head;
-        device half2* ksbd = slabs.ks_slab[sidx] + row * n_sb;
-        device half2* vsbd = slabs.vs_slab[sidx] + row * n_sb;
-
-        for (uint g = 0; g < n_grp; g++) {
-            float ka = clamp_f16_f32(kv[2u * g]), kb = clamp_f16_f32(kv[2u * g + 1u]);
-            float kmn = simd_min(min(ka, kb)), kmx = simd_max(max(ka, kb));
-            half kmn_h = f32_to_f16_clamped(kmn);
-            float kmn_q = float(kmn_h);
-            float krng = max(0.0f, kmx - kmn_q);
-            half fs_kh = f32_to_f16_clamped((krng > 1e-12f) ? (krng / QMAX) : 0.0f);
-            float fs_kq = float(fs_kh);
-            float inv_k = (fs_kq > 0.0f && qwen_is_finite_f32(fs_kq)) ? (1.0f / fs_kq) : 0.0f;
-            if (lane == 0u) ksbd[g] = half2(fs_kh, kmn_h);
-            uint qk0 = uint(clamp(rint((ka - kmn_q) * inv_k), 0.0f, QMAX));
-            uint qk1 = uint(clamp(rint((kb - kmn_q) * inv_k), 0.0f, QMAX));
-            if (KV_BITS == 8) {
-                kdst[(2u * g) * 32u + lane]      = uchar(qk0);
-                kdst[(2u * g + 1u) * 32u + lane] = uchar(qk1);
-            } else {
-                kdst[g * 32u + lane] = uchar(qk0 | (qk1 << 4u));
-            }
-
-            float va = clamp_f16_f32(vv[2u * g]), vb = clamp_f16_f32(vv[2u * g + 1u]);
-            float vmn = simd_min(min(va, vb)), vmx = simd_max(max(va, vb));
-            half vmn_h = f32_to_f16_clamped(vmn);
-            float vmn_q = float(vmn_h);
-            float vrng = max(0.0f, vmx - vmn_q);
-            half fs_vh = f32_to_f16_clamped((vrng > 1e-12f) ? (vrng / QMAX) : 0.0f);
-            float fs_vq = float(fs_vh);
-            float inv_v = (fs_vq > 0.0f && qwen_is_finite_f32(fs_vq)) ? (1.0f / fs_vq) : 0.0f;
-            if (lane == 0u) vsbd[g] = half2(fs_vh, vmn_h);
-            uint qv0 = uint(clamp(rint((va - vmn_q) * inv_v), 0.0f, QMAX));
-            uint qv1 = uint(clamp(rint((vb - vmn_q) * inv_v), 0.0f, QMAX));
-            if (KV_BITS == 8) {
-                vdst[(2u * g) * 32u + lane]      = uchar(qv0);
-                vdst[(2u * g + 1u) * 32u + lane] = uchar(qv1);
-            } else {
-                vdst[g * 32u + lane] = uchar(qv0 | (qv1 << 4u));
-            }
-        }
-    }
-}
-
-kernel void qwen_full_attn_kv_prep_paged_f16_tree_wide(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    constant WideTreeRoPEParams& rp [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) { qwen_full_attn_kv_prep_paged_tree_wide_impl<16>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, rp, tgid, lane); }
-
-kernel void qwen_full_attn_kv_prep_paged_q8_tree_wide(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    constant WideTreeRoPEParams& rp [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) { qwen_full_attn_kv_prep_paged_tree_wide_impl<8>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, rp, tgid, lane); }
-
-kernel void qwen_full_attn_kv_prep_paged_q4_tree_wide(
-    const device float* k_proj [[buffer(0)]], const device float* v_proj [[buffer(1)]],
-    const device ushort* k_norm [[buffer(2)]], constant KvSlabTableRW& slabs [[buffer(3)]],
-    const device uint* phys_page_table [[buffer(4)]], constant FullAttnParams& p [[buffer(5)]],
-    constant WideTreeRoPEParams& rp [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
-) { qwen_full_attn_kv_prep_paged_tree_wide_impl<4>(k_proj, v_proj, k_norm, slabs, phys_page_table, p, rp, tgid, lane); }
+// (Wide-tree Q/KV prep unified in qwen_full_attn_q_prep_unified & qwen_full_attn_kv_prep_unified above.)
 
 // Wide paged tree winning-path KV compaction (len <= 192, cross-page/slab safe; path[j] >= j strictly increasing)
 // Drop-in 3-buffer mirror of qwen_kv_compact_paged using WidePathReplayParams (416 B)!
