@@ -119,7 +119,6 @@ public:
 
     // Allocate GPU buffers
     id alloc_private(size_t bytes);
-    id alloc_private_untracked(size_t bytes);
     id alloc_shared(size_t bytes);
     id alloc_shared_uninit(size_t bytes);
     id alloc_shared_copy(const void* data, size_t bytes);

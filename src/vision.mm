@@ -32,7 +32,6 @@ namespace mi {
 namespace {
 
 struct VisGemmParams { uint32_t M, N, K, add_residual, has_bias; };
-struct VisPosParams  { uint32_t N, D; };
 struct VisNormParams { uint32_t M, D; float eps; };
 struct VisAttnParams { uint32_t N, H, Dh, seq_start, seq_len; float scale; };
 

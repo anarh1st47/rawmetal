@@ -1168,22 +1168,6 @@ id MetalContext::alloc_private(size_t bytes) {
     return buf;
 }
 
-id MetalContext::alloc_private_untracked(size_t bytes) {
-    id<MTLDevice> dev = (id<MTLDevice>)device_;
-    size_t sz = std::max<size_t>(bytes, 16);
-    if (sz > [dev maxBufferLength]) {
-        throw std::runtime_error("Private untracked MTLBuffer request (" + std::to_string(sz) +
-                                 " bytes) exceeds maxBufferLength (" + std::to_string([dev maxBufferLength]) + ")");
-    }
-    id<MTLBuffer> buf =
-        [dev newBufferWithLength:sz
-                         options:(MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked)];
-    if (!buf) {
-        throw std::runtime_error("Failed to alloc private untracked MTLBuffer of " + std::to_string(sz) + " bytes");
-    }
-    return buf;
-}
-
 id MetalContext::alloc_shared(size_t bytes) {
     id<MTLDevice> dev = (id<MTLDevice>)device_;
     size_t sz = std::max<size_t>(bytes, 16);
