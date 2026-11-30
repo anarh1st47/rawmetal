@@ -77,11 +77,17 @@ public:
     int estimated_gpu_cores() const { return est_gpu_cores_; }
     double estimated_bandwidth_gbs() const { return est_bw_gbs_; }
     bool supports_apple9() const { return supports_apple9_; }
+    bool supports_apple10() const { return supports_apple10_; }
+    bool supports_metal4() const { return supports_metal4_; }
     bool is_apple10_m5() const { return gpu_tier_ == GpuTier::APPLE10; }
 
     // Load precompiled .metallib if present & newer than source, else compile MSL with MTLMathModeRelaxed.
     // Opens/creates a persistent disk MTLBinaryArchive keyed by (GPU, macOS build, shader SHA-256).
     void load_shader_file(const std::string& tag, const std::string& path);
+
+    // Non-throwing Metal 4.0 shader loader (macOS 26.0+ & Apple9/Apple10).
+    // Returns false cleanly if unsupported, shader missing, or compile fails so M1-M4 / macOS 15 never fail.
+    bool load_library_metal4(const std::string& tag, const std::string& path);
 
     // Get or create compute pipeline state (falls back to empty MTLFunctionConstantValues when needed).
     // Uses persistent MTLBinaryArchive + optional MTLComputePipelineDescriptor compiler hints.
@@ -131,6 +137,8 @@ private:
     int est_gpu_cores_ = 16;
     double est_bw_gbs_ = 200.0;
     bool supports_apple9_ = false;
+    bool supports_apple10_ = false;
+    bool supports_metal4_ = false;
     std::string os_build_;
     std::string gpu_slug_;
     mutable std::mutex mtx_;

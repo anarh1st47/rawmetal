@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -20,6 +21,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <unordered_set>
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -41,6 +43,50 @@ static inline bool mometal_profile_enabled() {
 static inline uint32_t clamp_tg_width(id pso_id, uint32_t desired) {
     const uint32_t max_tg = static_cast<uint32_t>([(id<MTLComputePipelineState>)pso_id maxTotalThreadsPerThreadgroup]);
     return std::max<uint32_t>(32u, std::min<uint32_t>(desired, max_tg & ~31u));
+}
+
+static inline uint64_t query_physical_ram_bytes() {
+    if (const char* sim = std::getenv("MOMETAL_SIMULATE_RAM_GB"); sim && sim[0] != '\0') {
+        char* endp = nullptr;
+        const double gb = std::strtod(sim, &endp);
+        if (endp != sim && gb > 0.0 && std::isfinite(gb)) {
+            return static_cast<uint64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+        }
+    }
+    uint64_t mem_bytes = 0;
+    size_t len = sizeof(mem_bytes);
+    if (sysctlbyname("hw.memsize", &mem_bytes, &len, nullptr, 0) == 0 && len == sizeof(mem_bytes)) {
+        return mem_bytes;
+    }
+    return 0;
+}
+
+static inline uint64_t estimate_model_safetensors_bytes(const std::string& model_dir) {
+    if (model_dir.empty()) return 0;
+    std::error_code ec;
+    uint64_t total = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(model_dir, ec)) {
+        if (ec) break;
+        std::error_code fec;
+        if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".safetensors") {
+            const uint64_t sz = entry.file_size(fec);
+            if (!fec) total += sz;
+        }
+    }
+    return total;
+}
+
+static inline bool can_access_aned_cache(int* out_errno = nullptr) {
+    if (const char* sim = std::getenv("MOMETAL_SIMULATE_SIP"); sim && std::strcmp(sim, "1") == 0) {
+        if (out_errno) *out_errno = EPERM;
+        return false;
+    }
+    if (access("/Library/Caches/com.apple.aned", R_OK | X_OK) == 0) {
+        if (out_errno) *out_errno = 0;
+        return true;
+    }
+    if (out_errno) *out_errno = errno;
+    return false;
 }
 
 struct QmmParams { uint32_t M, N, K, add_residual; };
@@ -600,6 +646,18 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             {{20u, static_cast<uint32_t>(head_dim_)}});
     }
 
+    // Metal 4 (mpp::tensor_ops::matmul2d) backend for Apple10 / M5 Neural Accelerators
+    // (auto-enabled on Apple10 + macOS 26+; override via MOMETAL_FORCE_METAL4=1 or MOMETAL_DISABLE_METAL4=1)
+    {
+        const char* f_m4 = std::getenv("MOMETAL_FORCE_METAL4");
+        const char* d_m4 = std::getenv("MOMETAL_DISABLE_METAL4");
+        const bool force_m4   = (f_m4 && std::string(f_m4) == "1");
+        const bool disable_m4 = (d_m4 && std::string(d_m4) == "1");
+        if (ctx_.supports_metal4() && !disable_m4 && (ctx_.supports_apple10() || force_m4)) {
+            metal4_nax_active_ = ctx_.load_library_metal4("m4_matmul", std::string(MOMETAL_SHADER_DIR) + "/m4_matmul.metal");
+        }
+    }
+
     // CoreML/IOSurface ANE MLP accelerator (+ optional single-copy model.hwx sharing when ane_share_layers > 0).
     // When ane_share_layers == 0 (--no-ane-share), load ANE via public CoreML API WITHOUT probing /Library/Caches/com.apple.aned!
     std::string resolved_ane = ane_models_dir;
@@ -607,26 +665,77 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     std::string effective_tag = ane_tag;
     if (resolved_ane.empty() || resolved_ane == "off" || resolved_ane == "none") {
         resolved_ane.clear();
-    } else if (ane_share_layers > 0 && access("/Library/Caches/com.apple.aned", R_OK | X_OK) != 0) {
-        const int err = errno;
-        std::fprintf(stderr,
-                     "[ane-share] Cannot read /Library/Caches/com.apple.aned (%s); falling back to GPU-only.\n"
-                     "[ane-share] Single-copy ANE-Share currently requires SIP disabled + read ACL:\n"
-                     "[ane-share]   sudo chmod -R +a \"user:$USER allow list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit\" /Library/Caches/com.apple.aned\n"
-                     "[ane-share] (GPU-only, --no-ane-share CoreML ANE, + DFlash 2 work out of the box with SIP enabled.)\n",
-                     std::strerror(err));
-        resolved_ane.clear();
-    } else if (resolved_ane == "auto") {
+    } else if (ane_share_layers > 0) {
+        int aned_err = 0;
+        if (!can_access_aned_cache(&aned_err)) {
+            const bool prefer_m4_gpu = metal4_nax_active_ && ctx_.supports_apple10();
+            uint64_t base_bytes = estimate_model_safetensors_bytes(model_dir);
+            if (base_bytes == 0) {
+                base_bytes = static_cast<uint64_t>(num_layers_) *
+                    (3ull * static_cast<uint64_t>(hidden_size_) * static_cast<uint64_t>(intermediate_size_) +
+                     4ull * static_cast<uint64_t>(hidden_size_) * static_cast<uint64_t>(hidden_size_)) *
+                    55ull / 100ull;
+            }
+            const uint64_t ane_extra_bytes =
+                static_cast<uint64_t>(num_layers_) * 3ull * static_cast<uint64_t>(hidden_size_) *
+                static_cast<uint64_t>(intermediate_size_) * 60ull / 100ull + (512ull << 20);
+            const uint64_t reserve_bytes = (base_bytes >= (4ull << 30)) ? (4ull << 30) : (2ull << 30);
+            const uint64_t total_ram = query_physical_ram_bytes();
+            const uint64_t needed_bytes = base_bytes + ane_extra_bytes + reserve_bytes;
+            const bool ram_ok = (total_ram > 0) && (needed_bytes <= (total_ram * 85ull / 100ull));
+            const double extra_gib = static_cast<double>(ane_extra_bytes) / (1024.0 * 1024.0 * 1024.0);
+            const double needed_gib = static_cast<double>(needed_bytes) / (1024.0 * 1024.0 * 1024.0);
+            const double ram_gib = static_cast<double>(total_ram) / (1024.0 * 1024.0 * 1024.0);
+
+            if (!prefer_m4_gpu && ram_ok) {
+                // Downgrade to public SIP-safe CoreML ANE (--no-ane-share) and fall through to pack resolution / auto-build!
+                ane_share_layers = 0;
+                std::fprintf(stderr,
+                             "[ane] SIP restricts /Library/Caches/com.apple.aned; auto-enabling SIP-safe CoreML ANE prefill (--no-ane-share, ~+%.1f GiB RAM on %.0f GiB Mac).\n"
+                             "[ane] (Pass --ane-models off for GPU-only, or disable SIP + read ACL for single-copy --ane-share.)\n",
+                             extra_gib, ram_gib);
+            } else if (prefer_m4_gpu) {
+                std::fprintf(stderr,
+                             "[ane-share] SIP restricts /Library/Caches/com.apple.aned; keeping M5 Metal 4 GPU-only prefill (0 B extra RAM; pass --no-ane-share to force CoreML ANE).\n");
+                resolved_ane.clear();
+            } else {
+                std::fprintf(stderr,
+                             "[ane-share] Cannot read /Library/Caches/com.apple.aned (%s); RAM headroom tight for 2-copy CoreML ANE (~%.1f GiB needed on %.0f GiB Mac), falling back to GPU-only.\n"
+                             "[ane-share] (Pass --no-ane-share to force 2-copy CoreML ANE ~+%.1f GiB RAM, or disable SIP + read ACL for single-copy --ane-share.)\n",
+                             std::strerror(aned_err), needed_gib, ram_gib, extra_gib);
+                resolved_ane.clear();
+            }
+        }
+    }
+
+    auto dir_exists = [](const std::string& p) {
+        std::error_code ec;
+        return std::filesystem::is_directory(p, ec) && !ec;
+    };
+    if (resolved_ane == "auto") {
         std::string want_fmt = (ane_tag == "lut4" || ane_tag == "hf4" || ane_tag == "nf4") ? ane_tag : auto_fmt;
         std::string c1 = model_dir + "/ane-models";
         std::string c2 = model_dir + "-ane";
         std::string c3_c4d = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
         std::string c3_2d  = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/false);
-        if (ane_rows == 256 && std::filesystem::is_directory(c1)) resolved_ane = c1;
-        else if (ane_rows == 256 && std::filesystem::is_directory(c2)) resolved_ane = c2;
-        else if (std::filesystem::is_directory(c3_c4d)) resolved_ane = c3_c4d;
-        else if (std::filesystem::is_directory(c3_2d)) resolved_ane = c3_2d;
-        else if (ane_share_layers > 0) {
+        if (ane_share_layers == 0) {
+            std::string c3_r256 = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/true);
+            std::string c3_r64  = default_ane_cache_dir(model_dir, want_fmt, 64,  /*conv4d=*/true);
+            if (dir_exists(c3_c4d)) resolved_ane = c3_c4d;
+            else if (dir_exists(c3_r256)) resolved_ane = c3_r256;
+            else if (dir_exists(c3_r64)) resolved_ane = c3_r64;
+            else if (dir_exists(c3_2d)) resolved_ane = c3_2d;
+            else if (dir_exists(c1)) resolved_ane = c1;
+            else if (dir_exists(c2)) resolved_ane = c2;
+            else resolved_ane.clear();
+        } else {
+            if (ane_rows == 256 && dir_exists(c1)) resolved_ane = c1;
+            else if (ane_rows == 256 && dir_exists(c2)) resolved_ane = c2;
+            else if (dir_exists(c3_c4d)) resolved_ane = c3_c4d;
+            else if (dir_exists(c3_2d)) resolved_ane = c3_2d;
+            else resolved_ane.clear();
+        }
+        if (resolved_ane.empty()) {
             // Zero-Python on-demand native C++ ANE MLP build into ~/.cache/mometal/ane/!
             AneBuildOptions bopt;
             bopt.model_dir = model_dir;
@@ -643,14 +752,12 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 std::fprintf(stderr, "[ane-build] Auto-build failed (%s); falling back to GPU-only\n", bres.error.c_str());
                 resolved_ane.clear();
             }
-        } else {
-            resolved_ane.clear();
         }
-    } else {
+    } else if (!resolved_ane.empty()) {
         // Explicit --ane-models <dir> (works for both --ane-share and --no-ane-share!): auto-build missing layers if needed
         std::string want_fmt = (ane_tag == "lut4" || ane_tag == "hf4" || ane_tag == "nf4") ? ane_tag : auto_fmt;
         std::string want_tag = (ane_tag == "auto" || ane_tag.empty()) ? want_fmt : ane_tag;
-        if (!std::filesystem::is_directory(resolved_ane + "/L0_mlp_p0_" + want_tag + ".mlmodelc")) {
+        if (!dir_exists(resolved_ane + "/L0_mlp_p0_" + want_tag + ".mlmodelc")) {
             AneBuildOptions bopt;
             bopt.model_dir = model_dir;
             bopt.out_dir = resolved_ane;
@@ -1298,12 +1405,57 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             scan_sw_all(mtp_.layer.gate_proj, mtp_.layer.up_proj);
         }
 
+        const bool lmh_a16 = q4_is_aligned16(lm_head_);
+        auto pso_m4_a16 = [&](const std::string& fn, bool is_swiglu = false) -> id {
+            PipelineHints h = is_swiglu ? PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true)
+                                        : PipelineHints::q4_weights(/*tg_mult32=*/true);
+            return ctx_.pipeline_u32_constants("m4_matmul", fn, fn + "_a16", {}, {{30u, true}}, h);
+        };
+        if (metal4_nax_active_) {
+            try {
+                const bool need_lmh_base = (dflash_loaded_ && pld_enabled_ && !lmh_a16);
+                const bool need_lmh_a16  = (dflash_loaded_ && pld_enabled_ && lmh_a16);
+                id m4_tiled_base = need_q4_base       ? ctx_.pipeline("m4_matmul", "qmm_q4_g64_tiled_f16x_m4") : nil;
+                id m4_tiled_a16  = need_q4_a16        ? pso_m4_a16("qmm_q4_g64_tiled_f16x_m4") : nil;
+                id m4_sw_base    = need_sw_other_base ? ctx_.pipeline("m4_matmul", "qmm_q4_g64_swiglu_f16x_m4") : nil;
+                id m4_sw_a16     = need_sw_other_a16  ? pso_m4_a16("qmm_q4_g64_swiglu_f16x_m4", /*is_swiglu=*/true) : nil;
+                id m4_lmh_base   = need_lmh_base      ? ctx_.pipeline("m4_matmul", "qmm_q4_g64_tiled_lmhead_max_f16x_m4") : nil;
+                id m4_lmh_a16    = need_lmh_a16       ? pso_m4_a16("qmm_q4_g64_tiled_lmhead_max_f16x_m4") : nil;
+                const bool ok =
+                    (!need_q4_base       || m4_tiled_base != nil) &&
+                    (!need_q4_a16        || m4_tiled_a16  != nil) &&
+                    (!need_sw_other_base || m4_sw_base    != nil) &&
+                    (!need_sw_other_a16  || m4_sw_a16     != nil) &&
+                    (!need_lmh_base      || m4_lmh_base   != nil) &&
+                    (!need_lmh_a16       || m4_lmh_a16    != nil);
+                if (ok) {
+                    if (need_q4_base)       pso_qmm_q4_tiled_f16x_                = m4_tiled_base;
+                    if (need_q4_a16)        pso_qmm_q4_tiled_f16x_a16_            = m4_tiled_a16;
+                    if (need_sw_other_base) pso_qmm_q4_swiglu_f16x_               = m4_sw_base;
+                    if (need_sw_other_a16)  pso_qmm_q4_swiglu_f16x_a16_           = m4_sw_a16;
+                    if (need_lmh_base)      pso_qmm_q4_tiled_lmhead_max_f16x_     = m4_lmh_base;
+                    if (need_lmh_a16)       pso_qmm_q4_tiled_lmhead_max_f16x_a16_ = m4_lmh_a16;
+                } else {
+                    std::fprintf(stderr, "[metal4] Failed to resolve m4_matmul PSO(s); falling back to Metal 3.0\n");
+                    metal4_nax_active_ = false;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[metal4] m4_matmul PSO init failed (%s); falling back to Metal 3.0\n", e.what());
+                metal4_nax_active_ = false;
+            } catch (...) {
+                std::fprintf(stderr, "[metal4] m4_matmul PSO init failed; falling back to Metal 3.0\n");
+                metal4_nax_active_ = false;
+            }
+        }
+
         if (need_q4_base) {
             pso_mma_qmm8_f16x_    = ctx_.pipeline("common", "mma_qmm8_q4_g64_f16x");
             pso_mma_qmm8_f16x_sk_ = ctx_.pipeline("common", "mma_qmm8_q4_g64_f16x_sk");
             pso_mma_qmm16_f16x_   = ctx_.pipeline("common", "mma_qmm16_q4_g64_f16x");
             pso_mma_qmm24_f16x_   = ctx_.pipeline("common", "mma_qmm24_q4_g64_f16x");
-            pso_qmm_q4_tiled_f16x_ = ctx_.pipeline("common", "qmm_q4_g64_tiled_f16x");
+            if (!metal4_nax_active_) {
+                pso_qmm_q4_tiled_f16x_ = ctx_.pipeline("common", "qmm_q4_g64_tiled_f16x");
+            }
             pso_qmv_q4_f16x_      = ctx_.pipeline("common", "qmv_q4_g64_f16x");
             pso_qmv_q4_f16x_sk_   = ctx_.pipeline("common", "qmv_q4_g64_f16x_sk");
         }
@@ -1312,7 +1464,9 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_mma_qmm8_f16x_sk_a16_ = pso_q4_a16("mma_qmm8_q4_g64_f16x_sk");
             pso_mma_qmm16_f16x_a16_   = pso_q4_a16("mma_qmm16_q4_g64_f16x");
             pso_mma_qmm24_f16x_a16_   = pso_q4_a16("mma_qmm24_q4_g64_f16x");
-            pso_qmm_q4_tiled_f16x_a16_ = pso_q4_a16("qmm_q4_g64_tiled_f16x");
+            if (!metal4_nax_active_) {
+                pso_qmm_q4_tiled_f16x_a16_ = pso_q4_a16("qmm_q4_g64_tiled_f16x");
+            }
             pso_qmv_q4_f16x_a16_      = pso_q4_a16("qmv_q4_g64_f16x");
             pso_qmv_q4_f16x_sk_a16_   = pso_q4_a16("qmv_q4_g64_f16x_sk");
         }
@@ -1325,23 +1479,26 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         if (need_sw_other_base) {
             pso_mma_qmm16_swiglu_f16_ = ctx_.pipeline("common", "mma_qmm16_q4_g64_swiglu_f16");
             pso_mma_qmm24_swiglu_f16_ = ctx_.pipeline("common", "mma_qmm24_q4_g64_swiglu_f16");
-            pso_qmm_q4_swiglu_f16x_   = ctx_.pipeline("common", "qmm_q4_g64_swiglu_f16x");
+            if (!metal4_nax_active_) {
+                pso_qmm_q4_swiglu_f16x_ = ctx_.pipeline("common", "qmm_q4_g64_swiglu_f16x");
+            }
             pso_qmv_q4_swiglu_f16x_   = ctx_.pipeline("common", "qmv_q4_g64_swiglu_f16x");
         }
         if (need_sw_other_a16) {
             pso_mma_qmm16_swiglu_f16_a16_ = pso_q4_a16("mma_qmm16_q4_g64_swiglu_f16", /*is_swiglu=*/true);
             pso_mma_qmm24_swiglu_f16_a16_ = pso_q4_a16("mma_qmm24_q4_g64_swiglu_f16", /*is_swiglu=*/true);
-            pso_qmm_q4_swiglu_f16x_a16_   = pso_q4_a16("qmm_q4_g64_swiglu_f16x", /*is_swiglu=*/true);
+            if (!metal4_nax_active_) {
+                pso_qmm_q4_swiglu_f16x_a16_ = pso_q4_a16("qmm_q4_g64_swiglu_f16x", /*is_swiglu=*/true);
+            }
             pso_qmv_q4_swiglu_f16x_a16_   = pso_q4_a16("qmv_q4_g64_swiglu_f16x", /*is_swiglu=*/true);
         }
 
-        const bool lmh_a16 = q4_is_aligned16(lm_head_);
         if (lmh_a16) {
             pso_qmv_q4_f16x_max_a16_ = pso_q4_a16("qmv_q4_g64_f16x_max");
             if (mtp_loaded_ || dflash_loaded_) {
                 pso_mma_lmhead_max_f16x_a16_ = pso_q4_a16("mma_qmm8_lmhead_max_f16x");
             }
-            if (dflash_loaded_ && pld_enabled_) {
+            if (dflash_loaded_ && pld_enabled_ && !metal4_nax_active_) {
                 pso_qmm_q4_tiled_lmhead_max_f16x_a16_ = pso_q4_a16("qmm_q4_g64_tiled_lmhead_max_f16x");
             }
         } else {
@@ -1349,7 +1506,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             if (mtp_loaded_ || dflash_loaded_) {
                 pso_mma_lmhead_max_f16x_ = ctx_.pipeline("common", "mma_qmm8_lmhead_max_f16x");
             }
-            if (dflash_loaded_ && pld_enabled_) {
+            if (dflash_loaded_ && pld_enabled_ && !metal4_nax_active_) {
                 pso_qmm_q4_tiled_lmhead_max_f16x_ = ctx_.pipeline("common", "qmm_q4_g64_tiled_lmhead_max_f16x");
             }
         }
@@ -1750,7 +1907,8 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
 
     info_.arch = "qwen38";
     info_.model_dir = model_dir;
-    info_.quant_desc = "Q4_AFFINE_G64 (MMA) + GDN-BF16";
+    info_.quant_desc = metal4_nax_active_ ? "Q4_AFFINE_G64 (Metal4-NAX) + GDN-BF16"
+                                          : "Q4_AFFINE_G64 (MMA) + GDN-BF16";
     if (kv_bits_ < 16) {
         info_.quant_desc += " + KV" + std::to_string(kv_bits_);
     }

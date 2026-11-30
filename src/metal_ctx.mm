@@ -280,7 +280,11 @@ MetalContext::MetalContext() {
             "Unsupported Metal GPU '" + name + "': mometal requires Apple Silicon (MTLGPUFamilyApple7 / M1 or newer) "
             "with Metal 3.0 simdgroup_matrix support.");
     }
-    supports_apple9_ = apple9;
+    supports_apple9_  = apple9;
+    supports_apple10_ = apple10;
+    if (@available(macOS 26.0, *)) {
+        supports_metal4_ = (apple9 || apple10);
+    }
     std::string dname = device_name();
     gpu_slug_ = sanitize_slug(dname);
     os_build_ = query_os_build();
@@ -540,26 +544,19 @@ uint64_t MetalContext::recommended_max_working_set_size() const {
     return [(id<MTLDevice>)device_ recommendedMaxWorkingSetSize];
 }
 
-void MetalContext::load_shader_file(const std::string& tag, const std::string& path) {
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (libraries_.count(tag)) return;
-    }
+namespace {
 
-    id<MTLDevice> dev = (id<MTLDevice>)device_;
-    bool use_m31 = false;
-    if (tag == "vision" && supports_apple9_) {
-        if (@available(macOS 14.0, *)) {
-            use_m31 = true;
-        }
-    }
+struct ShaderTreePair {
+    std::string src_path;
+    std::string lib_path;
+};
 
+std::vector<ShaderTreePair> build_shader_tree_pairs(const std::string& path, const std::string& lib_name) {
     // Build ordered list of COHERENT (source .metal, precompiled .metallib) directory pairs so we NEVER
     // mix a .metallib from one tree (e.g. installed share/mometal/shaders) with a .metal from another
     // (e.g. compile-time MOMETAL_SHADER_DIR git checkout).
     const std::string exe_d = executable_dir();
     const std::string base_name = fs::path(path).filename().string();
-    const std::string lib_name = tag + (use_m31 ? "_m31.metallib" : "_m30.metallib");
 
     std::string build_d;
 #ifdef MOMETAL_METALLIB_DIR
@@ -575,10 +572,6 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
         !compile_shader_d.empty() && !base_name.empty() &&
         paths_refer_to_same_dir(fs::path(path).parent_path().string(), compile_shader_d);
 
-    struct ShaderTreePair {
-        std::string src_path;
-        std::string lib_path;
-    };
     std::vector<ShaderTreePair> trees;
     auto push_pair = [&](const std::string& s, const std::string& l) {
         if (s.empty() && l.empty()) return;
@@ -614,6 +607,27 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
         // Fallback to build/source tree only if no executable-relative shader tree exists
         push_pair(path, build_d.empty() ? "" : (build_d + "/" + lib_name));
     }
+    return trees;
+}
+
+} // namespace
+
+void MetalContext::load_shader_file(const std::string& tag, const std::string& path) {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (libraries_.count(tag)) return;
+    }
+
+    id<MTLDevice> dev = (id<MTLDevice>)device_;
+    bool use_m31 = false;
+    if (tag == "vision" && supports_apple9_) {
+        if (@available(macOS 14.0, *)) {
+            use_m31 = true;
+        }
+    }
+
+    const std::string lib_name = tag + (use_m31 ? "_m31.metallib" : "_m30.metallib");
+    const std::vector<ShaderTreePair> trees = build_shader_tree_pairs(path, lib_name);
 
     id<MTLLibrary> lib = nil;
     std::string last_lib_err;
@@ -771,6 +785,162 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
     if (arch_state) {
         archives_.emplace(tag, std::move(arch_state));
     }
+}
+
+bool MetalContext::load_library_metal4(const std::string& tag, const std::string& path) {
+    if (!supports_metal4_) return false;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (libraries_.count(tag)) return true;
+    }
+
+    if (@available(macOS 26.0, *)) {
+        try {
+            id<MTLDevice> dev = (id<MTLDevice>)device_;
+            const std::string lib_name = tag + "_m40.metallib";
+            const std::vector<ShaderTreePair> trees = build_shader_tree_pairs(path, lib_name);
+
+            id<MTLLibrary> lib = nil;
+            std::string last_err;
+            std::string shader_sha16;
+
+            for (const auto& tree : trees) {
+                std::error_code ec_s, ec_l;
+                const bool has_src = !tree.src_path.empty() && fs::is_regular_file(tree.src_path, ec_s) && !ec_s;
+                const bool has_lib = !tree.lib_path.empty() && fs::is_regular_file(tree.lib_path, ec_l) && !ec_l;
+                if (!has_src && !has_lib) continue;
+
+                if (has_lib) {
+                    bool lib_fresh = true;
+                    if (has_src) {
+                        std::error_code ec_ts, ec_tl;
+                        auto src_mtime = fs::last_write_time(tree.src_path, ec_ts);
+                        auto lib_mtime = fs::last_write_time(tree.lib_path, ec_tl);
+                        if (ec_ts || ec_tl || lib_mtime < src_mtime) {
+                            lib_fresh = false;
+                        }
+                    }
+                    if (lib_fresh) {
+                        @autoreleasepool {
+                            NSString* ns_cand = [[NSString alloc] initWithBytes:tree.lib_path.data()
+                                                                         length:tree.lib_path.size()
+                                                                       encoding:NSUTF8StringEncoding];
+                            if (ns_cand) {
+                                NSURL* url = [NSURL fileURLWithPath:ns_cand];
+                                NSError* lerr = nil;
+                                lib = [dev newLibraryWithURL:url error:&lerr];
+                                if (!lib) {
+                                    last_err = lerr ? ns_to_std([lerr localizedDescription]) : "unknown .metallib load error";
+                                } else {
+                                    try {
+                                        std::string lib_bytes = read_file_to_string(tree.lib_path);
+                                        shader_sha16 = sha256_hex16(lib_bytes.data(), lib_bytes.size(), "v1:lib:m40:");
+                                    } catch (...) {
+                                        shader_sha16.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!lib && has_src) {
+                    std::string src = read_file_to_string(tree.src_path);
+                    @autoreleasepool {
+                        NSString* ns_src = [[NSString alloc] initWithBytes:src.data()
+                                                                    length:src.size()
+                                                                  encoding:NSUTF8StringEncoding];
+                        if (!ns_src) {
+                            last_err = "shader source is not valid UTF-8 (" + tree.src_path + ")";
+                            continue;
+                        }
+                        MTLCompileOptions* opts = [MTLCompileOptions new];
+                        opts.mathMode = MTLMathModeRelaxed;
+                        opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+#if defined(__MAC_26_0)
+                        opts.languageVersion = MTLLanguageVersion4_0;
+#else
+                        opts.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) | 0u);
+#endif
+                        NSError* err = nil;
+                        lib = [dev newLibraryWithSource:ns_src options:opts error:&err];
+                        if (!lib) {
+                            last_err = err ? ns_to_std([err localizedDescription]) : "unknown Metal 4.0 compile error";
+                        } else {
+                            shader_sha16 = sha256_hex16(src.data(), src.size(), "v1:src:m40:relaxed_fp32fast:");
+                        }
+                    }
+                }
+
+                if (lib) break;
+            }
+
+            if (!lib) {
+                if (last_err.empty()) {
+                    last_err = "shader not found ('" + path + "')";
+                }
+                std::fprintf(stderr, "[metal4] Failed to load '%s' (%s); falling back to Metal 3.0\n",
+                             tag.c_str(), last_err.c_str());
+                return false;
+            }
+
+            // Wire up persistent disk MTLBinaryArchive keyed by (GPU, macOS build, tag, m40 shader SHA-256)
+            std::shared_ptr<BinaryArchiveState> arch_state;
+            const std::string cache_dir = resolve_pso_cache_dir();
+            if (!cache_dir.empty() && !shader_sha16.empty()) {
+                auto st = std::make_shared<BinaryArchiveState>();
+                st->cache_dir = cache_dir;
+                st->prune_prefix = "pso_archive_" + gpu_slug_ + "_" + os_build_ + "_" + sanitize_slug(tag) + "_";
+                st->final_filename = st->prune_prefix + shader_sha16 + ".metallib";
+                st->final_path = cache_dir + "/" + st->final_filename;
+
+                @autoreleasepool {
+                    id<MTLBinaryArchive> arch = nil;
+                    std::error_code ec_f;
+                    if (fs::is_regular_file(st->final_path, ec_f) && !ec_f) {
+                        NSString* ns_p = [[NSString alloc] initWithBytes:st->final_path.data()
+                                                                  length:st->final_path.size()
+                                                                encoding:NSUTF8StringEncoding];
+                        if (ns_p) {
+                            MTLBinaryArchiveDescriptor* bdesc = [MTLBinaryArchiveDescriptor new];
+                            bdesc.url = [NSURL fileURLWithPath:ns_p];
+                            NSError* aerr = nil;
+                            arch = [dev newBinaryArchiveWithDescriptor:bdesc error:&aerr];
+                            if (arch) {
+                                st->has_entries.store(true, std::memory_order_release);
+                            }
+                        }
+                    }
+                    if (!arch) {
+                        MTLBinaryArchiveDescriptor* bdesc = [MTLBinaryArchiveDescriptor new];
+                        bdesc.url = nil;
+                        NSError* aerr = nil;
+                        arch = [dev newBinaryArchiveWithDescriptor:bdesc error:&aerr];
+                    }
+                    if (arch) {
+                        st->archive = arch;
+                        arch_state = std::move(st);
+                    }
+                }
+            }
+
+            std::lock_guard<std::mutex> lk(mtx_);
+            libraries_.emplace(tag, lib);
+            if (arch_state) {
+                archives_.emplace(tag, std::move(arch_state));
+            }
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[metal4] Failed to load '%s' (%s); falling back to Metal 3.0\n",
+                         tag.c_str(), e.what());
+            return false;
+        } catch (...) {
+            std::fprintf(stderr, "[metal4] Failed to load '%s' (unknown error); falling back to Metal 3.0\n",
+                         tag.c_str());
+            return false;
+        }
+    }
+    return false;
 }
 
 id MetalContext::create_pipeline_from_function(const std::string& tag, const std::string& key,

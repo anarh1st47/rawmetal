@@ -461,6 +461,7 @@ private:
     // Native CoreML/IOSurface ANE MLP accelerator for prefill (+ optional single-copy hf4 weight sharing!)
     std::unique_ptr<AneMlpEngine> ane_;
     std::unique_ptr<AneShareManager> ane_share_;
+    bool metal4_nax_active_ = false; // Metal 4 mpp::tensor_ops::matmul2d backend (Apple10/M5 NAX)
     id buf_hidden_alt_     = nil; // Half-B hidden buffer for 2-half GPU || ANE pipeline
     id buf_gdn_cancel_bak_ = nil; // Lazy persistent GDN rollback buffer reused across preemptible ANE chunks
 

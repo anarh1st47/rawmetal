@@ -27,6 +27,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace mi;
@@ -67,7 +68,7 @@ static void print_usage() {
         "  --ane-rows N           ANE MLP batch rows per dispatch: 64|256|32 (default: auto-prefer unified r64-c4d when present)\n"
         "  --ane-layout MODE      ANE MLP tensor layout: conv4d|linear2d (default: conv4d for build-ane; alias: --ane-conv4d / --ane-linear2d)\n"
         "  --ane-share            Enable single-copy ANE-Share (default: on; auto-builds .mlmodelc natively in C++ if missing)\n"
-        "  --no-ane-share         Disable single-copy ANE-Share (falls back to standard CoreML ANE; use --ane-models off --no-ane-share for pure GPU)\n"
+        "  --no-ane-share         Disable single-copy ANE-Share and use SIP-safe CoreML ANE prefill (auto-enabled on >=36GB Macs when SIP is on; use --ane-models off for pure GPU)\n"
         "  --cache-dir DIR        Enable disk-backed prefix/state cache in DIR\n"
         "  --max-disk-cache-gb N  Disk prefix cache size cap in GiB (default: 6; 0 = unlimited)\n"
         "  --min-cache-tokens N   Minimum prompt/turn tokens before saving a .micache checkpoint to SSD (default: 1024)\n"
@@ -484,7 +485,10 @@ int main(int argc, char** argv) {
                     ane_tag = detected_tag;
                 }
             }
-            if (!ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 &&
+            const char* sim_sip_env = std::getenv("MOMETAL_SIMULATE_SIP");
+            const bool aned_accessible = (sim_sip_env == nullptr || std::string(sim_sip_env) != "1") &&
+                                         (access("/Library/Caches/com.apple.aned", R_OK | X_OK) == 0);
+            if (!ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 && aned_accessible &&
                 !(ane_conv4d_explicit && !ane_conv4d)) {
                 std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
                 std::string r64_c4d = default_ane_cache_dir(model_dir, want_fmt, 64, /*conv4d=*/true);
@@ -505,7 +509,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            if (ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto" && ane_share_layers > 0) {
+            if (ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto") {
                 std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
                 std::string c4d_dir = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
                 if (!is_dir_safe(c4d_dir) ||

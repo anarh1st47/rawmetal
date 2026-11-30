@@ -294,6 +294,18 @@ struct DualNormParams {
     float    eps;
 };
 
+struct QmmParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t add_residual;
+};
+
+struct ArgmaxOut {
+    uint32_t idx;
+    float    val;
+};
+
 // Helper: pack FP32 KV [kv_len, Hkv, D=256] into KV_QUANT mode (0=FP16, 1=KV8, 2=KV4)
 // and also return exact dequantized FP64 values matching `unified_load_kv_tile`!
 struct QuantKvPack {
@@ -1919,6 +1931,308 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
     return true;
 }
 
+// ============================================================================
+// Test 8: Metal 4 mpp::tensor_ops::matmul2d Q4 GEMM Parity (tiled, swiglu, lmhead_max)
+// ============================================================================
+bool test_metal4_matmul2d_q4_parity(
+    id<MTLDevice> dev, id<MTLCommandQueue> q, const std::string& shader_dir
+) {
+    bool supports_m4 = false;
+    if (@available(macOS 26.0, *)) {
+        const bool apple9  = [dev supportsFamily:MTLGPUFamilyApple9];
+        const bool apple10 = [dev supportsFamily:static_cast<MTLGPUFamily>(1010)];
+        supports_m4 = (apple9 || apple10);
+    }
+    if (!supports_m4) {
+        std::printf("    [SKIP] Metal 4 matmul2d requires macOS 26+ Apple9/Apple10\n");
+        return true;
+    }
+
+    // Compile shaders/m4_matmul.metal under MTLLanguageVersion4_0 + MTLMathModeRelaxed
+    const std::string m4_path = shader_dir + "/m4_matmul.metal";
+    const std::string m4_src = read_text_file(m4_path);
+    CHECK(!m4_src.empty(), "Failed to read Metal 4 shader: %s", m4_path.c_str());
+
+    id<MTLLibrary> lib_m4 = nil;
+    double compile_ms = 0.0;
+    if (@available(macOS 26.0, *)) {
+        NSString* ns_src = [[NSString alloc] initWithBytes:m4_src.data()
+                                                    length:m4_src.size()
+                                                  encoding:NSUTF8StringEncoding];
+        CHECK(ns_src != nil, "Invalid UTF-8 in %s", m4_path.c_str());
+
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+        opts.mathMode = MTLMathModeRelaxed;
+        opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
+#if defined(__MAC_26_0)
+        opts.languageVersion = MTLLanguageVersion4_0;
+#else
+        opts.languageVersion = static_cast<MTLLanguageVersion>((4u << 16) | 0u);
+#endif
+        const auto t0 = std::chrono::steady_clock::now();
+        NSError* err = nil;
+        lib_m4 = [dev newLibraryWithSource:ns_src options:opts error:&err];
+        compile_ms = elapsed_ms(t0);
+        CHECK(lib_m4 != nil, "Failed to compile %s with MTLLanguageVersion4_0: %s",
+              m4_path.c_str(), err ? [[err localizedDescription] UTF8String] : "nil");
+    }
+    std::printf("    compile m4_matmul.metal (MTLLanguageVersion4_0, Relaxed): OK (%.1f ms)\n", compile_ms);
+
+    struct M4Q4HostMat {
+        uint32_t N, K, KW, KG;
+        std::vector<uint32_t> W;
+        std::vector<uint16_t> S;
+        std::vector<uint16_t> B;
+        std::vector<double>   W_f64;
+    };
+
+    auto make_m4_q4_mat = [](uint32_t N, uint32_t K, uint64_t seed, bool include_huge_scales) -> M4Q4HostMat {
+        M4Q4HostMat m{};
+        m.N = N; m.K = K;
+        m.KW = (K + 7u) >> 3;
+        m.KG = (K + 63u) >> 6;
+        m.W.assign(static_cast<size_t>(N) * m.KW, 0u);
+        m.S.assign(static_cast<size_t>(N) * m.KG, 0u);
+        m.B.assign(static_cast<size_t>(N) * m.KG, 0u);
+        m.W_f64.assign(static_cast<size_t>(N) * K, 0.0);
+
+        std::mt19937_64 rng(seed);
+        std::uniform_int_distribution<uint32_t> qdist(0u, 15u);
+        std::uniform_real_distribution<float> bdist(-1.0f, 1.0f);
+
+        for (uint32_t n = 0; n < N; ++n) {
+            for (uint32_t g = 0; g < m.KG; ++g) {
+                float sc = 0.0f;
+                float bi = 0.0f;
+                if (include_huge_scales && (g == m.KG - 1u) && (n % 4u == 0u)) {
+                    sc = 80.0f;
+                    bi = -600.0f; // 1024 * 80 = 81920 > 65504 FP16 max -> C-01 dequant stress!
+                } else if (g % 2u == 0u) {
+                    sc = 0.002f + 0.001f * static_cast<float>(n % 5u);
+                    bi = -7.5f * sc + 0.0005f * bdist(rng);
+                } else {
+                    sc = 0.15f + 0.05f * static_cast<float>(n % 3u);
+                    bi = -7.5f * sc + 0.05f * bdist(rng);
+                }
+                const uint16_t sb = f32_to_bf16(sc);
+                const uint16_t bb = f32_to_bf16(bi);
+                m.S[static_cast<size_t>(n) * m.KG + g] = sb;
+                m.B[static_cast<size_t>(n) * m.KG + g] = bb;
+                const double sc_d = static_cast<double>(bf16_to_f32(sb));
+                const double bi_d = static_cast<double>(bf16_to_f32(bb));
+
+                const uint32_t k_beg = g * 64u;
+                const uint32_t k_end = std::min<uint32_t>(K, k_beg + 64u);
+                for (uint32_t k = k_beg; k < k_end; ++k) {
+                    const uint32_t qv = qdist(rng);
+                    m.W[static_cast<size_t>(n) * m.KW + (k >> 3)] |= (qv << ((k & 7u) * 4u));
+                    m.W_f64[static_cast<size_t>(n) * K + k] = static_cast<double>(qv) * sc_d + bi_d;
+                }
+            }
+        }
+        return m;
+    };
+
+    struct M4Case {
+        const char* label;
+        bool        aligned16;
+        uint32_t    M, N, K;
+        uint32_t    add_residual;
+        bool        huge_scales;
+        uint64_t    seed_base;
+    };
+    const M4Case cases[2] = {
+        {"unaligned_odd_addres", false, 71u, 83u,  195u, 1u, false, 808100ull},
+        {"aligned16_c01_sc80",   true,  64u, 128u, 256u, 0u, true,  202601ull},
+    };
+
+    for (const auto& c : cases) {
+        MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+        bool fc_aligned = c.aligned16;
+        [fcv setConstantValue:&fc_aligned type:MTLDataTypeBool atIndex:30];
+
+        id<MTLComputePipelineState> pso_tiled  = make_pso(dev, lib_m4, "qmm_q4_g64_tiled_f16x_m4", fcv);
+        id<MTLComputePipelineState> pso_swiglu = make_pso(dev, lib_m4, "qmm_q4_g64_swiglu_f16x_m4", fcv);
+        id<MTLComputePipelineState> pso_lmmax  = make_pso(dev, lib_m4, "qmm_q4_g64_tiled_lmhead_max_f16x_m4", fcv);
+        CHECK(pso_tiled != nil && pso_swiglu != nil && pso_lmmax != nil,
+              "Failed to build Metal 4 Q4 PSOs (%s)", c.label);
+
+        std::mt19937_64 rng(c.seed_base);
+        std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+        std::vector<uint16_t> X_h(static_cast<size_t>(c.M) * c.K);
+        std::vector<double>   X_f64(static_cast<size_t>(c.M) * c.K);
+        for (uint32_t m = 0; m < c.M; ++m) {
+            for (uint32_t k = 0; k < c.K; ++k) {
+                const float scale_x = (c.huge_scales && k >= c.K - 64u) ? 0.0015f : 0.25f;
+                const uint16_t xh = f32_to_f16(xdist(rng) * scale_x);
+                X_h[static_cast<size_t>(m) * c.K + k] = xh;
+                X_f64[static_cast<size_t>(m) * c.K + k] = static_cast<double>(f16_to_f32(xh));
+            }
+        }
+
+        const M4Q4HostMat W1 = make_m4_q4_mat(c.N, c.K, c.huge_scales ? 101ull : (c.seed_base + 11ull), c.huge_scales);
+        const M4Q4HostMat W2 = make_m4_q4_mat(c.N, c.K, c.huge_scales ? 202ull : (c.seed_base + 22ull), c.huge_scales);
+
+        std::vector<float> Y_init(static_cast<size_t>(c.M) * c.N, 0.0f);
+        if (c.add_residual != 0u) {
+            for (float& v : Y_init) v = 0.5f * xdist(rng);
+        }
+
+        // Exact FP64 references
+        std::vector<double> Y1_raw(static_cast<size_t>(c.M) * c.N, 0.0);
+        std::vector<double> Y1_tiled_ref(static_cast<size_t>(c.M) * c.N, 0.0);
+        std::vector<double> Swi_ref(static_cast<size_t>(c.M) * c.N, 0.0);
+        for (uint32_t m = 0; m < c.M; ++m) {
+            for (uint32_t n = 0; n < c.N; ++n) {
+                double acc1 = 0.0, acc2 = 0.0;
+                for (uint32_t k = 0; k < c.K; ++k) {
+                    const double xv = X_f64[static_cast<size_t>(m) * c.K + k];
+                    acc1 += xv * W1.W_f64[static_cast<size_t>(n) * c.K + k];
+                    acc2 += xv * W2.W_f64[static_cast<size_t>(n) * c.K + k];
+                }
+                const size_t idx = static_cast<size_t>(m) * c.N + n;
+                Y1_raw[idx] = acc1;
+                Y1_tiled_ref[idx] = (c.add_residual != 0u) ? (static_cast<double>(Y_init[idx]) + acc1) : acc1;
+                const double silu = acc1 / (1.0 + std::exp(-acc1));
+                Swi_ref[idx] = silu * acc2;
+            }
+        }
+
+        const uint32_t n_tiles = ceil_div(c.N, 64u);
+        id<MTLBuffer> bW1 = [dev newBufferWithBytes:W1.W.data() length:W1.W.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bS1 = [dev newBufferWithBytes:W1.S.data() length:W1.S.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bB1 = [dev newBufferWithBytes:W1.B.data() length:W1.B.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bW2 = [dev newBufferWithBytes:W2.W.data() length:W2.W.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bS2 = [dev newBufferWithBytes:W2.S.data() length:W2.S.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bB2 = [dev newBufferWithBytes:W2.B.data() length:W2.B.size() * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bX  = [dev newBufferWithBytes:X_h.data()  length:X_h.size() * 2  options:MTLResourceStorageModeShared];
+
+        id<MTLBuffer> bY_tiled  = [dev newBufferWithLength:static_cast<size_t>(c.M) * c.N * sizeof(float)
+                                                   options:MTLResourceStorageModeShared];
+        if (c.add_residual != 0u) {
+            std::memcpy(bY_tiled.contents, Y_init.data(), Y_init.size() * sizeof(float));
+        } else {
+            std::fill_n(reinterpret_cast<float*>(bY_tiled.contents), static_cast<size_t>(c.M) * c.N,
+                        std::numeric_limits<float>::quiet_NaN());
+        }
+        id<MTLBuffer> bY_swiglu = [dev newBufferWithLength:static_cast<size_t>(c.M) * c.N * sizeof(uint16_t)
+                                                   options:MTLResourceStorageModeShared];
+        std::fill_n(reinterpret_cast<uint16_t*>(bY_swiglu.contents), static_cast<size_t>(c.M) * c.N,
+                    static_cast<uint16_t>(0x7E00u));
+        id<MTLBuffer> bParts    = [dev newBufferWithLength:static_cast<size_t>(c.M) * n_tiles * sizeof(ArgmaxOut)
+                                                   options:MTLResourceStorageModeShared];
+        std::memset(bParts.contents, 0xFF, static_cast<size_t>(c.M) * n_tiles * sizeof(ArgmaxOut));
+
+        const QmmParams qp{c.M, c.N, c.K, c.add_residual};
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        // (a) qmm_q4_g64_tiled_f16x_m4
+        [enc setComputePipelineState:pso_tiled];
+        [enc setBuffer:bW1 offset:0 atIndex:0];
+        [enc setBuffer:bS1 offset:0 atIndex:1];
+        [enc setBuffer:bB1 offset:0 atIndex:2];
+        [enc setBuffer:bX  offset:0 atIndex:3];
+        [enc setBuffer:bY_tiled offset:0 atIndex:4];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(c.N, 64u), ceil_div(c.M, 64u), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // (b) qmm_q4_g64_swiglu_f16x_m4
+        [enc setComputePipelineState:pso_swiglu];
+        [enc setBuffer:bW1 offset:0 atIndex:0];
+        [enc setBuffer:bS1 offset:0 atIndex:1];
+        [enc setBuffer:bB1 offset:0 atIndex:2];
+        [enc setBuffer:bW2 offset:0 atIndex:3];
+        [enc setBuffer:bS2 offset:0 atIndex:4];
+        [enc setBuffer:bB2 offset:0 atIndex:5];
+        [enc setBuffer:bX  offset:0 atIndex:6];
+        [enc setBuffer:bY_swiglu offset:0 atIndex:7];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(c.N, 32u), ceil_div(c.M, 64u), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // (c) qmm_q4_g64_tiled_lmhead_max_f16x_m4
+        [enc setComputePipelineState:pso_lmmax];
+        [enc setBuffer:bW1 offset:0 atIndex:0];
+        [enc setBuffer:bS1 offset:0 atIndex:1];
+        [enc setBuffer:bB1 offset:0 atIndex:2];
+        [enc setBuffer:bX  offset:0 atIndex:3];
+        [enc setBuffer:bParts offset:0 atIndex:4];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tiles, ceil_div(c.M, 64u), 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted && !cb.error,
+              "Metal 4 Q4 CB failed (%s): %s", c.label,
+              cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
+
+        // Verify tiled
+        const float* yt = reinterpret_cast<const float*>(bY_tiled.contents);
+        double sq_err = 0.0, sq_ref = 0.0;
+        for (size_t i = 0; i < static_cast<size_t>(c.M) * c.N; ++i) {
+            CHECK(std::isfinite(yt[i]), "m4 tiled NaN/Inf at %zu (%s)", i, c.label);
+            const double d = static_cast<double>(yt[i]) - Y1_tiled_ref[i];
+            sq_err += d * d;
+            sq_ref += Y1_tiled_ref[i] * Y1_tiled_ref[i];
+        }
+        const double rmse_tiled = std::sqrt(sq_err / std::max(sq_ref, 1e-18));
+
+        // Verify swiglu
+        const uint16_t* ys = reinterpret_cast<const uint16_t*>(bY_swiglu.contents);
+        double sw_err = 0.0, sw_ref = 0.0;
+        for (size_t i = 0; i < static_cast<size_t>(c.M) * c.N; ++i) {
+            const float vf = f16_to_f32(ys[i]);
+            CHECK(std::isfinite(vf), "m4 swiglu NaN/Inf at %zu (%s)", i, c.label);
+            const double d = static_cast<double>(vf) - Swi_ref[i];
+            sw_err += d * d;
+            sw_ref += Swi_ref[i] * Swi_ref[i];
+        }
+        const double rmse_swiglu = std::sqrt(sw_err / std::max(sw_ref, 1e-18));
+
+        // Verify lmhead_max
+        const ArgmaxOut* parts = reinterpret_cast<const ArgmaxOut*>(bParts.contents);
+        double lm_err = 0.0, lm_ref = 0.0;
+        uint32_t idx_matches = 0u;
+        for (uint32_t m = 0; m < c.M; ++m) {
+            for (uint32_t nt = 0; nt < n_tiles; ++nt) {
+                uint32_t ref_i = nt * 64u;
+                double ref_v = -1e300;
+                for (uint32_t n = nt * 64u; n < std::min<uint32_t>(c.N, (nt + 1u) * 64u); ++n) {
+                    const double v = Y1_raw[static_cast<size_t>(m) * c.N + n];
+                    if (v > ref_v) {
+                        ref_v = v;
+                        ref_i = n;
+                    }
+                }
+                const ArgmaxOut got = parts[static_cast<size_t>(m) * n_tiles + nt];
+                CHECK(std::isfinite(got.val), "m4 lmhead_max NaN/Inf at (%u,%u) (%s)", m, nt, c.label);
+                const double d = static_cast<double>(got.val) - ref_v;
+                lm_err += d * d;
+                lm_ref += ref_v * ref_v;
+                if (got.idx == ref_i) ++idx_matches;
+            }
+        }
+        const double rmse_lm = std::sqrt(lm_err / std::max(lm_ref, 1e-18));
+
+        std::printf("    m4_matmul [%s] (M=%u N=%u K=%u aligned=%d add=%u): "
+                    "tiled=%.3e, swiglu=%.3e, lmhead_max=%.3e (idx %u/%u), 0 NaNs\n",
+                    c.label, c.M, c.N, c.K, c.aligned16 ? 1 : 0, c.add_residual,
+                    rmse_tiled, rmse_swiglu, rmse_lm, idx_matches, c.M * n_tiles);
+
+        CHECK(rmse_tiled < 1e-3, "m4 tiled relRMSE=%.3e >= 1e-3 (%s)", rmse_tiled, c.label);
+        CHECK(rmse_swiglu < 1e-3, "m4 swiglu relRMSE=%.3e >= 1e-3 (%s)", rmse_swiglu, c.label);
+        CHECK(rmse_lm < 1e-3, "m4 lmhead_max relRMSE=%.3e >= 1e-3 (%s)", rmse_lm, c.label);
+        CHECK(idx_matches == c.M * n_tiles, "m4 lmhead_max argmax mismatch %u/%u (%s)",
+              idx_matches, c.M * n_tiles, c.label);
+    }
+
+    return true;
+}
+
 template <typename Fn>
 void run_test(const char* name, Fn&& fn) {
     std::printf("[RUN ] %s\n", name);
@@ -1980,9 +2294,12 @@ int main(int argc, char** argv) {
             run_test("7. Apple7/Apple8 clamped-TG parity (sk_reduce_rmsnorm, sk_reduce_dual_norm, rmsnorm_dual)", [&]() {
                 return test_clamped_tg_sk_reduce_and_dual_norm(dev, q, lib_common);
             });
+            run_test("8. Metal 4 mpp::tensor_ops::matmul2d Q4 GEMM parity (tiled, swiglu, lmhead_max)", [&]() {
+                return test_metal4_matmul2d_q4_parity(dev, q, shader_dir);
+            });
         } else {
             std::fprintf(stderr, "Skipping kernel execution tests due to shader compile failure.\n");
-            g_failed += 6;
+            g_failed += 7;
         }
 
         std::printf("=== GPU Summary: %d PASSED, %d FAILED ===\n", g_passed, g_failed);
