@@ -162,7 +162,7 @@ bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTen
         uint32_t offset = 0;
     };
     struct SymInfo {
-        std::string name;
+        std::string_view name;
         uint8_t nsect = 0;
         uint64_t nval = 0;
     };
@@ -234,10 +234,13 @@ bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTen
         std::memcpy(&nval, sp + 8, 8);
         if (strx < strsize) {
             SymInfo sym;
-            sym.name = std::string(strs + strx, strnlen(strs + strx, strsize - strx));
+            // Zero-copy bounded view into str_buf (max 128 B; kernel names are 70-71 B "K<64hex>_ne_<0..15>"),
+            // eliminating O(nsyms * strsize) heap amplification on malformed/unterminated Mach-O symtabs.
+            const size_t max_len = std::min<size_t>(static_cast<size_t>(strsize - strx), 128u);
+            sym.name = std::string_view(strs + strx, strnlen(strs + strx, max_len));
             sym.nsect = nsect;
             sym.nval = nval;
-            syms.push_back(std::move(sym));
+            syms.push_back(sym);
         }
     }
 
@@ -272,7 +275,7 @@ bool parse_hwx_kernel_tensors_fd(int fd, size_t file_size, std::vector<KernelTen
                         if (idx_u >= 16ull) break;
                     }
                     if (all_digits && idx_u < 16ull) {
-                        std::string hash = sym.name.substr(1, 64);
+                        std::string hash(sym.name.substr(1, 64));
                         fam[hash][static_cast<size_t>(idx_u)] = {true, sym.nval};
                     }
                 }
@@ -996,7 +999,8 @@ void sort_hwx_globally(std::vector<HwxFound>& found,
 
 AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_models_dir,
                                  const std::string& tag, int num_layers,
-                                 uint32_t hidden_size, uint32_t intermediate_size) {
+                                 uint32_t hidden_size, uint32_t intermediate_size,
+                                 bool manifest_only) {
     auto t0 = std::chrono::steady_clock::now();
     if (num_layers <= 0) return;
     layers_.resize(static_cast<size_t>(num_layers));
@@ -1224,7 +1228,7 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     // -----------------------------------------------------------------------
     // TIER 2 (own-process owner dir) & TIER 3 (full ModelAssetsCache fallback)
     // -----------------------------------------------------------------------
-    if (!manifest_hit_all) {
+    if (!manifest_hit_all && !manifest_only) {
         const uint64_t raw_4bit_bytes = (3ull * hidden_size * intermediate_size) / 2ull;
         const uint64_t min_hwx_sz = std::max<uint64_t>(65536ull, (raw_4bit_bytes * 85ull) / 100ull);
         const uint64_t max_hwx_sz = (raw_4bit_bytes * 135ull) / 100ull + 2097152ull;
@@ -1405,19 +1409,40 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                 return newly_matched.load();
             };
 
+            const bool had_prior = (shared_count_ > 0);
             int matched_pri = match_with_group(primary_g, fp_to_hwx_pri);
-            if (matched_pri > 0) {
+            if (!had_prior && matched_pri < num_layers && index_alt && !fp_to_hwx_alt.empty()) {
+                // Automatic alternate-G fallback (G=8 <-> G=32) for M1/M2/M3/M5 & ANECompiler tile cliffs,
+                // resilient against a partial stale match on primary_g suppressing a complete alt_g match!
+                std::vector<AneShareLayer> saved_layers;
+                std::vector<std::string> saved_paths;
+                std::vector<uint64_t> saved_sizes;
+                if (matched_pri > 0) {
+                    saved_layers = layers_;
+                    saved_paths  = matched_hwx_paths;
+                    saved_sizes  = matched_hwx_sizes;
+                    for (int L = 0; L < num_layers; ++L) {
+                        layers_[L] = AneShareLayer{};
+                        matched_hwx_paths[L].clear();
+                        matched_hwx_sizes[L] = 0;
+                    }
+                }
+                int matched_alt = match_with_group(alt_g, fp_to_hwx_alt);
+                if (matched_alt > matched_pri) {
+                    shared_count_ = matched_alt;
+                    group_rows_ = alt_g;
+                    if (shared_count_ == num_layers) group_locked = true;
+                } else if (matched_pri > 0) {
+                    layers_ = std::move(saved_layers);
+                    matched_hwx_paths = std::move(saved_paths);
+                    matched_hwx_sizes = std::move(saved_sizes);
+                    shared_count_ = matched_pri;
+                    group_rows_ = primary_g;
+                }
+            } else if (matched_pri > 0) {
                 shared_count_ += matched_pri;
                 group_rows_ = primary_g;
-                group_locked = true;
-            } else if (index_alt && shared_count_ == 0) {
-                // Automatic alternate-G fallback (G=8 <-> G=32) for M1/M2/M3/M5 & ANECompiler tile cliffs!
-                int matched_alt = match_with_group(alt_g, fp_to_hwx_alt);
-                if (matched_alt > 0) {
-                    shared_count_ += matched_alt;
-                    group_rows_ = alt_g;
-                    group_locked = true;
-                }
+                if (shared_count_ == num_layers) group_locked = true;
             }
             (void)hwx_sizes;
         };
@@ -1576,9 +1601,11 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
     }
 
     load_time_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[ane-share] Verified %d/%d %s MLP layers (single-copy model.hwx, G=%u%s) in %.1f ms\n",
-                 shared_count_, num_layers, format_name_.c_str(), group_rows_,
-                 manifest_hit_all ? ", manifest" : "", load_time_ms_);
+    if (!manifest_only || manifest_hit_all) {
+        std::fprintf(stderr, "[ane-share] Verified %d/%d %s MLP layers (single-copy model.hwx, G=%u%s) in %.1f ms\n",
+                     shared_count_, num_layers, format_name_.c_str(), group_rows_,
+                     manifest_hit_all ? ", manifest" : "", load_time_ms_);
+    }
 }
 
 AneShareManager::~AneShareManager() {

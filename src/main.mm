@@ -101,13 +101,16 @@ static std::unique_ptr<Model> load_model(
     const std::string& mtp_dir, int mtp_depth, bool enable_pld,
     const std::string& ane_models_dir, const std::string& ane_tag, int kv_bits, bool kv_bits_explicit,
     int ane_share_layers, bool ane_share_explicit, int sparse_kv_budget = 0,
-    const std::string& dflash_dir = "", bool dflash_explicit = false, int ane_rows = 256
+    const std::string& dflash_dir = "", bool dflash_explicit = false, int ane_rows = 256,
+    bool ane_conv4d = true
 ) {
     Json cfg = parse_json(read_file_to_string(dir + "/config.json"));
     std::string mtype = cfg["model_type"].as_string();
     if (mtype == "qwen3_5" || mtype == "qwen3_5_text") {
         int q_depth = (mtp_depth > 0) ? mtp_depth : 5;
-        return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag, kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir, ane_rows);
+        return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag,
+                                             kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir, ane_rows,
+                                             ane_conv4d, ane_share_explicit);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -485,42 +488,53 @@ int main(int argc, char** argv) {
                     ane_tag = detected_tag;
                 }
             }
+            bool is_qwen_model = false;
+            try {
+                Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
+                std::string mtype = cfg["model_type"].as_string();
+                is_qwen_model = (mtype == "qwen3_5" || mtype == "qwen3_5_text");
+            } catch (...) {}
+
             const char* sim_sip_env = std::getenv("MOMETAL_SIMULATE_SIP");
             const bool aned_accessible = (sim_sip_env == nullptr || std::string(sim_sip_env) != "1") &&
                                          (access("/Library/Caches/com.apple.aned", R_OK | X_OK) == 0);
-            if (!ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 && aned_accessible &&
-                !(ane_conv4d_explicit && !ane_conv4d)) {
+            if (is_qwen_model && !ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 &&
+                aned_accessible && !(ane_conv4d_explicit && !ane_conv4d)) {
                 std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
+                std::string want_tag = (ane_tag == "auto" || ane_tag.empty()) ? want_fmt : ane_tag;
                 std::string r64_c4d = default_ane_cache_dir(model_dir, want_fmt, 64, /*conv4d=*/true);
-                auto has_pack = [&](const std::string& dir) {
-                    return is_dir_safe(dir) &&
-                           is_dir_safe(dir + "/L0_mlp_p0_" + want_fmt + ".mlmodelc");
+                auto has_pack = [&](const std::string& dir, int exp_rows, int exp_c4d, bool req_meta) {
+                    return verify_ane_pack_matches_model(model_dir, dir, want_tag, req_meta, exp_rows, exp_c4d);
                 };
-                if (has_pack(r64_c4d)) {
+                if (has_pack(r64_c4d, 64, 1, true)) {
                     ane_rows = 64;
                     ane_models_dir = r64_c4d;
                 } else {
                     std::string r256_c4d = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/true);
                     std::string r256_2d  = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/false);
-                    bool has_legacy_256 = is_dir_safe(model_dir + "/ane-models") ||
-                                          is_dir_safe(model_dir + "-ane") ||
-                                          has_pack(r256_c4d) || has_pack(r256_2d);
+                    bool has_legacy_256 = has_pack(model_dir + "/ane-models", 0, -1, false) ||
+                                          has_pack(model_dir + "-ane", 0, -1, false) ||
+                                          has_pack(r256_c4d, 256, 1, true) ||
+                                          has_pack(r256_2d, 256, 0, true);
                     if (!has_legacy_256) ane_rows = 64;
                 }
             }
 
-            if (ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto") {
+            if (is_qwen_model && ane_conv4d_explicit && ane_conv4d && ane_models_dir == "auto") {
                 std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
+                std::string want_tag = (ane_tag == "auto" || ane_tag.empty()) ? want_fmt : ane_tag;
                 std::string c4d_dir = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
-                if (!is_dir_safe(c4d_dir) ||
-                    !is_dir_safe(c4d_dir + "/L0_mlp_p0_" + want_fmt + ".mlmodelc")) {
+                if (!verify_ane_pack_matches_model(model_dir, c4d_dir, want_tag, /*require_meta=*/true, ane_rows, 1)) {
                     AneBuildOptions bopt;
                     bopt.model_dir = model_dir;
                     bopt.out_dir = c4d_dir;
                     bopt.format = want_fmt;
-                    bopt.tag = want_fmt;
+                    bopt.tag = want_tag;
                     bopt.rows = ane_rows;
                     bopt.conv4d = true;
+                    bopt.workers = ane_workers;
+                    bopt.alpha = ane_alpha;
+                    bopt.mse_clip = ane_mse_clip;
                     AneBuildResult br = build_ane_mlps_native(bopt);
                     if (br.ok) {
                         ane_models_dir = br.out_dir;
@@ -578,7 +592,7 @@ int main(int argc, char** argv) {
             ctx_ptr = std::make_unique<MetalContext>();
             model = load_model(*ctx_ptr, model_dir, max_seq, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
                                ane_models_dir, ane_tag, kv_bits, kv_bits_explicit, ane_share_layers, ane_share_explicit,
-                               sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows);
+                               sparse_kv_budget, dflash_dir, dflash_explicit, ane_rows, ane_conv4d);
         }
         malloc_zone_pressure_relief(nullptr, 0);
         MetalContext& ctx = *ctx_ptr;

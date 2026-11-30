@@ -2237,8 +2237,8 @@ bool build_one_layer(const ShardPool& pool,
     return true;
 }
 
-std::string compute_model_fingerprint(const std::string& model_dir,
-                                      const std::unordered_map<std::string, std::string>& wmap) {
+std::string compute_model_fingerprint_shards(const std::string& model_dir,
+                                             const std::vector<std::string>& sorted_shards) {
     uint64_t h = 14695981039346656037ull;
     auto hash_file_stat = [&](const std::string& rel, const fs::path& p) {
         h = fnv1a_update(h, rel.data(), rel.size());
@@ -2257,16 +2257,21 @@ std::string compute_model_fingerprint(const std::string& model_dir,
     if (fs::is_regular_file(base / "model.safetensors.index.json")) {
         hash_file_stat("model.safetensors.index.json", base / "model.safetensors.index.json");
     }
-    std::unordered_set<std::string> shard_set;
-    for (const auto& kv : wmap) shard_set.insert(kv.second);
-    std::vector<std::string> shards(shard_set.begin(), shard_set.end());
-    std::sort(shards.begin(), shards.end());
-    for (const auto& rel : shards) {
+    for (const auto& rel : sorted_shards) {
         hash_file_stat(rel, base / rel);
     }
     char buf[24];
     std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
     return std::string(buf);
+}
+
+std::string compute_model_fingerprint(const std::string& model_dir,
+                                      const std::unordered_map<std::string, std::string>& wmap) {
+    std::unordered_set<std::string> shard_set;
+    for (const auto& kv : wmap) shard_set.insert(kv.second);
+    std::vector<std::string> shards(shard_set.begin(), shard_set.end());
+    std::sort(shards.begin(), shards.end());
+    return compute_model_fingerprint_shards(model_dir, shards);
 }
 
 std::string make_build_meta_string(const std::string& canon_model_dir,
@@ -2324,6 +2329,125 @@ std::string resolve_ane_build_format(const std::string& format) {
         return "nf4";
     }
     return "hf4";
+}
+
+bool verify_ane_pack_matches_model(const std::string& model_dir,
+                                   const std::string& pack_dir,
+                                   const std::string& tag,
+                                   bool require_meta,
+                                   int expected_rows,
+                                   int expected_conv4d,
+                                   std::string* out_reason) {
+    auto fail = [&](const std::string& r) {
+        if (out_reason) *out_reason = r;
+        return false;
+    };
+    try {
+        std::error_code ec;
+        if (pack_dir.empty() || !fs::is_directory(pack_dir, ec) || ec) {
+            return fail("pack directory missing");
+        }
+        if (tag.empty() || !is_safe_tag(tag)) {
+            return fail("invalid tag");
+        }
+        Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
+        const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
+        const int64_t hid_i64   = tc["hidden_size"].as_int(0);
+        const int64_t inter_i64 = tc["intermediate_size"].as_int(0);
+        const int64_t nl_i64    = tc["num_hidden_layers"].as_int(0);
+        if (hid_i64 <= 0 || inter_i64 <= 0 || nl_i64 <= 0 || nl_i64 > 4096) {
+            return fail("invalid model config dims");
+        }
+        const uint32_t HID   = static_cast<uint32_t>(hid_i64);
+        const uint32_t INTER = static_cast<uint32_t>(inter_i64);
+        const int n_layers   = static_cast<int>(nl_i64);
+        const size_t min_weight_bytes = (3ull * HID * INTER) / 2ull;
+
+        std::vector<std::string> shards;
+        std::string idx_path = model_dir + "/model.safetensors.index.json";
+        if (fs::is_regular_file(idx_path, ec) && !ec) {
+            Json idx = parse_json(read_file_to_string(idx_path));
+            std::unordered_set<std::string> sset;
+            for (const auto& kv : idx["weight_map"].as_object()) {
+                sset.insert(kv.second.as_string());
+            }
+            shards.assign(sset.begin(), sset.end());
+        } else {
+            std::error_code ec_sf;
+            for (auto it = fs::directory_iterator(model_dir, ec_sf);
+                 !ec_sf && it != fs::directory_iterator(); it.increment(ec_sf)) {
+                std::error_code ec_f;
+                if (!it->is_regular_file(ec_f) || ec_f) continue;
+                std::string fn = it->path().filename().string();
+                if (fn.size() > 12u && fn.compare(fn.size() - 12u, 12u, ".safetensors") == 0) {
+                    shards.push_back(std::move(fn));
+                }
+            }
+        }
+        std::sort(shards.begin(), shards.end());
+        const std::string want_fp = compute_model_fingerprint_shards(model_dir, shards);
+
+        const std::string meta_path = pack_dir + "/.ane_build_meta_" + tag;
+        std::error_code ec_m;
+        const bool has_meta = fs::is_regular_file(meta_path, ec_m) && !ec_m;
+        if (!has_meta) {
+            if (require_meta) return fail("missing .ane_build_meta_" + tag);
+        } else {
+            std::ifstream mfs(meta_path, std::ios::binary);
+            if (!mfs) return fail("unreadable .ane_build_meta_" + tag);
+            std::string line;
+            std::getline(mfs, line);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::unordered_map<std::string, std::string> kv;
+            size_t pos = 0;
+            while (pos < line.size()) {
+                size_t bar = line.find('|', pos);
+                std::string tok = (bar == std::string::npos) ? line.substr(pos) : line.substr(pos, bar - pos);
+                size_t eq = tok.find('=');
+                if (eq != std::string::npos) {
+                    kv[tok.substr(0, eq)] = tok.substr(eq + 1);
+                }
+                if (bar == std::string::npos) break;
+                pos = bar + 1;
+            }
+            if (kv["fp"] != want_fp) {
+                return fail("model fingerprint mismatch (pack=" + kv["fp"] + " vs model=" + want_fp + ")");
+            }
+            if (kv["hid"] != std::to_string(HID) || kv["inter"] != std::to_string(INTER)) {
+                return fail("dims mismatch in .ane_build_meta_" + tag);
+            }
+            if (kv["tag"] != tag) {
+                return fail("tag mismatch in .ane_build_meta_" + tag);
+            }
+            if (expected_rows > 0 && kv["rows"] != std::to_string(expected_rows)) {
+                return fail("rows mismatch (pack=" + kv["rows"] + " vs want=" + std::to_string(expected_rows) + ")");
+            }
+            if (expected_conv4d >= 0 && kv["conv4d"] != std::to_string(expected_conv4d ? 1 : 0)) {
+                return fail("layout conv4d mismatch in .ane_build_meta_" + tag);
+            }
+        }
+
+        // Verify ALL N layers exist (prevents adopting an interrupted/partial build that only finished L0!)
+        for (int L = 0; L < n_layers; ++L) {
+            const std::string mlc = pack_dir + "/L" + std::to_string(L) + "_mlp_p0_" + tag + ".mlmodelc";
+            std::error_code ec_l;
+            if (!fs::is_directory(mlc, ec_l) || ec_l) {
+                return fail("missing layer L" + std::to_string(L) + " bundle");
+            }
+            if (!fs::is_regular_file(mlc + "/model.mil", ec_l) || ec_l) {
+                return fail("missing layer L" + std::to_string(L) + " model.mil");
+            }
+            auto wsz = fs::file_size(mlc + "/weights/weight.bin", ec_l);
+            if (ec_l || static_cast<size_t>(wsz) < min_weight_bytes) {
+                return fail("missing/truncated layer L" + std::to_string(L) + " weight.bin");
+            }
+        }
+        return true;
+    } catch (const std::exception& e) {
+        return fail(e.what());
+    } catch (...) {
+        return fail("unknown error verifying ANE pack");
+    }
 }
 
 std::string default_ane_cache_dir(const std::string& model_dir, const std::string& fmt, int rows, bool conv4d) {
@@ -2543,25 +2667,6 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             }
         };
 
-        std::vector<int> todo;
-        int cached = 0;
-        bool meta_match = false;
-        scan_cache(todo, cached, meta_match);
-        res.cached_layers = cached;
-
-        if (todo.empty()) {
-            res.ok = true;
-            res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            return res;
-        }
-
-        // Pre-open all needed safetensors shards BEFORE creating out_dir so failures never leave an empty cache dir!
-        ShardPool pool;
-        if (!pool.load_needed(opts.model_dir, wmap, pfx, todo)) {
-            res.error = "Failed opening safetensors shards in " + opts.model_dir;
-            return res;
-        }
-
         std::error_code ec;
         const bool out_dir_existed = fs::is_directory(out_dir, ec) && !ec;
         if (!out_dir_existed) {
@@ -2573,24 +2678,38 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         }
         const bool created_out_dir = !out_dir_existed;
 
-        // Serialize concurrent builds targeting the same (out_dir, tag) and re-check cache under lock!
+        // Serialize concurrent builds targeting the same (out_dir, tag) BEFORE scanning cache
+        // or opening safetensors shards so concurrent invalidations cannot race with ShardPool!
         AdvisoryFileLock build_lock;
         if (!build_lock.acquire(out_dir + "/.ane_build_lock_" + tag)) {
             if (created_out_dir) {
                 std::error_code ec_rm;
-                fs::remove_all(out_dir, ec_rm);
+                fs::remove(out_dir, ec_rm); // only removes if empty
             }
             res.error = "Failed acquiring build lock in " + out_dir;
             return res;
         }
         cleanup_stale_tmp_entries(out_dir);
 
-        // Double-check cache after acquiring lock (another process may have just finished building!)
+        std::vector<int> todo;
+        int cached = 0;
+        bool meta_match = false;
         scan_cache(todo, cached, meta_match);
         res.cached_layers = cached;
         if (todo.empty()) {
             res.ok = true;
             res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            return res;
+        }
+
+        ShardPool pool;
+        if (!pool.load_needed(opts.model_dir, wmap, pfx, todo)) {
+            if (created_out_dir) {
+                cleanup_stale_tmp_entries(out_dir);
+                std::error_code ec_rm;
+                fs::remove_all(out_dir, ec_rm); // still holding build_lock!
+            }
+            res.error = "Failed opening safetensors shards in " + opts.model_dir;
             return res;
         }
 
@@ -2669,13 +2788,10 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         res.built_layers = done_cnt.load();
         res.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (failed.load()) {
-            // Release lock before cleaning up newly-created directory so partial failure never poisons auto-build!
+            // Clean up newly-created directory WHILE STILL HOLDING build_lock so no concurrent
+            // builder can race with removal; ~AdvisoryFileLock() releases the fd on return!
+            cleanup_stale_tmp_entries(out_dir);
             if (created_out_dir) {
-                if (build_lock.fd >= 0) {
-                    ::flock(build_lock.fd, LOCK_UN);
-                    ::close(build_lock.fd);
-                    build_lock.fd = -1;
-                }
                 std::error_code ec_rm;
                 fs::remove_all(out_dir, ec_rm);
             }
@@ -2683,8 +2799,19 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             return res;
         }
 
-        // Atomically commit build metadata file only after all requested layers succeed!
-        {
+        // Atomically commit build metadata ONLY when every layer [0..n_layers-1] is certified valid
+        // (never certify stale unbuilt layers after a partial `--layers 0-7` build!).
+        bool all_layers_certified = (static_cast<int>(layers.size()) == n_layers);
+        if (!all_layers_certified && meta_match) {
+            all_layers_certified = true;
+            for (int L = 0; L < n_layers; ++L) {
+                if (!layer_cache_valid(out_dir, tag, L, coremldata_bytes.size(), min_weight_bytes, min_inv1_bytes)) {
+                    all_layers_certified = false;
+                    break;
+                }
+            }
+        }
+        if (all_layers_certified) {
             const std::string tmp_meta = meta_path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) +
                                          "." + std::to_string(g_tmp_seq.fetch_add(1, std::memory_order_relaxed));
             if (write_bytes_fd(tmp_meta, expected_meta.data(), expected_meta.size())) {

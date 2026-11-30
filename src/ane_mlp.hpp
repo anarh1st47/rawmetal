@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -171,6 +172,7 @@ private:
         id shared_event = nil; // id<MTLSharedEvent>
         uint64_t wait_val = 0;
         uint64_t signal_val = 0;
+        std::function<void()> abort_pending;
     };
 
     MetalContext& ctx_;

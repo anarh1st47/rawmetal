@@ -434,7 +434,8 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                          const std::string& mtp_dir, int mtp_depth, bool enable_pld,
                          const std::string& ane_models_dir, const std::string& ane_tag,
                          int kv_bits, int ane_share_layers, int sparse_kv_budget,
-                         const std::string& dflash_dir, int ane_rows)
+                         const std::string& dflash_dir, int ane_rows,
+                         bool ane_conv4d, bool ane_share_explicit)
     : ctx_(ctx), max_seq_len_(max_seq_len), kv_bits_(kv_bits), sparse_kv_budget_(sparse_kv_budget),
       pld_enabled_(enable_pld),
       mtp_depth_(std::clamp(mtp_depth, 1, MAX_VERIFY - 1)) {
@@ -643,7 +644,14 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             const double needed_gib = static_cast<double>(needed_bytes) / (1024.0 * 1024.0 * 1024.0);
             const double ram_gib = static_cast<double>(total_ram) / (1024.0 * 1024.0 * 1024.0);
 
-            if (!prefer_m4_gpu && ram_ok) {
+            if (ane_share_explicit) {
+                std::fprintf(stderr,
+                             "[ane-share] Explicit --ane-share requires readable /Library/Caches/com.apple.aned (%s); "
+                             "refusing silent 2-copy CoreML fallback (+%.1f GiB RAM) and falling back to GPU-only.\n"
+                             "[ane-share] (Pass --no-ane-share to explicitly opt into 2-copy CoreML ANE.)\n",
+                             std::strerror(aned_err), extra_gib);
+                resolved_ane.clear();
+            } else if (!prefer_m4_gpu && ram_ok) {
                 // Downgrade to public SIP-safe CoreML ANE (--no-ane-share) and fall through to pack resolution / auto-build!
                 ane_share_layers = 0;
                 std::fprintf(stderr,
@@ -664,42 +672,51 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         }
     }
 
-    auto dir_exists = [](const std::string& p) {
+    auto pack_valid = [&](const std::string& p, const std::string& tag_chk, bool require_meta,
+                          int exp_rows = 0, int exp_c4d = -1, bool log_reject = false) {
+        std::string reason;
+        if (verify_ane_pack_matches_model(model_dir, p, tag_chk, require_meta, exp_rows, exp_c4d, &reason)) {
+            return true;
+        }
         std::error_code ec;
-        return std::filesystem::is_directory(p, ec) && !ec;
+        if (log_reject && std::filesystem::is_directory(p, ec) && !ec) {
+            std::fprintf(stderr, "[ane] Ignoring stale/incomplete ANE pack %s (%s)\n", p.c_str(), reason.c_str());
+        }
+        return false;
     };
     if (resolved_ane == "auto") {
         std::string want_fmt = (ane_tag == "lut4" || ane_tag == "hf4" || ane_tag == "nf4") ? ane_tag : auto_fmt;
+        std::string want_tag = (ane_tag == "auto" || ane_tag.empty()) ? want_fmt : ane_tag;
         std::string c1 = model_dir + "/ane-models";
         std::string c2 = model_dir + "-ane";
-        std::string c3_c4d = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/true);
-        std::string c3_2d  = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/false);
+        std::string c3_pref = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/ane_conv4d);
+        std::string c3_alt  = default_ane_cache_dir(model_dir, want_fmt, ane_rows, /*conv4d=*/!ane_conv4d);
         if (ane_share_layers == 0) {
-            std::string c3_r256 = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/true);
-            std::string c3_r64  = default_ane_cache_dir(model_dir, want_fmt, 64,  /*conv4d=*/true);
-            if (dir_exists(c3_c4d)) resolved_ane = c3_c4d;
-            else if (dir_exists(c3_r256)) resolved_ane = c3_r256;
-            else if (dir_exists(c3_r64)) resolved_ane = c3_r64;
-            else if (dir_exists(c3_2d)) resolved_ane = c3_2d;
-            else if (dir_exists(c1)) resolved_ane = c1;
-            else if (dir_exists(c2)) resolved_ane = c2;
+            std::string c3_r256 = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/ane_conv4d);
+            std::string c3_r64  = default_ane_cache_dir(model_dir, want_fmt, 64,  /*conv4d=*/ane_conv4d);
+            if (pack_valid(c3_pref, want_tag, true, ane_rows, ane_conv4d ? 1 : 0, true)) resolved_ane = c3_pref;
+            else if (pack_valid(c3_r256, want_tag, true, 256, ane_conv4d ? 1 : 0)) resolved_ane = c3_r256;
+            else if (pack_valid(c3_r64, want_tag, true, 64, ane_conv4d ? 1 : 0)) resolved_ane = c3_r64;
+            else if (ane_conv4d && pack_valid(c3_alt, want_tag, true, ane_rows, 0)) resolved_ane = c3_alt;
+            else if (pack_valid(c1, want_tag, false, 0, -1, true)) resolved_ane = c1;
+            else if (pack_valid(c2, want_tag, false, 0, -1, true)) resolved_ane = c2;
             else resolved_ane.clear();
         } else {
-            if (ane_rows == 256 && dir_exists(c1)) resolved_ane = c1;
-            else if (ane_rows == 256 && dir_exists(c2)) resolved_ane = c2;
-            else if (dir_exists(c3_c4d)) resolved_ane = c3_c4d;
-            else if (dir_exists(c3_2d)) resolved_ane = c3_2d;
+            if (ane_rows == 256 && pack_valid(c1, want_tag, false, 0, -1, true)) resolved_ane = c1;
+            else if (ane_rows == 256 && pack_valid(c2, want_tag, false, 0, -1, true)) resolved_ane = c2;
+            else if (pack_valid(c3_pref, want_tag, true, ane_rows, ane_conv4d ? 1 : 0, true)) resolved_ane = c3_pref;
+            else if (ane_conv4d && pack_valid(c3_alt, want_tag, true, ane_rows, 0)) resolved_ane = c3_alt;
             else resolved_ane.clear();
         }
         if (resolved_ane.empty()) {
             // Zero-Python on-demand native C++ ANE MLP build into ~/.cache/mometal/ane/!
             AneBuildOptions bopt;
             bopt.model_dir = model_dir;
-            bopt.out_dir = c3_c4d;
+            bopt.out_dir = c3_pref;
             bopt.format = want_fmt;
             bopt.tag = (ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag;
             bopt.rows = ane_rows;
-            bopt.conv4d = true;
+            bopt.conv4d = ane_conv4d;
             auto bres = build_ane_mlps_native(bopt);
             if (bres.ok) {
                 resolved_ane = bres.out_dir;
@@ -710,16 +727,17 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             }
         }
     } else if (!resolved_ane.empty()) {
-        // Explicit --ane-models <dir> (works for both --ane-share and --no-ane-share!): auto-build missing layers if needed
+        // Explicit --ane-models <dir>: verify fingerprint & all layer bundles before adopting; auto-build if missing/stale!
         std::string want_fmt = (ane_tag == "lut4" || ane_tag == "hf4" || ane_tag == "nf4") ? ane_tag : auto_fmt;
         std::string want_tag = (ane_tag == "auto" || ane_tag.empty()) ? want_fmt : ane_tag;
-        if (!dir_exists(resolved_ane + "/L0_mlp_p0_" + want_tag + ".mlmodelc")) {
+        if (!pack_valid(resolved_ane, want_tag, /*require_meta=*/false, 0, -1, true)) {
             AneBuildOptions bopt;
             bopt.model_dir = model_dir;
             bopt.out_dir = resolved_ane;
             bopt.format = want_fmt;
             bopt.tag = want_tag;
             bopt.rows = ane_rows;
+            bopt.conv4d = ane_conv4d;
             auto bres = build_ane_mlps_native(bopt);
             if (bres.ok) {
                 effective_tag = bres.tag;
@@ -781,15 +799,20 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                     // --no-ane-share: keep CoreML ANE prefill active without single-copy model.hwx sharing
                     ane_->start_warmup_async();
                 } else {
+                    // Fast manifest-only check BEFORE warmup (overlaps warmup with safetensors when valid);
+                    // on cold start or rows/layout switch (no manifest), ALWAYS warm up ANE first so `aned`
+                    // compiles the exact active model.hwx before scanning (prevents +10.5 GiB 2-copy duplication!).
                     ane_share_ = std::make_unique<AneShareManager>(
                         ctx_, resolved_ane, ane_->tag(), num_layers_,
-                        static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(intermediate_size_));
+                        static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(intermediate_size_),
+                        /*manifest_only=*/true);
                     if (ane_share_->shared_count() < num_layers_) {
                         ane_->start_warmup_async();
                         ane_->wait_warmup();
                         ane_share_ = std::make_unique<AneShareManager>(
                             ctx_, resolved_ane, ane_->tag(), num_layers_,
-                            static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(intermediate_size_));
+                            static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(intermediate_size_),
+                            /*manifest_only=*/false);
                     } else {
                         ane_->start_warmup_async();
                     }
@@ -1864,11 +1887,23 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     if (sparse_kv_budget_ > 0) {
         info_.quant_desc += " + Quest(" + std::to_string(sparse_kv_budget_) + ")";
     }
+    // Join async 4-deep ANE warmup BEFORE finalizing info_.quant_desc so warmup failures
+    // cleanly degrade to GPU-only instead of aborting model startup!
+    if (ane_ && ane_->ready()) {
+        try {
+            ane_->wait_warmup();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[ane] Async ANE warmup failed (%s); falling back to GPU prefill\n", e.what());
+            ane_.reset();
+        }
+    }
     if (ane_ && ane_->ready()) {
         info_.quant_desc += " + ANE(" + ane_->tag() + ")";
         if (ane_share_ && ane_share_->shared_count() > 0) {
             info_.quant_desc += " + ANE-Share(" + std::to_string(ane_share_->shared_count()) + "/" + std::to_string(num_layers_) + ")";
         }
+    } else if (ane_share_ && ane_share_->shared_count() > 0) {
+        info_.quant_desc += " + ANE-Share-GPU(" + std::to_string(ane_share_->shared_count()) + "/" + std::to_string(num_layers_) + ")";
     }
     if (vision_ && vision_->ready()) {
         info_.quant_desc += " + Vision";
@@ -1892,11 +1927,6 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     info_.mapped_weight_bytes = store_.total_mapped_bytes() + mtp_store_.total_mapped_bytes() + embed_store_.total_mapped_bytes()
                               + (dflash_loaded_ ? dflash_->gpu_weight_bytes() : 0ull);
     info_.kv_cache_bytes = kv_bytes;
-
-    // Join async 4-deep ANE warmup (overlapped with safetensors load & BitScreen build)
-    if (ane_ && ane_->ready()) {
-        ane_->wait_warmup();
-    }
 
     reset();
 
@@ -4496,13 +4526,13 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
         mB = n_chunk - blk;
         ane_m[0] = blk; ane_m[1] = blk;
         gpu_m[0] = 0;   gpu_m[1] = mB - blk;
-    } else if (n_chunk <= 3 * blk) {
-        // 577..768: asymmetric 3-sub-block split qs={1,2} (25% less ANE work & faster L0 Half-A pipeline start!)
+    } else if (2 * blk <= ane_max_half && n_chunk <= 3 * blk) {
+        // 577..768 (requires active_subs >= 2 so 2*blk fits ane_max_half): asymmetric qs={1,2} split
         mA = blk;
         mB = n_chunk - blk;
         ane_m[0] = mA; ane_m[1] = mB;
-    } else if (n_chunk <= 3 * blk + single_tail_max) {
-        // 769..832: qs={1,2} ({256,512} on ANE) + 1..64 GPU tail on Half B ONLY (Half A stays exact 256!)
+    } else if (2 * blk <= ane_max_half && n_chunk <= 3 * blk + single_tail_max) {
+        // 769..832 (requires active_subs >= 2): qs={1,2} ({256,512} on ANE) + 1..64 GPU tail on Half B ONLY
         mA = blk;
         mB = n_chunk - blk;
         ane_m[0] = blk;
@@ -4533,6 +4563,12 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
     const int ms[2] = { mA, mB };
     const int qs_base[2] = { (ane_m[0] > 0) ? ((ane_m[0] + blk - 1) / blk) : 0,
                              (ane_m[1] > 0) ? ((ane_m[1] + blk - 1) / blk) : 0 };
+    if (mA > ane_max_half + single_tail_max || mB > ane_max_half + single_tail_max ||
+        qs_base[0] > ane_->active_subs() || qs_base[1] > ane_->active_subs()) {
+        throw std::runtime_error("ANE chunk split exceeded buffer capacity: n_chunk=" + std::to_string(n_chunk) +
+                                 " mA=" + std::to_string(mA) + " mB=" + std::to_string(mB) +
+                                 " blk=" + std::to_string(blk) + " max_half=" + std::to_string(ane_max_half));
+    }
     std::vector<std::array<int, 2>> ane_m_L(static_cast<size_t>(num_layers_), {ane_m[0], ane_m[1]});
     std::vector<std::array<int, 2>> gpu_m_L(static_cast<size_t>(num_layers_), {gpu_m[0], gpu_m[1]});
     std::vector<std::array<int, 2>> qs_L(static_cast<size_t>(num_layers_), {qs_base[0], qs_base[1]});

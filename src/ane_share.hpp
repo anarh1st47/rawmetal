@@ -37,7 +37,8 @@ class AneShareManager {
 public:
     AneShareManager(MetalContext& ctx, const std::string& ane_models_dir,
                     const std::string& tag, int num_layers,
-                    uint32_t hidden_size = 5120u, uint32_t intermediate_size = 17408u);
+                    uint32_t hidden_size = 5120u, uint32_t intermediate_size = 17408u,
+                    bool manifest_only = false);
     ~AneShareManager();
 
     AneShareManager(const AneShareManager&) = delete;

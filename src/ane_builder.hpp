@@ -43,4 +43,17 @@ std::string default_ane_cache_dir(const std::string& model_dir, const std::strin
 // Resolve "auto" format -> "nf4" on M1/M2/M3 (h13-h15), "hf4" on M4/M5+ (h16+); passes through "hf4"/"lut4"/"nf4".
 std::string resolve_ane_build_format(const std::string& format);
 
+// Verify an existing ANE pack directory matches `model_dir`'s config + safetensors fingerprint
+// (via `.ane_build_meta_<tag>`) and has all layer bundles intact.
+// When `require_meta == true` (auto-managed cache dirs), missing `.ane_build_meta_<tag>` is rejected.
+// When `require_meta == false` (explicit/legacy dirs), missing meta still requires all N layers present,
+// while a present-but-mismatched meta file is ALWAYS rejected.
+bool verify_ane_pack_matches_model(const std::string& model_dir,
+                                   const std::string& pack_dir,
+                                   const std::string& tag,
+                                   bool require_meta = true,
+                                   int expected_rows = 0,
+                                   int expected_conv4d = -1,
+                                   std::string* out_reason = nullptr);
+
 } // namespace mi

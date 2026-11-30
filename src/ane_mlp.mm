@@ -75,16 +75,16 @@ RawAneHwInfo query_ane_hw_info() {
             if (handle) {
                 Class cls = NSClassFromString(@"_ANEDeviceInfo");
                 if (cls) {
-                    using IntFn = long (*)(id, SEL);
+                    using UintFn = unsigned int (*)(id, SEL);
                     SEL sel_cores = NSSelectorFromString(@"numANECores");
                     if ([cls respondsToSelector:sel_cores]) {
-                        long v = reinterpret_cast<IntFn>(objc_msgSend)(cls, sel_cores);
-                        if (v > 0 && v <= 256) info.ane_cores = static_cast<int>(v);
+                        unsigned int v = reinterpret_cast<UintFn>(objc_msgSend)(cls, sel_cores);
+                        if (v > 0u && v <= 256u) info.ane_cores = static_cast<int>(v);
                     }
                     SEL sel_anes = NSSelectorFromString(@"numANEs");
                     if ([cls respondsToSelector:sel_anes]) {
-                        long v = reinterpret_cast<IntFn>(objc_msgSend)(cls, sel_anes);
-                        if (v > 0 && v <= 16) info.num_anes = static_cast<int>(v);
+                        unsigned int v = reinterpret_cast<UintFn>(objc_msgSend)(cls, sel_anes);
+                        if (v > 0u && v <= 16u) info.num_anes = static_cast<int>(v);
                     }
                 }
             }
@@ -1252,14 +1252,19 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
             if (has_wait) {
                 const uint64_t tok = next_pending_token_.fetch_add(1, std::memory_order_relaxed);
                 auto handled = std::make_shared<std::atomic<bool>>(false);
+                AneMlpEngine* self = this;
+                auto abort_empty = [self, slot, grp, handled]() {
+                    if (handled->exchange(true, std::memory_order_acq_rel)) return;
+                    self->slot_rem_[slot].fetch_sub(1, std::memory_order_acq_rel);
+                    dispatch_group_leave(grp);
+                };
                 {
                     std::lock_guard<std::mutex> lk(pending_mtx_);
-                    pending_events_[slot].push_back(PendingEventWait{tok, sev, wait_val, signal_val});
+                    pending_events_[slot].push_back(PendingEventWait{tok, sev, wait_val, signal_val, abort_empty});
                 }
                 slot_rem_[slot].fetch_add(1, std::memory_order_acq_rel);
                 dispatch_group_enter(grp);
 
-                AneMlpEngine* self = this;
                 auto complete_empty = [self, slot, tok, sev, signal_val, grp, handled]() {
                     if (handled->exchange(true, std::memory_order_acq_rel)) return;
                     {
@@ -1307,14 +1312,32 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
     wave->signal_val = signal_val;
     wave->wave_rem.store(total_calls, std::memory_order_release);
 
-    // Pre-enter dispatch_group and bump slot_rem_ synchronously BEFORE returning / registering listener
-    // so wait_slot / cancel_and_drain_slots are guaranteed to observe this wave!
+    // Pre-register pending_events_ BEFORE entering dispatch_group (exception-safe against bad_alloc
+    // leaking unmatched dispatch_group_enter calls), then bump slot_rem_ and enter dispatch_group
+    // before registering the listener so cancel_and_drain_slots() always observes this wave!
+    AneMlpEngine* self = this;
+    uint64_t tok = 0;
+    if (has_wait) {
+        tok = next_pending_token_.fetch_add(1, std::memory_order_relaxed);
+        wave->token = tok;
+        auto abort_wave = [self, wave, grp]() {
+            if (wave->handled.exchange(true, std::memory_order_acq_rel)) return;
+            const int s = wave->slot;
+            const int tot = wave->total_calls;
+            self->slot_rem_[s].fetch_sub(tot, std::memory_order_acq_rel);
+            for (int i = 0; i < tot; ++i) {
+                dispatch_group_leave(grp);
+            }
+        };
+        std::lock_guard<std::mutex> lk(pending_mtx_);
+        pending_events_[slot].push_back(PendingEventWait{tok, sev, wait_val, signal_val, std::move(abort_wave)});
+    }
+
     slot_rem_[slot].fetch_add(total_calls, std::memory_order_acq_rel);
     for (int i = 0; i < total_calls; ++i) {
         dispatch_group_enter(grp);
     }
 
-    AneMlpEngine* self = this;
     auto dispatch_wave = [self, wave, grp]() {
         const int s = wave->slot;
         const int L = wave->layer;
@@ -1410,13 +1433,6 @@ void AneMlpEngine::submit_wave_impl(int layer, int slot, int sub_begin, int n_su
     if (!has_wait) {
         dispatch_wave();
         return;
-    }
-
-    const uint64_t tok = next_pending_token_.fetch_add(1, std::memory_order_relaxed);
-    wave->token = tok;
-    {
-        std::lock_guard<std::mutex> lk(pending_mtx_);
-        pending_events_[slot].push_back(PendingEventWait{tok, sev, wait_val, signal_val});
     }
 
     @try {
@@ -1531,8 +1547,11 @@ void AneMlpEngine::cancel_and_drain_slots() noexcept {
         ready_ = false;
     }
 
-    // Mark all slots cancelled and force-signal every pending MTLSharedEvent wait so blocked
-    // MTLSharedEventListener callbacks wake immediately and abort without touching CoreML!
+    // Step 1: Mark all slots cancelled and directly abort not-yet-dispatched pending listener waits
+    // (claiming wave->handled and leaving grp_[s]) WITHOUT force-signaling MTLSharedEvent yet!
+    // That prevents downstream GPU CBs from unblocking and reading/overwriting IOSurfaces while
+    // already-submitted CoreML waves are still executing on ANE hardware!
+    std::vector<std::pair<id, uint64_t>> to_signal_after_drain;
     for (int s = 0; s < MAX_SLOTS; ++s) {
         slot_cancelled_[s].store(true, std::memory_order_release);
         std::vector<PendingEventWait> pending;
@@ -1542,11 +1561,17 @@ void AneMlpEngine::cancel_and_drain_slots() noexcept {
         } catch (...) {
         }
         for (const auto& p : pending) {
-            const uint64_t target_val = std::max(p.wait_val, p.signal_val);
-            signal_event_monotonic(p.shared_event, target_val);
+            if (p.abort_pending) {
+                try { p.abort_pending(); } catch (...) {}
+            }
+            if (p.shared_event != nil) {
+                const uint64_t target_val = std::max(p.wait_val, p.signal_val);
+                try { to_signal_after_drain.emplace_back(p.shared_event, target_val); } catch (...) {}
+            }
         }
     }
 
+    // Step 2: Drain all already-executing ANE hardware calls until every IOSurface is 100% idle!
     for (int s = 0; s < MAX_SLOTS; ++s) {
         if (grp_[s] != nil) {
             dispatch_group_wait((dispatch_group_t)grp_[s], DISPATCH_TIME_FOREVER);
@@ -1563,6 +1588,12 @@ void AneMlpEngine::cancel_and_drain_slots() noexcept {
         }
         slot_rem_[s].store(0, std::memory_order_release);
         slot_cancelled_[s].store(false, std::memory_order_release);
+    }
+
+    // Step 3: Now that all ANE hardware waves have finished and left all IOSurfaces idle,
+    // advance pending shared events so any downstream cancelled GPU CBs unblock cleanly.
+    for (const auto& ev : to_signal_after_drain) {
+        signal_event_monotonic(ev.first, ev.second);
     }
 }
 

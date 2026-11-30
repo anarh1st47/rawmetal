@@ -30,7 +30,8 @@ public:
                 const std::string& mtp_dir = "", int mtp_depth = 5, bool enable_pld = true,
                 const std::string& ane_models_dir = "auto", const std::string& ane_tag = "auto",
                 int kv_bits = 8, int ane_share_layers = 0, int sparse_kv_budget = 0,
-                const std::string& dflash_dir = "", int ane_rows = 256);
+                const std::string& dflash_dir = "", int ane_rows = 256,
+                bool ane_conv4d = true, bool ane_share_explicit = false);
     ~Qwen38Model() override;
 
     const ModelInfo& info() const override { return info_; }

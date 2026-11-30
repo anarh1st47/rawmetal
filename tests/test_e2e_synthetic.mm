@@ -6,6 +6,7 @@
 // and mid-prefill cancellation.
 
 #include "metal_ctx.hpp"
+#include "ane_builder.hpp"
 #include "qwen38.hpp"
 #include "prefix_cache.hpp"
 #include "sampler.hpp"
@@ -740,6 +741,67 @@ static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const 
     return true;
 }
 
+static bool test_ane_builder_and_pack_verification(const std::string& model_dir, const std::string& tmp_root) {
+    // Copy synthetic model to an isolated dir so we can safely test mtime/weight mutation
+    const std::string mcopy = tmp_root + "/ane_model_copy";
+    const std::string pack  = tmp_root + "/ane_pack_hf4";
+    fs::create_directories(mcopy);
+    fs::copy_file(model_dir + "/config.json", mcopy + "/config.json");
+    fs::copy_file(model_dir + "/model.safetensors", mcopy + "/model.safetensors");
+
+    // 1. Partial --layers 0-1 build must NOT write .ane_build_meta_hf4 and MUST fail verification
+    AneBuildOptions bopt;
+    bopt.model_dir = mcopy;
+    bopt.out_dir = pack;
+    bopt.format = "hf4";
+    bopt.tag = "hf4";
+    bopt.layers_spec = "0-1";
+    bopt.rows = 256;
+    bopt.conv4d = true;
+    bopt.workers = 2;
+    AneBuildResult r_part = build_ane_mlps_native(bopt);
+    CHECK(r_part.ok && r_part.built_layers == 2, "Partial ANE build failed: %s", r_part.error.c_str());
+    CHECK(!fs::exists(pack + "/.ane_build_meta_hf4"),
+          "Partial --layers build erroneously certified .ane_build_meta_hf4!");
+    std::string reason;
+    CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 1, &reason),
+          "Partial pack unexpectedly passed verify_ane_pack_matches_model (require_meta=true)");
+    CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/false, 256, 1, &reason),
+          "Partial pack unexpectedly passed verify_ane_pack_matches_model (require_meta=false)");
+
+    // 2. Full build must certify .ane_build_meta_hf4 and pass verification (matching rows & conv4d)
+    bopt.layers_spec = "all";
+    AneBuildResult r_full = build_ane_mlps_native(bopt);
+    CHECK(r_full.ok && r_full.built_layers == TinyCfg::LAYERS, "Full ANE build failed: %s", r_full.error.c_str());
+    CHECK(fs::exists(pack + "/.ane_build_meta_hf4"), "Full build did not emit .ane_build_meta_hf4");
+    CHECK(verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 1, &reason),
+          "Valid full pack failed verification: %s", reason.c_str());
+    // Wrong expected rows or conv4d must be rejected
+    CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 64, 1, &reason),
+          "Wrong expected_rows=64 was not rejected");
+    CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 0, &reason),
+          "Wrong expected_conv4d=0 was not rejected");
+
+    // 3. Modifying model.safetensors (updating mtime / size) must invalidate the pack fingerprint
+    {
+        auto old_t = fs::last_write_time(mcopy + "/model.safetensors");
+        fs::last_write_time(mcopy + "/model.safetensors", old_t + std::chrono::seconds(5));
+        CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/false, 0, -1, &reason),
+              "Stale ANE pack after model modification was NOT rejected!");
+        // Restore mtime and check deleting L3 bundle is caught
+        fs::last_write_time(mcopy + "/model.safetensors", old_t);
+        CHECK(verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 1, &reason),
+              "Restored mtime should pass again: %s", reason.c_str());
+        fs::remove_all(pack + "/L3_mlp_p0_hf4.mlmodelc");
+        CHECK(!verify_ane_pack_matches_model(mcopy, pack, "hf4", /*require_meta=*/true, 256, 1, &reason),
+              "Pack missing L3 was NOT rejected!");
+    }
+
+    std::printf("    ANE builder (partial-cert guard, full build %.0fms, fingerprint & missing-layer rejection) OK\n",
+                r_full.elapsed_sec * 1000.0);
+    return true;
+}
+
 int main() {
     std::printf("=== End-to-End Synthetic Qwen3.8 Engine Suite ===\n");
     TempDirGuard tmp;
@@ -794,6 +856,9 @@ int main() {
         });
         run_test("6. MICACHE3 tamper rejection, weight fingerprint, and reset() determinism", [&]() {
             return test_cache_integrity_and_reset_determinism(ctx, model_dir, tmp.path);
+        });
+        run_test("7. ANE builder partial-build guard & pack fingerprint verification", [&]() {
+            return test_ane_builder_and_pack_verification(model_dir, tmp.path);
         });
     }
 
