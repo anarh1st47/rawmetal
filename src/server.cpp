@@ -3067,22 +3067,77 @@ void handle_connection(ServerState& st, int fd) {
                             prefill_aborted = true;
                         }
 
+                        bool saved_n_minus_1 = false;
                         if (!prefill_aborted) {
-                            StepStats tail_stats{};
+                            const int tail_len = static_cast<int>(prompt_ids.size()) - cur_pos;
+                            const bool last_tok_is_img = (img_tok >= 0 && !prompt_ids.empty() && prompt_ids.back() == img_tok);
                             const size_t rem_imgs = (img_cursor < new_images.size()) ? (new_images.size() - img_cursor) : 0;
-                            logits = run_prefill_segment(
-                                st.model,
-                                prompt_ids.data() + cur_pos,
-                                static_cast<int>(prompt_ids.size()) - cur_pos,
-                                new_images,
-                                img_cursor, rem_imgs,
-                                sampler.is_greedy() ? &argmax_tok : nullptr,
-                                &tail_stats
-                            );
-                            pf_stats.gpu_ms += tail_stats.gpu_ms;
-                            if (st.model.was_prefill_cancelled()) {
-                                salvage_prefill_prefix(st.model.position());
-                                prefill_aborted = true;
+                            if (tail_len >= 256 && prompt_ids.size() >= 256 && !last_tok_is_img) {
+                                // Split long tail into [cur_pos .. N-2] + final token [N-1] so we pin an N-1
+                                // prefix snapshot. Both restore_best_ram_snapshot() and disk_cache.try_restore()
+                                // strictly require snap.len < prompt_ids.size(), so saving at N-1 guarantees an
+                                // immediate 1-token cache hit when the exact same prompt is replayed.
+                                StepStats tail_stats{};
+                                run_prefill_segment(
+                                    st.model,
+                                    prompt_ids.data() + cur_pos,
+                                    tail_len - 1,
+                                    new_images,
+                                    img_cursor, rem_imgs,
+                                    nullptr,
+                                    &tail_stats
+                                );
+                                pf_stats.gpu_ms += tail_stats.gpu_ms;
+                                if (st.model.was_prefill_cancelled() || check_prefill_cancel()) {
+                                    salvage_prefill_prefix(st.model.position());
+                                    prefill_aborted = true;
+                                } else {
+                                    if (static_cast<int>(prompt_ids.size() - 1) == st.model.position()) {
+                                        std::vector<int> pre_toks(prompt_ids.begin(), prompt_ids.end() - 1);
+                                        bool pre_ram = st.model.save_ram_snapshot(pre_toks, req_image_hashes, /*pin_priority=*/1);
+                                        bool pre_disk = false;
+                                        if (st.disk_cache.enabled() && tail_len >= st.cfg.min_disk_cache_tokens) {
+                                            pre_disk = st.disk_cache.save(st.model, pre_toks, req_image_hashes,
+                                                                          /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
+                                        }
+                                        if (pre_ram || pre_disk) {
+                                            max_cache_created_pos = std::max(max_cache_created_pos,
+                                                                             static_cast<int>(pre_toks.size()));
+                                        }
+                                        saved_n_minus_1 = true;
+                                    }
+                                    StepStats last_stats{};
+                                    logits = run_prefill_segment(
+                                        st.model,
+                                        &prompt_ids.back(),
+                                        1,
+                                        new_images,
+                                        new_images.size(), 0,
+                                        sampler.is_greedy() ? &argmax_tok : nullptr,
+                                        &last_stats
+                                    );
+                                    pf_stats.gpu_ms += last_stats.gpu_ms;
+                                    if (st.model.was_prefill_cancelled()) {
+                                        salvage_prefill_prefix(st.model.position());
+                                        prefill_aborted = true;
+                                    }
+                                }
+                            } else {
+                                StepStats tail_stats{};
+                                logits = run_prefill_segment(
+                                    st.model,
+                                    prompt_ids.data() + cur_pos,
+                                    tail_len,
+                                    new_images,
+                                    img_cursor, rem_imgs,
+                                    sampler.is_greedy() ? &argmax_tok : nullptr,
+                                    &tail_stats
+                                );
+                                pf_stats.gpu_ms += tail_stats.gpu_ms;
+                                if (st.model.was_prefill_cancelled()) {
+                                    salvage_prefill_prefix(st.model.position());
+                                    prefill_aborted = true;
+                                }
                             }
                         }
 
@@ -3094,7 +3149,8 @@ void handle_connection(ServerState& st, int fd) {
 
                             // (c) Pin RAM snapshot right after prefill / before assistant generation (pin_priority=1)
                             // so 1-token assistant re-tokenization drift rolls back in ~0.18 ms!
-                            if (st.state_tokens.size() >= 32 &&
+                            // Skip when we already pinned N-1 above (1 token earlier) to save a ring slot.
+                            if (!saved_n_minus_1 && st.state_tokens.size() >= 32 &&
                                 static_cast<int>(st.state_tokens.size()) == st.model.position()) {
                                 st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
                             }

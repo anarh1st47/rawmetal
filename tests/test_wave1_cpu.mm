@@ -1559,7 +1559,31 @@ bool test_prefix_cache_true_lru() {
         CHECK(fs::exists(pC), "Case (b): newly saved checkpoint C missing!");
     }
 
-    std::printf("  [OK] PrefixCacheManager true-LRU: disk try_restore & RAM touch_prefix both kept A and evicted B\n");
+    // (c) Identical-prompt N - 1 prefix reuse invariant:
+    //     try_restore() requires strictly shorter prefix (< prompt.size()) so the final prompt
+    //     token still runs forward() for logits. Saving length N returns 0 on identical toks_N,
+    //     whereas saving N - 1 (toks_N[0 .. N-2]) restores all N - 1 tokens cleanly!
+    {
+        const fs::path dir_c = base_tmp / "n_minus_1_reuse";
+        PrefixCacheManager cache(dir_c.string(), max_bytes * 4ull);
+
+        const std::vector<int>& toks_N = toks_A; // length N = kTokLen
+        const std::vector<int> toks_N_minus_1(toks_N.begin(), toks_N.end() - 1);
+        std::vector<int> restored;
+
+        CHECK(cache.save(model, toks_N), "Case (c): failed to save length-N checkpoint");
+        const int n_exact = cache.try_restore(model, toks_N, restored);
+        CHECK(n_exact == 0 && restored.empty(),
+              "Case (c): length-N checkpoint must return 0 for identical length-N prompt, got %d", n_exact);
+
+        CHECK(cache.save(model, toks_N_minus_1), "Case (c): failed to save length-(N-1) checkpoint");
+        const int n_m1 = cache.try_restore(model, toks_N, restored);
+        CHECK(n_m1 == static_cast<int>(kTokLen - 1u) && restored == toks_N_minus_1,
+              "Case (c): length-(N-1) checkpoint expected %zu restored tokens on identical prompt, got %d",
+              kTokLen - 1u, n_m1);
+    }
+
+    std::printf("  [OK] PrefixCacheManager true-LRU: disk try_restore, RAM touch_prefix & N-1 reuse invariant PASS\n");
     return true;
 }
 
