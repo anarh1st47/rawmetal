@@ -7,10 +7,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -109,6 +112,76 @@ inline uint64_t fnv1a_64(const void* data, size_t len, uint64_t h = 146959810393
     return h;
 }
 
+inline uint64_t compute_micache_v3_hash(
+    const PrefixCacheHeader& hdr,
+    const MicacheV3Ext& v3_ext,
+    const void* tokens_ptr, size_t tok_bytes,
+    const MultimodalCacheMeta& meta,
+    const void* imgs_ptr, size_t img_bytes,
+    const void* state_ptr, size_t state_bytes) {
+    MicacheV3Ext ext_zero = v3_ext;
+    ext_zero.payload_hash = 0ull;
+    uint64_t ph = micache_fast_hash64(&hdr, sizeof(hdr), 0x243F6A8885A308D3ull);
+    ph = micache_fast_hash64(&ext_zero, sizeof(ext_zero), ph);
+    ph = micache_fast_hash64(tokens_ptr, tok_bytes, ph);
+    ph = micache_fast_hash64(&meta, sizeof(meta), ph);
+    if (img_bytes > 0 && imgs_ptr != nullptr) {
+        ph = micache_fast_hash64(imgs_ptr, img_bytes, ph);
+    }
+    ph = micache_fast_hash64(state_ptr, state_bytes, ph);
+    return ph;
+}
+
+inline uint64_t compute_safetensors_dir_fingerprint(const std::string& model_dir, uint64_t* out_total_bytes = nullptr) {
+    uint64_t total_bytes = 0ull;
+    uint64_t fp = 14695981039346656037ull;
+    if (model_dir.empty()) {
+        if (out_total_bytes) *out_total_bytes = 0ull;
+        return 0ull;
+    }
+    std::error_code ec;
+    std::vector<std::string> st_names;
+    for (const auto& entry : std::filesystem::directory_iterator(model_dir, ec)) {
+        if (!ec && entry.is_regular_file(ec) && entry.path().extension() == ".safetensors") {
+            st_names.push_back(entry.path().filename().string());
+        }
+    }
+    std::sort(st_names.begin(), st_names.end());
+    uint8_t sample_buf[4096];
+    for (const auto& fn : st_names) {
+        const std::filesystem::path full_p = std::filesystem::path(model_dir) / fn;
+        int fd = ::open(full_p.c_str(), O_RDONLY);
+        if (fd < 0) continue;
+        struct stat st{};
+        if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+            const uint64_t sz = static_cast<uint64_t>(st.st_size);
+            total_bytes += sz;
+            fp = fnv1a_64(fn.data(), fn.size(), fp);
+            fp = fnv1a_64(&sz, sizeof(sz), fp);
+            auto fold_slice = [&](uint64_t off) {
+                if (off >= sz) return;
+                const size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(sample_buf), sz - off));
+                ssize_t nr = ::pread(fd, sample_buf, want, static_cast<off_t>(off));
+                if (nr > 0) {
+                    fp = micache_fast_hash64(sample_buf, static_cast<size_t>(nr), fp);
+                }
+            };
+            // Sample header/head, middle, and tail of each shard (<0.2 ms total across multi-shard models)
+            // so replacing weights with identical file sizes still invalidates caches & ANE packs.
+            fold_slice(0ull);
+            if (sz > 2ull * sizeof(sample_buf)) {
+                fold_slice((sz / 2ull) & ~7ull);
+            }
+            if (sz > sizeof(sample_buf)) {
+                fold_slice(sz - sizeof(sample_buf));
+            }
+        }
+        ::close(fd);
+    }
+    if (out_total_bytes) *out_total_bytes = total_bytes;
+    return st_names.empty() ? 0ull : fp;
+}
+
 inline uint64_t compute_model_hash(const ModelInfo& info, const std::string& ane_tag = "") {
     // Strip decode-only Quest sparse budget suffix so Dense and Quest share identical KV/GDN checkpoints
     std::string qd = info.quant_desc;
@@ -127,21 +200,10 @@ inline uint64_t compute_model_hash(const ModelInfo& info, const std::string& ane
             if (te != std::string::npos) eff_ane_tag = qd.substr(ts, te - ts);
         }
     }
+    uint64_t scanned_bytes = 0ull;
+    const uint64_t weight_fp = compute_safetensors_dir_fingerprint(info.model_dir, &scanned_bytes);
     uint64_t weight_bytes = static_cast<uint64_t>(info.mapped_weight_bytes);
-    if (weight_bytes == 0 && !info.model_dir.empty()) {
-        std::error_code ec;
-        std::vector<std::string> st_names;
-        for (const auto& entry : std::filesystem::directory_iterator(info.model_dir, ec)) {
-            if (!ec && entry.is_regular_file(ec) && entry.path().extension() == ".safetensors") {
-                st_names.push_back(entry.path().filename().string());
-            }
-        }
-        std::sort(st_names.begin(), st_names.end());
-        for (const auto& fn : st_names) {
-            uint64_t sz = std::filesystem::file_size(std::filesystem::path(info.model_dir) / fn, ec);
-            if (!ec) weight_bytes += sz;
-        }
-    }
+    if (weight_bytes == 0) weight_bytes = scanned_bytes;
     uint64_t h = fnv1a_64(info.arch.data(), info.arch.size());
     h = fnv1a_64(info.model_dir.data(), info.model_dir.size(), h);
     h = fnv1a_64(qd.data(), qd.size(), h);
@@ -150,6 +212,7 @@ inline uint64_t compute_model_hash(const ModelInfo& info, const std::string& ane
     h = fnv1a_64(&info.vocab_size, sizeof(info.vocab_size), h);
     h = fnv1a_64(&info.hidden_size, sizeof(info.hidden_size), h);
     h = fnv1a_64(&weight_bytes, sizeof(weight_bytes), h);
+    h = fnv1a_64(&weight_fp, sizeof(weight_fp), h);
     if (!eff_ane_tag.empty()) {
         h = fnv1a_64(eff_ane_tag.data(), eff_ane_tag.size(), h);
     }
@@ -208,7 +271,7 @@ public:
 
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
-            if (!entry.is_regular_file(ec) || entry.path().extension() != ".micache") continue;
+            if (ec || entry.is_symlink(ec) || !entry.is_regular_file(ec) || entry.path().extension() != ".micache") continue;
             uint64_t fsz = entry.file_size(ec);
             if (ec || fsz < sizeof(PrefixCacheHeader)) continue;
 
@@ -325,7 +388,7 @@ public:
                 MicacheV3Ext ext{};
                 ifs.read(reinterpret_cast<char*>(&ext), sizeof(ext));
                 cursor += sizeof(ext);
-                if (!ifs) continue;
+                if (!ifs || (ext.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) continue;
             }
             // Prevent multimodal prefix false-hits: verify prefix never splits an image span and image counts match.
             const int img_tok = model.image_token_id();
@@ -344,8 +407,8 @@ public:
                 if (cursor > fsz) continue;
             }
 
-            // Skip truncated payloads early so a damaged file never masks shorter valid checkpoints
-            if (hdr.state_bytes > fsz - cursor) continue;
+            // Skip truncated or trailing-garbage payloads early so a damaged file never masks shorter valid checkpoints
+            if (hdr.state_bytes != fsz - cursor) continue;
 
             // Fast path: all unhinted files have already been inspected and all remaining hinted files
             // have `hint_len <= fe.hint_len`, so an exact-hint match >= any pending candidate is guaranteed longest!

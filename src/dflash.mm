@@ -1708,14 +1708,10 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
             const std::string cache_path = cache_dir.empty() ? std::string() : dflash_q4_cache_path(cache_dir, fingerprint_);
             id<MTLDevice> dev = (id<MTLDevice>)ctx.device();
 
-            auto try_map_q4_cache = [&](const std::string& cpath, bool verify_payload) -> bool {
-                if (cpath.empty()) return false;
-                int cfd = ::open(cpath.c_str(), O_RDONLY);
-                if (cfd < 0) return false;
+            auto try_map_q4_cache_fd = [&](int cfd, const std::string& cpath, bool verify_payload) -> bool {
                 struct stat cst{};
                 if (::fstat(cfd, &cst) != 0 || !S_ISREG(cst.st_mode) || cst.st_size < 0 ||
                     static_cast<size_t>(cst.st_size) != cache_file_bytes) {
-                    ::close(cfd);
                     return false;
                 }
                 DFlashQ4CacheHeader ch{};
@@ -1726,12 +1722,10 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                                               static_cast<uint64_t>(q4_cursor),
                                               static_cast<uint32_t>(q4_jobs.size()),
                                               layout_hash, source_meta_hash)) {
-                    ::close(cfd);
                     return false;
                 }
                 const size_t map_len = align_up_ps(cache_file_bytes);
                 void* ptr = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, cfd, 0);
-                ::close(cfd);
                 if (ptr == MAP_FAILED) return false;
                 auto owner = std::make_shared<DFlashMmapOwner>();
                 owner->ptr = ptr;
@@ -1751,6 +1745,15 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                 q4_mmap_      = std::move(owner);
                 buf_q4_arena_ = mbuf;
                 return true;
+            };
+
+            auto try_map_q4_cache = [&](const std::string& cpath, bool verify_payload) -> bool {
+                if (cpath.empty()) return false;
+                int cfd = ::open(cpath.c_str(), O_RDONLY | O_NOFOLLOW);
+                if (cfd < 0) return false;
+                const bool ok = try_map_q4_cache_fd(cfd, cpath, verify_payload);
+                ::close(cfd);
+                return ok;
             };
 
             auto run_parallel_quantize = [&](uint8_t* dst_arena_base) {
@@ -1912,20 +1915,22 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
                             if (wr_ok && ::fsync(tfd) != 0) {
                                 wr_ok = false;
                             }
-                            ::close(tfd);
-                            tfd = -1;
                             if (wr_ok) {
                                 std::error_code ec_rn;
                                 fs::rename(tmp_path, cache_path, ec_rn);
                                 if (!ec_rn) {
                                     renamed_ok = true;
-                                    if (try_map_q4_cache(cache_path, /*verify_payload=*/false)) {
+                                    // Map directly from our already-open verified `tfd` inode before closing,
+                                    // eliminating the close-rename-reopen TOCTOU window.
+                                    if (try_map_q4_cache_fd(tfd, cache_path, /*verify_payload=*/false)) {
                                         built_cache    = true;
                                         q4_data_offset = kDFlashQ4CacheHeaderBytes;
                                         q4_mode_label  = "disk-cache MAP_SHARED built";
                                     }
                                 }
                             }
+                            ::close(tfd);
+                            tfd = -1;
                         }
                     }
                 }

@@ -2437,7 +2437,17 @@ void Qwen38Model::ensure_kv_capacity(int needed) {
 void Qwen38Model::shrink_kv_capacity(int target_cap) {
     int new_cap = std::min(max_seq_len_, std::max(target_cap, 1024));
     if (new_cap < kv_cap_) {
-        // Invalidate MTP-dependent RAM snapshots BEFORE trimming slabs so their retained pages can be freed!
+        // Preserve explicitly pinned MTP RAM snapshots (pin_priority >= 2) across reset():
+        // MTP uses a flat KV cache whose contents are relied upon by snapshots up to s.mtp_pos.
+        if (mtp_loaded_) {
+            for (const auto& s : ram_snapshots_) {
+                if (s.kv_valid && s.pin_priority >= 2 && s.mtp_pos > 0) {
+                    trim_empty_kv_slabs(1u);
+                    return;
+                }
+            }
+        }
+        // Invalidate unpinned MTP-dependent RAM snapshots BEFORE trimming slabs so their retained pages can be freed!
         invalidate_ram_snapshots_from(0, 0);
     }
     trim_empty_kv_slabs(1u);
@@ -2556,6 +2566,7 @@ void Qwen38Model::reset() {
     pos_ = 0;
     rope_delta_ = 0;
     mtp_pos_ = 0;
+    gdn_sr_step_ = 0u;
     df_kv_len_ = 0;
     df_ring_valid_from_ = 0;
     df_pending_commit_ = 0;
@@ -5582,7 +5593,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
         if (cb.error) {
             restore_gdn_from_bak();
             mtp_seeded_ = false;
-            if (dflash_loaded_ && df_cap_n[0] > 0) ++df_ring_epoch_;
+            if (dflash_loaded_ && (df_cap_n[0] > 0 || df_cap_n[1] > 0)) ++df_ring_epoch_;
             throw std::runtime_error(std::string("Metal ANE finalize half1 error: ") +
                                      [[cb.error localizedDescription] UTF8String]);
         }
@@ -9491,10 +9502,10 @@ void Qwen38Model::encode_wide_dag_attn_gdn_subdag(
                                                     static_cast<uint32_t>(sparse_kv_budget_) / QUEST_PAGE_SIZE))
             : 0u;
         const bool use_quest = (sparse_kv_budget_ > 0 && st.k_bounds != nil &&
-                                buf_wide_quest_scores_ != nil && total_pages > budget_pages &&
+                                buf_wide_quest_scores_ != nil && total_pages > budget_pages + 64u &&
                                 total_pages > QUEST_SINK_PAGES + QUEST_RECENT_PAGES &&
                                 total_pages <= QUEST_SCORE_STRIDE &&
-                                head_dim_ == 256 && num_heads_ <= num_kv_heads_ * 6);
+                                head_dim_ == 256 && num_heads_ == num_kv_heads_ * 6);
         if (use_quest) {
             const uint32_t recent_start_page = total_pages - QUEST_RECENT_PAGES;
             const uint32_t num_qb = ceil_div(M, 8u);
@@ -10196,7 +10207,9 @@ static inline uint32_t dflash_score_bigram_row(
                 dot += v_buf[r] * df_bf16_u16_to_f32(sc_u16);
             }
         }
-        out_sorted[n_valid++] = LogitCand{uval + dot, cid};
+        const float total = uval + dot;
+        if (!std::isfinite(total)) continue;
+        out_sorted[n_valid++] = LogitCand{total, cid};
     }
 
     std::sort(out_sorted, out_sorted + n_valid, [](const LogitCand& a, const LogitCand& b) {
@@ -10724,8 +10737,10 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
         int pre_pos;
         bool committed = false;
         ~WideCowGuard() {
-            if (!committed && !ops.empty()) {
-                self->kv_pool_.rollback_cow_ops(self->active_kv_pages_, ops);
+            if (!committed) {
+                if (!ops.empty()) {
+                    self->kv_pool_.rollback_cow_ops(self->active_kv_pages_, ops);
+                }
                 self->kv_pool_.truncate_seq(self->active_kv_pages_, pre_pos);
                 self->sync_page_table_gpu();
             }
@@ -11996,8 +12011,10 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         int pre_pos;
         bool committed = false;
         ~DFlashCowGuard() {
-            if (!committed && !ops.empty()) {
-                self->kv_pool_.rollback_cow_ops(self->active_kv_pages_, ops);
+            if (!committed) {
+                if (!ops.empty()) {
+                    self->kv_pool_.rollback_cow_ops(self->active_kv_pages_, ops);
+                }
                 self->kv_pool_.truncate_seq(self->active_kv_pages_, pre_pos);
                 self->sync_page_table_gpu();
             }
@@ -13326,14 +13343,13 @@ bool Qwen38Model::save_state_to_file(const std::string& path, const std::vector<
                     ~SaveFlagGuard() { flag.store(false, std::memory_order_release); }
                 } flag_guard{save_in_flight_};
 
-                // Compute fast 4-lane integrity checksum off the inference critical path
-                uint64_t ph = micache_fast_hash64(toks_copy.data(), toks_copy.size() * sizeof(int), 0x243F6A8885A308D3ull);
-                ph = micache_fast_hash64(&meta, sizeof(meta), ph);
-                if (!imgs_copy.empty()) {
-                    ph = micache_fast_hash64(imgs_copy.data(), imgs_copy.size() * sizeof(uint64_t), ph);
-                }
-                ph = micache_fast_hash64(stage_ptr, total_state, ph);
-                v3_ext.payload_hash = ph;
+                // Compute fast 4-lane integrity checksum covering header + v3_ext + tokens + meta + imgs + state
+                v3_ext.payload_hash = compute_micache_v3_hash(
+                    hdr, v3_ext,
+                    toks_copy.data(), toks_copy.size() * sizeof(int),
+                    meta,
+                    imgs_copy.empty() ? nullptr : imgs_copy.data(), imgs_copy.size() * sizeof(uint64_t),
+                    stage_ptr, total_state);
 
                 const std::string tmp_path = path_copy + "." + std::to_string(static_cast<long>(::getpid())) +
                                              "." + std::to_string(tmp_seq) + ".tmp";
@@ -14021,10 +14037,10 @@ void Qwen38Model::keep_warm() {
 bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>& out_tokens,
                                        std::vector<uint64_t>& out_image_hashes) {
     wait_pending_save();
-    int fd = ::open(path.c_str(), O_RDONLY);
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return false;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(PrefixCacheHeader))) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(PrefixCacheHeader))) {
         ::close(fd);
         return false;
     }
@@ -14096,18 +14112,23 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
         return false;
     }
     const size_t data_off = static_cast<size_t>(aligned_off);
-    if (hdr.state_bytes > file_size - data_off) {
+    if (hdr.state_bytes != file_size - data_off) {
         return false;
     }
 
-    // Verify MICACHE3 payload integrity hash BEFORE mutating any GPU/host model state!
-    if (is_v3 && (loaded_v3.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) != 0u) {
-        uint64_t ph = micache_fast_hash64(base + sizeof(PrefixCacheHeader), tok_bytes, 0x243F6A8885A308D3ull);
-        ph = micache_fast_hash64(&loaded_meta, sizeof(loaded_meta), ph);
-        if (img_count > 0) {
-            ph = micache_fast_hash64(base + img_off, img_count * sizeof(uint64_t), ph);
+    // Require and verify MICACHE3 integrity hash (header + v3_ext + tokens + meta + imgs + state)
+    // BEFORE mutating any GPU/host model state!
+    if (is_v3) {
+        if ((loaded_v3.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) {
+            std::fprintf(stderr, "[prefix_cache] Missing required MICACHE3 checksum flag in %s\n", path.c_str());
+            return false;
         }
-        ph = micache_fast_hash64(base + data_off, static_cast<size_t>(hdr.state_bytes), ph);
+        const uint64_t ph = compute_micache_v3_hash(
+            hdr, loaded_v3,
+            base + sizeof(PrefixCacheHeader), tok_bytes,
+            loaded_meta,
+            (img_count > 0) ? (base + img_off) : nullptr, img_count * sizeof(uint64_t),
+            base + data_off, static_cast<size_t>(hdr.state_bytes));
         if (ph != loaded_v3.payload_hash) {
             std::fprintf(stderr, "[prefix_cache] Checksum mismatch in %s (corrupted/truncated file)\n", path.c_str());
             return false;
@@ -14128,7 +14149,11 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
     const bool mtp_is_q4       = (hdr.reserved & 0x20000000u) != 0u;
     const uint32_t saved_mtp_pos = hdr.reserved & (is_aligned16 ? 0x0FFFFFFFu : 0x1FFFFFFFu);
     const int saved_mtp_bits   = mtp_is_q ? (mtp_is_q4 ? 4 : 8) : 16;
-    if ((has_mtp_payload || has_df_payload) && saved_mtp_pos > static_cast<uint32_t>(max_seq_len_)) {
+    if ((has_mtp_payload || has_df_payload) &&
+        (saved_mtp_pos > hdr.pos || saved_mtp_pos > static_cast<uint32_t>(max_seq_len_))) {
+        return false;
+    }
+    if (is_v3 && has_df_payload && loaded_v3.df_ring_valid_from > hdr.pos) {
         return false;
     }
     if (mtp_loaded_ != has_mtp_payload) {
@@ -14287,6 +14312,7 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
 
     pos_ = static_cast<int>(hdr.pos);
     rope_delta_ = loaded_rope_delta;
+    gdn_sr_step_ = 0u;
     for (int i = 0; i < num_layers_; ++i) states_[i].quest_built_pages = 0;
     cur_mrope_buf_ = nil;
     cur_vis_count_ = 0;

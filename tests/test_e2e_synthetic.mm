@@ -609,6 +609,137 @@ static bool test_tokenizer_e2e(const std::string& model_dir) {
     return true;
 }
 
+static bool test_cache_integrity_and_reset_determinism(MetalContext& ctx, const std::string& model_dir,
+                                                       const std::string& tmp_root) {
+    Qwen38Model m(ctx, model_dir, /*max_seq=*/512, /*mtp_dir=*/"off", /*mtp_depth=*/0,
+                  /*enable_pld=*/false, /*ane_models_dir=*/"off", /*ane_tag=*/"auto",
+                  /*kv_bits=*/8, /*ane_share_layers=*/0, /*sparse_kv_budget=*/0,
+                  /*dflash_dir=*/"off", /*ane_rows=*/64);
+
+    // 1. Bit-exact determinism across reset() (verifies gdn_sr_step_ & all state reset cleanly)
+    std::vector<int> prompt(40);
+    for (int i = 0; i < 40; ++i) prompt[static_cast<size_t>(i)] = 17 + (i * 43) % 1900;
+    int am1 = -1;
+    (void)m.forward(prompt.data(), 36, &am1);
+    const float* lg1 = nullptr;
+    for (int t = 36; t < 40; ++t) lg1 = m.forward(&prompt[static_cast<size_t>(t)], 1, &am1);
+    std::vector<float> run1(lg1, lg1 + TinyCfg::VOCAB);
+
+    m.reset();
+    int am2 = -1;
+    (void)m.forward(prompt.data(), 36, &am2);
+    const float* lg2 = nullptr;
+    for (int t = 36; t < 40; ++t) lg2 = m.forward(&prompt[static_cast<size_t>(t)], 1, &am2);
+    const float det_diff = max_abs_diff(run1, lg2);
+    CHECK(det_diff == 0.0f && am1 == am2,
+          "reset() determinism broken: max_diff=%.8f, argmax %d vs %d", det_diff, am1, am2);
+
+    // 2. Save valid MICACHE3 checkpoint and test all corruption/security rejections
+    const std::string cdir = tmp_root + "/tamper";
+    fs::create_directories(cdir);
+    const std::string valid_path = cdir + "/valid.micache";
+    CHECK(m.save_state_to_file(valid_path, prompt, {}), "save_state_to_file failed");
+    m.wait_pending_save();
+
+    std::vector<uint8_t> raw;
+    {
+        std::ifstream ifs(valid_path, std::ios::binary | std::ios::ate);
+        CHECK(ifs.good(), "Failed to read valid.micache");
+        const auto sz = static_cast<size_t>(ifs.tellg());
+        raw.resize(sz);
+        ifs.seekg(0);
+        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(sz));
+        CHECK(ifs.good(), "Failed to slurp valid.micache");
+    }
+
+    auto write_buf = [](const std::string& p, const std::vector<uint8_t>& buf) {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    };
+
+    const int pos_before = m.position();
+    std::vector<int> dummy_toks;
+    std::vector<uint64_t> dummy_imgs;
+
+    // (a) 1-bit flip in PrefixCacheHeader::reserved
+    {
+        auto bad = raw;
+        bad[offsetof(PrefixCacheHeader, reserved)] ^= 0x01u;
+        const std::string p = cdir + "/bad_hdr.micache";
+        write_buf(p, bad);
+        CHECK(!m.load_state_from_file(p, dummy_toks, dummy_imgs),
+              "Header reserved 1-bit flip was NOT rejected!");
+    }
+    // (b) Clearing MICACHE_V3_FLAG_HAS_CHECKSUM in MicacheV3Ext
+    {
+        auto bad = raw;
+        const size_t v3_off = sizeof(PrefixCacheHeader) + prompt.size() * sizeof(int) + sizeof(MultimodalCacheMeta);
+        MicacheV3Ext ext{};
+        std::memcpy(&ext, bad.data() + v3_off, sizeof(ext));
+        ext.flags &= ~MICACHE_V3_FLAG_HAS_CHECKSUM;
+        std::memcpy(bad.data() + v3_off, &ext, sizeof(ext));
+        const std::string p = cdir + "/bad_nochecksum.micache";
+        write_buf(p, bad);
+        CHECK(!m.load_state_from_file(p, dummy_toks, dummy_imgs),
+              "MICACHE3 without HAS_CHECKSUM flag was NOT rejected!");
+    }
+    // (c) 1-bit flip in GPU state payload
+    {
+        auto bad = raw;
+        bad.back() ^= 0x80u;
+        const std::string p = cdir + "/bad_payload.micache";
+        write_buf(p, bad);
+        CHECK(!m.load_state_from_file(p, dummy_toks, dummy_imgs),
+              "Payload 1-bit flip was NOT rejected!");
+    }
+    // (d) Trailing garbage byte
+    {
+        auto bad = raw;
+        bad.push_back(0x42u);
+        const std::string p = cdir + "/bad_trailing.micache";
+        write_buf(p, bad);
+        CHECK(!m.load_state_from_file(p, dummy_toks, dummy_imgs),
+              "Trailing garbage byte was NOT rejected!");
+    }
+    // (e) Symlink rejection (O_NOFOLLOW)
+    {
+        const std::string sym = cdir + "/symlink.micache";
+        fs::create_symlink(valid_path, sym);
+        CHECK(!m.load_state_from_file(sym, dummy_toks, dummy_imgs),
+              "Symlink .micache was NOT rejected!");
+    }
+    CHECK(m.position() == pos_before, "Failed loads mutated live model position (%d -> %d)", pos_before, m.position());
+
+    // 3. Same-size weight shard byte-edit invalidates compute_model_hash
+    {
+        const std::string wdir = tmp_root + "/weight_fp_test";
+        fs::create_directories(wdir);
+        const std::string st_copy = wdir + "/model.safetensors";
+        fs::copy_file(model_dir + "/model.safetensors", st_copy);
+        ModelInfo mi_copy = m.info();
+        mi_copy.model_dir = wdir;
+        const uint64_t h_before = compute_model_hash(mi_copy);
+        // Flip 1 byte in the middle of the shard without changing file size!
+        const uint64_t fsz = fs::file_size(st_copy);
+        {
+            std::fstream fs_rw(st_copy, std::ios::in | std::ios::out | std::ios::binary);
+            fs_rw.seekg(static_cast<std::streamoff>(fsz / 2));
+            char b = 0;
+            fs_rw.read(&b, 1);
+            b ^= 0x5A;
+            fs_rw.seekp(static_cast<std::streamoff>(fsz / 2));
+            fs_rw.write(&b, 1);
+        }
+        CHECK(fs::file_size(st_copy) == fsz, "File size unexpectedly changed");
+        const uint64_t h_after = compute_model_hash(mi_copy);
+        CHECK(h_before != h_after, "Same-size weight byte edit failed to invalidate compute_model_hash!");
+    }
+
+    std::printf("    Determinism diff=%.6f, 5/5 MICACHE3 tamper rejections, weight-content hash invalidation OK\n",
+                det_diff);
+    return true;
+}
+
 int main() {
     std::printf("=== End-to-End Synthetic Qwen3.8 Engine Suite ===\n");
     TempDirGuard tmp;
@@ -660,6 +791,9 @@ int main() {
         });
         run_test("5. Native Tokenizer E2E (round-trip, NFC, chat template, breakpoints)", [&]() {
             return test_tokenizer_e2e(model_dir);
+        });
+        run_test("6. MICACHE3 tamper rejection, weight fingerprint, and reset() determinism", [&]() {
+            return test_cache_integrity_and_reset_determinism(ctx, model_dir, tmp.path);
         });
     }
 

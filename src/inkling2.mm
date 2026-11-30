@@ -2192,16 +2192,34 @@ bool Inkling2Model::save_state_to_file(const std::string& path, const std::vecto
 }
 
 bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<int>& out_tokens) {
-    namespace fs = std::filesystem;
-    std::error_code ec_sz;
-    uintmax_t file_sz = fs::file_size(path, ec_sz);
-    if (ec_sz || file_sz < sizeof(PrefixCacheHeader)) return false;
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } fd_guard{fd};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(PrefixCacheHeader))) {
+        return false;
+    }
+    const uint64_t file_sz = static_cast<uint64_t>(st.st_size);
+    auto read_all = [&](void* dst, size_t nbytes) -> bool {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t r = ::read(fd, p + done, nbytes - done);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            done += static_cast<size_t>(r);
+        }
+        return true;
+    };
 
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return false;
     PrefixCacheHeader hdr{};
-    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!ifs || std::memcmp(hdr.magic, "MICACHE1", 8) != 0) return false;
+    if (!read_all(&hdr, sizeof(hdr)) || std::memcmp(hdr.magic, "MICACHE1", 8) != 0) return false;
     if (hdr.model_hash != compute_model_hash(info_)) return false;
     if (hdr.pos == 0u || hdr.pos > static_cast<uint32_t>(max_seq_len_)) return false;
 
@@ -2233,17 +2251,15 @@ bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<in
 
     if (expected_state == 0 || hdr.state_bytes != expected_state) return false;
     const uint64_t tok_bytes = static_cast<uint64_t>(hdr.pos) * sizeof(int);
-    const uint64_t rem_after_hdr = static_cast<uint64_t>(file_sz) - sizeof(PrefixCacheHeader);
-    if (tok_bytes > rem_after_hdr || hdr.state_bytes > rem_after_hdr - tok_bytes) return false;
+    const uint64_t rem_after_hdr = file_sz - sizeof(PrefixCacheHeader);
+    if (tok_bytes > rem_after_hdr || hdr.state_bytes != rem_after_hdr - tok_bytes) return false;
 
     std::vector<int> loaded_tokens(hdr.pos);
-    ifs.read(reinterpret_cast<char*>(loaded_tokens.data()), static_cast<std::streamsize>(tok_bytes));
-    if (!ifs) return false;
+    if (!read_all(loaded_tokens.data(), static_cast<size_t>(tok_bytes))) return false;
 
     @autoreleasepool {
         id<MTLBuffer> stage = ctx_.alloc_shared(hdr.state_bytes);
-        ifs.read(reinterpret_cast<char*>([stage contents]), static_cast<std::streamsize>(hdr.state_bytes));
-        if (!ifs) return false;
+        if (!read_all([stage contents], static_cast<size_t>(hdr.state_bytes))) return false;
 
         id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
