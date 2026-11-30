@@ -9339,6 +9339,8 @@ kernel void bitscreen_quant_x(
 
     float tot_sq = 0.0f;
     for (uint s = 0u; s < bs_nsg; ++s) tot_sq += smem[s];
+    // Prevent WAR hazard: all simdgroups must finish reading smem[] before any overwrites it with sg_pc below
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float rms = sqrt(tot_sq * (1.0f / float(bs_d))) + 1e-6f;
     float inv_clip = 1.0f / (3.5f * rms);
 
@@ -10875,7 +10877,7 @@ inline void unified_attn_p1_impl(
                         v1 *= sigmoid_f32(zv.y);
                     }
                     if ((p.flags & UATTN_FLAG_OUT_F16) != 0u) {
-                        *(device half2*)((device half*)Out_or_PartO + row_off + col) = half2(half(v0), half(v1));
+                        *(device half2*)((device half*)Out_or_PartO + row_off + col) = clamp_f16x2(float2(v0, v1));
                     } else {
                         *(device float2*)((device float*)Out_or_PartO + row_off + col) = float2(v0, v1);
                     }
@@ -10888,7 +10890,7 @@ inline void unified_attn_p1_impl(
                     const uint col = sg * D_SUB + di * 8u + fn;
                     const float v0 = O_acc[qi][di].thread_elements()[0] * inv_l;
                     const float v1 = O_acc[qi][di].thread_elements()[1] * inv_l;
-                    *(device half2*)(po_dst + col) = half2(half(v0), half(v1));
+                    *(device half2*)(po_dst + col) = clamp_f16x2(float2(v0, v1));
                 }
             }
         }
@@ -11420,7 +11422,7 @@ kernel void mometal_unified_attn_p1_2d(
                         v1 *= sigmoid_f32(zv.y);
                     }
                     if ((p.flags & UATTN_FLAG_OUT_F16) != 0u) {
-                        *(device half2*)((device half*)Out_or_PartO + row_off + col) = half2(half(v0), half(v1));
+                        *(device half2*)((device half*)Out_or_PartO + row_off + col) = clamp_f16x2(float2(v0, v1));
                     } else {
                         *(device float2*)((device float*)Out_or_PartO + row_off + col) = float2(v0, v1);
                     }
@@ -11433,7 +11435,7 @@ kernel void mometal_unified_attn_p1_2d(
                     const uint col = sg_d * D_SUB + di * 8u + fn;
                     const float v0 = O_acc[di].thread_elements()[0] * inv_l;
                     const float v1 = O_acc[di].thread_elements()[1] * inv_l;
-                    *(device half2*)(po_dst + col) = half2(half(v0), half(v1));
+                    *(device half2*)(po_dst + col) = clamp_f16x2(float2(v0, v1));
                 }
             }
         }
@@ -11818,6 +11820,9 @@ inline void unified_attn_p1_2d_bq48_impl(
     threadgroup half*  sRed2  = sRed0 + 2u * (BQ * BK);
     threadgroup half*  sP     = (threadgroup half*)(sArena + SKV_U4 + SRED_U4);
     threadgroup float* sAlpha = (threadgroup float*)(sArena + SKV_U4 + SRED_U4 + SP_U4);
+    // Disjoint 16B-aligned dead-slot broadcast buffers (zero WAR hazard vs sAlpha, zero extra barriers)
+    threadgroup float* sFlush = (threadgroup float*)sRed0;
+    threadgroup float* sInvL  = (threadgroup float*)sRed1;
 
     const uint qid = lane >> 2;
     const uint fm  = (qid & 4u) + ((lane >> 1) & 3u);
@@ -11958,8 +11963,8 @@ inline void unified_attn_p1_2d_bq48_impl(
                             const half hs = half(al);
                             #pragma clang loop unroll(full)
                             for (uint di = 0u; di < N_D8; ++di) {
-                                O_h[qi][di].thread_elements()[0] = (al == 0.0f) ? 0.0h : (O_h[qi][di].thread_elements()[0] * hs);
-                                O_h[qi][di].thread_elements()[1] = (al == 0.0f) ? 0.0h : (O_h[qi][di].thread_elements()[1] * hs);
+                                O_h[qi][di].thread_elements()[0] = (hs == 0.0h) ? 0.0h : (O_h[qi][di].thread_elements()[0] * hs);
+                                O_h[qi][di].thread_elements()[1] = (hs == 0.0h) ? 0.0h : (O_h[qi][di].thread_elements()[1] * hs);
                             }
                         }
                     }
@@ -11986,12 +11991,12 @@ inline void unified_attn_p1_2d_bq48_impl(
                             const float mc = m_ref[qi];
                             const float mf = m_fl[qi];
                             if (mc == -INFINITY) {
-                                sAlpha[r] = 1.0f;
+                                sFlush[r] = 1.0f;
                             } else if (mf == -INFINITY) {
-                                sAlpha[r] = 0.0f;
+                                sFlush[r] = 0.0f;
                                 m_fl[qi]  = mc;
                             } else {
-                                sAlpha[r] = exp2(mf - mc);
+                                sFlush[r] = exp2(mf - mc);
                                 m_fl[qi]  = mc;
                             }
                         }
@@ -12000,7 +12005,7 @@ inline void unified_attn_p1_2d_bq48_impl(
                     if (qg_active) {
                         #pragma clang loop unroll(full)
                         for (uint qi = 0u; qi < N_Q8; ++qi) {
-                            const float fl = sAlpha[sg_q * 16u + qi * 8u + fm];
+                            const float fl = sFlush[sg_q * 16u + qi * 8u + fm];
                             #pragma clang loop unroll(full)
                             for (uint di = 0u; di < N_D8; ++di) {
                                 const float p0 = (fl == 0.0f) ? 0.0f : (O_f[qi][di].thread_elements()[0] * fl);
@@ -12234,8 +12239,8 @@ inline void unified_attn_p1_2d_bq48_impl(
                         const half hs = half(al);
                         #pragma clang loop unroll(full)
                         for (uint di = 0u; di < N_D8; ++di) {
-                            O_h[qi][di].thread_elements()[0] = (al == 0.0f) ? 0.0h : (O_h[qi][di].thread_elements()[0] * hs);
-                            O_h[qi][di].thread_elements()[1] = (al == 0.0f) ? 0.0h : (O_h[qi][di].thread_elements()[1] * hs);
+                            O_h[qi][di].thread_elements()[0] = (hs == 0.0h) ? 0.0h : (O_h[qi][di].thread_elements()[0] * hs);
+                            O_h[qi][di].thread_elements()[1] = (hs == 0.0h) ? 0.0h : (O_h[qi][di].thread_elements()[1] * hs);
                         }
                     }
                 }
@@ -12262,12 +12267,12 @@ inline void unified_attn_p1_2d_bq48_impl(
                         const float mc = m_ref[qi];
                         const float mf = m_fl[qi];
                         if (mc == -INFINITY) {
-                            sAlpha[r] = 1.0f;
+                            sFlush[r] = 1.0f;
                         } else if (mf == -INFINITY) {
-                            sAlpha[r] = 0.0f;
+                            sFlush[r] = 0.0f;
                             m_fl[qi]  = mc;
                         } else {
-                            sAlpha[r] = exp2(mf - mc);
+                            sFlush[r] = exp2(mf - mc);
                             m_fl[qi]  = mc;
                         }
                     }
@@ -12276,7 +12281,7 @@ inline void unified_attn_p1_2d_bq48_impl(
                 if (qg_active) {
                     #pragma clang loop unroll(full)
                     for (uint qi = 0u; qi < N_Q8; ++qi) {
-                        const float fl = sAlpha[sg_q * 16u + qi * 8u + fm];
+                        const float fl = sFlush[sg_q * 16u + qi * 8u + fm];
                         #pragma clang loop unroll(full)
                         for (uint di = 0u; di < N_D8; ++di) {
                             const float p0 = (fl == 0.0f) ? 0.0f : (O_f[qi][di].thread_elements()[0] * fl);
@@ -12302,12 +12307,12 @@ inline void unified_attn_p1_2d_bq48_impl(
                 const float mc = m_ref[qi];
                 const float mf = m_fl[qi];
                 if (mc == -INFINITY) {
-                    sAlpha[r] = 1.0f;
+                    sFlush[r] = 1.0f;
                 } else if (mf == -INFINITY) {
-                    sAlpha[r] = 0.0f;
+                    sFlush[r] = 0.0f;
                     m_fl[qi]  = mc;
                 } else {
-                    sAlpha[r] = exp2(mf - mc);
+                    sFlush[r] = exp2(mf - mc);
                     m_fl[qi]  = mc;
                 }
             }
@@ -12316,7 +12321,7 @@ inline void unified_attn_p1_2d_bq48_impl(
         if (qg_active) {
             #pragma clang loop unroll(full)
             for (uint qi = 0u; qi < N_Q8; ++qi) {
-                const float fl = sAlpha[sg_q * 16u + qi * 8u + fm];
+                const float fl = sFlush[sg_q * 16u + qi * 8u + fm];
                 #pragma clang loop unroll(full)
                 for (uint di = 0u; di < N_D8; ++di) {
                     const float p0 = (fl == 0.0f) ? 0.0f : (O_f[qi][di].thread_elements()[0] * fl);
@@ -12326,7 +12331,6 @@ inline void unified_attn_p1_2d_bq48_impl(
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (sg_d == 0u && fn == 0u && qg_active) {
@@ -12335,7 +12339,7 @@ inline void unified_attn_p1_2d_bq48_impl(
             const uint r     = sg_q * 16u + qi * 8u + fm;
             const uint q_row = q_row_base + r;
             const bool valid_l = (row_sum[qi] > 0.0f && m_ref[qi] > -INFINITY);
-            sAlpha[r] = valid_l ? (1.0f / row_sum[qi]) : 0.0f;
+            sInvL[r] = valid_l ? (1.0f / row_sum[qi]) : 0.0f;
             if (p.num_splits > 1u && q_row < total_q_rows) {
                 const uint qt = q_row / GQA_RATIO;
                 const uint qh = kv_h * GQA_RATIO + (q_row % GQA_RATIO);
@@ -12354,7 +12358,7 @@ inline void unified_attn_p1_2d_bq48_impl(
             if (q_row < total_q_rows) {
                 const uint qt     = q_row / GQA_RATIO;
                 const uint qh     = kv_h * GQA_RATIO + (q_row % GQA_RATIO);
-                const float inv_l = sAlpha[r];
+                const float inv_l = sInvL[r];
                 if (p.num_splits == 1u) {
                     const ulong row_off = ((ulong)qt * p.num_q_heads + qh) * D;
                     #pragma clang loop unroll(full)
@@ -12897,13 +12901,13 @@ inline void unified_attn_p1_m1_reg_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Step 2d: Lazy rescale FP32 O_acc + accumulate P @ V (ki OUTER, di INNER)
+            // Step 2d: Lazy rescale FP32 O_acc (exact al==0 zero-guard!) + accumulate P @ V (ki OUTER, di INNER)
             const float al = sAlpha[fm];
             if (simd_any(al != 1.0f)) {
                 #pragma clang loop unroll(full)
                 for (uint di = 0u; di < N_D8; ++di) {
-                    O_acc[di].thread_elements()[0] *= al;
-                    O_acc[di].thread_elements()[1] *= al;
+                    O_acc[di].thread_elements()[0] = (al == 0.0f) ? 0.0f : (O_acc[di].thread_elements()[0] * al);
+                    O_acc[di].thread_elements()[1] = (al == 0.0f) ? 0.0f : (O_acc[di].thread_elements()[1] * al);
                 }
             }
             #pragma clang loop unroll(full)
@@ -12921,11 +12925,12 @@ inline void unified_attn_p1_m1_reg_impl(
     }
     } // end fast_paged_causal / generic else
 
-    // 3. Epilogue: broadcast 1/l via dead sAlpha[0..7] + write Part_LSE / Part_O or gated Out
+    // 3. Epilogue: broadcast 1/l via dead 16B-aligned sRed0 (disjoint from sAlpha -> zero WAR hazard!)
+    threadgroup float* sInvL = (threadgroup float*)sRed0;
     if (sg == 0u && fn == 0u) {
         const uint q_row = q_row_base + fm;
         const bool valid_l = (row_sum > 0.0f && m_ref > -INFINITY);
-        sAlpha[fm] = valid_l ? (1.0f / row_sum) : 0.0f;
+        sInvL[fm] = valid_l ? (1.0f / row_sum) : 0.0f;
         if (p.num_splits > 1u && q_row < total_q_rows) {
             const uint qt = q_row / GQA_RATIO;
             const uint qh = kv_h * GQA_RATIO + (q_row % GQA_RATIO);
@@ -12939,7 +12944,7 @@ inline void unified_attn_p1_m1_reg_impl(
     if (q_row < total_q_rows) {
         const uint qt     = q_row / GQA_RATIO;
         const uint qh     = kv_h * GQA_RATIO + (q_row % GQA_RATIO);
-        const float inv_l = sAlpha[fm];
+        const float inv_l = sInvL[fm];
         if (p.num_splits == 1u) {
             const ulong row_off = ((ulong)qt * p.num_q_heads + qh) * D;
             #pragma clang loop unroll(full)
@@ -13037,13 +13042,14 @@ kernel void mometal_unified_attn_combine_p2(
         threadgroup float sRed4[4];
         threadgroup float sW[128];
 
-        const float lse = (tid < p.num_splits) ? Part_LSE[slot_base + tid] : -INFINITY;
+        const float raw_lse = (tid < p.num_splits) ? Part_LSE[slot_base + tid] : -INFINITY;
+        const float lse = isfinite(raw_lse) ? raw_lse : -INFINITY;
         const float sg_max = simd_max(lse);
         if (lane == 0u) sRed4[sg] = sg_max;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float g_max = max(max(sRed4[0], sRed4[1]), max(sRed4[2], sRed4[3]));
 
-        const float w = (tid < p.num_splits && g_max > -INFINITY && lse > -INFINITY)
+        const float w = (tid < p.num_splits && isfinite(g_max) && isfinite(lse))
             ? exp2(lse - g_max) : 0.0f;
         const float sg_sum = simd_sum(w);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -13069,7 +13075,7 @@ kernel void mometal_unified_attn_combine_p2(
                 acc.y *= sigmoid_f32(zv.y);
             }
             if ((p.flags & UATTN_FLAG_OUT_F16) != 0u) {
-                *(device half2*)((device half*)Out + out_base + d2) = half2(acc);
+                *(device half2*)((device half*)Out + out_base + d2) = clamp_f16x2(acc);
             } else {
                 *(device float2*)((device float*)Out + out_base + d2) = acc;
             }
@@ -13085,7 +13091,7 @@ kernel void mometal_unified_attn_combine_p2(
                     acc *= sigmoid_f32(Z_gate[out_base + d]);
                 }
                 if ((p.flags & UATTN_FLAG_OUT_F16) != 0u) {
-                    ((device half*)Out)[out_base + d] = half(acc);
+                    ((device half*)Out)[out_base + d] = clamp_f16(acc);
                 } else {
                     ((device float*)Out)[out_base + d] = acc;
                 }
@@ -13099,9 +13105,9 @@ kernel void mometal_unified_attn_combine_p2(
             float o_acc = 0.0f;
             for (uint s = 0u; s < p.num_splits; ++s) {
                 const float lse = Part_LSE[slot_base + s];
-                if (lse > -INFINITY) {
+                if (isfinite(lse)) {
                     const float m_new = max(m_acc, lse);
-                    const float alpha = (m_acc > -INFINITY) ? exp2(m_acc - m_new) : 0.0f;
+                    const float alpha = isfinite(m_acc) ? exp2(m_acc - m_new) : 0.0f;
                     const float w     = exp2(lse - m_new);
                     o_acc = fma(o_acc, alpha, w * float(Part_O[(slot_base + s) * HEAD_DIM + d]));
                     l_acc = fma(l_acc, alpha, w);
@@ -13113,7 +13119,7 @@ kernel void mometal_unified_attn_combine_p2(
                 res *= sigmoid_f32(Z_gate[out_base + d]);
             }
             if ((p.flags & UATTN_FLAG_OUT_F16) != 0u) {
-                ((device half*)Out)[out_base + d] = half(res);
+                ((device half*)Out)[out_base + d] = clamp_f16(res);
             } else {
                 ((device float*)Out)[out_base + d] = res;
             }

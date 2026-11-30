@@ -683,15 +683,24 @@ int main(int argc, char** argv) {
                 int64_t argmax_in_ref5 = 0;
 
                 auto score_logits = [&](const float* logits, int target_tok) {
-                    float max_l = logits[0];
-                    int argmax_id = 0;
-                    for (int v = 1; v < V; ++v) {
+                    float max_l = -std::numeric_limits<float>::infinity();
+                    int argmax_id = -1;
+                    for (int v = 0; v < V; ++v) {
+                        if (!std::isfinite(logits[v])) {
+                            throw std::runtime_error("eval-ppl: non-finite logit (NaN/Inf) at vocab index " + std::to_string(v));
+                        }
                         if (logits[v] > max_l) { max_l = logits[v]; argmax_id = v; }
                     }
                     double sum_exp = 0.0;
                     for (int v = 0; v < V; ++v) sum_exp += std::exp(static_cast<double>(logits[v] - max_l));
                     double lse = static_cast<double>(max_l) + std::log(sum_exp);
+                    if (!std::isfinite(lse)) {
+                        throw std::runtime_error("eval-ppl: non-finite log-sum-exp");
+                    }
                     double nll = lse - static_cast<double>(logits[target_tok]);
+                    if (!std::isfinite(nll)) {
+                        throw std::runtime_error("eval-ppl: non-finite NLL");
+                    }
                     total_nll += nll;
                     ++total_scored;
 
@@ -733,6 +742,9 @@ int main(int argc, char** argv) {
                         }
                         int better = 0;
                         float r0_l = logits[r.top5[0]];
+                        if (!std::isfinite(r0_l)) {
+                            throw std::runtime_error("eval-ppl: non-finite reference top-1 logit");
+                        }
                         for (int v = 0; v < V; ++v) if (logits[v] > r0_l) { if (++better >= 5) break; }
                         if (better < 5) ++top5_match;
 
@@ -747,6 +759,9 @@ int main(int argc, char** argv) {
                         double q_tail = std::max(1e-12, 1.0 - q_sum);
                         double p_tail = static_cast<double>(r.p_tail);
                         if (p_tail > 1e-12) kl += p_tail * (std::log(p_tail) - std::log(q_tail));
+                        if (!std::isfinite(kl)) {
+                            throw std::runtime_error("eval-ppl: non-finite KL divergence");
+                        }
                         kl = std::max(0.0, kl);
                         total_kl += kl;
                         kl_vals.push_back(kl);

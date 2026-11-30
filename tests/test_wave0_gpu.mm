@@ -261,31 +261,35 @@ Q4HostMat make_q4_mat(uint32_t N, uint32_t K, uint64_t seed, bool include_huge_s
 // ============================================================================
 
 bool test_compile_all_shaders(GpuCtx& g) {
+    const bool has_apple9 = [g.dev supportsFamily:MTLGPUFamilyApple9];
     struct Target { const char* name; bool use_m31; };
     const Target targets[] = {
         {"common.metal",   false},
         {"qwen38.metal",   false},
         {"dflash.metal",   false},
+        {"vision.metal",   false},
         {"vision.metal",   true},
         {"inkling2.metal", false},
     };
-    id<MTLLibrary> libs[5] = {nil, nil, nil, nil, nil};
-    for (int i = 0; i < 5; ++i) {
+    id<MTLLibrary> libs[6] = {nil, nil, nil, nil, nil, nil};
+    for (int i = 0; i < 6; ++i) {
         const auto& t = targets[i];
+        if (t.use_m31 && !has_apple9) continue;
         double ms = 0.0;
         std::string err;
         const std::string full = g.shader_dir + "/" + t.name;
         id<MTLLibrary> lib = compile_metal_file(g.dev, full, t.use_m31, ms, err);
-        std::printf("    compile %-15s (MTLMathModeRelaxed): %s (%.1f ms)\n",
-                    t.name, lib ? "OK" : "FAIL", ms);
-        CHECK(lib != nil, "shader %s failed to compile: %s", t.name, err.c_str());
+        std::printf("    compile %-15s (%s, MTLMathModeRelaxed): %s (%.1f ms)\n",
+                    t.name, t.use_m31 ? "m3.1" : "m3.0", lib ? "OK" : "FAIL", ms);
+        CHECK(lib != nil, "shader %s (%s) failed to compile: %s",
+              t.name, t.use_m31 ? "m3.1" : "m3.0", err.c_str());
         libs[i] = lib;
     }
     g.lib_common   = libs[0];
     g.lib_qwen38   = libs[1];
     g.lib_dflash   = libs[2];
-    g.lib_vision   = libs[3];
-    g.lib_inkling2 = libs[4];
+    g.lib_vision   = has_apple9 ? libs[4] : libs[3];
+    g.lib_inkling2 = libs[5];
     return true;
 }
 

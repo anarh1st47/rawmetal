@@ -3789,7 +3789,10 @@ __attribute__((always_inline)) inline void qwen_hier_flush_qsub(
         for (uint j = 0; j < 8u; j++) {
             uint c = dq * 64u + 8u * j + fn;
             float2 cv = float2(float(Oq[j].thread_elements()[0]), float(Oq[j].thread_elements()[1]));
-            float2 vv = first_chunk ? (cv * ac) : fma(*(const device float2*)(og + c), float2(ag), cv * ac);
+            float2 scaled_cv = (ac == 0.0f) ? float2(0.0f) : (cv * ac);
+            float2 vv = first_chunk
+                ? scaled_cv
+                : ((ag == 0.0f) ? scaled_cv : fma(*(const device float2*)(og + c), float2(ag), scaled_cv));
             float2 gv = *(const device float2*)(gp + c);
             *(device half2*)(op + c) = half2(f32_to_f16_clamped((vv.x * inv_l) * sigmoid_f32(gv.x)),
                                              f32_to_f16_clamped((vv.y * inv_l) * sigmoid_f32(gv.y)));
@@ -3799,8 +3802,11 @@ __attribute__((always_inline)) inline void qwen_hier_flush_qsub(
         for (uint j = 0; j < 8u; j++) {
             uint c = dq * 64u + 8u * j + fn;
             float2 cv = float2(float(Oq[j].thread_elements()[0]), float(Oq[j].thread_elements()[1]));
+            float2 scaled_cv = (ac == 0.0f) ? float2(0.0f) : (cv * ac);
             device float2* ogp = (device float2*)(og + c);
-            *ogp = first_chunk ? (cv * ac) : fma(*ogp, float2(ag), cv * ac);
+            *ogp = first_chunk
+                ? scaled_cv
+                : ((ag == 0.0f) ? scaled_cv : fma(*ogp, float2(ag), scaled_cv));
         }
     }
 }

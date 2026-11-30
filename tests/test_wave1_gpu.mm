@@ -533,24 +533,29 @@ bool test_compile_all_and_binary_archive(
     __strong id<MTLLibrary>& lib_qwen38,
     __strong id<MTLLibrary>& lib_dflash
 ) {
+    const bool has_apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
     struct ShaderSpec {
         const char* filename;
         bool use_m31;
     };
-    const ShaderSpec specs[5] = {
+    const ShaderSpec specs[6] = {
         {"common.metal",   false},
         {"qwen38.metal",   false},
         {"dflash.metal",   false},
+        {"vision.metal",   false},
         {"vision.metal",   true},
         {"inkling2.metal", false},
     };
-    id<MTLLibrary> libs[5] = {nil, nil, nil, nil, nil};
-    for (int i = 0; i < 5; ++i) {
+    id<MTLLibrary> libs[6] = {nil, nil, nil, nil, nil, nil};
+    for (int i = 0; i < 6; ++i) {
+        if (specs[i].use_m31 && !has_apple9) continue;
         double ms = 0.0;
         std::string err;
         libs[i] = compile_metal_file(dev, shader_dir + "/" + specs[i].filename, specs[i].use_m31, ms, err);
-        CHECK(libs[i] != nil, "Compile failed for %s: %s", specs[i].filename, err.c_str());
-        std::printf("    compile %-15s (MTLMathModeRelaxed): OK (%.1f ms)\n", specs[i].filename, ms);
+        CHECK(libs[i] != nil, "Compile failed for %s (%s): %s",
+              specs[i].filename, specs[i].use_m31 ? "m3.1" : "m3.0", err.c_str());
+        std::printf("    compile %-15s (%s, MTLMathModeRelaxed): OK (%.1f ms)\n",
+                    specs[i].filename, specs[i].use_m31 ? "m3.1" : "m3.0", ms);
     }
     lib_common = libs[0];
     lib_qwen38 = libs[1];

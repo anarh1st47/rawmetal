@@ -305,6 +305,10 @@ def _full_vocab_exact_kl(ref_logits, eval_logits):
     """Exact FP64 full-vocab KL(P_ref || Q_eval) with zero top-K tail lumping."""
     if len(ref_logits) != len(eval_logits) or not ref_logits:
         raise ValueError("Logit vocabulary sizes do not match for full-vocab KL")
+    if not all(math.isfinite(x) for x in ref_logits):
+        raise ValueError("Non-finite (NaN/Inf) logit encountered in reference logits")
+    if not all(math.isfinite(x) for x in eval_logits):
+        raise ValueError("Non-finite (NaN/Inf) logit encountered in eval logits")
     max_r = max(ref_logits)
     max_q = max(eval_logits)
     sum_r = sum(math.exp(x - max_r) for x in ref_logits)
@@ -322,6 +326,8 @@ def _full_vocab_exact_kl(ref_logits, eval_logits):
         diff = abs(r - q)
         if diff > max_abs_diff:
             max_abs_diff = diff
+    if not (math.isfinite(kl) and math.isfinite(max_abs_diff)):
+        raise ValueError(f"Non-finite KL/diff computed: kl={kl}, max_abs_diff={max_abs_diff}")
     return max(0.0, kl), max_abs_diff
 
 

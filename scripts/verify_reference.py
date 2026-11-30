@@ -2,6 +2,7 @@
 """Compare mometal top logits & argmax directly against MLX (Qwen3.8) or MTPLX (Inkling 2 Mini)."""
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -107,12 +108,22 @@ def main():
     print("mometal   argmax:", mi["gpu_argmax"], "top5:", mi["top"][:5])
     print("reference argmax:", ref["argmax"], "top5:", ref["top"][:5])
     mi_map = dict(mi["top"])
-    diffs = [abs(mi_map[i] - v) for i, v in ref["top"][:5] if i in mi_map]
-    max_diff = max(diffs) if diffs else float("inf")
-    argmax_ok = (mi["gpu_argmax"] == ref["argmax"])
-    diff_ok = (len(diffs) > 0) and (max_diff <= max_diff_limit)
+    ref_top5 = ref["top"][:5]
+    finite_ok = (
+        all(math.isfinite(v) for _, v in mi["top"])
+        and all(math.isfinite(v) for _, v in ref_top5)
+    )
+    diffs = [abs(mi_map[i] - v) for i, v in ref_top5 if i in mi_map]
+    max_diff = max(diffs) if (diffs and finite_ok) else float("inf")
+    argmax_ok = (
+        finite_ok
+        and len(mi["top"]) > 0
+        and (mi["gpu_argmax"] == mi["top"][0][0])
+        and (mi["gpu_argmax"] == ref["argmax"])
+    )
+    diff_ok = finite_ok and (len(diffs) == len(ref_top5)) and math.isfinite(max_diff) and (max_diff <= max_diff_limit)
     print(
-        f"top-1 match: {argmax_ok} | shared top5: {len(diffs)}/5 | "
+        f"top-1 match: {argmax_ok} | finite: {finite_ok} | shared top5: {len(diffs)}/{len(ref_top5)} | "
         f"max diff: {max_diff:.6f} (limit {max_diff_limit:.6f}, pass={diff_ok})"
     )
     sys.exit(0 if (argmax_ok and diff_ok) else 1)
