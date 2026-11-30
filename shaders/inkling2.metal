@@ -1,10 +1,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#include "mometal_math.h"
 using namespace metal;
-
-inline float bf16_to_f32(ushort bits) {
-    return as_type<float>(uint(bits) << 16);
-}
 
 // Byte-aligned zero-copy safetensors loaders: packed_uchar2 / packed_uchar4 have 1-byte
 // alignment per MSL spec -> Apple AGX emits single unaligned LDG.16/LDG.32 instructions
@@ -29,11 +26,7 @@ inline uint2 ink_load_u32x2(const device uchar* base, ulong word_idx) {
 }
 
 inline bool ink_is_finite(float x) {
-    return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
-}
-
-inline float sigmoid_f32(float x) {
-    return (x < -88.0f) ? 0.0f : (1.0f / (1.0f + exp(-x)));
+    return is_finite_f32(x);
 }
 
 // Fast-math-safe tanh: Metal fast-math evaluates tanh(x) via (exp(2x)-1)/(exp(2x)+1),
@@ -821,9 +814,11 @@ kernel void inkling_router_topk_select(
     threadgroup float scores[128];
     threadgroup float biased[128];
     if (tid < p.E) {
-        float sc = sigmoid_f32(router_logits[(ulong)row * p.E + tid]);
+        float rl = router_logits[(ulong)row * p.E + tid];
+        float sc = is_finite_f32(rl) ? sigmoid_f32(rl) : 0.0f;
+        float gb = gate_bias[tid];
         scores[tid] = sc;
-        biased[tid] = sc + gate_bias[tid];
+        biased[tid] = (is_finite_f32(rl) && is_finite_f32(gb)) ? (sc + gb) : -INFINITY;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -831,13 +826,23 @@ kernel void inkling_router_topk_select(
         float w_sum = 0.0f;
         uint chosen[8];
         float chosen_sc[8];
+        uint used_mask[4] = {0u, 0u, 0u, 0u};
         for (uint k = 0; k < p.K; k++) {
             float best = -INFINITY;
             uint best_e = 0u;
+            bool found = false;
             for (uint e = 0; e < p.E; e++) {
+                if ((used_mask[e >> 5] & (1u << (e & 31u))) != 0u) continue;
                 float b = biased[e];
-                if (b > best) { best = b; best_e = e; }
+                if (!found || (is_finite_f32(b) && b > best)) {
+                    if (!found || b > best) {
+                        best = is_finite_f32(b) ? b : -INFINITY;
+                        best_e = e;
+                        found = true;
+                    }
+                }
             }
+            used_mask[best_e >> 5] |= (1u << (best_e & 31u));
             chosen[k] = best_e;
             chosen_sc[k] = scores[best_e];
             w_sum += chosen_sc[k];
@@ -1194,7 +1199,8 @@ kernel void inkling_mxfp8_quant_act(
     const float min_normal = as_type<float>(0x00800000u); // 2^-126: prevents FTZ sc=0 -> 0/0 NaN
     for (uint base = 0u; base < p.width; base += tg_size) {
         uint i = base + tid;
-        float v = (i < p.width) ? xr[i] : 0.0f;
+        float raw = (i < p.width) ? xr[i] : 0.0f;
+        float v = is_finite_f32(raw) ? raw : 0.0f;
         float top = simd_max(abs(v));
         float sc = (top > 0.0f) ? max(exp2(ceil(log2(top / 448.0f))), min_normal) : 1.0f;
         if (i < p.width) {
@@ -1483,8 +1489,8 @@ kernel void inkling_moe_nvfp4_w13_grouped(
         for (uint k0 = 0; k0 < p.D; k0 += 32u) {
             if (ab < tb) {
                 const device float* xp = x_in + (ulong)s_rows[ab] * p.D + k0 + ak;
-                sA[ab][ak + 0u] = half(xp[0]);
-                sA[ab][ak + 1u] = half(xp[1]);
+                sA[ab][ak + 0u] = clamp_f16(xp[0]);
+                sA[ab][ak + 1u] = clamp_f16(xp[1]);
             } else {
                 sA[ab][ak + 0u] = half(0.0h);
                 sA[ab][ak + 1u] = half(0.0h);
@@ -1497,14 +1503,14 @@ kernel void inkling_moe_nvfp4_w13_grouped(
                 uint grp = (k0 + c_blk) >> 4;
                 uint q   = ink_load_u32(w13_w, e_w_base + (ulong)gn * row_words + wi);
                 float sc = fp8_e4m3_to_f32(w13_scale[e_s_base + (ulong)gn * row_grps + grp]);
-                sb_dst[0] = half4(half(fp4_e2m1_to_f32(q)        * sc),
-                                  half(fp4_e2m1_to_f32(q >> 4)   * sc),
-                                  half(fp4_e2m1_to_f32(q >> 8)   * sc),
-                                  half(fp4_e2m1_to_f32(q >> 12)  * sc));
-                sb_dst[1] = half4(half(fp4_e2m1_to_f32(q >> 16)  * sc),
-                                  half(fp4_e2m1_to_f32(q >> 20)  * sc),
-                                  half(fp4_e2m1_to_f32(q >> 24)  * sc),
-                                  half(fp4_e2m1_to_f32(q >> 28)  * sc));
+                sb_dst[0] = clamp_f16x4(float4(fp4_e2m1_to_f32(q)        * sc,
+                                               fp4_e2m1_to_f32(q >> 4)   * sc,
+                                               fp4_e2m1_to_f32(q >> 8)   * sc,
+                                               fp4_e2m1_to_f32(q >> 12)  * sc));
+                sb_dst[1] = clamp_f16x4(float4(fp4_e2m1_to_f32(q >> 16)  * sc,
+                                               fp4_e2m1_to_f32(q >> 20)  * sc,
+                                               fp4_e2m1_to_f32(q >> 24)  * sc,
+                                               fp4_e2m1_to_f32(q >> 28)  * sc));
             } else {
                 sb_dst[0] = half4(0.0h);
                 sb_dst[1] = half4(0.0h);
@@ -1589,8 +1595,8 @@ kernel void inkling_moe_nvfp4_w2_grouped(
         for (uint k0 = 0; k0 < p.I; k0 += 32u) {
             if (ab < tb) {
                 const device float* mp = mid_in + (ulong)s_slots[ab] * p.I + k0 + ak;
-                sA[ab][ak + 0u] = half(mp[0]);
-                sA[ab][ak + 1u] = half(mp[1]);
+                sA[ab][ak + 0u] = clamp_f16(mp[0]);
+                sA[ab][ak + 1u] = clamp_f16(mp[1]);
             } else {
                 sA[ab][ak + 0u] = half(0.0h);
                 sA[ab][ak + 1u] = half(0.0h);
@@ -1603,14 +1609,14 @@ kernel void inkling_moe_nvfp4_w2_grouped(
                 uint grp = (k0 + c_blk) >> 4;
                 uint q   = ink_load_u32(w2_w, e_w_base + (ulong)gn * row_words + wi);
                 float sc = fp8_e4m3_to_f32(w2_scale[e_s_base + (ulong)gn * row_grps + grp]);
-                sb_dst[0] = half4(half(fp4_e2m1_to_f32(q)        * sc),
-                                  half(fp4_e2m1_to_f32(q >> 4)   * sc),
-                                  half(fp4_e2m1_to_f32(q >> 8)   * sc),
-                                  half(fp4_e2m1_to_f32(q >> 12)  * sc));
-                sb_dst[1] = half4(half(fp4_e2m1_to_f32(q >> 16)  * sc),
-                                  half(fp4_e2m1_to_f32(q >> 20)  * sc),
-                                  half(fp4_e2m1_to_f32(q >> 24)  * sc),
-                                  half(fp4_e2m1_to_f32(q >> 28)  * sc));
+                sb_dst[0] = clamp_f16x4(float4(fp4_e2m1_to_f32(q)        * sc,
+                                               fp4_e2m1_to_f32(q >> 4)   * sc,
+                                               fp4_e2m1_to_f32(q >> 8)   * sc,
+                                               fp4_e2m1_to_f32(q >> 12)  * sc));
+                sb_dst[1] = clamp_f16x4(float4(fp4_e2m1_to_f32(q >> 16)  * sc,
+                                               fp4_e2m1_to_f32(q >> 20)  * sc,
+                                               fp4_e2m1_to_f32(q >> 24)  * sc,
+                                               fp4_e2m1_to_f32(q >> 28)  * sc));
             } else {
                 sb_dst[0] = half4(0.0h);
                 sb_dst[1] = half4(0.0h);
@@ -1692,8 +1698,8 @@ kernel void inkling_moe_mxfp8_w13_grouped(
         for (uint k0 = 0; k0 < p.D; k0 += 32u) {
             if (ab < tb) {
                 const device float* xp = x_in + (ulong)s_rows[ab] * p.D + k0 + ak;
-                sA[ab][ak + 0u] = half(xp[0]);
-                sA[ab][ak + 1u] = half(xp[1]);
+                sA[ab][ak + 0u] = clamp_f16(xp[0]);
+                sA[ab][ak + 1u] = clamp_f16(xp[1]);
             } else {
                 sA[ab][ak + 0u] = half(0.0h);
                 sA[ab][ak + 1u] = half(0.0h);
@@ -1707,14 +1713,14 @@ kernel void inkling_moe_mxfp8_w13_grouped(
                 uint2 q = ink_load_u32x2(w13_w, e_w_base + (ulong)gn * row_words + wi);
                 uint q0 = q.x, q1 = q.y;
                 float sc = e8m0_to_f32(w13_scale[e_s_base + (ulong)gn * row_grps + grp]);
-                sb_dst[0] = half4(half(fp8_e4m3_to_f32(uchar(q0))        * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q0 >> 8))   * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q0 >> 16))  * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q0 >> 24))  * sc));
-                sb_dst[1] = half4(half(fp8_e4m3_to_f32(uchar(q1))        * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q1 >> 8))   * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q1 >> 16))  * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q1 >> 24))  * sc));
+                sb_dst[0] = clamp_f16x4(float4(fp8_e4m3_to_f32(uchar(q0))        * sc,
+                                               fp8_e4m3_to_f32(uchar(q0 >> 8))   * sc,
+                                               fp8_e4m3_to_f32(uchar(q0 >> 16))  * sc,
+                                               fp8_e4m3_to_f32(uchar(q0 >> 24))  * sc));
+                sb_dst[1] = clamp_f16x4(float4(fp8_e4m3_to_f32(uchar(q1))        * sc,
+                                               fp8_e4m3_to_f32(uchar(q1 >> 8))   * sc,
+                                               fp8_e4m3_to_f32(uchar(q1 >> 16))  * sc,
+                                               fp8_e4m3_to_f32(uchar(q1 >> 24))  * sc));
             } else {
                 sb_dst[0] = half4(0.0h);
                 sb_dst[1] = half4(0.0h);
@@ -1793,8 +1799,8 @@ kernel void inkling_moe_mxfp8_w2_grouped(
         for (uint k0 = 0; k0 < p.I; k0 += 32u) {
             if (ab < tb) {
                 const device float* mp = mid_in + (ulong)s_slots[ab] * p.I + k0 + ak;
-                sA[ab][ak + 0u] = half(mp[0]);
-                sA[ab][ak + 1u] = half(mp[1]);
+                sA[ab][ak + 0u] = clamp_f16(mp[0]);
+                sA[ab][ak + 1u] = clamp_f16(mp[1]);
             } else {
                 sA[ab][ak + 0u] = half(0.0h);
                 sA[ab][ak + 1u] = half(0.0h);
@@ -1808,14 +1814,14 @@ kernel void inkling_moe_mxfp8_w2_grouped(
                 uint2 q = ink_load_u32x2(w2_w, e_w_base + (ulong)gn * row_words + wi);
                 uint q0 = q.x, q1 = q.y;
                 float sc = e8m0_to_f32(w2_scale[e_s_base + (ulong)gn * row_grps + grp]);
-                sb_dst[0] = half4(half(fp8_e4m3_to_f32(uchar(q0))        * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q0 >> 8))   * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q0 >> 16))  * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q0 >> 24))  * sc));
-                sb_dst[1] = half4(half(fp8_e4m3_to_f32(uchar(q1))        * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q1 >> 8))   * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q1 >> 16))  * sc),
-                                  half(fp8_e4m3_to_f32(uchar(q1 >> 24))  * sc));
+                sb_dst[0] = clamp_f16x4(float4(fp8_e4m3_to_f32(uchar(q0))        * sc,
+                                               fp8_e4m3_to_f32(uchar(q0 >> 8))   * sc,
+                                               fp8_e4m3_to_f32(uchar(q0 >> 16))  * sc,
+                                               fp8_e4m3_to_f32(uchar(q0 >> 24))  * sc));
+                sb_dst[1] = clamp_f16x4(float4(fp8_e4m3_to_f32(uchar(q1))        * sc,
+                                               fp8_e4m3_to_f32(uchar(q1 >> 8))   * sc,
+                                               fp8_e4m3_to_f32(uchar(q1 >> 16))  * sc,
+                                               fp8_e4m3_to_f32(uchar(q1 >> 24))  * sc));
             } else {
                 sb_dst[0] = half4(0.0h);
                 sb_dst[1] = half4(0.0h);
@@ -1980,15 +1986,15 @@ kernel void inkling_mtp_k_rope_write(
     device half* kdst = k_cache + dst_off;
     device half* vdst = v_cache + dst_off;
 
-    kdst[lane]        = half(rk0);
-    kdst[lane + 32u]  = half(rk1);
-    kdst[lane + 64u]  = half(rk2);
-    kdst[lane + 96u]  = half(rk3);
+    kdst[lane]        = clamp_f16(rk0);
+    kdst[lane + 32u]  = clamp_f16(rk1);
+    kdst[lane + 64u]  = clamp_f16(rk2);
+    kdst[lane + 96u]  = clamp_f16(rk3);
 
-    vdst[lane]        = half(vp[lane]);
-    vdst[lane + 32u]  = half(vp[lane + 32u]);
-    vdst[lane + 64u]  = half(vp[lane + 64u]);
-    vdst[lane + 96u]  = half(vp[lane + 96u]);
+    vdst[lane]        = clamp_f16(vp[lane]);
+    vdst[lane + 32u]  = clamp_f16(vp[lane + 32u]);
+    vdst[lane + 64u]  = clamp_f16(vp[lane + 64u]);
+    vdst[lane + 96u]  = clamp_f16(vp[lane + 96u]);
 }
 
 // Single-launch Q/K RMSNorm + full NeoX RoPE + V half cast for M=8 draft block
@@ -2046,15 +2052,15 @@ kernel void inkling_mtp_qkv_rope_prep(
 
         device half* kd = k_self + off;
         device half* vd = v_self + off;
-        kd[lane]       = half(k0 * c0 - k2 * s0);
-        kd[lane + 32u] = half(k1 * c1 - k3 * s1);
-        kd[lane + 64u] = half(k2 * c0 + k0 * s0);
-        kd[lane + 96u] = half(k3 * c1 + k1 * s1);
+        kd[lane]       = clamp_f16(k0 * c0 - k2 * s0);
+        kd[lane + 32u] = clamp_f16(k1 * c1 - k3 * s1);
+        kd[lane + 64u] = clamp_f16(k2 * c0 + k0 * s0);
+        kd[lane + 96u] = clamp_f16(k3 * c1 + k1 * s1);
 
-        vd[lane]       = half(vp[lane]);
-        vd[lane + 32u] = half(vp[lane + 32u]);
-        vd[lane + 64u] = half(vp[lane + 64u]);
-        vd[lane + 96u] = half(vp[lane + 96u]);
+        vd[lane]       = clamp_f16(vp[lane]);
+        vd[lane + 32u] = clamp_f16(vp[lane + 32u]);
+        vd[lane + 64u] = clamp_f16(vp[lane + 64u]);
+        vd[lane + 96u] = clamp_f16(vp[lane + 96u]);
     }
 }
 
@@ -2396,8 +2402,8 @@ kernel void inkling_qmm_bf16_m8(
         uint gm = m0 + ab;
         if (gm < p.M) {
             const device float* xp = X + (ulong)gm * p.K + k0 + ak;
-            sA[ab][ak + 0u] = (k0 + ak + 0u < p.K) ? half(xp[0]) : half(0.0h);
-            sA[ab][ak + 1u] = (k0 + ak + 1u < p.K) ? half(xp[1]) : half(0.0h);
+            sA[ab][ak + 0u] = (k0 + ak + 0u < p.K) ? clamp_f16(xp[0]) : half(0.0h);
+            sA[ab][ak + 1u] = (k0 + ak + 1u < p.K) ? clamp_f16(xp[1]) : half(0.0h);
         } else {
             sA[ab][ak + 0u] = half(0.0h);
             sA[ab][ak + 1u] = half(0.0h);
@@ -2408,7 +2414,7 @@ kernel void inkling_qmm_bf16_m8(
             ulong wb = (ulong)gn * p.K + k0 + c_blk;
             #pragma unroll
             for (uint i = 0; i < 8u; i++) {
-                sB[c_blk + i][r_loc] = (k0 + c_blk + i < p.K) ? half(ink_load_bf16(W, wb + i)) : half(0.0h);
+                sB[c_blk + i][r_loc] = (k0 + c_blk + i < p.K) ? clamp_f16(ink_load_bf16(W, wb + i)) : half(0.0h);
             }
         } else {
             #pragma unroll
@@ -2480,7 +2486,7 @@ kernel void inkling_qmm_bf16_tiled(
             const device float* xp = X + (ulong)gm * p.K + k0 + c_blk;
             #pragma unroll
             for (uint i = 0; i < 8u; i++) {
-                sA[r_loc][c_blk + i] = (k0 + c_blk + i < p.K) ? half(xp[i]) : half(0.0h);
+                sA[r_loc][c_blk + i] = (k0 + c_blk + i < p.K) ? clamp_f16(xp[i]) : half(0.0h);
             }
         } else {
             #pragma unroll
@@ -2492,7 +2498,7 @@ kernel void inkling_qmm_bf16_tiled(
             ulong wb = (ulong)gn * p.K + k0 + c_blk;
             #pragma unroll
             for (uint i = 0; i < 8u; i++) {
-                sB[c_blk + i][r_loc] = (k0 + c_blk + i < p.K) ? half(ink_load_bf16(W, wb + i)) : half(0.0h);
+                sB[c_blk + i][r_loc] = (k0 + c_blk + i < p.K) ? clamp_f16(ink_load_bf16(W, wb + i)) : half(0.0h);
             }
         } else {
             #pragma unroll

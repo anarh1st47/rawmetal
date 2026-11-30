@@ -4,6 +4,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "metal_include.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -71,11 +73,11 @@ double sigmoid_f64(double x) {
 }
 
 std::string read_text_file(const std::string& path) {
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) return {};
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    return oss.str();
+    try {
+        return mi::read_metal_source_with_includes(path);
+    } catch (...) {
+        return {};
+    }
 }
 
 id<MTLLibrary> compile_metal_file(id<MTLDevice> dev, const std::string& path, bool use_m31,

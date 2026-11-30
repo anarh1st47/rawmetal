@@ -1,6 +1,8 @@
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "mometal_math.h"
+#include "mometal_abi.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 
@@ -20,34 +22,6 @@ using namespace mpp::tensor_ops;
 // ============================================================================
 
 constant bool FC_Q4_ALIGNED16 [[function_constant(30)]];
-
-struct QmmParams {
-    uint M;
-    uint N;
-    uint K;
-    uint add_residual;
-};
-
-struct ArgmaxOut {
-    uint  idx;
-    float val;
-};
-
-inline float bf16_to_f32(ushort bits) {
-    return as_type<float>(uint(bits) << 16);
-}
-
-inline bool is_finite_f32(float x) {
-    return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
-}
-
-inline half clamp_f16(float x) {
-    return half(clamp(x, -65504.0f, 65504.0f));
-}
-
-inline float silu_f32(float x) {
-    return (x > -80.0f) ? (x / (1.0f + exp(-x))) : 0.0f;
-}
 
 inline ushort q4_load_u16(const device uchar* base, ulong elem_idx) {
     return as_type<ushort>(uchar2(*(const device packed_uchar2*)(base + (elem_idx << 1))));

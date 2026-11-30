@@ -1,10 +1,8 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#include "mometal_math.h"
+#include "mometal_abi.h"
 using namespace metal;
-
-inline float bf16_to_f32(ushort bits) {
-    return as_type<float>(uint(bits) << 16);
-}
 
 // Optional 16-byte alignment PSO specialization constant for zero-copy safetensors Q4 buffers.
 // Host sets FC_Q4_ALIGNED16 = true ONLY when (tensor_byte_offset & 15) == 0 && (K & 31) == 0,
@@ -45,57 +43,6 @@ inline uint4 q4_load_u32x4(const device uchar* base, ulong word_idx) {
 inline ushort q4_load_u16(const device uchar* base, ulong elem_idx) {
     return as_type<ushort>(uchar2(*(const device packed_uchar2*)(base + (elem_idx << 1))));
 }
-
-inline ushort f32_to_bf16(float v) {
-    uint bits = as_type<uint>(v);
-    uint lsb = (bits >> 16) & 1u;
-    bits += 0x7FFFu + lsb;
-    return ushort(bits >> 16);
-}
-
-inline bool is_finite_f32(float x) {
-    return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
-}
-
-inline half clamp_f16(float x) {
-    return half(clamp(x, -65504.0f, 65504.0f));
-}
-
-inline half2 clamp_f16x2(float2 x) {
-    return half2(clamp(x, float2(-65504.0f), float2(65504.0f)));
-}
-
-inline half4 clamp_f16x4(float4 x) {
-    return half4(clamp(x, float4(-65504.0f), float4(65504.0f)));
-}
-
-inline float4 bf16x4_load_f32(const device ushort* w, uint base) {
-    const packed_ushort4 wb = *(const device packed_ushort4*)(w + base);
-    return float4(bf16_to_f32(wb.x), bf16_to_f32(wb.y), bf16_to_f32(wb.z), bf16_to_f32(wb.w));
-}
-
-inline float silu_f32(float x) {
-    return (x > -80.0f) ? (x / (1.0f + exp(-x))) : 0.0f;
-}
-
-inline float sigmoid_f32(float x) {
-    return (x > -80.0f) ? (1.0f / (1.0f + exp(-x))) : 0.0f;
-}
-
-struct QmmParams {
-    uint M;
-    uint N;
-    uint K;
-    uint add_residual;
-};
-
-struct QmmSkParams {
-    uint M;
-    uint N;
-    uint K;
-    uint add_residual;
-    uint sk;
-};
 
 // ============================================================================
 // 1. Q4_AFFINE_G64 Decode QMV (M == 1) + Lean Zero-Spill Batch-4 (M = 2..4)
@@ -1940,15 +1887,6 @@ kernel void mma_qmm8_sk_reduce(
     Y[gid] = s;
 }
 
-struct QmmSkNormParams {
-    uint  M;
-    uint  N;
-    uint  K;
-    uint  add_residual;
-    uint  sk;
-    float eps;
-};
-
 inline float4 sk_reduce_f32x4(
     const device float4* partY4,
     float4               init_acc,
@@ -3748,12 +3686,6 @@ kernel void qmm_q8_g64_m8(
 // 4. Embedding Lookups
 // ============================================================================
 
-struct EmbedParams {
-    uint M;
-    uint D;
-    uint V; // Repurposed from unused float eps: clamps tok < V (with legacy float-eps ABI guard if V >= 0x10000000u)
-};
-
 kernel void embed_q4_g64_f32(
     const device uchar*  W     [[buffer(0)]],
     const device uchar*  S     [[buffer(1)]],
@@ -3786,12 +3718,6 @@ kernel void embed_q4_g64_f32(
 // ============================================================================
 // 5. RMSNorm, SwiGLU, Residual Add, Copy
 // ============================================================================
-
-struct NormParams {
-    uint M;
-    uint D;
-    float eps;
-};
 
 kernel void rmsnorm_f32_bf16w(
     const device float*  X     [[buffer(0)]],
@@ -3966,11 +3892,6 @@ kernel void vec_copy_f32(
 // ============================================================================
 // 6. Fast 2-stage GPU Argmax over logits
 // ============================================================================
-
-struct ArgmaxOut {
-    uint  idx;
-    float val;
-};
 
 kernel void argmax_stage1(
     const device float* logits [[buffer(0)]],
@@ -4834,19 +4755,6 @@ kernel void mma_qmm8_lmhead_max_f16x_indexed(
 // 7. GPU Logit Threshold Compaction + Single-CB GPU Sampled MTP Drafting
 // ============================================================================
 
-struct LogitCand {
-    float val;
-    uint  id;
-};
-
-struct VerifyCompactParams {
-    uint  V;
-    uint  n_parts;
-    uint  max_cands;
-    float margin;
-    float repeat_penalty;
-};
-
 // Stage 2 for sampled verify: reduces argmax_stage1 partials -> row_max[row] and zeroes cand_cnt[row]
 kernel void logit_max_stage2(
     const device ArgmaxOut* parts     [[buffer(0)]],
@@ -4957,17 +4865,6 @@ kernel void logit_compact_scan(
         }
     }
 }
-
-struct DraftSampleParams {
-    uint  V;
-    uint  n_parts;
-    float inv_temp;
-    float margin;
-    uint  seed_lo;
-    uint  seed_hi;
-    uint  top_k;
-    float top_p;
-};
 
 struct DraftDistGpu {
     uint      count;
@@ -5268,23 +5165,6 @@ kernel void mtp_sample_draft_gpu(
     }
 }
 
-
-struct DraftBatchParams {
-    uint  B;
-    uint  V;
-    uint  n_parts;
-    float inv_temp;
-    float margin;
-    uint  seed_lo;
-    uint  seed_hi;
-    uint  top_k;
-    float top_p;
-    uint  greedy;
-    uint  out_tok_idx[8];
-    int   out_alt0_idx[8];
-    int   out_alt1_idx[8];
-    uint  out_dist_idx[8];
-};
 
 // Stage 3: Batched multi-branch GPU MTP drafter (B = 1..8 rows in parallel, 1 TG per row!)
 // Supports both exact sampled q(x) (top_k + top_p) and exact greedy top-1/top-2/top-3 extraction,
@@ -5605,18 +5485,6 @@ kernel void mtp_sample_draft_batch_gpu(
 //    Section 8a: G=8 layout (256 rows/slot across 16 chunks)
 //    Section 8b: G=32 + G_tail layout (512 rows/slot across 16 chunks)
 // ============================================================================
-
-struct AneShareParams {
-    uint M;
-    uint HID;             // hidden_size (multiple of 128, e.g. 5120)
-    uint INTER;           // intermediate_size (= n_subblocks * SUB, e.g. 17408)
-    uint SUB;             // sub-block intermediate width (multiple of 256, e.g. 4352)
-    uint DK;              // down_proj K-group width (= SUB / 2, multiple of 128, e.g. 2176)
-    uint n_subblocks;     // number of MLP sub-blocks (1..4, e.g. 4)
-    uint lin_base_w[16];  // word offset of chunk[0] for linear_0..15
-    uint lin_chunk_w[16]; // chunk_bytes / 4 for linear_0..15
-    uint lin_hdr_w[16];   // per-linear group header in 32-bit words: G=8 {6,4,0}, G=32 {24,16,0}
-};
 
 // Optional PSO specialization constants (default/undefined falls back transparently to AneShareParams)
 constant uint FC_ANE_HID   [[function_constant(0)]];
@@ -8977,12 +8845,7 @@ kernel void ane_lut4_g32_down_tiled32_sk(
 //    vocab than Q4 32k, eliminates ~95% OOV misses, 100% lossless!)
 // ============================================================================
 
-struct BitScreenParams {
-    uint V;
-    uint B;
-    uint n_extra;
-    uint R; // V / 2048 (rows per strided-interleaved simdgroup bucket)
-};
+// BitScreenParams is defined in mometal_abi.h
 
 // Optional hidden-dim specialization constant for BitScreen (default/undefined -> 5120u, supports D <= 8192!)
 constant uint FC_BS_D [[function_constant(10)]];
@@ -9568,28 +9431,7 @@ struct KvSlabTableRO {
     const device half2* vs_slab[16];
 };
 
-struct UnifiedAttnParams {
-    uint  Q_batch;           // query token count M (any >= 1)
-    uint  kv_len;            // physical KV length (or committed ctx_len in mode 2)
-    uint  q_start_pos;       // starting sequence position of Q[0]
-    uint  num_splits;        // S >= 1 (S == 1 writes Out directly, skipping p2)
-    float scale_log2;        // rsqrt(float(D)) * 1.4426950408889634f
-    uint  window_size;       // 0 = full causal; >0 = sliding/splash window
-    uint  sink_tokens;       // attention sink count (0 when unused)
-    uint  ring_capacity;     // 0 = linear KV; >0 = ring capacity (e.g. 2048)
-    uint  mask_mode;         // 0 = causal(+sink/window), 1 = 192-bit DAG, 2 = DFlash ring+extra
-    uint  mask_base_pos;     // KV index of bit 0 in dag_masks
-    uint  min_q_pos;         // min sequence position across Q_batch
-    uint  max_q_pos;         // max attended KV index across Q_batch
-    uint  use_page_table;    // 0 = flat dense, 1 = flat Quest, 2 = paged COW dense, 3 = paged COW Quest
-    uint  num_active_pages;  // host fallback active page count
-    uint  page_table_stride; // stride per kv_h in page_table
-    uint  num_q_heads;       // Hq
-    uint  num_kv_heads;      // Hkv
-    uint  head_dim;          // fallback D if FC_HEAD_DIM undefined
-    uint  flags;             // UnifiedAttnFlags bitmask
-    uint  pad0;
-};
+// UnifiedAttnParams is defined in mometal_abi.h
 
 inline bool eval_unified_mask(
     uint qt,

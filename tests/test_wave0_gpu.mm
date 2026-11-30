@@ -4,6 +4,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "metal_include.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -68,11 +70,11 @@ float f16_to_f32(uint16_t bits) {
 }
 
 std::string read_text_file(const std::string& path) {
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) return {};
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    return oss.str();
+    try {
+        return mi::read_metal_source_with_includes(path);
+    } catch (...) {
+        return {};
+    }
 }
 
 // Compile a .metal source file from disk under MTLMathModeRelaxed (matching src/metal_ctx.mm).

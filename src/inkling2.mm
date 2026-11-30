@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "inkling2.hpp"
+#include "mometal_abi.h"
 #include "json.hpp"
 #include "prefix_cache.hpp"
 
@@ -20,10 +21,7 @@ namespace mi {
 
 namespace {
 
-struct QmmParams { uint32_t M, N, K, add_residual; };
-struct EmbedParams { uint32_t M, D, V; };
 struct InkEmbedParams { uint32_t M, D; float eps; uint32_t V; };
-struct NormParams { uint32_t M, D; float eps; };
 struct AttnResParams {
     uint32_t M, D, n_closed, use_partial, n_q, closed_stride;
     float eps, scale;

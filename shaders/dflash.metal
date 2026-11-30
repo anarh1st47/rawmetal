@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#include "mometal_math.h"
 using namespace metal;
 
 // ============================================================================
@@ -244,16 +245,15 @@ struct DFlashInpaintIdsParams {
 
 // Fast-math-immune IEEE-754 float classifiers + unaligned-safe safetensors loaders
 inline bool df_is_finite_bits(float x) {
-    return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
+    return is_finite_f32(x);
 }
 
 inline bool df_is_nan_bits(float x) {
-    uint u = as_type<uint>(x);
-    return ((u & 0x7F800000u) == 0x7F800000u) && ((u & 0x007FFFFFu) != 0u);
+    return is_nan_f32(x);
 }
 
 inline float df_bf16_to_f32(ushort bits) {
-    return as_type<float>(uint(bits) << 16);
+    return bf16_to_f32(bits);
 }
 
 inline uint df_q4_load_u32(const device uchar* base, ulong word_idx) {
@@ -1546,7 +1546,7 @@ kernel void dflash_lmhead_topk16_p1_indexed(
         const uint loc = raw_i[i];
         float v  = -INFINITY;
         uint  id = 0xFFFFFFFFu;
-        if (loc < p.V && !df_is_nan_bits(raw_v[i])) {
+        if (loc < p.V && df_is_finite_bits(raw_v[i])) {
             const uint rid = (p.use_row_map != 0u) ? row_map[loc] : loc;
             if (rid < p.vocab_size) {
                 v  = raw_v[i];
@@ -1897,7 +1897,7 @@ kernel void dflash_lmhead_shortlist_topk16(
         if (pos < cnt) {
             const uint  rid = irow[pos];
             const float lv  = lrow[pos];
-            if (rid < p.vocab_size && !df_is_nan_bits(lv)) {
+            if (rid < p.vocab_size && df_is_finite_bits(lv)) {
                 v  = lv;
                 id = rid;
             }

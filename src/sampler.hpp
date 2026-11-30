@@ -1,5 +1,7 @@
 #pragma once
 
+#include "mometal_abi.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -59,11 +61,6 @@ struct SamplerConfig {
     float presence_penalty = 0.0f;
     float repeat_penalty = 1.0f;
     uint64_t seed = 42;
-};
-
-struct LogitCand {
-    float val;
-    uint32_t id;
 };
 
 struct DraftDist {

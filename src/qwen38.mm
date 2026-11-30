@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "qwen38.hpp"
+#include "mometal_abi.h"
 #include "ane_builder.hpp"
 #include "json.hpp"
 #include "prefix_cache.hpp"
@@ -89,33 +90,14 @@ static inline bool can_access_aned_cache(int* out_errno = nullptr) {
     return false;
 }
 
-struct QmmParams { uint32_t M, N, K, add_residual; };
-struct QmmSkParams { uint32_t M, N, K, add_residual, sk; };
-struct QmmSkNormParams { uint32_t M, N, K, add_residual, sk; float eps; };
-struct EmbedParams { uint32_t M, D, V; };
-struct NormParams { uint32_t M, D; float eps; };
+// Core cross-shader ABI structs (QmmParams, QmmSkParams, QmmSkNormParams, EmbedParams, NormParams,
+// FullAttnParams, QuestParams, KvCopyPageParams, KvPagedTransferParams, VerifyCompactParams,
+// DraftSampleParams, DraftBatchParams, UnifiedAttnParams, AneShareParams, BitScreenParams)
+// live in shaders/mometal_abi.h (shared between C++20 host and Metal shaders).
 struct GdnConvParams { uint32_t M, C; };
 struct GdnPrepParams { uint32_t M, Hk, Dk, Hv, C; float eps; };
 struct GdnRecParams { uint32_t M, Hk, Hv, Dk, Dv, C; };
 struct GdnNormParams { uint32_t M, Hv, Dv; float eps; };
-struct FullAttnParams {
-    uint32_t M, Hq, Hkv, D, rotary_dim, pos, kv_len;
-    float rope_theta, eps, scale;
-    uint32_t num_splits;
-    int rope_offset;
-    uint32_t win_sink = 0u;
-    uint32_t win_recent = 0u;
-};
-struct QuestParams {
-    uint32_t kv_len, Hq, Hkv, M, start_page, end_page, total_pages, sink_pages;
-    uint32_t recent_start_page, budget_pages, max_active_pages, score_stride;
-};
-struct KvCopyPageParams {
-    uint32_t src_entry, dst_entry, Hkv, D, num_tokens, kv_bits, pad0, pad1;
-};
-struct KvPagedTransferParams {
-    uint32_t start_tok, num_tokens, Hkv, D, kv_bits, dir, flat_offset, pad0;
-};
 struct ScatterEmbedParams { uint32_t count, D; };
 struct MtpConcatParams { uint32_t M, D; float eps; uint32_t V; };
 struct AnePackParams { uint32_t M, block_rows, D, PW, has_inv1; float eps; };
@@ -129,19 +111,6 @@ struct WideTreeRoPEParams {
     uint16_t depth[192];
 };
 static_assert(sizeof(WideTreeRoPEParams) == 400, "WideTreeRoPEParams ABI must be 400 bytes");
-struct VerifyCompactParams { uint32_t V, n_parts, max_cands; float margin; float repeat_penalty; };
-struct DraftSampleParams { uint32_t V, n_parts; float inv_temp, margin; uint32_t seed_lo, seed_hi, top_k; float top_p; };
-struct DraftBatchParams {
-    uint32_t B, V, n_parts;
-    float    inv_temp, margin;
-    uint32_t seed_lo, seed_hi, top_k;
-    float    top_p;
-    uint32_t greedy;
-    uint32_t out_tok_idx[8];
-    int32_t  out_alt0_idx[8];
-    int32_t  out_alt1_idx[8];
-    uint32_t out_dist_idx[8];
-};
 struct MtpGatherParams {
     uint32_t B, D;
     float    eps;
@@ -203,29 +172,6 @@ enum UnifiedAttnFlags : uint32_t {
     UATTN_FLAG_Q_HALF_H8   = 1u << 2,
     UATTN_FLAG_PAGE_COUNTS = 1u << 3,
     UATTN_FLAG_Q_F16       = 1u << 4
-};
-
-struct UnifiedAttnParams {
-    uint32_t Q_batch;
-    uint32_t kv_len;
-    uint32_t q_start_pos;
-    uint32_t num_splits;
-    float    scale_log2;
-    uint32_t window_size;
-    uint32_t sink_tokens;
-    uint32_t ring_capacity;
-    uint32_t mask_mode;
-    uint32_t mask_base_pos;
-    uint32_t min_q_pos;
-    uint32_t max_q_pos;
-    uint32_t use_page_table;
-    uint32_t num_active_pages;
-    uint32_t page_table_stride;
-    uint32_t num_q_heads;
-    uint32_t num_kv_heads;
-    uint32_t head_dim;
-    uint32_t flags;
-    uint32_t pad0;
 };
 
 static inline uint32_t kv_bits_to_quant_mode(int bits) {
@@ -333,17 +279,6 @@ static inline void fill_dag_masks_from_tree(
     out_min_q_pos  = mn_qp;
     out_max_kv_pos = mx_kv;
 }
-struct AneShareParams {
-    uint32_t M;
-    uint32_t HID;
-    uint32_t INTER;
-    uint32_t SUB;
-    uint32_t DK;
-    uint32_t n_subblocks;
-    uint32_t lin_base_w[16];
-    uint32_t lin_chunk_w[16];
-    uint32_t lin_hdr_w[16];
-};
 
 static inline AneShareParams make_ane_share_params(const AneShareLayer& sl, uint32_t M) {
     AneShareParams ap{};
@@ -2807,7 +2742,6 @@ id Qwen38Model::encode_draft_lm_head(id enc_id, uint32_t B, uint32_t& out_V, uin
         barrier();
 
         // Stage 1b: 1-bit sign(W) x 3-bitplane(X) popcount screen + FUSED per-simdgroup register top-2!
-        struct BitScreenParams { uint32_t V; uint32_t B; uint32_t n_extra; uint32_t R; };
         BitScreenParams bsp{bs_vocab_, B, bs_extra_count_, bs_vocab_ >> 11};
         id score_pso = (B == 1u) ? pso_bs_score_b1_ : ((B == 2u) ? pso_bs_score_b2_ : pso_bs_score_b3_);
         [enc setComputePipelineState:(id<MTLComputePipelineState>)score_pso];
@@ -3820,7 +3754,8 @@ void Qwen38Model::encode_layer_attn_only(
             M, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_),
             static_cast<uint32_t>(head_dim_), static_cast<uint32_t>(rotary_dim_),
             static_cast<uint32_t>(start_pos), kv_len, rope_theta_, rms_eps_,
-            1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_
+            1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_,
+            0u, 0u
         };
 
         const uint32_t M_pad = (M + 63u) & ~63u;
@@ -6911,7 +6846,8 @@ void Qwen38Model::encode_mtp_kv_prime(
         M, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_),
         static_cast<uint32_t>(head_dim_), static_cast<uint32_t>(rotary_dim_),
         static_cast<uint32_t>(start_pos), kv_len, rope_theta_, rms_eps_,
-        1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_
+        1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_,
+        0u, 0u
     };
     const bool qkv = (mtp_k_sb_ != nil);
     const bool use_mrope = (cur_mrope_buf_ != nil);
@@ -7033,7 +6969,8 @@ void Qwen38Model::encode_mtp_steps(
             M, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_),
             static_cast<uint32_t>(head_dim_), static_cast<uint32_t>(rotary_dim_),
             static_cast<uint32_t>(start_pos), kv_len, rope_theta_, rms_eps_,
-            1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_
+            1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_,
+            0u, 0u
         };
         if (qkv) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_kv_prep_];
@@ -9841,7 +9778,7 @@ void Qwen38Model::encode_wide_dag_attn_gdn_subdag(
             static_cast<uint32_t>(head_dim_), static_cast<uint32_t>(rotary_dim_),
             static_cast<uint32_t>(pre_pos + static_cast<int>(node_start)), kv_len,
             rope_theta_, rms_eps_, 1.0f / std::sqrt(static_cast<float>(head_dim_)),
-            1u, rope_delta_
+            1u, rope_delta_, 0u, 0u
         };
         WideTreeRoPEParams rp{};
         rp.depth_base_pos = static_cast<uint32_t>(pre_pos);

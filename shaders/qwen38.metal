@@ -1,10 +1,8 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#include "mometal_math.h"
+#include "mometal_abi.h"
 using namespace metal;
-
-inline float bf16_to_f32(ushort bits) {
-    return as_type<float>(uint(bits) << 16);
-}
 
 inline uint q4_load_u32(const device uchar* base, ulong word_idx) {
     ulong b = ulong(base);
@@ -23,30 +21,7 @@ inline ushort q4_load_u16(const device uchar* base, ulong elem_idx) {
 }
 
 inline bool qwen_is_finite_f32(float x) {
-    return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
-}
-
-inline float clamp_f16(float x) {
-    return clamp(x, -65504.0f, 65504.0f);
-}
-
-inline half f32_to_f16_clamped(float x) {
-    return half(clamp(x, -65504.0f, 65504.0f));
-}
-
-inline float silu_f32(float x) {
-    if (x <= -80.0f) return 0.0f;
-    return x / (1.0f + exp(-x));
-}
-
-inline float sigmoid_f32(float x) {
-    if (x <= -80.0f) return 0.0f;
-    if (x >=  80.0f) return 1.0f;
-    return 1.0f / (1.0f + exp(-x));
-}
-
-inline float softplus_f32(float x) {
-    return (x > 20.0f) ? x : log(1.0f + exp(x));
+    return is_finite_f32(x);
 }
 
 // ============================================================================
@@ -937,22 +912,7 @@ kernel void qwen_gdn_rmsnorm_gated_f16_in(
 //    - Apply k_norm + partial NeoX RoPE (rotary_dim=64) to K, write K & V (half) to KV cache
 // ============================================================================
 
-struct FullAttnParams {
-    uint  M;
-    uint  Hq;
-    uint  Hkv;
-    uint  D;            // 256 (or 128, 64)
-    uint  rotary_dim;   // 64 (or any even <= D)
-    uint  pos;          // starting KV cache position
-    uint  kv_len;       // total KV length after appending M tokens (pos + M)
-    float rope_theta;
-    float eps;
-    float scale;        // 1/sqrt(D)
-    uint  num_splits;
-    int   rope_offset;  // M-RoPE delta after images (0 for pure text!)
-    uint  win_sink;     // 0 = dense; >0 = windowed attention sink tiles (e.g. 4 = 128 tok)
-    uint  win_recent;   // 0 = dense; >win_sink = first recent tile (e.g. total_tiles - 124)
-};
+// FullAttnParams is defined in mometal_abi.h
 
 // General NeoX split-half RoPE over register array v[0..7] (32 lanes x up to 8 = 256 dims).
 // Exact for ANY even rotary_dim <= D <= 256 (0 shuffles for rotary_dim in {64, 128, 192, 256}).
@@ -2108,8 +2068,8 @@ inline void qwen_full_attn_kv_prep_quant_impl(
     constexpr float QMAX = (KV_BITS == 8) ? 255.0f : 15.0f;
     for (uint g = 0; g < n_grp; g++) {
         // Quantize K group g (64 elements) against exact finite half2(scale, min) for zero drift & zero NaN!
-        float ka = clamp_f16(kv[2u * g]);
-        float kb = clamp_f16(kv[2u * g + 1u]);
+        float ka = clamp_f16_f32(kv[2u * g]);
+        float kb = clamp_f16_f32(kv[2u * g + 1u]);
         float kmn = simd_min(min(ka, kb));
         float kmx = simd_max(max(ka, kb));
         half kmn_h = f32_to_f16_clamped(kmn);
@@ -2129,8 +2089,8 @@ inline void qwen_full_attn_kv_prep_quant_impl(
         }
 
         // Quantize V group g
-        float va = clamp_f16(vv[2u * g]);
-        float vb = clamp_f16(vv[2u * g + 1u]);
+        float va = clamp_f16_f32(vv[2u * g]);
+        float vb = clamp_f16_f32(vv[2u * g + 1u]);
         float vmn = simd_min(min(va, vb));
         float vmx = simd_max(max(va, vb));
         half vmn_h = f32_to_f16_clamped(vmn);
@@ -3187,7 +3147,7 @@ inline void qwen_full_attn_kv_prep_quant_tree_impl(
 
     constexpr float QMAX = (KV_BITS == 8) ? 255.0f : 15.0f;
     for (uint g = 0; g < n_grp; g++) {
-        float ka = clamp_f16(kv[2u * g]), kb = clamp_f16(kv[2u * g + 1u]);
+        float ka = clamp_f16_f32(kv[2u * g]), kb = clamp_f16_f32(kv[2u * g + 1u]);
         float kmn = simd_min(min(ka, kb)), kmx = simd_max(max(ka, kb));
         half kmn_h = f32_to_f16_clamped(kmn);
         float kmn_q = float(kmn_h);
@@ -3205,7 +3165,7 @@ inline void qwen_full_attn_kv_prep_quant_tree_impl(
             kdst[g * 32u + lane] = uchar(qk0 | (qk1 << 4u));
         }
 
-        float va = clamp_f16(vv[2u * g]), vb = clamp_f16(vv[2u * g + 1u]);
+        float va = clamp_f16_f32(vv[2u * g]), vb = clamp_f16_f32(vv[2u * g + 1u]);
         float vmn = simd_min(min(va, vb)), vmx = simd_max(max(va, vb));
         half vmn_h = f32_to_f16_clamped(vmn);
         float vmn_q = float(vmn_h);
@@ -3800,20 +3760,7 @@ kernel void qwen_gqa_prefill_flash_hier_q4_f16(
 //   normalized in log-softmax space (score_h - max_h) so every retrieval head is scale-invariant!
 // - Always keeps sinks [0..127] + recent [kv_len-2048..kv_len-1] + exact top-K middle pages!
 // ============================================================================
-struct QuestParams {
-    uint kv_len;
-    uint Hq;
-    uint Hkv;
-    uint M;
-    uint start_page;
-    uint end_page;
-    uint total_pages;
-    uint sink_pages;
-    uint recent_start_page;
-    uint budget_pages;
-    uint max_active_pages;
-    uint score_stride;
-};
+// QuestParams is defined in mometal_abi.h
 
 template<int KV_BITS>
 inline void qwen_quest_build_bounds_impl(
@@ -4245,27 +4192,7 @@ struct KvSlabTableRW {
     device half2* vs_slab[16];
 };
 
-struct KvCopyPageParams {
-    uint src_entry;   // (src_slab << 16) | src_page_in_slab
-    uint dst_entry;   // (dst_slab << 16) | dst_page_in_slab
-    uint Hkv;
-    uint D;           // 256 (or 128, 64)
-    uint num_tokens;  // 1..32 (supports partial-page COW split!)
-    uint kv_bits;     // 16 = KV16, 8 = KV8, 4 = KV4
-    uint pad0;
-    uint pad1;
-};
-
-struct KvPagedTransferParams {
-    uint start_tok;   // logical start token in paged KV cache
-    uint num_tokens;  // number of tokens to copy
-    uint Hkv;
-    uint D;           // 256 (or 128, 64)
-    uint kv_bits;     // 16, 8, 4
-    uint dir;         // 0 = paged -> flat (save .micache), 1 = flat -> paged (load .micache)
-    uint flat_offset; // starting token offset in flat staging buffer
-    uint pad0;
-};
+// KvCopyPageParams & KvPagedTransferParams are defined in mometal_abi.h
 
 // ----------------------------------------------------------------------------
 // 12a. Paged KV Prep (KV16 / KV8 / KV4 x Standard / M-RoPE / Tree)
@@ -4344,8 +4271,8 @@ inline void qwen_full_attn_kv_prep_paged_impl(
         device half2* vsbd = slabs.vs_slab[sidx] + row * n_sb;
 
         for (uint g = 0; g < n_grp; g++) {
-            float ka = clamp_f16(kv[2u * g]);
-            float kb = clamp_f16(kv[2u * g + 1u]);
+            float ka = clamp_f16_f32(kv[2u * g]);
+            float kb = clamp_f16_f32(kv[2u * g + 1u]);
             float kmn = simd_min(min(ka, kb));
             float kmx = simd_max(max(ka, kb));
             half kmn_h = f32_to_f16_clamped(kmn);
@@ -4364,8 +4291,8 @@ inline void qwen_full_attn_kv_prep_paged_impl(
                 kdst[g * 32u + lane] = uchar(qk0 | (qk1 << 4u));
             }
 
-            float va = clamp_f16(vv[2u * g]);
-            float vb = clamp_f16(vv[2u * g + 1u]);
+            float va = clamp_f16_f32(vv[2u * g]);
+            float vb = clamp_f16_f32(vv[2u * g + 1u]);
             float vmn = simd_min(min(va, vb));
             float vmx = simd_max(max(va, vb));
             half vmn_h = f32_to_f16_clamped(vmn);
@@ -5676,7 +5603,7 @@ inline void qwen_full_attn_kv_prep_paged_tree_wide_impl(
         device half2* vsbd = slabs.vs_slab[sidx] + row * n_sb;
 
         for (uint g = 0; g < n_grp; g++) {
-            float ka = clamp_f16(kv[2u * g]), kb = clamp_f16(kv[2u * g + 1u]);
+            float ka = clamp_f16_f32(kv[2u * g]), kb = clamp_f16_f32(kv[2u * g + 1u]);
             float kmn = simd_min(min(ka, kb)), kmx = simd_max(max(ka, kb));
             half kmn_h = f32_to_f16_clamped(kmn);
             float kmn_q = float(kmn_h);
@@ -5694,7 +5621,7 @@ inline void qwen_full_attn_kv_prep_paged_tree_wide_impl(
                 kdst[g * 32u + lane] = uchar(qk0 | (qk1 << 4u));
             }
 
-            float va = clamp_f16(vv[2u * g]), vb = clamp_f16(vv[2u * g + 1u]);
+            float va = clamp_f16_f32(vv[2u * g]), vb = clamp_f16_f32(vv[2u * g + 1u]);
             float vmn = simd_min(min(va, vb)), vmx = simd_max(max(va, vb));
             half vmn_h = f32_to_f16_clamped(vmn);
             float vmn_q = float(vmn_h);

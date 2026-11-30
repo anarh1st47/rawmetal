@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "metal_ctx.hpp"
+#include "metal_include.hpp"
 #include "safetensors.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -647,15 +648,22 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
         if (!has_src && !has_lib) continue;
         found_any_tree = true;
 
+        std::string expanded_src;
+        fs::file_time_type newest_src_mtime{};
+        bool have_expanded = false;
+        if (has_src) {
+            expanded_src = read_metal_source_with_includes(tree.src_path, &newest_src_mtime);
+            have_expanded = true;
+        }
+
         // Fast path: load co-located precompiled .metallib if present and provably up-to-date
         if (has_lib) {
             bool lib_fresh = true;
             if (has_src) {
-                std::error_code ec_ts, ec_tl;
-                auto src_mtime = fs::last_write_time(tree.src_path, ec_ts);
+                std::error_code ec_tl;
                 auto lib_mtime = fs::last_write_time(tree.lib_path, ec_tl);
-                // If timestamp lookup fails or .metallib is older than .metal, NEVER load stale .metallib
-                if (ec_ts || ec_tl || lib_mtime < src_mtime) {
+                // If timestamp lookup fails or .metallib is older than .metal or any included header, NEVER load stale .metallib
+                if (ec_tl || !have_expanded || lib_mtime < newest_src_mtime) {
                     lib_fresh = false;
                 }
             }
@@ -689,7 +697,7 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
         }
 
         if (!lib && has_src) {
-            std::string src = read_file_to_string(tree.src_path);
+            const std::string& src = expanded_src;
             @autoreleasepool {
                 NSString* ns_src = [[NSString alloc] initWithBytes:src.data()
                                                             length:src.size()
@@ -817,13 +825,18 @@ bool MetalContext::load_library_metal4(const std::string& tag, const std::string
                 const bool has_lib = !tree.lib_path.empty() && fs::is_regular_file(tree.lib_path, ec_l) && !ec_l;
                 if (!has_src && !has_lib) continue;
 
+                std::string expanded_src;
+                fs::file_time_type newest_src_mtime{};
+                if (has_src) {
+                    expanded_src = read_metal_source_with_includes(tree.src_path, &newest_src_mtime);
+                }
+
                 if (has_lib) {
                     bool lib_fresh = true;
                     if (has_src) {
-                        std::error_code ec_ts, ec_tl;
-                        auto src_mtime = fs::last_write_time(tree.src_path, ec_ts);
+                        std::error_code ec_tl;
                         auto lib_mtime = fs::last_write_time(tree.lib_path, ec_tl);
-                        if (ec_ts || ec_tl || lib_mtime < src_mtime) {
+                        if (ec_tl || lib_mtime < newest_src_mtime) {
                             lib_fresh = false;
                         }
                     }
@@ -852,7 +865,7 @@ bool MetalContext::load_library_metal4(const std::string& tag, const std::string
                 }
 
                 if (!lib && has_src) {
-                    std::string src = read_file_to_string(tree.src_path);
+                    const std::string& src = expanded_src;
                     @autoreleasepool {
                         NSString* ns_src = [[NSString alloc] initWithBytes:src.data()
                                                                     length:src.size()

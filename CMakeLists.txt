@@ -33,7 +33,10 @@ add_library(mometal_core STATIC
     src/server.cpp
 )
 
-target_include_directories(mometal_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(mometal_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders
+)
 
 target_compile_definitions(mometal_core PUBLIC
     MOMETAL_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
@@ -160,6 +163,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     message(STATUS "mometal: Metal offline compiler flags: ${_MOMETAL_MIN_OS_FLAG} ${_MOMETAL_OPT_FLAG} ${_MOMETAL_MATH_FLAGS}")
 
     set(MOMETAL_METALLIBS "")
+    file(GLOB MOMETAL_SHADER_HEADERS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.h")
     function(mometal_add_metallib TAG SRC_NAME STD_VER OUT_SUFFIX)
         set(SRC_PATH "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SRC_NAME}")
         set(AIR_PATH "${CMAKE_CURRENT_BINARY_DIR}/${TAG}_${OUT_SUFFIX}.air")
@@ -167,9 +171,9 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
         add_custom_command(
             OUTPUT "${LIB_PATH}"
             BYPRODUCTS "${AIR_PATH}"
-            COMMAND xcrun -sdk macosx metal -c -std=${STD_VER} ${_MOMETAL_MIN_OS_FLAG} ${_MOMETAL_OPT_FLAG} ${_MOMETAL_MATH_FLAGS} "${SRC_PATH}" -o "${AIR_PATH}"
+            COMMAND xcrun -sdk macosx metal -c -std=${STD_VER} -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders" ${_MOMETAL_MIN_OS_FLAG} ${_MOMETAL_OPT_FLAG} ${_MOMETAL_MATH_FLAGS} "${SRC_PATH}" -o "${AIR_PATH}"
             COMMAND xcrun -sdk macosx metallib "${AIR_PATH}" -o "${LIB_PATH}"
-            DEPENDS "${SRC_PATH}"
+            DEPENDS "${SRC_PATH}" ${MOMETAL_SHADER_HEADERS}
             COMMENT "Precompiling Metal shader ${SRC_NAME} (${STD_VER}) -> ${TAG}_${OUT_SUFFIX}.metallib"
             VERBATIM
         )
@@ -192,7 +196,7 @@ endif()
 
 install(TARGETS mometal RUNTIME DESTINATION bin)
 # Install .metal sources BEFORE precompiled .metallib files so installed .metallib mtime >= .metal mtime
-install(DIRECTORY shaders/ DESTINATION share/mometal/shaders FILES_MATCHING PATTERN "*.metal")
+install(DIRECTORY shaders/ DESTINATION share/mometal/shaders FILES_MATCHING PATTERN "*.metal" PATTERN "*.h")
 if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     install(FILES ${MOMETAL_METALLIBS} DESTINATION share/mometal/shaders)
 endif()
