@@ -602,6 +602,59 @@ bool test_compile_all_and_binary_archive(
         std::printf("    ane_mlp.metal FC specialization (4x4 lut/g32 combos): OK (g8/hf4 m1 SRAM=0 B verified)\n");
     }
 
+    // Verify all vision.metal (both M3.0 & M3.1) and inkling2.metal unified FC specializations compile cleanly!
+    {
+        for (int vi = 5; vi <= 6; ++vi) {
+            if (vi == 6 && !has_apple9) continue;
+            id<MTLLibrary> vlib = libs[vi];
+            for (uint32_t act = 0u; act <= 2u; ++act) {
+                MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+                [fcv setConstantValue:&act type:MTLDataTypeUInt atIndex:0];
+                id<MTLComputePipelineState> pso = make_pso(dev, vlib, "vis_bf16_gemm_f16x", fcv);
+                CHECK(pso != nil, "Failed to specialize vision vis_bf16_gemm_f16x (vi=%d, act=%u)", vi, act);
+            }
+            for (int add_pos = 0; add_pos <= 1; ++add_pos) {
+                MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+                bool b = (add_pos != 0);
+                [fcv setConstantValue:&b type:MTLDataTypeBool atIndex:1];
+                id<MTLComputePipelineState> pso = make_pso(dev, vlib, "vis_layernorm_f16_unified", fcv);
+                CHECK(pso != nil, "Failed to specialize vision vis_layernorm_f16_unified (vi=%d, pos=%d)", vi, add_pos);
+            }
+        }
+        id<MTLLibrary> ilib = libs[7];
+        for (int flg = 0; flg <= 1; ++flg) {
+            bool b = (flg != 0);
+            MTLFunctionConstantValues* fcv0 = [MTLFunctionConstantValues new];
+            [fcv0 setConstantValue:&b type:MTLDataTypeBool atIndex:0];
+            CHECK(make_pso(dev, ilib, "inkling_attn_res_unified", fcv0) != nil,
+                  "Failed to specialize inkling_attn_res_unified (norm1=%d)", flg);
+
+            MTLFunctionConstantValues* fcv1 = [MTLFunctionConstantValues new];
+            [fcv1 setConstantValue:&b type:MTLDataTypeBool atIndex:1];
+            CHECK(make_pso(dev, ilib, "inkling_sconv_unified", fcv1) != nil,
+                  "Failed to specialize inkling_sconv_unified (dyn=%d)", flg);
+
+            MTLFunctionConstantValues* fcv2 = [MTLFunctionConstantValues new];
+            [fcv2 setConstantValue:&b type:MTLDataTypeBool atIndex:2];
+            id<MTLComputePipelineState> pso_qa = make_pso(dev, ilib, "inkling_quant_act_unified", fcv2);
+            CHECK(pso_qa != nil, "Failed to specialize inkling_quant_act_unified (mxfp8=%d)", flg);
+            if (b) {
+                CHECK([pso_qa staticThreadgroupMemoryLength] == 0u,
+                      "inkling_quant_act_unified (mxfp8) leaked SRAM: %zu B",
+                      [pso_qa staticThreadgroupMemoryLength]);
+            }
+            CHECK(make_pso(dev, ilib, "inkling_moe_w13_swiglu_unified", fcv2) != nil,
+                  "Failed to specialize inkling_moe_w13_swiglu_unified (mxfp8=%d)", flg);
+            CHECK(make_pso(dev, ilib, "inkling_moe_w2_combine_unified", fcv2) != nil,
+                  "Failed to specialize inkling_moe_w2_combine_unified (mxfp8=%d)", flg);
+            CHECK(make_pso(dev, ilib, "inkling_moe_w13_grouped_unified", fcv2) != nil,
+                  "Failed to specialize inkling_moe_w13_grouped_unified (mxfp8=%d)", flg);
+            CHECK(make_pso(dev, ilib, "inkling_moe_w2_grouped_unified", fcv2) != nil,
+                  "Failed to specialize inkling_moe_w2_grouped_unified (mxfp8=%d)", flg);
+        }
+        std::printf("    vision.metal (M3.0+M3.1) & inkling2.metal unified FC specializations: OK (10+14 PSOs verified)\n");
+    }
+
     // MTLBinaryArchive serialize -> reload -> MTLPipelineOptionFailOnBinaryArchiveMiss warm hit check!
     NSString* archive_path = @"/tmp/test_wave1_pso_archive.metallib";
     [[NSFileManager defaultManager] removeItemAtPath:archive_path error:nil];

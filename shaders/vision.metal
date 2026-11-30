@@ -2,6 +2,9 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+constant uint FC_VIS_ACT     [[function_constant(0)]]; // 0=none(FP32 out), 1=gelu_tanh(BF16 out), 2=gelu_exact(BF16 out)
+constant bool FC_VIS_ADD_POS [[function_constant(1)]]; // true: fused 2D bilinear pos_embed add + LayerNorm
+
 inline float bf16_to_f32(ushort bits) {
     return as_type<float>(uint(bits) << 16);
 }
@@ -246,51 +249,25 @@ inline void vis_bf16_gemm_native_impl(
 }
 
 kernel void vis_bf16_gemm_f16x(
-    const device uchar*  W    [[buffer(0)]],
-    const device uchar*  bias [[buffer(1)]],
-    const device bfloat* X    [[buffer(2)]],
-    device float*        Y    [[buffer(3)]],
-    constant VisGemmParams& p [[buffer(4)]],
-    uint2 tgid                [[threadgroup_position_in_grid]],
-    uint  tid                 [[thread_index_in_threadgroup]],
-    uint  lane                [[thread_index_in_simdgroup]],
-    uint  sg                  [[simdgroup_index_in_threadgroup]]
+    const device uchar*  W     [[buffer(0)]],
+    const device uchar*  bias  [[buffer(1)]],
+    const device bfloat* X     [[buffer(2)]],
+    device uchar*        Y_raw [[buffer(3)]],
+    constant VisGemmParams& p  [[buffer(4)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint  tid                  [[thread_index_in_threadgroup]],
+    uint  lane                 [[thread_index_in_simdgroup]],
+    uint  sg                   [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup bfloat sA[64][36];
     threadgroup bfloat sB[64][36];
-    vis_bf16_gemm_native_impl<0, float>(W, bias, X, Y, p, tgid, tid, lane, sg, sA, sB);
-}
-
-kernel void vis_bf16_gemm_gelu_tanh_f16x(
-    const device uchar*  W    [[buffer(0)]],
-    const device uchar*  bias [[buffer(1)]],
-    const device bfloat* X    [[buffer(2)]],
-    device bfloat*       Y    [[buffer(3)]],
-    constant VisGemmParams& p [[buffer(4)]],
-    uint2 tgid                [[threadgroup_position_in_grid]],
-    uint  tid                 [[thread_index_in_threadgroup]],
-    uint  lane                [[thread_index_in_simdgroup]],
-    uint  sg                  [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup bfloat sA[64][36];
-    threadgroup bfloat sB[64][36];
-    vis_bf16_gemm_native_impl<1, bfloat>(W, bias, X, Y, p, tgid, tid, lane, sg, sA, sB);
-}
-
-kernel void vis_bf16_gemm_gelu_exact_f16x(
-    const device uchar*  W    [[buffer(0)]],
-    const device uchar*  bias [[buffer(1)]],
-    const device bfloat* X    [[buffer(2)]],
-    device bfloat*       Y    [[buffer(3)]],
-    constant VisGemmParams& p [[buffer(4)]],
-    uint2 tgid                [[threadgroup_position_in_grid]],
-    uint  tid                 [[thread_index_in_threadgroup]],
-    uint  lane                [[thread_index_in_simdgroup]],
-    uint  sg                  [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup bfloat sA[64][36];
-    threadgroup bfloat sB[64][36];
-    vis_bf16_gemm_native_impl<2, bfloat>(W, bias, X, Y, p, tgid, tid, lane, sg, sA, sB);
+    if (FC_VIS_ACT == 0u) {
+        vis_bf16_gemm_native_impl<0, float>(W, bias, X, (device float*)Y_raw, p, tgid, tid, lane, sg, sA, sB);
+    } else if (FC_VIS_ACT == 1u) {
+        vis_bf16_gemm_native_impl<1, bfloat>(W, bias, X, (device bfloat*)Y_raw, p, tgid, tid, lane, sg, sA, sB);
+    } else {
+        vis_bf16_gemm_native_impl<2, bfloat>(W, bias, X, (device bfloat*)Y_raw, p, tgid, tid, lane, sg, sA, sB);
+    }
 }
 #else
 // Metal 3.0 fallback for M1/M2 (Apple7/Apple8): BF16 stored as uchar/ushort, AMX via simdgroup_half8x8
@@ -415,56 +392,31 @@ inline void vis_bf16_gemm_m30_impl(
 }
 
 kernel void vis_bf16_gemm_f16x(
-    const device uchar*  W    [[buffer(0)]],
-    const device uchar*  bias [[buffer(1)]],
-    const device ushort* X    [[buffer(2)]],
-    device float*        Y    [[buffer(3)]],
-    constant VisGemmParams& p [[buffer(4)]],
-    uint2 tgid                [[threadgroup_position_in_grid]],
-    uint  tid                 [[thread_index_in_threadgroup]],
-    uint  lane                [[thread_index_in_simdgroup]],
-    uint  sg                  [[simdgroup_index_in_threadgroup]]
+    const device uchar*  W     [[buffer(0)]],
+    const device uchar*  bias  [[buffer(1)]],
+    const device ushort* X     [[buffer(2)]],
+    device uchar*        Y_raw [[buffer(3)]],
+    constant VisGemmParams& p  [[buffer(4)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    uint  tid                  [[thread_index_in_threadgroup]],
+    uint  lane                 [[thread_index_in_simdgroup]],
+    uint  sg                   [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup half sA[64][36];
     threadgroup half sB[64][36];
-    vis_bf16_gemm_m30_impl<0, float>(W, bias, X, Y, p, tgid, tid, lane, sg, sA, sB);
-}
-
-kernel void vis_bf16_gemm_gelu_tanh_f16x(
-    const device uchar*  W    [[buffer(0)]],
-    const device uchar*  bias [[buffer(1)]],
-    const device ushort* X    [[buffer(2)]],
-    device ushort*       Y    [[buffer(3)]],
-    constant VisGemmParams& p [[buffer(4)]],
-    uint2 tgid                [[threadgroup_position_in_grid]],
-    uint  tid                 [[thread_index_in_threadgroup]],
-    uint  lane                [[thread_index_in_simdgroup]],
-    uint  sg                  [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup half sA[64][36];
-    threadgroup half sB[64][36];
-    vis_bf16_gemm_m30_impl<1, ushort>(W, bias, X, Y, p, tgid, tid, lane, sg, sA, sB);
-}
-
-kernel void vis_bf16_gemm_gelu_exact_f16x(
-    const device uchar*  W    [[buffer(0)]],
-    const device uchar*  bias [[buffer(1)]],
-    const device ushort* X    [[buffer(2)]],
-    device ushort*       Y    [[buffer(3)]],
-    constant VisGemmParams& p [[buffer(4)]],
-    uint2 tgid                [[threadgroup_position_in_grid]],
-    uint  tid                 [[thread_index_in_threadgroup]],
-    uint  lane                [[thread_index_in_simdgroup]],
-    uint  sg                  [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup half sA[64][36];
-    threadgroup half sB[64][36];
-    vis_bf16_gemm_m30_impl<2, ushort>(W, bias, X, Y, p, tgid, tid, lane, sg, sA, sB);
+    if (FC_VIS_ACT == 0u) {
+        vis_bf16_gemm_m30_impl<0, float>(W, bias, X, (device float*)Y_raw, p, tgid, tid, lane, sg, sA, sB);
+    } else if (FC_VIS_ACT == 1u) {
+        vis_bf16_gemm_m30_impl<1, ushort>(W, bias, X, (device ushort*)Y_raw, p, tgid, tid, lane, sg, sA, sB);
+    } else {
+        vis_bf16_gemm_m30_impl<2, ushort>(W, bias, X, (device ushort*)Y_raw, p, tgid, tid, lane, sg, sA, sB);
+    }
 }
 #endif
 
 // ============================================================================
-// 2. Fused Bilinear 2D PosEmbed Add + Block-0 LayerNorm (FP32 -> BF16)
+// 2. Single-Pass Register-Cached LayerNorm (FP32 -> BF16), optionally fused
+//    with Bilinear 2D PosEmbed Add (FC_VIS_ADD_POS = true)
 // ============================================================================
 
 struct VisNormParams {
@@ -473,24 +425,28 @@ struct VisNormParams {
     float eps;
 };
 
-kernel void vis_add_pos_and_norm_f16(
-    device float*            hid       [[buffer(0)]],
-    const device uchar*      pos_embed [[buffer(1)]],
-    const device int4*       pos_idx   [[buffer(2)]],
-    const device float4*     pos_wt    [[buffer(3)]],
-    const device uchar*      weight    [[buffer(4)]],
-    const device uchar*      bias      [[buffer(5)]],
-    device vis_bf16_t*       out       [[buffer(6)]],
-    constant VisNormParams& p          [[buffer(7)]],
+kernel void vis_layernorm_f16_unified(
+    device float*            x         [[buffer(0)]],
+    const device uchar*      weight    [[buffer(1)]],
+    const device uchar*      bias      [[buffer(2)]],
+    device vis_bf16_t*       out       [[buffer(3)]],
+    constant VisNormParams& p          [[buffer(4)]],
+    const device uchar*      pos_embed [[buffer(5), function_constant(FC_VIS_ADD_POS)]],
+    const device int4*       pos_idx   [[buffer(6), function_constant(FC_VIS_ADD_POS)]],
+    const device float4*     pos_wt    [[buffer(7), function_constant(FC_VIS_ADD_POS)]],
     uint row                           [[threadgroup_position_in_grid]],
     uint tid                           [[thread_position_in_threadgroup]],
     uint tg_size                       [[threads_per_threadgroup]]
 ) {
     if (row >= p.M) return;
-    device float*      hp = hid + (ulong)row * p.D;
+    device float*      xp = x + (ulong)row * p.D;
     device vis_bf16_t* op = out + (ulong)row * p.D;
-    int4 idx = pos_idx[row];
-    float4 wt = pos_wt[row];
+    int4 idx = int4(0);
+    float4 wt = float4(0.0f);
+    if (FC_VIS_ADD_POS) {
+        idx = pos_idx[row];
+        wt  = pos_wt[row];
+    }
 
     threadgroup float smem[32];
     uint sg = tid >> 5, lane = tid & 31u, nsg = (tg_size + 31u) >> 5;
@@ -502,12 +458,15 @@ kernel void vis_add_pos_and_norm_f16(
         for (uint k = 0; k < 5u; k++) {
             uint d = k * 256u + tid;
             if (d < p.D) {
-                float pe = vis_load_bf16_f32(pos_embed, (ulong)idx.x * p.D + d) * wt.x
-                         + vis_load_bf16_f32(pos_embed, (ulong)idx.y * p.D + d) * wt.y
-                         + vis_load_bf16_f32(pos_embed, (ulong)idx.z * p.D + d) * wt.z
-                         + vis_load_bf16_f32(pos_embed, (ulong)idx.w * p.D + d) * wt.w;
-                float v = hp[d] + pe;
-                hp[d] = v;
+                float v = xp[d];
+                if (FC_VIS_ADD_POS) {
+                    float pe = vis_load_bf16_f32(pos_embed, (ulong)idx.x * p.D + d) * wt.x
+                             + vis_load_bf16_f32(pos_embed, (ulong)idx.y * p.D + d) * wt.y
+                             + vis_load_bf16_f32(pos_embed, (ulong)idx.z * p.D + d) * wt.z
+                             + vis_load_bf16_f32(pos_embed, (ulong)idx.w * p.D + d) * wt.w;
+                    v += pe;
+                    xp[d] = v;
+                }
                 vals[k] = v;
                 sum += v;
             }
@@ -551,12 +510,15 @@ kernel void vis_add_pos_and_norm_f16(
     } else {
         float sum = 0.0f;
         for (uint d = tid; d < p.D; d += tg_size) {
-            float pe = vis_load_bf16_f32(pos_embed, (ulong)idx.x * p.D + d) * wt.x
-                     + vis_load_bf16_f32(pos_embed, (ulong)idx.y * p.D + d) * wt.y
-                     + vis_load_bf16_f32(pos_embed, (ulong)idx.z * p.D + d) * wt.z
-                     + vis_load_bf16_f32(pos_embed, (ulong)idx.w * p.D + d) * wt.w;
-            float v = hp[d] + pe;
-            hp[d] = v;
+            float v = xp[d];
+            if (FC_VIS_ADD_POS) {
+                float pe = vis_load_bf16_f32(pos_embed, (ulong)idx.x * p.D + d) * wt.x
+                         + vis_load_bf16_f32(pos_embed, (ulong)idx.y * p.D + d) * wt.y
+                         + vis_load_bf16_f32(pos_embed, (ulong)idx.z * p.D + d) * wt.z
+                         + vis_load_bf16_f32(pos_embed, (ulong)idx.w * p.D + d) * wt.w;
+                v += pe;
+                xp[d] = v;
+            }
             sum += v;
         }
         sum = simd_sum(sum);
@@ -571,7 +533,7 @@ kernel void vis_add_pos_and_norm_f16(
 
         float var = 0.0f;
         for (uint d = tid; d < p.D; d += tg_size) {
-            float diff = hp[d] - mean;
+            float diff = xp[d] - mean;
             var = fma(diff, diff, var);
         }
         var = simd_sum(var);
@@ -585,110 +547,7 @@ kernel void vis_add_pos_and_norm_f16(
         float inv_std = smem[0];
 
         for (uint d = tid; d < p.D; d += tg_size) {
-            op[d] = vis_f32_to_bf16((hp[d] - mean) * inv_std * vis_load_bf16_f32(weight, d) + vis_load_bf16_f32(bias, d));
-        }
-    }
-}
-
-// ============================================================================
-// 3. Single-Pass Register-Cached LayerNorm (FP32 -> BF16)
-// ============================================================================
-
-kernel void vis_layernorm_f16(
-    const device float*      x      [[buffer(0)]],
-    const device uchar*      weight [[buffer(1)]],
-    const device uchar*      bias   [[buffer(2)]],
-    device vis_bf16_t*       out    [[buffer(3)]],
-    constant VisNormParams& p       [[buffer(4)]],
-    uint row                        [[threadgroup_position_in_grid]],
-    uint tid                        [[thread_position_in_threadgroup]],
-    uint tg_size                    [[threads_per_threadgroup]]
-) {
-    if (row >= p.M) return;
-    const device float* xp = x + (ulong)row * p.D;
-    device vis_bf16_t*  op = out + (ulong)row * p.D;
-
-    threadgroup float smem[32];
-    uint sg = tid >> 5, lane = tid & 31u, nsg = (tg_size + 31u) >> 5;
-
-    if (p.D <= 1280u && tg_size == 256u) {
-        float vals[5];
-        float sum = 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint k = 0; k < 5u; k++) {
-            uint i = k * 256u + tid;
-            if (i < p.D) {
-                float v = xp[i];
-                vals[k] = v;
-                sum += v;
-            }
-        }
-        sum = simd_sum(sum);
-        if (lane == 0u) smem[sg] = sum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float tot = simd_sum((lane < nsg) ? smem[lane] : 0.0f);
-            if (lane == 0u) smem[0] = tot / float(p.D);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float mean = smem[0];
-
-        float var = 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint k = 0; k < 5u; k++) {
-            uint i = k * 256u + tid;
-            if (i < p.D) {
-                float d = vals[k] - mean;
-                var = fma(d, d, var);
-            }
-        }
-        var = simd_sum(var);
-        if (lane == 0u) smem[sg] = var;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float tot = simd_sum((lane < nsg) ? smem[lane] : 0.0f);
-            if (lane == 0u) smem[0] = rsqrt(tot / float(p.D) + p.eps);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_std = smem[0];
-
-        #pragma clang loop unroll(full)
-        for (uint k = 0; k < 5u; k++) {
-            uint i = k * 256u + tid;
-            if (i < p.D) {
-                op[i] = vis_f32_to_bf16((vals[k] - mean) * inv_std * vis_load_bf16_f32(weight, i) + vis_load_bf16_f32(bias, i));
-            }
-        }
-    } else {
-        float sum = 0.0f;
-        for (uint i = tid; i < p.D; i += tg_size) sum += xp[i];
-        sum = simd_sum(sum);
-        if (lane == 0u) smem[sg] = sum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float tot = simd_sum((lane < nsg) ? smem[lane] : 0.0f);
-            if (lane == 0u) smem[0] = tot / float(p.D);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float mean = smem[0];
-
-        float var = 0.0f;
-        for (uint i = tid; i < p.D; i += tg_size) {
-            float d = xp[i] - mean;
-            var = fma(d, d, var);
-        }
-        var = simd_sum(var);
-        if (lane == 0u) smem[sg] = var;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float tot = simd_sum((lane < nsg) ? smem[lane] : 0.0f);
-            if (lane == 0u) smem[0] = rsqrt(tot / float(p.D) + p.eps);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_std = smem[0];
-
-        for (uint i = tid; i < p.D; i += tg_size) {
-            op[i] = vis_f32_to_bf16((xp[i] - mean) * inv_std * vis_load_bf16_f32(weight, i) + vis_load_bf16_f32(bias, i));
+            op[d] = vis_f32_to_bf16((xp[d] - mean) * inv_std * vis_load_bf16_f32(weight, d) + vis_load_bf16_f32(bias, d));
         }
     }
 }

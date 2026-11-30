@@ -624,11 +624,11 @@ void QwenVisionTower::init_pipelines_and_weights(const SafetensorsStore& store, 
 
     std::string shader_dir = MOMETAL_SHADER_DIR;
     ctx_.load_shader_file("vision", shader_dir + "/vision.metal");
-    pso_gemm_             = ctx_.pipeline("vision", "vis_bf16_gemm_f16x");
-    pso_gemm_gelu_tanh_   = ctx_.pipeline("vision", "vis_bf16_gemm_gelu_tanh_f16x");
-    pso_gemm_gelu_exact_  = ctx_.pipeline("vision", "vis_bf16_gemm_gelu_exact_f16x");
-    pso_pos_add_norm_f16_ = ctx_.pipeline("vision", "vis_add_pos_and_norm_f16");
-    pso_norm_f16_         = ctx_.pipeline("vision", "vis_layernorm_f16");
+    pso_gemm_             = ctx_.pipeline_u32_constants("vision", "vis_bf16_gemm_f16x", "act0", {{0u, 0u}});
+    pso_gemm_gelu_tanh_   = ctx_.pipeline_u32_constants("vision", "vis_bf16_gemm_f16x", "act1", {{0u, 1u}});
+    pso_gemm_gelu_exact_  = ctx_.pipeline_u32_constants("vision", "vis_bf16_gemm_f16x", "act2", {{0u, 2u}});
+    pso_pos_add_norm_f16_ = ctx_.pipeline_u32_constants("vision", "vis_layernorm_f16_unified", "pos", {}, {{1u, true}});
+    pso_norm_f16_         = ctx_.pipeline_u32_constants("vision", "vis_layernorm_f16_unified", "plain", {}, {{1u, false}});
     pso_qkv_rope_         = ctx_.pipeline("vision", "vis_qkv_rope_split");
     pso_flash_attn_       = ctx_.pipeline("vision", "vis_flash_attn_f16");
 
@@ -1227,13 +1227,13 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
         {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_pos_add_norm_f16_];
             [enc setBuffer:(id<MTLBuffer>)b_hid_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)pos_embed_w_.buffer offset:pos_embed_w_.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)b_pidx_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)b_pwt_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)blocks_[0].norm1_w.buffer offset:blocks_[0].norm1_w.offset atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)blocks_[0].norm1_b.buffer offset:blocks_[0].norm1_b.offset atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)b_norm_ offset:0 atIndex:6];
-            [enc setBytes:&np length:sizeof(np) atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)blocks_[0].norm1_w.buffer offset:blocks_[0].norm1_w.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)blocks_[0].norm1_b.buffer offset:blocks_[0].norm1_b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)b_norm_ offset:0 atIndex:3];
+            [enc setBytes:&np length:sizeof(np) atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)pos_embed_w_.buffer offset:pos_embed_w_.offset atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)b_pidx_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)b_pwt_ offset:0 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();
         }
