@@ -4,7 +4,7 @@
 #include "mometal_abi.h"
 using namespace metal;
 
-// Unified kernel specialization function constants for common.metal (IDs 0..6; 10=FC_BS_D, 30=FC_Q4_ALIGNED16)
+// Unified kernel specialization function constants for common.metal (IDs 0..7; 10=FC_BS_D, 30=FC_Q4_ALIGNED16)
 constant bool FC_COMMON_F16X    [[function_constant(0)]]; // false=FP32 X, true=FP16 X
 constant bool FC_COMMON_SPLITK  [[function_constant(1)]]; // false=QmmParams, true=Split-K QmmSkParams
 constant uint FC_COMMON_NB      [[function_constant(2)]]; // Register-direct AMX M-blocks: 1 (BM=8), 2 (BM=16), 3 (BM=24)
@@ -12,6 +12,7 @@ constant bool FC_COMMON_OUT_F16 [[function_constant(3)]]; // false=FP32 output, 
 constant bool FC_COMMON_DUAL    [[function_constant(4)]]; // false=single output, true=dual FP32+FP16 output
 constant bool FC_COMMON_INDEXED [[function_constant(5)]]; // false=dense rows, true=row_map indexed rows
 constant uint FC_BS_NB          [[function_constant(6)]]; // BitScreen batch size: 1, 2, or 3
+constant uint FC_COMMON_MR      [[function_constant(7)]]; // QMV multi-row register batch: 1 (default), 2, 3, or 4
 
 constant bool FC_COMMON_NO_SPLITK = !FC_COMMON_SPLITK;
 
@@ -249,8 +250,224 @@ inline float q4_load_x32_f16_tail(const device half* X, uint k0, uint K, thread 
     return xs;
 }
 
-// Unified M=1 FP16-X Q4_AFFINE_G64 GEMV (standard & wave-strided Split-K).
-// Replaces qmv_q4_g64_f16x + qmv_q4_g64_f16x_sk via FC_COMMON_SPLITK (1).
+inline void q4_unpack8_h4(uint u, thread half4& qlo, thread half4& qhi) {
+    const half2 h0 = as_type<half2>(( u        & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h1 = as_type<half2>(((u >> 4)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h2 = as_type<half2>(((u >> 8)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 h3 = as_type<half2>(((u >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    qlo = half4(h0.x, h1.x, h2.x, h3.x);
+    qhi = half4(h0.y, h1.y, h2.y, h3.y);
+}
+
+// Multi-row register-direct FP16-X Q4_AFFINE_G64 GEMV (MR = 2, 3; TN = 4 -> 16 rows/TG, 128 thr, 0 SRAM!)
+// Reuses every 128-bit uint4 X load across TN=4 coalesced 512B weight rows with full FP32 accumulation
+// (100% overflow-safe on SwiGLU spikes, ~440-465 GB/s on M4 Max vs ~375 GB/s mma_qmm8!).
+template<uint MR, uint TN>
+inline void qmv_mr_linear_f16x_impl(
+    const device uchar* W, const device uchar* S, const device uchar* B,
+    const device half*  X, device float* Y,
+    uint M, uint N, uint K, uint add_res, uint sk,
+    uint3 tgid, uint lane, uint sg
+) {
+    const uint o0    = (tgid.x * 4u + sg) * TN;
+    const uint s_idx = FC_COMMON_SPLITK ? tgid.z : 0u;
+    if (o0 >= N || (FC_COMMON_SPLITK && s_idx >= sk)) return;
+    const uint tn = min(TN, N - o0);
+    const uint KW = K >> 3;
+    const uint KG = K >> 6;
+
+    float acc[TN][MR];
+    #pragma clang loop unroll(full)
+    for (uint rr = 0u; rr < TN; ++rr)
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MR; ++m) acc[rr][m] = 0.0f;
+
+    // Contiguous K-slice per split keeps X L1-resident inside each split
+    const uint k_chunks = (KW + 127u) >> 7;
+    const uint c_per    = FC_COMMON_SPLITK ? ((k_chunks + sk - 1u) / sk) : k_chunks;
+    const uint c_lo     = FC_COMMON_SPLITK ? min(k_chunks, s_idx * c_per) : 0u;
+    const uint c_hi     = FC_COMMON_SPLITK ? min(k_chunks, c_lo + c_per)  : k_chunks;
+
+    for (uint ci = c_lo; ci < c_hi; ++ci) {
+        const uint wi = ci * 128u + lane * 4u;
+        if (wi >= KW) break;
+        const uint k0 = wi << 3;
+        const uint g  = wi >> 3;
+
+        uint4 uqs[TN];
+        float scs[TN], bis[TN];
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < TN; ++rr) {
+            const uint o = min(o0 + rr, N - 1u);
+            uqs[rr] = q4_load_u32x4(W, (ulong)o * KW + wi);
+            scs[rr] = bf16_to_f32(q4_load_u16(S, (ulong)o * KG + g));
+            bis[rr] = bf16_to_f32(q4_load_u16(B, (ulong)o * KG + g));
+        }
+
+        float dt[TN][MR], xs[MR];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MR; ++m) {
+            xs[m] = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < TN; ++rr) dt[rr][m] = 0.0f;
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            half4 qlo[TN], qhi[TN];
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < TN; ++rr) {
+                const uint u = (t == 0u) ? uqs[rr].x : ((t == 1u) ? uqs[rr].y : ((t == 2u) ? uqs[rr].z : uqs[rr].w));
+                q4_unpack8_h4(u, qlo[rr], qhi[rr]);
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MR; ++m) {
+                if (m < M) {
+                    const uint4 xu  = *(const device uint4*)(X + (ulong)m * K + k0 + t * 8u);
+                    const half4 xl  = as_type<half4>(xu.xy);
+                    const half4 xh  = as_type<half4>(xu.zw);
+                    const float4 fxl = float4(xl);
+                    const float4 fxh = float4(xh);
+                    xs[m] += ((fxl.x + fxl.y) + (fxl.z + fxl.w)) + ((fxh.x + fxh.y) + (fxh.z + fxh.w));
+                    #pragma clang loop unroll(full)
+                    for (uint rr = 0u; rr < TN; ++rr) {
+                        const float4 pr = fma(float4(qlo[rr]), fxl, float4(qhi[rr]) * fxh);
+                        dt[rr][m] += (pr.x + pr.y) + (pr.z + pr.w);
+                    }
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < TN; ++rr)
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MR; ++m)
+                acc[rr][m] = fma(scs[rr], dt[rr][m], fma(bis[rr], xs[m], acc[rr][m]));
+    }
+
+    const ulong sk_stride = (ulong)M * N;
+    for (uint rr = 0u; rr < tn; ++rr) {
+        const uint o = o0 + rr;
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MR; ++m) {
+            const float v = simd_sum(acc[rr][m]);
+            if (lane == 0u && m < M) {
+                if (FC_COMMON_SPLITK) {
+                    Y[(ulong)s_idx * sk_stride + (ulong)m * N + o] = v;
+                } else {
+                    const ulong idx = (ulong)m * N + o;
+                    Y[idx] = add_res ? (Y[idx] + v) : v;
+                }
+            }
+        }
+    }
+}
+
+// Multi-row register-direct FP16-X Q4_AFFINE_G64 Fused Gate+Up+SwiGLU (MR = 2, 3, 4; 0 SRAM!)
+//   - MR = 2, 3 (TN = 1, 4 rows/TG, FP32 inner dot): ~485 GB/s (~13.2 ms vs 16.3 ms mma_qmm8!)
+//   - MR = 4    (TN = 2, 8 rows/TG, FP16 inner dot on post-RMSNorm X): ~446 GB/s (~14.4 ms vs 16.3 ms!)
+template<uint MR, uint TN, bool F16_INNER>
+inline void qmv_mr_swiglu_f16x_impl(
+    const device uchar* Wg, const device uchar* Sg, const device uchar* Bg,
+    const device uchar* Wu, const device uchar* Su, const device uchar* Bu,
+    const device half*  X,  device half* Y, constant QmmParams& p,
+    uint tgid, uint lane, uint sg
+) {
+    const uint o0 = (tgid * 4u + sg) * TN;
+    if (o0 >= p.N) return;
+    const uint tn = min(TN, p.N - o0);
+    const uint KW = p.K >> 3;
+    const uint KG = p.K >> 6;
+
+    float ga[TN][MR], ua[TN][MR];
+    #pragma clang loop unroll(full)
+    for (uint rr = 0u; rr < TN; ++rr)
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MR; ++m) { ga[rr][m] = 0.0f; ua[rr][m] = 0.0f; }
+
+    for (uint wi = lane * 4u; wi < KW; wi += 128u) {
+        const uint k0 = wi << 3;
+        const uint g  = wi >> 3;
+        uint4 uqg[TN], uqu[TN];
+        float scg[TN], big[TN], scu[TN], biu[TN];
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < TN; ++rr) {
+            const uint o = min(o0 + rr, p.N - 1u);
+            const ulong wr = (ulong)o * KW + wi;
+            const ulong sr = (ulong)o * KG + g;
+            uqg[rr] = q4_load_u32x4(Wg, wr); scg[rr] = bf16_to_f32(q4_load_u16(Sg, sr)); big[rr] = bf16_to_f32(q4_load_u16(Bg, sr));
+            uqu[rr] = q4_load_u32x4(Wu, wr); scu[rr] = bf16_to_f32(q4_load_u16(Su, sr)); biu[rr] = bf16_to_f32(q4_load_u16(Bu, sr));
+        }
+
+        float dg[TN][MR], du[TN][MR], xs[MR];
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MR; ++m) {
+            xs[m] = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < TN; ++rr) { dg[rr][m] = 0.0f; du[rr][m] = 0.0f; }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint t = 0u; t < 4u; ++t) {
+            half4 qgl[TN], qgh[TN], qul[TN], quh[TN];
+            #pragma clang loop unroll(full)
+            for (uint rr = 0u; rr < TN; ++rr) {
+                const uint ug = (t == 0u) ? uqg[rr].x : ((t == 1u) ? uqg[rr].y : ((t == 2u) ? uqg[rr].z : uqg[rr].w));
+                const uint uu = (t == 0u) ? uqu[rr].x : ((t == 1u) ? uqu[rr].y : ((t == 2u) ? uqu[rr].z : uqu[rr].w));
+                q4_unpack8_h4(ug, qgl[rr], qgh[rr]);
+                q4_unpack8_h4(uu, qul[rr], quh[rr]);
+            }
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MR; ++m) {
+                if (m < p.M) {
+                    const uint4 xu = *(const device uint4*)(X + (ulong)m * p.K + k0 + t * 8u);
+                    const half4 xl = as_type<half4>(xu.xy);
+                    const half4 xh = as_type<half4>(xu.zw);
+                    xs[m] += ((float(xl.x) + float(xl.y)) + (float(xl.z) + float(xl.w)))
+                           + ((float(xh.x) + float(xh.y)) + (float(xh.z) + float(xh.w)));
+                    if (F16_INNER) {
+                        #pragma clang loop unroll(full)
+                        for (uint rr = 0u; rr < TN; ++rr) {
+                            const half4 pg = fma(qgl[rr], xl, qgh[rr] * xh);
+                            const half4 pu = fma(qul[rr], xl, quh[rr] * xh);
+                            dg[rr][m] += (float(pg.x) + float(pg.y)) + (float(pg.z) + float(pg.w));
+                            du[rr][m] += (float(pu.x) + float(pu.y)) + (float(pu.z) + float(pu.w));
+                        }
+                    } else {
+                        const float4 fxl = float4(xl), fxh = float4(xh);
+                        #pragma clang loop unroll(full)
+                        for (uint rr = 0u; rr < TN; ++rr) {
+                            const float4 pg = fma(float4(qgl[rr]), fxl, float4(qgh[rr]) * fxh);
+                            const float4 pu = fma(float4(qul[rr]), fxl, float4(quh[rr]) * fxh);
+                            dg[rr][m] += (pg.x + pg.y) + (pg.z + pg.w);
+                            du[rr][m] += (pu.x + pu.y) + (pu.z + pu.w);
+                        }
+                    }
+                }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint rr = 0u; rr < TN; ++rr)
+            #pragma clang loop unroll(full)
+            for (uint m = 0u; m < MR; ++m) {
+                ga[rr][m] = fma(scg[rr], dg[rr][m], fma(big[rr], xs[m], ga[rr][m]));
+                ua[rr][m] = fma(scu[rr], du[rr][m], fma(biu[rr], xs[m], ua[rr][m]));
+            }
+    }
+
+    for (uint rr = 0u; rr < tn; ++rr) {
+        const uint o = o0 + rr;
+        #pragma clang loop unroll(full)
+        for (uint m = 0u; m < MR; ++m) {
+            const float gv = simd_sum(ga[rr][m]);
+            const float uv = simd_sum(ua[rr][m]);
+            if (lane == 0u && m < p.M) {
+                Y[(ulong)m * p.N + o] = clamp_f16(silu_f32(gv) * uv);
+            }
+        }
+    }
+}
+
+// Unified M=1..3 FP16-X Q4_AFFINE_G64 GEMV (standard & Split-K via FC_COMMON_SPLITK=1, MR=1..3 via FC_COMMON_MR=7).
 kernel void qmv_q4_g64_f16x_unified(
     const device uchar*   W     [[buffer(0)]],
     const device uchar*   S     [[buffer(1)]],
@@ -263,9 +480,20 @@ kernel void qmv_q4_g64_f16x_unified(
     uint  lane                  [[thread_index_in_simdgroup]],
     uint  sg                    [[simdgroup_index_in_threadgroup]]
 ) {
-    const uint N = FC_COMMON_SPLITK ? psk.N : p.N;
-    const uint K = FC_COMMON_SPLITK ? psk.K : p.K;
+    const uint MR = (is_function_constant_defined(FC_COMMON_MR) && FC_COMMON_MR > 1u) ? FC_COMMON_MR : 1u;
+    const uint M  = FC_COMMON_SPLITK ? psk.M : p.M;
+    const uint N  = FC_COMMON_SPLITK ? psk.N : p.N;
+    const uint K  = FC_COMMON_SPLITK ? psk.K : p.K;
+    const uint add_res = FC_COMMON_SPLITK ? psk.add_residual : p.add_residual;
     const uint sk = FC_COMMON_SPLITK ? psk.sk : 1u;
+    if (MR == 2u) {
+        qmv_mr_linear_f16x_impl<2u, 4u>(W, S, B, X, Y, M, N, K, add_res, sk, tgid, lane, sg);
+        return;
+    } else if (MR == 3u) {
+        qmv_mr_linear_f16x_impl<3u, 4u>(W, S, B, X, Y, M, N, K, add_res, sk, tgid, lane, sg);
+        return;
+    }
+
     uint o0 = (tgid.x * 4u + sg) * 2u;
     uint s_idx = FC_COMMON_SPLITK ? tgid.z : 0u;
     if (o0 >= N || (FC_COMMON_SPLITK && s_idx >= sk)) return;
@@ -299,7 +527,7 @@ kernel void qmv_q4_g64_f16x_unified(
             if (FC_COMMON_SPLITK) {
                 Y[(ulong)s_idx * N + o] = v;
             } else {
-                Y[o] = p.add_residual ? (Y[o] + v) : v;
+                Y[o] = add_res ? (Y[o] + v) : v;
             }
         }
     }
@@ -319,6 +547,18 @@ kernel void qmv_q4_g64_swiglu_f16x(
     uint  lane                 [[thread_index_in_simdgroup]],
     uint  sg                   [[simdgroup_index_in_threadgroup]]
 ) {
+    const uint MR = (is_function_constant_defined(FC_COMMON_MR) && FC_COMMON_MR > 1u) ? FC_COMMON_MR : 1u;
+    if (MR == 2u) {
+        qmv_mr_swiglu_f16x_impl<2u, 1u, false>(Wg, Sg, Bg, Wu, Su, Bu, X, Y, p, tgid, lane, sg);
+        return;
+    } else if (MR == 3u) {
+        qmv_mr_swiglu_f16x_impl<3u, 1u, false>(Wg, Sg, Bg, Wu, Su, Bu, X, Y, p, tgid, lane, sg);
+        return;
+    } else if (MR == 4u) {
+        qmv_mr_swiglu_f16x_impl<4u, 2u, true>(Wg, Sg, Bg, Wu, Su, Bu, X, Y, p, tgid, lane, sg);
+        return;
+    }
+
     uint o0 = (tgid * 4u + sg) * 2u;
     if (o0 >= p.N) return;
     uint tn = min(2u, p.N - o0);

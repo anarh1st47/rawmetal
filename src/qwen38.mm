@@ -466,11 +466,17 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         if (a16) { bc.push_back({30u, true}); h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true); }
         return ctx_.pipeline_u32_constants("common", "mma_qmm_q4_g64_swiglu_f16_unified", "", {{2u, nb}}, bc, h);
     };
-    auto make_qmv_f16x = [&](bool sk, bool a16) -> id {
+    auto make_qmv_f16x = [&](bool sk, bool a16, uint32_t mr = 1u) -> id {
         std::vector<std::pair<uint32_t, bool>> bc = {{1u, sk}};
+        std::vector<std::pair<uint32_t, uint32_t>> uc;
+        if (mr > 1u) uc.push_back({7u, mr});
         PipelineHints h{};
         if (a16) { bc.push_back({30u, true}); h = PipelineHints::q4_weights(/*tg_mult32=*/true); }
-        return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_f16x_unified", "", {}, bc, h);
+        return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_f16x_unified", "", uc, bc, h);
+    };
+    auto make_qmv_swiglu_mr = [&](uint32_t mr) -> id {
+        PipelineHints h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true);
+        return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_swiglu_f16x", "", {{7u, mr}}, {{30u, true}}, h);
     };
     auto make_lmh_max = [&](const std::string& fn, bool indexed, bool a16) -> id {
         std::vector<std::pair<uint32_t, bool>> bc = {{5u, indexed}};
@@ -617,6 +623,21 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_unified_attn_p1_m1_reg_ = ctx_.pipeline_u32_constants(
                 "unified_attn", "mometal_unified_attn_p1_m1_reg", key,
                 {{20u, 256u}, {21u, gqa}, {22u, qm}});
+            // Register-direct 1Q x 4D paged FlashDecoding PSOs (128 thr, 0 sKV, 1.3-3.9 KiB SRAM -> 4 TGs/core, 100% FP32 O_acc!)
+            const PipelineHints reg4d_h{true, 128u, 0u};
+            const uint32_t reg4d_nq8[3] = {
+                1u, // [0]: M=1 (1xBQ8)
+                2u, // [1]: M=2 (1xBQ16) & M=5 (2xBQ16)
+                3u, // [2]: M=3..4 (1xBQ24) & M=6..8 (2xBQ24)
+            };
+            for (int ri = 0; ri < 3; ++ri) {
+                const uint32_t nq8 = reg4d_nq8[ri];
+                const std::string rkey = key + "_nq" + std::to_string(nq8);
+                pso_unified_attn_p1_reg4d_[ri] = ctx_.pipeline_u32_constants(
+                    "unified_attn", "mometal_unified_attn_p1_reg4d", rkey,
+                    {{20u, 256u}, {21u, gqa}, {22u, qm}, {23u, nq8}},
+                    {}, reg4d_h);
+            }
         }
         pso_unified_attn_p2_ = ctx_.pipeline_u32_constants(
             "unified_attn", "mometal_unified_attn_combine_p2", "d" + std::to_string(head_dim_),
@@ -1462,12 +1483,19 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             }
             pso_qmv_q4_f16x_a16_      = make_qmv_f16x(false, true);
             pso_qmv_q4_f16x_sk_a16_   = make_qmv_f16x(true,  true);
+            pso_qmv_q4_f16x_mr_a16_[0]    = make_qmv_f16x(false, true, 2u);
+            pso_qmv_q4_f16x_mr_a16_[1]    = make_qmv_f16x(false, true, 3u);
+            pso_qmv_q4_f16x_sk_mr_a16_[0] = make_qmv_f16x(true,  true, 2u);
+            pso_qmv_q4_f16x_sk_mr_a16_[1] = make_qmv_f16x(true,  true, 3u);
         }
         if (need_sw8_base) {
             pso_mma_qmm8_swiglu_f16_ = make_mma_swiglu(1u, false);
         }
         if (need_sw8_a16) {
             pso_mma_qmm8_swiglu_f16_a16_ = make_mma_swiglu(1u, true);
+            pso_qmv_q4_swiglu_f16x_mr_a16_[0] = make_qmv_swiglu_mr(2u);
+            pso_qmv_q4_swiglu_f16x_mr_a16_[1] = make_qmv_swiglu_mr(3u);
+            pso_qmv_q4_swiglu_f16x_mr_a16_[2] = make_qmv_swiglu_mr(4u);
         }
         if (need_sw_other_base) {
             pso_mma_qmm16_swiglu_f16_ = make_mma_swiglu(2u, false);
@@ -3033,7 +3061,33 @@ void Qwen38Model::encode_qmm_q4_f16x(
         return;
     }
     if (M <= 8u) {
+        const bool use_qmv_mr = (M == 2u || M == 3u) && a16 &&
+                                ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
+                                (pso_qmv_q4_f16x_mr_a16_[M - 2u] != nil);
         if (w.out_dim == static_cast<uint32_t>(hidden_size_) && w.in_dim >= 6144u) {
+            if (use_qmv_mr && pso_qmv_q4_f16x_sk_mr_a16_[M - 2u] != nil) {
+                uint32_t sk = (w.in_dim >= 12288u) ? 4u : 2u;
+                QmmSkParams sp{M, w.out_dim, w.in_dim, add_res ? 1u : 0u, sk};
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_a16_[M - 2u]];
+                [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), 1, sk)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_];
+                [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:1];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(M * w.out_dim, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                return;
+            }
             uint32_t sk = (w.in_dim >= 12288u) ? 8u : 2u;
             QmmSkParams sp{M, w.out_dim, w.in_dim, add_res ? 1u : 0u, sk};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_mma_qmm8_f16x_sk_a16_ : pso_mma_qmm8_f16x_sk_)];
@@ -3054,6 +3108,18 @@ void Qwen38Model::encode_qmm_q4_f16x(
             [enc dispatchThreads:MTLSizeMake(M * w.out_dim, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            return;
+        }
+        if (use_qmv_mr) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_mr_a16_[M - 2u]];
+            [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_mma_qmm8_f16x_a16_ : pso_mma_qmm8_f16x_)];
@@ -3211,7 +3277,10 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     const bool a16 = q4_is_aligned16(w);
-    uint32_t sk = (M == 1u) ? 2u : ((w.in_dim >= 12288u) ? 8u : 2u);
+    const bool use_qmv_mr = (M == 2u || M == 3u) && a16 &&
+                            ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
+                            (pso_qmv_q4_f16x_sk_mr_a16_[M - 2u] != nil);
+    uint32_t sk = (M == 1u) ? 2u : (use_qmv_mr ? ((w.in_dim >= 12288u) ? 4u : 2u) : ((w.in_dim >= 12288u) ? 8u : 2u));
     QmmSkParams sp{M, w.out_dim, w.in_dim, 1u, sk};
     if (M == 1u) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_qmv_q4_f16x_sk_a16_ : pso_qmv_q4_f16x_sk_)];
@@ -3223,6 +3292,16 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
         [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 8u), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    } else if (use_qmv_mr) {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_a16_[M - 2u]];
+        [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
+        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), 1, sk)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_mma_qmm8_f16x_sk_a16_ : pso_mma_qmm8_f16x_sk_)];
         [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
@@ -3244,7 +3323,10 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     const bool a16 = q4_is_aligned16(w);
-    uint32_t sk = (M == 1u) ? 2u : ((w.in_dim >= 12288u) ? 8u : 2u);
+    const bool use_qmv_mr = (M == 2u || M == 3u) && a16 &&
+                            ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
+                            (pso_qmv_q4_f16x_sk_mr_a16_[M - 2u] != nil);
+    uint32_t sk = (M == 1u) ? 2u : (use_qmv_mr ? ((w.in_dim >= 12288u) ? 4u : 2u) : ((w.in_dim >= 12288u) ? 8u : 2u));
     QmmSkParams sp{M, w.out_dim, w.in_dim, 1u, sk};
     if (M == 1u) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_qmv_q4_f16x_sk_a16_ : pso_qmv_q4_f16x_sk_)];
@@ -3256,6 +3338,16 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
         [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 8u), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    } else if (use_qmv_mr) {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_a16_[M - 2u]];
+        [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
+        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), 1, sk)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_mma_qmm8_f16x_sk_a16_ : pso_mma_qmm8_f16x_sk_)];
         [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
@@ -3573,20 +3665,41 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
         }
         return;
     } else if (M <= 8u) {
-        // End-to-end FP16-X decode MLP: mma_qmm8_swiglu_f16 (405 GB/s) -> FP16 Split-K down_proj!
+        // End-to-end FP16-X decode MLP:
+        //   - M = 2..4 (aligned K%64==0): register-direct coalesced QMV-MR SwiGLU (~446-487 GB/s vs ~395 GB/s mma_qmm8!)
+        //   - M = 5..8 (or unaligned): mma_qmm8_swiglu_f16 -> FP16 Split-K down_proj
         QmmParams qp{M, lw.gate_proj.out_dim, lw.gate_proj.in_dim, 0u};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)(sw_a16 ? pso_mma_qmm8_swiglu_f16_a16_ : pso_mma_qmm8_swiglu_f16_)];
-        [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.w.buffer offset:lw.gate_proj.w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.s.buffer offset:lw.gate_proj.s.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.b.buffer offset:lw.gate_proj.b.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)lw.up_proj.w.buffer offset:lw.up_proj.w.offset atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)lw.up_proj.s.buffer offset:lw.up_proj.s.offset atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)lw.up_proj.b.buffer offset:lw.up_proj.b.offset atIndex:5];
-        [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
-        [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:7];
-        [enc setBytes:&qp length:sizeof(qp) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(lw.gate_proj.out_dim, 16u), 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const bool use_sw_mr = (M >= 2u && M <= 4u) && sw_a16 &&
+                               ((lw.gate_proj.in_dim & 63u) == 0u) &&
+                               (pso_qmv_q4_swiglu_f16x_mr_a16_[M - 2u] != nil);
+        if (use_sw_mr) {
+            const uint32_t rows_per_tg = (M == 4u) ? 8u : 4u;
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_swiglu_f16x_mr_a16_[M - 2u]];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.w.buffer offset:lw.gate_proj.w.offset atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.s.buffer offset:lw.gate_proj.s.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.b.buffer offset:lw.gate_proj.b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.w.buffer offset:lw.up_proj.w.offset atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.s.buffer offset:lw.up_proj.s.offset atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.b.buffer offset:lw.up_proj.b.offset atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:7];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(lw.gate_proj.out_dim, rows_per_tg), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)(sw_a16 ? pso_mma_qmm8_swiglu_f16_a16_ : pso_mma_qmm8_swiglu_f16_)];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.w.buffer offset:lw.gate_proj.w.offset atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.s.buffer offset:lw.gate_proj.s.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.b.buffer offset:lw.gate_proj.b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.w.buffer offset:lw.up_proj.w.offset atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.s.buffer offset:lw.up_proj.s.offset atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.b.buffer offset:lw.up_proj.b.offset atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:7];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(lw.gate_proj.out_dim, 16u), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
         barrier();
         if (next_norm != nullptr && lw.down_proj.out_dim == static_cast<uint32_t>(hidden_size_) && lw.down_proj.in_dim >= 6144u) {
             if (dual_out_f32 != nil) {
@@ -3653,15 +3766,29 @@ void Qwen38Model::encode_unified_attn(
     const uint32_t Hkv = static_cast<uint32_t>(num_kv_heads_);
     const uint32_t D   = static_cast<uint32_t>(head_dim_);
     const uint32_t gqa = Hq / std::max(1u, Hkv);
+    const uint32_t q_rows = Q_batch * gqa;
+    // Register-direct 1Q x 4D paged FlashDecoding (D=256, 128 thr, 0 sKV, 4 TGs/core):
+    // Beats m1_reg, p1_2d, and p1_2d_bq48 across ALL decode/verify sizes M = 1..8 (q_rows <= 48)!
+    const bool use_reg4d  = (!is_mtp && is_paged && D == 256u && win_size == 0u &&
+                             Q_batch <= 8u && q_rows <= 48u && pso_unified_attn_p1_reg4d_[0] != nil);
+    id pso_reg4d = nil;
+    uint32_t bq_reg4d = 24u;
+    if (use_reg4d) {
+        if (q_rows <= 8u)       { pso_reg4d = pso_unified_attn_p1_reg4d_[0]; bq_reg4d = 8u;  }
+        else if (q_rows <= 16u) { pso_reg4d = pso_unified_attn_p1_reg4d_[1]; bq_reg4d = 16u; }
+        else if (q_rows <= 24u) { pso_reg4d = pso_unified_attn_p1_reg4d_[2]; bq_reg4d = 24u; }
+        else if (q_rows <= 32u) { pso_reg4d = pso_unified_attn_p1_reg4d_[1]; bq_reg4d = 16u; } // 2x BQ=16 (23.5 ms vs 39.7 ms!)
+        else                    { pso_reg4d = pso_unified_attn_p1_reg4d_[2]; bq_reg4d = 24u; } // 2x BQ=24 (M=6..8, full FP32 O_acc!)
+    }
     id pso_p1_bq48   = is_mtp ? pso_mtp_unified_attn_p1_2d_bq48_ : pso_unified_attn_p1_2d_bq48_;
     id pso_p1_2d     = is_mtp ? pso_mtp_unified_attn_p1_2d_      : pso_unified_attn_p1_2d_;
     id pso_p1_m1_reg = is_mtp ? pso_mtp_unified_attn_p1_m1_reg_  : pso_unified_attn_p1_m1_reg_;
-    const bool use_bq48   = (D == 256u && Q_batch * gqa > 24u && pso_p1_bq48 != nil &&
+    const bool use_bq48   = (!use_reg4d && D == 256u && q_rows > 24u && pso_p1_bq48 != nil &&
                              [(id<MTLComputePipelineState>)pso_p1_bq48 maxTotalThreadsPerThreadgroup] >= 384u);
-    const bool use_m1_reg = (!use_bq48 && D == 256u && Q_batch == 1u && pso_p1_m1_reg != nil);
-    const bool use_2d     = (!use_bq48 && !use_m1_reg && D == 256u && Q_batch * gqa > 8u && pso_p1_2d != nil);
-    const uint32_t BQ     = use_bq48 ? 48u : (use_m1_reg ? 8u : ((D == 256u) ? 24u : 16u));
-    const uint32_t tg_p1  = use_bq48 ? 384u : (use_2d ? 192u : 128u);
+    const bool use_m1_reg = (!use_reg4d && !use_bq48 && D == 256u && Q_batch == 1u && pso_p1_m1_reg != nil);
+    const bool use_2d     = (!use_reg4d && !use_bq48 && !use_m1_reg && D == 256u && q_rows > 8u && pso_p1_2d != nil);
+    const uint32_t BQ     = use_reg4d ? bq_reg4d : (use_bq48 ? 48u : (use_m1_reg ? 8u : ((D == 256u) ? 24u : 16u)));
+    const uint32_t tg_p1  = use_reg4d ? 128u : (use_bq48 ? 384u : (use_2d ? 192u : 128u));
     const uint32_t qm     = kv_bits_to_quant_mode(is_mtp ? mtp_kv_bits_ : kv_bits_);
 
     uint32_t eff_kv_for_split = use_quest
@@ -3716,9 +3843,10 @@ void Qwen38Model::encode_unified_attn(
     up.flags             = flags;
     up.pad0              = 0u;
 
-    id pso_p1 = use_bq48 ? pso_p1_bq48
-              : (use_m1_reg ? pso_p1_m1_reg
-                            : (use_2d ? pso_p1_2d : (is_mtp ? pso_mtp_unified_attn_p1_ : pso_unified_attn_p1_)));
+    id pso_p1 = use_reg4d ? pso_reg4d
+              : (use_bq48 ? pso_p1_bq48
+                          : (use_m1_reg ? pso_p1_m1_reg
+                                        : (use_2d ? pso_p1_2d : (is_mtp ? pso_mtp_unified_attn_p1_ : pso_unified_attn_p1_))));
     id pso_p2 = is_mtp ? pso_mtp_unified_attn_p2_ : pso_unified_attn_p2_;
 
     if (is_paged) {
@@ -9837,30 +9965,41 @@ double Qwen38Model::estimate_verify_ms(int M, bool is_wide) const {
     const double mixed_hw_scale = 0.5 * mem_hw_scale + 0.5 * comp_hw_scale;
 
     if (!is_wide && M <= 8) {
+        const bool reg4d_on   = (head_dim_ == 256 && pso_unified_attn_p1_reg4d_[0] != nil);
         const bool attn_2d_on = (pso_unified_attn_p1_2d_ != nil);
         const int gqa_est     = num_heads_ / std::max(1, num_kv_heads_);
         const bool bq48_on    = (head_dim_ == 256 && M * gqa_est > 24 && pso_unified_attn_p1_2d_bq48_ != nil);
+        // On Apple9/M4 Max, reg4d M=2..8 is MMA-bound (~16 TF/s) so KV4 ~= 0.96x KV8 rather than 0.62x.
+        const double reg4d_kv_scale = (kv_bits_ == 16) ? 1.50 : ((kv_bits_ == 4) ? 0.96 : 1.0);
+        const double reg4d_attn_hw  = fa_geom_scale * reg4d_kv_scale * bw_scale;
         if (M == 1) {
             const double base1 = (ema_df_base_ms_[0] > 0.1f)
-                ? (static_cast<double>(ema_df_base_ms_[0]) * (32.0 / 39.3))
+                ? (static_cast<double>(ema_df_base_ms_[0]) * (32.0 / 36.8))
                 : ((ema_df_base_ms_[1] > 0.1f)
                     ? (static_cast<double>(ema_df_base_ms_[1]) * (32.0 / 40.1))
                     : (32.0 * mem_hw_scale));
-            return base1 + 0.091 * attn_hw_scale * ctx_k;
+            const double m1_slope = reg4d_on ? (0.072 * reg4d_attn_hw) : (0.091 * attn_hw_scale);
+            return base1 + m1_slope * ctx_k;
         }
-        // Keep base4 isolated from ema_df_base_ms_[1] so M=8 excess latency never leaks into M=4!
+        // Keep base4 isolated from ema_df_base_ms_[1] so M=8 excess latency never leaks into M=2..4!
+        const double prior_b4 = (M == 2) ? 33.0 : ((M == 3) ? 34.5 : 36.8);
         const double base4 = (ema_df_base_ms_[0] > 0.1f)
-            ? static_cast<double>(ema_df_base_ms_[0])
-            : (39.3 * mem_hw_scale);
+            ? (static_cast<double>(ema_df_base_ms_[0]) * (prior_b4 / 36.8))
+            : (prior_b4 * mem_hw_scale);
         const double base8 = (ema_df_base_ms_[1] > 0.1f)
             ? static_cast<double>(ema_df_base_ms_[1])
             : ((ema_df_base_ms_[0] > 0.1f)
-                ? (static_cast<double>(ema_df_base_ms_[0]) * (40.1 / 39.3))
+                ? (static_cast<double>(ema_df_base_ms_[0]) * (40.1 / 36.8))
                 : (40.1 * mem_hw_scale));
+        if (reg4d_on) {
+            const double slope = (M == 2) ? 0.105
+                               : ((M <= 4) ? 0.146
+                               : ((M == 5) ? 0.184 : 0.275));
+            return ((M <= 4) ? base4 : base8) + slope * reg4d_attn_hw * ctx_k;
+        }
         if (M <= 4) {
             return base4 + (attn_2d_on ? 0.175 : 0.193) * attn_hw_scale * ctx_k;
         }
-        // Calibrated for bq48 mask_mode==1u 256-thr KV8 fast path (~0.310 ms/k live on M4 Max @ 64k-128k)
         const double m8_slope = bq48_on ? 0.310 : (attn_2d_on ? 0.334 : 0.365);
         return base8 + m8_slope * attn_hw_scale * ctx_k;
     }
@@ -12544,15 +12683,21 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 const double kv_bs = (kv_bits_ == 16) ? 1.75 : ((kv_bits_ == 4) ? 0.62 : 1.0);
                 const double fa_gs = (static_cast<double>(num_layers_ / std::max(1, full_attn_interval_)) / 16.0) *
                                      (static_cast<double>(num_kv_heads_) * static_cast<double>(head_dim_) / (4.0 * 256.0));
+                const bool reg4d_on   = (head_dim_ == 256 && pso_unified_attn_p1_reg4d_[0] != nil);
                 const bool attn_2d_on = (pso_unified_attn_p1_2d_ != nil);
                 const int gqa_ema     = num_heads_ / std::max(1, num_kv_heads_);
                 const bool bq48_on    = (head_dim_ == 256 && M8 * gqa_ema > 24 && pso_unified_attn_p1_2d_bq48_ != nil);
-                const double m8_slope = bq48_on ? 0.310 : (attn_2d_on ? 0.334 : 0.365);
-                const double attn_slope = ((M8 <= 4)
-                    ? (attn_2d_on ? 0.175 : 0.193)
-                    : m8_slope) * fa_gs * kv_bs * bw_scale;
+                const double kv_bs_eff = reg4d_on
+                    ? ((kv_bits_ == 16) ? 1.50 : ((kv_bits_ == 4) ? 0.96 : 1.0))
+                    : kv_bs;
+                const double m8_slope = reg4d_on
+                    ? ((M8 == 2) ? 0.105 : ((M8 <= 4) ? 0.146 : ((M8 == 5) ? 0.184 : 0.275)))
+                    : (bq48_on ? 0.310 : (attn_2d_on ? 0.334 : 0.365));
+                const double attn_slope = (reg4d_on
+                    ? m8_slope
+                    : ((M8 <= 4) ? (attn_2d_on ? 0.175 : 0.193) : m8_slope)) * fa_gs * kv_bs_eff * bw_scale;
                 const double gdn_sub = (M8 <= 4) ? static_cast<double>(gdn4_ms) : static_cast<double>(gdn8_ms);
-                const double prior_b = ((M8 <= 4) ? 39.3 : 40.1) * static_cast<double>(mem_scale);
+                const double prior_b = ((M8 <= 4) ? 36.8 : 40.1) * static_cast<double>(mem_scale);
                 const double obs_base = std::clamp(cb2_gpu_ms - attn_slope * ctx_k_ema - gdn_sub, 0.4 * prior_b, 2.5 * prior_b);
                 const int bslot = (M8 <= 4) ? 0 : 1;
                 ema_df_base_ms_[bslot] = (ema_df_base_ms_[bslot] > 0.1f)

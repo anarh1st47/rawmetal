@@ -572,6 +572,10 @@ private:
     id pso_qmv_q4_f16x_sk_a16_ = nil;
     id pso_qmv_q4_swiglu_f16x_ = nil;
     id pso_qmv_q4_swiglu_f16x_a16_ = nil;
+    // Multi-row QMV specializations (FC_COMMON_MR = 2, 3 linear/Split-K; 2, 3, 4 SwiGLU; 16B-aligned)
+    id pso_qmv_q4_f16x_mr_a16_[2] = {};        // [0]=M2, [1]=M3
+    id pso_qmv_q4_f16x_sk_mr_a16_[2] = {};     // [0]=M2, [1]=M3
+    id pso_qmv_q4_swiglu_f16x_mr_a16_[3] = {}; // [0]=M2, [1]=M3, [2]=M4
     id pso_mtp_embed_concat_f16_ = nil;
     id pso_rmsnorm_ = nil;
     id pso_rmsnorm_f16_ = nil;
@@ -621,6 +625,9 @@ private:
     id pso_unified_attn_p1_2d_ = nil;
     id pso_unified_attn_p1_2d_bq48_ = nil;
     id pso_unified_attn_p1_m1_reg_ = nil;
+    // Register-direct 1Q x 4D paged FlashDecoding PSOs (D=256, 128 thr, 0 sKV, full FP32 O_acc):
+    // [0]=NQ1 (M=1), [1]=NQ2 (M=2 & 2x for M=5), [2]=NQ3 (M=3..4 & 2x for M=6..8)
+    id pso_unified_attn_p1_reg4d_[3] = {};
     id pso_unified_attn_p2_ = nil;
     id pso_mtp_unified_attn_p1_ = nil;
     id pso_mtp_unified_attn_p1_2d_ = nil;
