@@ -454,25 +454,49 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                                     : PipelineHints::q4_weights(/*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", fn, fn + "_a16", {}, {{30u, true}}, h);
     };
+    auto make_mma_q4 = [&](uint32_t nb, bool f16x, bool sk, bool a16) -> id {
+        std::vector<std::pair<uint32_t, bool>> bc = {{0u, f16x}, {1u, sk}};
+        PipelineHints h{};
+        if (a16) { bc.push_back({30u, true}); h = PipelineHints::q4_weights(/*tg_mult32=*/true); }
+        return ctx_.pipeline_u32_constants("common", "mma_qmm_q4_g64_unified", "", {{2u, nb}}, bc, h);
+    };
+    auto make_mma_swiglu = [&](uint32_t nb, bool a16) -> id {
+        std::vector<std::pair<uint32_t, bool>> bc;
+        PipelineHints h{};
+        if (a16) { bc.push_back({30u, true}); h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true); }
+        return ctx_.pipeline_u32_constants("common", "mma_qmm_q4_g64_swiglu_f16_unified", "", {{2u, nb}}, bc, h);
+    };
+    auto make_qmv_f16x = [&](bool sk, bool a16) -> id {
+        std::vector<std::pair<uint32_t, bool>> bc = {{1u, sk}};
+        PipelineHints h{};
+        if (a16) { bc.push_back({30u, true}); h = PipelineHints::q4_weights(/*tg_mult32=*/true); }
+        return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_f16x_unified", "", {}, bc, h);
+    };
+    auto make_lmh_max = [&](const std::string& fn, bool indexed, bool a16) -> id {
+        std::vector<std::pair<uint32_t, bool>> bc = {{5u, indexed}};
+        PipelineHints h{};
+        if (a16) { bc.push_back({30u, true}); h = PipelineHints::q4_weights(/*tg_mult32=*/true); }
+        return ctx_.pipeline_u32_constants("common", fn, "", {}, bc, h);
+    };
 
     pso_embed_           = ctx_.pipeline("common", "embed_q4_g64_f32");
     pso_qmm_q4_          = ctx_.pipeline("common", "qmm_q4_g64_f32");
-    pso_mma_qmm8_        = ctx_.pipeline("common", "mma_qmm8_q4_g64_f32");
+    pso_mma_qmm8_        = make_mma_q4(1u, false, false, false);
     pso_mma_sk_reduce_   = ctx_.pipeline("common", "mma_qmm8_sk_reduce");
-    pso_mma_sk_reduce_norm_f16_ = ctx_.pipeline("common", "mma_qmm8_sk_reduce_rmsnorm_f16");
-    pso_mma_sk_reduce_dual_norm_f16_ = ctx_.pipeline("common", "mma_qmm8_sk_reduce_dual_norm_f16");
+    pso_mma_sk_reduce_norm_f16_      = ctx_.pipeline_u32_constants("common", "mma_qmm8_sk_reduce_rmsnorm_f16_unified", "", {}, {{4u, false}});
+    pso_mma_sk_reduce_dual_norm_f16_ = ctx_.pipeline_u32_constants("common", "mma_qmm8_sk_reduce_rmsnorm_f16_unified", "", {}, {{4u, true}});
     pso_mma_sk_reduce_rmsnorm_mt_p1_ = ctx_.pipeline("common", "mma_sk_reduce_rmsnorm_mt_p1");
-    pso_mma_sk_reduce_rmsnorm_mt_p2_ = ctx_.pipeline("common", "mma_sk_reduce_rmsnorm_mt_p2");
-    pso_mma_sk_reduce_dual_norm_mt_p2_ = ctx_.pipeline("common", "mma_sk_reduce_dual_norm_mt_p2");
-    pso_mma_qmm16_       = ctx_.pipeline("common", "mma_qmm16_q4_g64_f32");
+    pso_mma_sk_reduce_rmsnorm_mt_p2_ = ctx_.pipeline_u32_constants("common", "mma_sk_reduce_rmsnorm_mt_p2_unified", "", {}, {{4u, false}});
+    pso_mma_sk_reduce_dual_norm_mt_p2_ = ctx_.pipeline_u32_constants("common", "mma_sk_reduce_rmsnorm_mt_p2_unified", "", {}, {{4u, true}});
+    pso_mma_qmm16_       = make_mma_q4(2u, false, false, false);
     pso_qmm_q4_tiled_    = ctx_.pipeline("common", "qmm_q4_g64_tiled");
     pso_qmm_q4_smalln_f16x_    = ctx_.pipeline("common", "qmm_q4_g64_smalln_f16x");
     pso_qmm_q4_in_proj_ab16_f16x_ = ctx_.pipeline("common", "qmm_q4_g64_in_proj_ab16_f16x");
     pso_mma_in_proj_ab_f16x_   = ctx_.pipeline("common", "mma_qmm8_in_proj_ab_f16x");
-    pso_rmsnorm_         = ctx_.pipeline("common", "rmsnorm_f32_bf16w");
-    pso_rmsnorm_f16_     = ctx_.pipeline("common", "rmsnorm_f32_bf16w_to_f16");
-    pso_rmsnorm_dual_    = ctx_.pipeline("common", "rmsnorm_f32_bf16w_dual");
-    pso_swiglu_f16_      = ctx_.pipeline("common", "swiglu_f32_to_f16");
+    pso_rmsnorm_         = ctx_.pipeline_u32_constants("common", "rmsnorm_f32_bf16w_unified", "", {}, {{3u, false}, {4u, false}});
+    pso_rmsnorm_f16_     = ctx_.pipeline_u32_constants("common", "rmsnorm_f32_bf16w_unified", "", {}, {{3u, true},  {4u, false}});
+    pso_rmsnorm_dual_    = ctx_.pipeline_u32_constants("common", "rmsnorm_f32_bf16w_unified", "", {}, {{3u, true},  {4u, true}});
+    pso_swiglu_f16_      = ctx_.pipeline_u32_constants("common", "swiglu_f32_unified", "", {}, {{3u, true}});
     pso_copy_            = ctx_.pipeline("common", "vec_copy_f32");
     pso_argmax1_         = ctx_.pipeline("common", "argmax_stage1");
     pso_argmax2_         = ctx_.pipeline("common", "argmax_stage2");
@@ -1233,8 +1257,8 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         mtp_.layer.down_proj      = load_q4(*ms, lp + "mlp.down_proj");
 
         // Compile MTP-only and flat-KV pipelines lazily only when MTP drafter is active
-        pso_mma_lmhead_max_f16x_indexed_ = ctx_.pipeline("common", "mma_qmm8_lmhead_max_f16x_indexed");
-        pso_qmv_q4_f16x_indexed_max_     = ctx_.pipeline("common", "qmv_q4_g64_f16x_indexed_max");
+        pso_mma_lmhead_max_f16x_indexed_ = make_lmh_max("mma_qmm8_lmhead_max_f16x_unified", true, false);
+        pso_qmv_q4_f16x_indexed_max_     = make_lmh_max("qmv_q4_g64_f16x_max_unified",      true, false);
         pso_mtp_sample_draft_            = ctx_.pipeline("common", "mtp_sample_draft_gpu");
         pso_mtp_sample_draft_batch_      = ctx_.pipeline("common", "mtp_sample_draft_batch_gpu");
         pso_mtp_embed_concat_f16_        = ctx_.pipeline_u32_constants("qwen38", "qwen_mtp_embed_concat_f16_unified", "seq",    {}, {{9u, false}});
@@ -1418,44 +1442,44 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         }
 
         if (need_q4_base) {
-            pso_mma_qmm8_f16x_    = ctx_.pipeline("common", "mma_qmm8_q4_g64_f16x");
-            pso_mma_qmm8_f16x_sk_ = ctx_.pipeline("common", "mma_qmm8_q4_g64_f16x_sk");
-            pso_mma_qmm16_f16x_   = ctx_.pipeline("common", "mma_qmm16_q4_g64_f16x");
-            pso_mma_qmm24_f16x_   = ctx_.pipeline("common", "mma_qmm24_q4_g64_f16x");
+            pso_mma_qmm8_f16x_    = make_mma_q4(1u, true, false, false);
+            pso_mma_qmm8_f16x_sk_ = make_mma_q4(1u, true, true,  false);
+            pso_mma_qmm16_f16x_   = make_mma_q4(2u, true, false, false);
+            pso_mma_qmm24_f16x_   = make_mma_q4(3u, true, false, false);
             if (!metal4_nax_active_) {
                 pso_qmm_q4_tiled_f16x_ = ctx_.pipeline("common", "qmm_q4_g64_tiled_f16x");
             }
-            pso_qmv_q4_f16x_      = ctx_.pipeline("common", "qmv_q4_g64_f16x");
-            pso_qmv_q4_f16x_sk_   = ctx_.pipeline("common", "qmv_q4_g64_f16x_sk");
+            pso_qmv_q4_f16x_      = make_qmv_f16x(false, false);
+            pso_qmv_q4_f16x_sk_   = make_qmv_f16x(true,  false);
         }
         if (need_q4_a16) {
-            pso_mma_qmm8_f16x_a16_    = pso_q4_a16("mma_qmm8_q4_g64_f16x");
-            pso_mma_qmm8_f16x_sk_a16_ = pso_q4_a16("mma_qmm8_q4_g64_f16x_sk");
-            pso_mma_qmm16_f16x_a16_   = pso_q4_a16("mma_qmm16_q4_g64_f16x");
-            pso_mma_qmm24_f16x_a16_   = pso_q4_a16("mma_qmm24_q4_g64_f16x");
+            pso_mma_qmm8_f16x_a16_    = make_mma_q4(1u, true, false, true);
+            pso_mma_qmm8_f16x_sk_a16_ = make_mma_q4(1u, true, true,  true);
+            pso_mma_qmm16_f16x_a16_   = make_mma_q4(2u, true, false, true);
+            pso_mma_qmm24_f16x_a16_   = make_mma_q4(3u, true, false, true);
             if (!metal4_nax_active_) {
                 pso_qmm_q4_tiled_f16x_a16_ = pso_q4_a16("qmm_q4_g64_tiled_f16x");
             }
-            pso_qmv_q4_f16x_a16_      = pso_q4_a16("qmv_q4_g64_f16x");
-            pso_qmv_q4_f16x_sk_a16_   = pso_q4_a16("qmv_q4_g64_f16x_sk");
+            pso_qmv_q4_f16x_a16_      = make_qmv_f16x(false, true);
+            pso_qmv_q4_f16x_sk_a16_   = make_qmv_f16x(true,  true);
         }
         if (need_sw8_base) {
-            pso_mma_qmm8_swiglu_f16_ = ctx_.pipeline("common", "mma_qmm8_q4_g64_swiglu_f16");
+            pso_mma_qmm8_swiglu_f16_ = make_mma_swiglu(1u, false);
         }
         if (need_sw8_a16) {
-            pso_mma_qmm8_swiglu_f16_a16_ = pso_q4_a16("mma_qmm8_q4_g64_swiglu_f16", /*is_swiglu=*/true);
+            pso_mma_qmm8_swiglu_f16_a16_ = make_mma_swiglu(1u, true);
         }
         if (need_sw_other_base) {
-            pso_mma_qmm16_swiglu_f16_ = ctx_.pipeline("common", "mma_qmm16_q4_g64_swiglu_f16");
-            pso_mma_qmm24_swiglu_f16_ = ctx_.pipeline("common", "mma_qmm24_q4_g64_swiglu_f16");
+            pso_mma_qmm16_swiglu_f16_ = make_mma_swiglu(2u, false);
+            pso_mma_qmm24_swiglu_f16_ = make_mma_swiglu(3u, false);
             if (!metal4_nax_active_) {
                 pso_qmm_q4_swiglu_f16x_ = ctx_.pipeline("common", "qmm_q4_g64_swiglu_f16x");
             }
             pso_qmv_q4_swiglu_f16x_   = ctx_.pipeline("common", "qmv_q4_g64_swiglu_f16x");
         }
         if (need_sw_other_a16) {
-            pso_mma_qmm16_swiglu_f16_a16_ = pso_q4_a16("mma_qmm16_q4_g64_swiglu_f16", /*is_swiglu=*/true);
-            pso_mma_qmm24_swiglu_f16_a16_ = pso_q4_a16("mma_qmm24_q4_g64_swiglu_f16", /*is_swiglu=*/true);
+            pso_mma_qmm16_swiglu_f16_a16_ = make_mma_swiglu(2u, true);
+            pso_mma_qmm24_swiglu_f16_a16_ = make_mma_swiglu(3u, true);
             if (!metal4_nax_active_) {
                 pso_qmm_q4_swiglu_f16x_a16_ = pso_q4_a16("qmm_q4_g64_swiglu_f16x", /*is_swiglu=*/true);
             }
@@ -1463,17 +1487,17 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         }
 
         if (lmh_a16) {
-            pso_qmv_q4_f16x_max_a16_ = pso_q4_a16("qmv_q4_g64_f16x_max");
+            pso_qmv_q4_f16x_max_a16_ = make_lmh_max("qmv_q4_g64_f16x_max_unified", false, true);
             if (mtp_loaded_ || dflash_loaded_) {
-                pso_mma_lmhead_max_f16x_a16_ = pso_q4_a16("mma_qmm8_lmhead_max_f16x");
+                pso_mma_lmhead_max_f16x_a16_ = make_lmh_max("mma_qmm8_lmhead_max_f16x_unified", false, true);
             }
             if (dflash_loaded_ && pld_enabled_ && !metal4_nax_active_) {
                 pso_qmm_q4_tiled_lmhead_max_f16x_a16_ = pso_q4_a16("qmm_q4_g64_tiled_lmhead_max_f16x");
             }
         } else {
-            pso_qmv_q4_f16x_max_ = ctx_.pipeline("common", "qmv_q4_g64_f16x_max");
+            pso_qmv_q4_f16x_max_ = make_lmh_max("qmv_q4_g64_f16x_max_unified", false, false);
             if (mtp_loaded_ || dflash_loaded_) {
-                pso_mma_lmhead_max_f16x_ = ctx_.pipeline("common", "mma_qmm8_lmhead_max_f16x");
+                pso_mma_lmhead_max_f16x_ = make_lmh_max("mma_qmm8_lmhead_max_f16x_unified", false, false);
             }
             if (dflash_loaded_ && pld_enabled_ && !metal4_nax_active_) {
                 pso_qmm_q4_tiled_lmhead_max_f16x_ = ctx_.pipeline("common", "qmm_q4_g64_tiled_lmhead_max_f16x");
@@ -1764,9 +1788,9 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         const std::string bs_sfx = "_d" + std::to_string(hidden_size_);
         pso_lmh_build_bitscreen_ = ctx_.pipeline_u32_constants("common", "lmh_build_bitscreen", "lmh_build_bitscreen" + bs_sfx, bs_fc);
         pso_bs_quant_x_          = ctx_.pipeline_u32_constants("common", "bitscreen_quant_x",   "bitscreen_quant_x" + bs_sfx,   bs_fc);
-        pso_bs_score_b1_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_b1",  "bitscreen_score_b1" + bs_sfx,  bs_fc);
-        pso_bs_score_b2_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_b2",  "bitscreen_score_b2" + bs_sfx,  bs_fc);
-        pso_bs_score_b3_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_b3",  "bitscreen_score_b3" + bs_sfx,  bs_fc);
+        pso_bs_score_b1_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_unified", "", {{10u, static_cast<uint32_t>(hidden_size_)}, {6u, 1u}});
+        pso_bs_score_b2_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_unified", "", {{10u, static_cast<uint32_t>(hidden_size_)}, {6u, 2u}});
+        pso_bs_score_b3_         = ctx_.pipeline_u32_constants("common", "bitscreen_score_unified", "", {{10u, static_cast<uint32_t>(hidden_size_)}, {6u, 3u}});
         pso_bs_select_cands_     = ctx_.pipeline("common", "bitscreen_select_cands");
         pso_bs_rescore_q4_       = ctx_.pipeline("common", "bitscreen_rescore_q4");
 
@@ -2848,8 +2872,8 @@ id Qwen38Model::encode_draft_lm_head(id enc_id, uint32_t B, uint32_t& out_V, uin
         [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_mtp_logits_ offset:0 atIndex:4];
         [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:5];
-        [enc setBuffer:(id<MTLBuffer>)buf_draft_row_map_ offset:0 atIndex:6];
-        [enc setBytes:&qp length:sizeof(qp) atIndex:7];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)buf_draft_row_map_ offset:0 atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(n_tg_am, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
         uint32_t n_tg_am = ceil_div(V, 8u);
@@ -2862,8 +2886,8 @@ id Qwen38Model::encode_draft_lm_head(id enc_id, uint32_t B, uint32_t& out_V, uin
         [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_mtp_logits_ offset:0 atIndex:4];
         [enc setBuffer:(id<MTLBuffer>)buf_argmax_parts_ offset:0 atIndex:5];
-        [enc setBuffer:(id<MTLBuffer>)buf_draft_row_map_ offset:0 atIndex:6];
-        [enc setBytes:&qp length:sizeof(qp) atIndex:7];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)buf_draft_row_map_ offset:0 atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(n_tg_am, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     }
     barrier();
@@ -2983,7 +3007,7 @@ void Qwen38Model::encode_qmm_q4_f16x(
             [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
             [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
             [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 8u), 1, sk)
                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -3018,7 +3042,7 @@ void Qwen38Model::encode_qmm_q4_f16x(
             [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
             [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
             [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 32u), 1, sk)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -3155,44 +3179,27 @@ void Qwen38Model::encode_sk_reduce_norm_mt(
         [enc dispatchThreadgroups:MTLSizeMake(n_tiles, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        if (dual_out_f32 != nil) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_dual_norm_mt_p2_];
-            [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)next_norm.buffer offset:next_norm.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_sk_part_sq_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)out_f16_buf offset:0 atIndex:4];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-        } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mma_sk_reduce_rmsnorm_mt_p2_];
-            [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)next_norm.buffer offset:next_norm.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_sk_part_sq_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)out_f16_buf offset:0 atIndex:3];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-        }
+        id p2_pso = (dual_out_f32 != nil) ? pso_mma_sk_reduce_dual_norm_mt_p2_ : pso_mma_sk_reduce_rmsnorm_mt_p2_;
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)p2_pso];
+        [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)next_norm.buffer offset:next_norm.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)buf_sk_part_sq_ offset:0 atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)out_f16_buf offset:0 atIndex:3];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+        if (dual_out_f32 != nil) [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(n_tiles, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         return;
     }
 
     id reduce_pso = (dual_out_f32 != nil) ? pso_mma_sk_reduce_dual_norm_f16_ : pso_mma_sk_reduce_norm_f16_;
-    if (dual_out_f32 != nil) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)reduce_pso];
-        [enc setBuffer:(id<MTLBuffer>)part_y_buf offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)next_norm.buffer offset:next_norm.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)out_f16_buf offset:0 atIndex:4];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-    } else {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)reduce_pso];
-        [enc setBuffer:(id<MTLBuffer>)part_y_buf offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)next_norm.buffer offset:next_norm.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)out_f16_buf offset:0 atIndex:3];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-    }
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)reduce_pso];
+    [enc setBuffer:(id<MTLBuffer>)part_y_buf offset:0 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)next_norm.buffer offset:next_norm.offset atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)out_f16_buf offset:0 atIndex:3];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+    if (dual_out_f32 != nil) [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(reduce_pso, 1024u), 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -3213,7 +3220,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
         [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:5];
+        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 8u), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     } else {
@@ -3223,7 +3230,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
         [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:5];
+        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 32u), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
@@ -3246,7 +3253,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
         [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:5];
+        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 8u), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     } else {
@@ -3256,7 +3263,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
         [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:5];
+        [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 32u), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
@@ -3398,9 +3405,9 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
                     [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:0];
                     [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:1];
                     [enc setBuffer:(id<MTLBuffer>)next_norm->buffer offset:next_norm->offset atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:4];
-                    [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_mma_sk_reduce_dual_norm_f16_, 1024u), 1, 1)];
                 } else {
@@ -3472,9 +3479,9 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
                     [enc setBuffer:(id<MTLBuffer>)buf_mlp_up_ offset:0 atIndex:0];
                     [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:1];
                     [enc setBuffer:(id<MTLBuffer>)next_norm->buffer offset:next_norm->offset atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:4];
-                    [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_mma_sk_reduce_dual_norm_f16_, 1024u), 1, 1)];
                 } else {
@@ -6272,8 +6279,8 @@ void Qwen38Model::encode_chunk(
                     [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
                     [enc setBuffer:(id<MTLBuffer>)final_norm_.buffer offset:final_norm_.offset atIndex:1];
                     [enc setBuffer:(id<MTLBuffer>)buf_mtp_verify_hid_ offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
-                    [enc setBytes:&np length:sizeof(np) atIndex:4];
+                    [enc setBytes:&np length:sizeof(np) atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_rmsnorm_dual_, 1024u), 1, 1)];
                 } else {
@@ -6312,8 +6319,8 @@ void Qwen38Model::encode_chunk(
                 [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)final_norm_.buffer offset:final_norm_.offset atIndex:1];
                 [enc setBuffer:(id<MTLBuffer>)buf_mtp_verify_hid_ offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
-                [enc setBytes:&np length:sizeof(np) atIndex:4];
+                [enc setBytes:&np length:sizeof(np) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_rmsnorm_dual_, 1024u), 1, 1)];
             } else {
@@ -6683,8 +6690,8 @@ void Qwen38Model::encode_mtp_steps(
         [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:last_off atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)mtp_.norm.buffer offset:mtp_.norm.offset atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)buf_mtp_seed_hid_ offset:0 atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
-        [enc setBytes:&np length:sizeof(np) atIndex:4];
+        [enc setBytes:&np length:sizeof(np) atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_rmsnorm_dual_, 1024u), 1, 1)];
         barrier();
@@ -7794,8 +7801,8 @@ void Qwen38Model::encode_mtp_tree_expand(
             [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)mtp_.norm.buffer offset:mtp_.norm.offset atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)buf_mtp_seed_hid_ offset:dst_off atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:3];
-            [enc setBytes:&np length:sizeof(np) atIndex:4];
+            [enc setBytes:&np length:sizeof(np) atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(clamp_tg_width(pso_rmsnorm_dual_, 1024u), 1, 1)];
         } else {
@@ -8717,7 +8724,7 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
                 [enc setBuffer:(id<MTLBuffer>)fc_w.b.buffer offset:fc_w.b.offset atIndex:2];
                 [enc setBuffer:(id<MTLBuffer>)buf_df_capture_ offset:cap_off atIndex:3];
                 [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div(fc_w.out_dim, 8u), 1, sk)
                     threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             } else {
@@ -8728,7 +8735,7 @@ void Qwen38Model::encode_dflash_context_commit(id enc_id, int cap_row_off, int n
                 [enc setBuffer:(id<MTLBuffer>)fc_w.b.buffer offset:fc_w.b.offset atIndex:2];
                 [enc setBuffer:(id<MTLBuffer>)buf_df_capture_ offset:cap_off atIndex:3];
                 [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(ceil_div(fc_w.out_dim, 32u), 1, sk)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
@@ -9137,7 +9144,7 @@ void Qwen38Model::encode_dflash_draft_step(id enc_id, int start_pos, const DFlas
             [enc setBuffer:(id<MTLBuffer>)dl.down_proj.b.buffer offset:dl.down_proj.b.offset atIndex:2];
             [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:3];
             [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(dl.down_proj.out_dim, 32u), 1, sk)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             barrier();

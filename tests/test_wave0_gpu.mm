@@ -744,9 +744,11 @@ bool test_bitscreen_and_dflash_capture(GpuCtx& g) {
     // 6a-i: R == 1 end-to-end (bitscreen_score_b1 -> bitscreen_select_cands)
     {
         uint32_t fc_d = 128u; // bs_kw = 4
+        uint32_t fc_nb = 1u;
         MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-        [fcv setConstantValue:&fc_d type:MTLDataTypeUInt atIndex:10];
-        id<MTLComputePipelineState> pso_score = make_pso(g.dev, g.lib_common, "bitscreen_score_b1", fcv);
+        [fcv setConstantValue:&fc_nb type:MTLDataTypeUInt atIndex:6];
+        [fcv setConstantValue:&fc_d  type:MTLDataTypeUInt atIndex:10];
+        id<MTLComputePipelineState> pso_score = make_pso(g.dev, g.lib_common, "bitscreen_score_unified", fcv);
         id<MTLComputePipelineState> pso_sel   = make_pso(g.dev, g.lib_common, "bitscreen_select_cands");
         CHECK(pso_score && pso_sel, "failed to create bitscreen PSOs");
 

@@ -164,7 +164,7 @@ Inkling2Model::Inkling2Model(
     pso_qmm_bf16_tiled_      = ctx_.pipeline("inkling2", "inkling_qmm_bf16_tiled");
     pso_embed_q4_            = ctx_.pipeline("common", "embed_q4_g64_f32");
     pso_rmsnorm_             = ctx_.pipeline("inkling2", "inkling_rmsnorm_f32_bf16w");
-    pso_swiglu_              = ctx_.pipeline("common", "swiglu_f32");
+    pso_swiglu_              = ctx_.pipeline_u32_constants("common", "swiglu_f32_unified", "f32", {}, {{3u, false}});
     pso_copy_                = ctx_.pipeline("common", "vec_copy_f32");
     pso_argmax1_             = ctx_.pipeline("common", "argmax_stage1");
     pso_argmax2_             = ctx_.pipeline("common", "argmax_stage2");

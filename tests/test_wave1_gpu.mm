@@ -1729,9 +1729,18 @@ bool test_ane_buf_and_dflash_fused_parity(
 bool test_clamped_tg_sk_reduce_and_dual_norm(
     id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common
 ) {
-    id<MTLComputePipelineState> pso_sk_norm = make_pso(dev, lib_common, "mma_qmm8_sk_reduce_rmsnorm_f16");
-    id<MTLComputePipelineState> pso_sk_dual = make_pso(dev, lib_common, "mma_qmm8_sk_reduce_dual_norm_f16");
-    id<MTLComputePipelineState> pso_rmsnorm = make_pso(dev, lib_common, "rmsnorm_f32_bf16w_dual");
+    auto make_common_dual_fcv = [](bool out_f16, bool is_dual) -> MTLFunctionConstantValues* {
+        MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+        [fcv setConstantValue:&out_f16 type:MTLDataTypeBool atIndex:3];
+        [fcv setConstantValue:&is_dual type:MTLDataTypeBool atIndex:4];
+        return fcv;
+    };
+    id<MTLComputePipelineState> pso_sk_norm = make_pso(dev, lib_common, "mma_qmm8_sk_reduce_rmsnorm_f16_unified",
+                                                       make_common_dual_fcv(true, false));
+    id<MTLComputePipelineState> pso_sk_dual = make_pso(dev, lib_common, "mma_qmm8_sk_reduce_rmsnorm_f16_unified",
+                                                       make_common_dual_fcv(true, true));
+    id<MTLComputePipelineState> pso_rmsnorm = make_pso(dev, lib_common, "rmsnorm_f32_bf16w_unified",
+                                                       make_common_dual_fcv(true, true));
     CHECK(pso_sk_norm != nil && pso_sk_dual != nil && pso_rmsnorm != nil,
           "Failed to create PSOs for clamped-TG parity test");
 
@@ -1903,9 +1912,9 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
                     [enc setBuffer:b_partY offset:0 atIndex:0];
                     [enc setBuffer:b_hid offset:0 atIndex:1];
                     [enc setBuffer:b_nw offset:0 atIndex:2];
-                    [enc setBuffer:b_out32 offset:0 atIndex:3];
-                    [enc setBuffer:b_out16 offset:0 atIndex:4];
-                    [enc setBytes:&skp length:sizeof(skp) atIndex:5];
+                    [enc setBuffer:b_out16 offset:0 atIndex:3];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:4];
+                    [enc setBuffer:b_out32 offset:0 atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
                     [enc endEncoding];
@@ -1946,8 +1955,8 @@ bool test_clamped_tg_sk_reduce_and_dual_norm(
                     [enc setBuffer:b_x offset:0 atIndex:0];
                     [enc setBuffer:b_nw offset:0 atIndex:1];
                     [enc setBuffer:b_out32 offset:0 atIndex:2];
-                    [enc setBuffer:b_out16 offset:0 atIndex:3];
-                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:4];
+                    [enc setBytes:&dnp length:sizeof(dnp) atIndex:3];
+                    [enc setBuffer:b_out16 offset:0 atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
                     [enc endEncoding];
