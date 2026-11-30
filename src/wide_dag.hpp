@@ -1904,7 +1904,7 @@ public:
         float lcb_z = 0.35f;
         float entropy_thresh = 3.2f;   // High-entropy bonus threshold (nats)
         float entropy_penalty = 0.08f; // Acceptance discount per nat above threshold
-        int   probe_interval = 12;     // Periodic probe to detect return to predictable code
+        int   probe_interval = 4;      // Fast probe cadence (M=2..4 reg4d+qmv_mr probe costs only +6-10ms)
     };
 
     BayesRiskM1Gate() : cfg_{} { reset(); }
@@ -1955,6 +1955,8 @@ public:
         return (m > 1e-6f) ? std::clamp(alpha_ / m, 0.02f, 0.98f) : 0.5f;
     }
 
+    int consec_skips() const { return consec_skips_; }
+
     float accept_lcb() const {
         const float m = alpha_ + beta_;
         const float mu = accept_mean();
@@ -1968,7 +1970,8 @@ public:
         float t8_ms,
         float t16_ms = 0.0f,
         float prev_bonus_entropy = -1.0f,
-        float margin = 1.0f
+        float margin = 1.0f,
+        float t2_ms = 0.0f
     ) const {
         if (cfg_.probe_interval > 0 && consec_skips_ >= cfg_.probe_interval) {
             return false; // Periodic probe to immediately re-enable speculation on regime shift
@@ -1991,6 +1994,9 @@ public:
         };
         const float tp1 = 1.0f / t1;
         float best_spec_tp = std::max(geom_yield(a, 3) / t4, geom_yield(a, 7) / t8);
+        if (t2_ms > 0.0f) {
+            best_spec_tp = std::max(best_spec_tp, geom_yield(a, 1) / std::max(t2_ms, t1));
+        }
         if (t16_ms > 0.0f) {
             best_spec_tp = std::max(best_spec_tp, geom_yield(a, 15) / std::max(t16_ms, t8));
         }
@@ -2775,8 +2781,11 @@ public:
         //    and prior-round `est_accept_rate` (0.0000 statistical bias).
         const bool is_greedy_pq = (!sampled || !sampler || forced_mode == BtvTreeMode::GREEDY_PQ);
         const bool has_est_alpha = (est_accept_rate > 0.02f && est_accept_rate < 0.99f && std::isfinite(est_accept_rate));
-        const float cal_scale_greedy = (!sampled && has_est_alpha)
-            ? std::clamp(est_accept_rate / std::max(q0_sizing_top1, 0.15f), 0.45f, 1.0f)
+        // T == 0: caller's build_row_dist already temperature-calibrates df_dists via online
+        // hit/pred ratio (cal_temp up to 2.5); avoid double-calibrating q0/c_probs here — only
+        // apply a gentle monotonic gamma when empirical acceptance is deeply depressed (< 0.35).
+        const float greedy_gamma = (!sampled && has_est_alpha)
+            ? std::clamp(1.0f + 0.85f * std::max(0.0f, 0.35f - est_accept_rate), 1.0f, 1.30f)
             : 1.0f;
         double alpha_d[16]{};
         for (int d = 0; d < len; ++d) {
@@ -2784,25 +2793,22 @@ public:
                 : ((!sampled && dflash_dists && dflash_dists[d].count > 0u)
                        ? static_cast<float>(safe_clamp(static_cast<double>(dflash_dists[d].q_top1), 0.05, 0.99))
                        : static_cast<float>(std::max(0.10, static_cast<double>(q0_sizing_top1) * std::pow(0.92, static_cast<double>(d)))));
-            double a = sampled ? safe_clamp(1.0 - 0.45 * (1.0 - static_cast<double>(qm)), 0.08, 0.98)
-                               : safe_clamp(static_cast<double>(qm), 0.05, 0.99);
+            double a = sampled ? safe_clamp(1.0 - 0.68 * (1.0 - static_cast<double>(qm)), 0.08, 0.98)
+                               : safe_clamp(std::pow(static_cast<double>(qm), static_cast<double>(greedy_gamma)), 0.03, 0.99);
             if (has_est_alpha) {
                 if (sampled) {
                     // Blend caller's online empirical acceptance rate with observable pre-draw q0 sharpness!
-                    const double depth_decay = std::pow(0.97, static_cast<double>(d));
+                    const double depth_decay = std::pow(0.96, static_cast<double>(d));
                     const double emp_a = safe_clamp(static_cast<double>(est_accept_rate) * depth_decay, 0.05, 0.98);
                     a = 0.70 * emp_a + 0.30 * a;
                 } else {
-                    // T == 0: cap optimistic d>=0 probs using online empirical acceptance rate!
-                    const double depth_decay = std::pow(0.96, static_cast<double>(d));
-                    const double emp_a = safe_clamp(static_cast<double>(est_accept_rate) * depth_decay, 0.05, 0.98);
-                    const double scaled_a = safe_clamp(a * static_cast<double>(cal_scale_greedy), 0.05, 0.98);
-                    a = (d == 0) ? scaled_a : std::min(scaled_a, 0.65 * emp_a + 0.35 * scaled_a);
+                    const double depth_decay = std::pow(0.95, static_cast<double>(d));
+                    a = safe_clamp(a * depth_decay, 0.03, 0.98);
                 }
             }
             if (sampled && d >= 1) {
-                // BTV downstream rescue bonus prevents premature depth 7 -> 5 truncation
-                const double btv_lift = 1.0 + 0.12 * static_cast<double>(std::min(d, 4)) * (1.0 - a);
+                // Mild BTV downstream rescue bonus (capped so low-acceptance long-ctx still shrinks M!)
+                const double btv_lift = 1.0 + 0.05 * static_cast<double>(std::min(d, 4)) * (1.0 - a);
                 a = std::min(0.985, a * btv_lift);
             }
             alpha_d[d] = a;
@@ -2980,20 +2986,23 @@ public:
                 front[n_front++] = Frontier{par, tok, depth, jp, bid, sp};
             };
 
-            // Root probability calibration: prevent untrusted 4-7 tok HPYP hits or overconfident q0
-            // from inflating cum_el[m] and biasing M_budget toward M=8 at 128k.
+            // Root probability calibration: prevent untrusted 4-7 tok HPYP hits or overconfident flat q0
+            // from inflating cum_el[m], while preserving confident streaks monotonically via q^greedy_gamma!
             const float hpyp_root_cap =
                 (res.root_hpyp_weight > 0.0f && q0_pre_hpyp_top1 > 0.0f && !h0_trusted_for_sizing && q0_top1 > 1e-6f)
                     ? std::min(1.0f, q0_pre_hpyp_top1 / q0_top1)
                     : 1.0f;
-            const float root_jp_scale = cal_scale_greedy * hpyp_root_cap;
+            auto cal_prob = [&](float p_raw, int depth_idx) -> float {
+                const float pc = (greedy_gamma > 1.001f) ? std::pow(std::clamp(p_raw, 0.0f, 1.0f), greedy_gamma) : p_raw;
+                return (depth_idx > 0 && has_est_alpha) ? (pc * std::pow(0.95f, static_cast<float>(depth_idx))) : pc;
+            };
 
             // Seed root frontier from extra_det_toks + q0 top modes
             int seed_bid = 0;
             if (extra_det_toks && num_extra_det > 0) {
                 const float det_base = h0_trusted_for_sizing
                     ? 0.90f
-                    : std::clamp(q0_sizing_top1 * cal_scale_greedy + 0.03f, 0.35f, 0.85f);
+                    : std::clamp(cal_prob(q0_sizing_top1, 0) + 0.03f, 0.25f, 0.85f);
                 for (int i = 0; i < num_extra_det && i < 4; ++i) {
                     if (extra_det_toks[i] >= 0) {
                         push_front(0, extra_det_toks[i], 1,
@@ -3003,7 +3012,7 @@ public:
                 }
             }
             for (int i = 0; i < std::min(n_q0_modes, 6); ++i) {
-                push_front(0, q0_ids[i], 1, q0_probs[i] * root_jp_scale, static_cast<uint8_t>(i), i == 0);
+                push_front(0, q0_ids[i], 1, cal_prob(q0_probs[i] * hpyp_root_cap, 0), static_cast<uint8_t>(i), i == 0);
             }
 
             double cum_el[WIDE_DAG_MAX_NODES + 1]{};
@@ -3030,21 +3039,9 @@ public:
                         int c_ids[4]{};
                         float c_probs[4]{};
                         const int nc = extract_sorted_modes(cq, c_ids, c_probs, 4);
-                        // Empirically calibrate depth >= 1 step probabilities so overconfident rollouts
-                        // cannot over-estimate marginal value of nodes 5..8 at 128k!
-                        float step_scale = 1.0f;
-                        if (nc > 0 && has_est_alpha) {
-                            const float d_emp = std::clamp(
-                                est_accept_rate * std::pow(0.96f, static_cast<float>(cur.depth)), 0.05f, 0.98f);
-                            const float c_top = std::max(c_probs[0], 0.10f);
-                            const float target_top = std::min(
-                                c_top * cal_scale_greedy,
-                                0.65f * d_emp + 0.35f * c_top * cal_scale_greedy);
-                            step_scale = std::clamp(target_top / c_top, 0.35f, 1.0f);
-                        }
                         for (int k = 0; k < nc; ++k) {
                             push_front(static_cast<int16_t>(nid), c_ids[k], cur.depth + 1,
-                                       cur.joint_p * c_probs[k] * step_scale, cur.bid, cur.is_spine && (k == 0));
+                                       cur.joint_p * cal_prob(c_probs[k], cur.depth), cur.bid, cur.is_spine && (k == 0));
                         }
                     }
                 }

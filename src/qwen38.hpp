@@ -573,9 +573,9 @@ private:
     id pso_qmv_q4_swiglu_f16x_ = nil;
     id pso_qmv_q4_swiglu_f16x_a16_ = nil;
     // Multi-row QMV specializations (FC_COMMON_MR = 2, 3 linear/Split-K; 2, 3, 4 SwiGLU; 16B-aligned)
-    id pso_qmv_q4_f16x_mr_a16_[2] = {};        // [0]=M2, [1]=M3
-    id pso_qmv_q4_f16x_sk_mr_a16_[2] = {};     // [0]=M2, [1]=M3
-    id pso_qmv_q4_swiglu_f16x_mr_a16_[3] = {}; // [0]=M2, [1]=M3, [2]=M4
+    id pso_qmv_q4_f16x_mr_[2] = {};        // [0]=M2, [1]=M3 (alignment-agnostic packed_uchar4)
+    id pso_qmv_q4_f16x_sk_mr_[2] = {};     // [0]=M2, [1]=M3
+    id pso_qmv_q4_swiglu_f16x_mr_[3] = {}; // [0]=M2, [1]=M3, [2]=M4
     id pso_mtp_embed_concat_f16_ = nil;
     id pso_rmsnorm_ = nil;
     id pso_rmsnorm_f16_ = nil;

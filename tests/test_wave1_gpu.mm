@@ -2580,12 +2580,21 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         uint16_t bits = 0; std::memcpy(&bits, &hv, 2);
         X_h[i] = bits; X_d[i] = static_cast<double>(hv);
     }
-    id<MTLBuffer> bWg = [dev newBufferWithBytes:Wg.W.data() length:Wg.W.size() * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bSg = [dev newBufferWithBytes:Wg.S.data() length:Wg.S.size() * 2 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bBg = [dev newBufferWithBytes:Wg.B.data() length:Wg.B.size() * 2 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bWu = [dev newBufferWithBytes:Wu.W.data() length:Wu.W.size() * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bSu = [dev newBufferWithBytes:Wu.S.data() length:Wu.S.size() * 2 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bBu = [dev newBufferWithBytes:Wu.B.data() length:Wu.B.size() * 2 options:MTLResourceStorageModeShared];
+    // Place Q4 weight/scale/bias payloads at an odd byte offset (5 B) matching unaligned safetensors
+    // shards (e.g. base_mod16 in {5, 6, 9, 10}) to prove alignment-agnostic qmv_mr has 0 GPU faults!
+    constexpr NSUInteger kUnalignOff = 5u;
+    auto make_unaligned_buf = [&](const void* src, size_t nbytes) -> id<MTLBuffer> {
+        id<MTLBuffer> b = [dev newBufferWithLength:(nbytes + kUnalignOff) options:MTLResourceStorageModeShared];
+        std::memset(b.contents, 0xA5, kUnalignOff);
+        std::memcpy(static_cast<uint8_t*>(b.contents) + kUnalignOff, src, nbytes);
+        return b;
+    };
+    id<MTLBuffer> bWg = make_unaligned_buf(Wg.W.data(), Wg.W.size() * 4);
+    id<MTLBuffer> bSg = make_unaligned_buf(Wg.S.data(), Wg.S.size() * 2);
+    id<MTLBuffer> bBg = make_unaligned_buf(Wg.B.data(), Wg.B.size() * 2);
+    id<MTLBuffer> bWu = make_unaligned_buf(Wu.W.data(), Wu.W.size() * 4);
+    id<MTLBuffer> bSu = make_unaligned_buf(Wu.S.data(), Wu.S.size() * 2);
+    id<MTLBuffer> bBu = make_unaligned_buf(Wu.B.data(), Wu.B.size() * 2);
     id<MTLBuffer> bX  = [dev newBufferWithBytes:X_h.data()  length:X_h.size() * 2  options:MTLResourceStorageModeShared];
 
     id<MTLComputePipelineState> pso_sk_red = make_pso(dev, lib_common, "mma_qmm8_sk_reduce");
@@ -2607,9 +2616,8 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         }
         {
             MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-            uint32_t mr = M; bool a16 = true;
-            [fcv setConstantValue:&mr  type:MTLDataTypeUInt atIndex:7];
-            [fcv setConstantValue:&a16 type:MTLDataTypeBool atIndex:30];
+            uint32_t mr = M;
+            [fcv setConstantValue:&mr type:MTLDataTypeUInt atIndex:7];
             id<MTLComputePipelineState> pso = make_pso(dev, lib_common, "qmv_q4_g64_swiglu_f16x", fcv);
             CHECK(pso != nil, "Failed to specialize qmv_q4_g64_swiglu_f16x MR=%u", M);
             id<MTLBuffer> bY = [dev newBufferWithLength:M * N_Q * 2 options:MTLResourceStorageModeShared];
@@ -2617,8 +2625,8 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
             const uint32_t rows_per_tg = (M == 4u) ? 8u : 4u;
             id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso];
-            [enc setBuffer:bWg offset:0 atIndex:0]; [enc setBuffer:bSg offset:0 atIndex:1]; [enc setBuffer:bBg offset:0 atIndex:2];
-            [enc setBuffer:bWu offset:0 atIndex:3]; [enc setBuffer:bSu offset:0 atIndex:4]; [enc setBuffer:bBu offset:0 atIndex:5];
+            [enc setBuffer:bWg offset:kUnalignOff atIndex:0]; [enc setBuffer:bSg offset:kUnalignOff atIndex:1]; [enc setBuffer:bBg offset:kUnalignOff atIndex:2];
+            [enc setBuffer:bWu offset:kUnalignOff atIndex:3]; [enc setBuffer:bSu offset:kUnalignOff atIndex:4]; [enc setBuffer:bBu offset:kUnalignOff atIndex:5];
             [enc setBuffer:bX  offset:0 atIndex:6]; [enc setBuffer:bY  offset:0 atIndex:7]; [enc setBytes:&qp length:16 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(ceil_div(N_Q, rows_per_tg), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -2638,10 +2646,9 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         if (M <= 3u) {
             for (bool sk_on : {false, true}) {
                 MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
-                uint32_t mr = M; bool a16 = true; bool skb = sk_on;
+                uint32_t mr = M; bool skb = sk_on;
                 [fcv setConstantValue:&skb type:MTLDataTypeBool atIndex:1];
                 [fcv setConstantValue:&mr  type:MTLDataTypeUInt atIndex:7];
-                [fcv setConstantValue:&a16 type:MTLDataTypeBool atIndex:30];
                 id<MTLComputePipelineState> pso = make_pso(dev, lib_common, "qmv_q4_g64_f16x_unified", fcv);
                 CHECK(pso != nil, "Failed to specialize qmv_q4_g64_f16x_unified MR=%u sk=%d", M, int(sk_on));
                 const uint32_t sk = sk_on ? 4u : 1u;
@@ -2651,7 +2658,7 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
                 struct { uint32_t M, N, K, add_res, sk, p0, p1, p2; } sp{M, N_Q, K_Q, 0u, sk, 0u, 0u, 0u};
                 id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 [enc setComputePipelineState:pso];
-                [enc setBuffer:bWg offset:0 atIndex:0]; [enc setBuffer:bSg offset:0 atIndex:1]; [enc setBuffer:bBg offset:0 atIndex:2];
+                [enc setBuffer:bWg offset:kUnalignOff atIndex:0]; [enc setBuffer:bSg offset:kUnalignOff atIndex:1]; [enc setBuffer:bBg offset:kUnalignOff atIndex:2];
                 [enc setBuffer:bX  offset:0 atIndex:3]; [enc setBuffer:(sk_on ? bP : bY) offset:0 atIndex:4];
                 if (sk_on) [enc setBytes:&sp length:sizeof(sp) atIndex:6];
                 else       [enc setBytes:&qp length:sizeof(qp) atIndex:5];
@@ -2673,7 +2680,7 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
     }
 
     std::printf("    p1_reg4d (27 configs: KV16/8/4 x M1..8 x causal/DAG/Quest + 1024x80 FP32 uniform): worst=%.3e (<2e-3), SRAM=%lu B; "
-                "qmv_mr (M=2..4 lin/SK/SwiGLU): lin=%.3e, swi_relRMSE=%.3e\n",
+                "qmv_mr unaligned-off5 (M=2..4 lin/SK/SwiGLU): lin=%.3e, swi_relRMSE=%.3e\n",
                 worst_attn_err, static_cast<unsigned long>(max_reg4d_sram), worst_lin_err, worst_swi_err);
     return true;
 }

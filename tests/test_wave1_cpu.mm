@@ -1587,6 +1587,114 @@ bool test_prefix_cache_true_lru() {
     return true;
 }
 
+// ============================================================================
+// Test 9: Adaptive M=2..8 Cost Curve + BayesRiskM1Gate t2_ms + Monotonic Calibration
+// ============================================================================
+bool test_adaptive_m2_to_m8_cost_and_calibration() {
+    // Part A: BayesRiskM1Gate with t2_ms evaluates M=2 before throttling to M=1,
+    // and consec_skips() tracks & resets cleanly around probe_interval=4.
+    {
+        BayesRiskM1Gate gate; // default probe_interval = 4
+        for (int i = 0; i < 6; ++i) gate.observe(0, 7, 1.0f);
+        // Tune acceptance into the ~0.26 band where M=4 (56ms) & M=8 (66ms) lose to M=1 (38ms),
+        // while fast qmv_mr+reg4d M=2 (44ms) still beats M=1: (1+0.26)/44 = 0.0286 > 1/38 = 0.0263.
+        BayesRiskM1Gate g2;
+        for (int i = 0; i < 4; ++i) g2.observe(1, 7, 1.0f);
+        for (int i = 0; i < 6; ++i) g2.observe(0, 7, 1.0f);
+        const float lcb = g2.accept_lcb();
+        CHECK(lcb > 0.10f && lcb < 0.35f, "Unexpected borderline lcb=%.3f", lcb);
+        // Choose t1, t2, t4, t8 so (1+lcb)/t2 > 1/t1 while (1+lcb+lcb^2+lcb^3)/t4 < 1/t1:
+        const float t1 = 38.0f;
+        const float t2 = t1 * (1.0f + 0.5f * lcb);       // strictly dominated by M=2
+        const float t4 = t1 * (1.0f + 2.5f * lcb + 0.25f); // M=4 loses to M=1
+        const float t8 = t4 * 1.25f;
+        CHECK(g2.should_skip_to_m1(t1, t4, t8, 0.0f, -1.0f, 1.0f, 0.0f),
+              "Without t2_ms, gate should skip to M=1 when M=4/8 lose");
+        CHECK(!g2.should_skip_to_m1(t1, t4, t8, 0.0f, -1.0f, 1.0f, t2),
+              "With fast M=2 t2_ms=%.2f, gate must prefer M=2 over M=1 (lcb=%.3f)", t2, lcb);
+
+        // Verify consec_skips() getter increments on observe_m1_skip() and resets on observe()
+        CHECK(gate.consec_skips() == 0, "Expected consec_skips==0 initially");
+        gate.observe_m1_skip();
+        gate.observe_m1_skip();
+        CHECK(gate.consec_skips() == 2, "Expected consec_skips==2, got %d", gate.consec_skips());
+        gate.observe(1, 3, 1.0f);
+        CHECK(gate.consec_skips() == 0, "Expected consec_skips==0 after observe(), got %d", gate.consec_skips());
+    }
+
+    // Part B: SubmodularTreeDP::build_dflash_btv_tree (T==0, M_min=2..M_max=8) with realistic 67k
+    // reg4d+qmv_mr per-M cost table preserves M=8 on confident streaks even at low est_accept_rate=0.20,
+    // and shrinks cleanly to M<=4 on uncertain flat guesses!
+    {
+        // Realistic 67k Qwen3.8-27B DFlash2 cost curve (verify + gdn + cb1 = 4.8ms)
+        float T_ms[17]{};
+        T_ms[0] = 1.0f;
+        T_ms[1] = 38.2f;
+        T_ms[2] = 47.2f;
+        T_ms[3] = 53.5f;
+        T_ms[4] = 55.4f;
+        T_ms[5] = 60.0f;
+        T_ms[6] = 66.1f;
+        T_ms[7] = 66.1f;
+        T_ms[8] = 66.1f;
+
+        SubmodularTreeDP dp;
+        WideDag dag;
+        DraftDist out_dists[16];
+
+        // Case 1: High-confidence boilerplate streak (q=0.94 across all 7 depths) despite low est_accept_rate=0.20
+        DraftDist df_sharp[7]{};
+        for (int d = 0; d < 7; ++d) {
+            df_sharp[d] = make_draft_dist({0.94, 0.03, 0.02, 0.01}, 0);
+        }
+        auto bigram_sharp = [&](int child_depth_idx, int, DraftDist& out_q) -> bool {
+            if (child_depth_idx >= 1 && child_depth_idx < 7) {
+                out_q = df_sharp[child_depth_idx];
+                return true;
+            }
+            return false;
+        };
+        const BtvTreeResult r_sharp = dp.build_dflash_btv_tree(
+            dag, /*root_tok=*/0, /*base_pos=*/67000u, /*spine_len=*/7,
+            T_ms, /*sampled=*/false, /*sampler=*/nullptr,
+            df_sharp, out_dists, 16, bigram_sharp,
+            /*M_max=*/8u, /*M_min=*/2u,
+            nullptr, 0, nullptr, nullptr, -1, false,
+            BtvTreeMode::GREEDY_PQ, nullptr, /*est_accept_rate=*/0.20f);
+        CHECK(r_sharp.dp.best_m == 8u,
+              "Monotonic calibration failed: sharp q=0.94 streak truncated to M=%u (expected 8) at est=0.20",
+              r_sharp.dp.best_m);
+
+        // Case 2: High-entropy 12-way flat distribution (q_top1 = 1/12 = 0.083) at 67k with est=0.18 -> downsizes to M<=4!
+        const std::vector<double> p_flat(12, 1.0 / 12.0);
+        DraftDist df_flat[7]{};
+        for (int d = 0; d < 7; ++d) {
+            df_flat[d] = make_draft_dist(p_flat, 0);
+        }
+        auto bigram_flat = [&](int child_depth_idx, int, DraftDist& out_q) -> bool {
+            if (child_depth_idx >= 1 && child_depth_idx < 7) {
+                out_q = df_flat[child_depth_idx];
+                return true;
+            }
+            return false;
+        };
+        const BtvTreeResult r_flat = dp.build_dflash_btv_tree(
+            dag, /*root_tok=*/0, /*base_pos=*/67000u, /*spine_len=*/7,
+            T_ms, /*sampled=*/false, /*sampler=*/nullptr,
+            df_flat, out_dists, 16, bigram_flat,
+            /*M_max=*/8u, /*M_min=*/2u,
+            nullptr, 0, nullptr, nullptr, -1, false,
+            BtvTreeMode::GREEDY_PQ, nullptr, /*est_accept_rate=*/0.18f);
+        CHECK(r_flat.dp.best_m >= 2u && r_flat.dp.best_m <= 4u,
+              "Flat q=0.18 distribution at 67k failed to downsize (got M=%u, expected 2..4)",
+              r_flat.dp.best_m);
+
+        std::printf("  [OK] Adaptive M=2..8 cost + t2_ms gate + monotonic cal: sharp->M=%u, flat@67k->M=%u\n",
+                    r_sharp.dp.best_m, r_flat.dp.best_m);
+    }
+    return true;
+}
+
 void run_test(const char* name, bool (*fn)()) {
     std::printf("[RUN ] %s\n", name);
     const auto t0 = std::chrono::steady_clock::now();
@@ -1613,6 +1721,7 @@ int main() {
     run_test("6. SuffixCache O(1) cursor fast-path + lookup_hpyp_dist (<1 us)", test_suffix_cache_hpyp_cursor_and_latency);
     run_test("7. BayesRiskM1Gate + OnlineTempCalibrator causality & stability", test_bayes_risk_m1_gate_and_online_temp_calibrator);
     run_test("8. PrefixCacheManager true-LRU (disk try_restore + RAM touch_prefix)", test_prefix_cache_true_lru);
+    run_test("9. Adaptive M=2..8 cost curve + BayesRiskM1Gate t2_ms + monotonic cal", test_adaptive_m2_to_m8_cost_and_calibration);
 
     std::printf("=== Summary: %d passed, %d failed ===\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

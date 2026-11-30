@@ -456,32 +456,32 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     };
     auto make_mma_q4 = [&](uint32_t nb, bool f16x, bool sk, bool a16) -> id {
         std::vector<std::pair<uint32_t, bool>> bc = {{0u, f16x}, {1u, sk}};
-        PipelineHints h{};
-        if (a16) { bc.push_back({30u, true}); h = PipelineHints::q4_weights(/*tg_mult32=*/true); }
+        if (a16) bc.push_back({30u, true});
+        PipelineHints h = PipelineHints::q4_weights(/*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", "mma_qmm_q4_g64_unified", "", {{2u, nb}}, bc, h);
     };
     auto make_mma_swiglu = [&](uint32_t nb, bool a16) -> id {
         std::vector<std::pair<uint32_t, bool>> bc;
-        PipelineHints h{};
-        if (a16) { bc.push_back({30u, true}); h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true); }
+        if (a16) bc.push_back({30u, true});
+        PipelineHints h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", "mma_qmm_q4_g64_swiglu_f16_unified", "", {{2u, nb}}, bc, h);
     };
     auto make_qmv_f16x = [&](bool sk, bool a16, uint32_t mr = 1u) -> id {
         std::vector<std::pair<uint32_t, bool>> bc = {{1u, sk}};
         std::vector<std::pair<uint32_t, uint32_t>> uc;
         if (mr > 1u) uc.push_back({7u, mr});
-        PipelineHints h{};
-        if (a16) { bc.push_back({30u, true}); h = PipelineHints::q4_weights(/*tg_mult32=*/true); }
+        if (a16) bc.push_back({30u, true});
+        PipelineHints h = PipelineHints::q4_weights(/*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_f16x_unified", "", uc, bc, h);
     };
     auto make_qmv_swiglu_mr = [&](uint32_t mr) -> id {
         PipelineHints h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true);
-        return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_swiglu_f16x", "", {{7u, mr}}, {{30u, true}}, h);
+        return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_swiglu_f16x", "", {{7u, mr}}, {}, h);
     };
     auto make_lmh_max = [&](const std::string& fn, bool indexed, bool a16) -> id {
         std::vector<std::pair<uint32_t, bool>> bc = {{5u, indexed}};
-        PipelineHints h{};
-        if (a16) { bc.push_back({30u, true}); h = PipelineHints::q4_weights(/*tg_mult32=*/true); }
+        if (a16) bc.push_back({30u, true});
+        PipelineHints h = PipelineHints::q4_weights(/*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", fn, "", {}, bc, h);
     };
 
@@ -1483,19 +1483,24 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             }
             pso_qmv_q4_f16x_a16_      = make_qmv_f16x(false, true);
             pso_qmv_q4_f16x_sk_a16_   = make_qmv_f16x(true,  true);
-            pso_qmv_q4_f16x_mr_a16_[0]    = make_qmv_f16x(false, true, 2u);
-            pso_qmv_q4_f16x_mr_a16_[1]    = make_qmv_f16x(false, true, 3u);
-            pso_qmv_q4_f16x_sk_mr_a16_[0] = make_qmv_f16x(true,  true, 2u);
-            pso_qmv_q4_f16x_sk_mr_a16_[1] = make_qmv_f16x(true,  true, 3u);
+        }
+        // Multi-row QMV uses alignment-agnostic q4_load_u32x4 / q4_load_u16 (works at any safetensors byte offset!)
+        if (need_q4_base || need_q4_a16) {
+            pso_qmv_q4_f16x_mr_[0]    = make_qmv_f16x(false, false, 2u);
+            pso_qmv_q4_f16x_mr_[1]    = make_qmv_f16x(false, false, 3u);
+            pso_qmv_q4_f16x_sk_mr_[0] = make_qmv_f16x(true,  false, 2u);
+            pso_qmv_q4_f16x_sk_mr_[1] = make_qmv_f16x(true,  false, 3u);
         }
         if (need_sw8_base) {
             pso_mma_qmm8_swiglu_f16_ = make_mma_swiglu(1u, false);
         }
         if (need_sw8_a16) {
             pso_mma_qmm8_swiglu_f16_a16_ = make_mma_swiglu(1u, true);
-            pso_qmv_q4_swiglu_f16x_mr_a16_[0] = make_qmv_swiglu_mr(2u);
-            pso_qmv_q4_swiglu_f16x_mr_a16_[1] = make_qmv_swiglu_mr(3u);
-            pso_qmv_q4_swiglu_f16x_mr_a16_[2] = make_qmv_swiglu_mr(4u);
+        }
+        if (need_sw8_base || need_sw8_a16) {
+            pso_qmv_q4_swiglu_f16x_mr_[0] = make_qmv_swiglu_mr(2u);
+            pso_qmv_q4_swiglu_f16x_mr_[1] = make_qmv_swiglu_mr(3u);
+            pso_qmv_q4_swiglu_f16x_mr_[2] = make_qmv_swiglu_mr(4u);
         }
         if (need_sw_other_base) {
             pso_mma_qmm16_swiglu_f16_ = make_mma_swiglu(2u, false);
@@ -3061,14 +3066,14 @@ void Qwen38Model::encode_qmm_q4_f16x(
         return;
     }
     if (M <= 8u) {
-        const bool use_qmv_mr = (M == 2u || M == 3u) && a16 &&
+        const bool use_qmv_mr = (M == 2u || M == 3u) &&
                                 ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
-                                (pso_qmv_q4_f16x_mr_a16_[M - 2u] != nil);
+                                (pso_qmv_q4_f16x_mr_[M - 2u] != nil);
         if (w.out_dim == static_cast<uint32_t>(hidden_size_) && w.in_dim >= 6144u) {
-            if (use_qmv_mr && pso_qmv_q4_f16x_sk_mr_a16_[M - 2u] != nil) {
+            if (use_qmv_mr && pso_qmv_q4_f16x_sk_mr_[M - 2u] != nil) {
                 uint32_t sk = (w.in_dim >= 12288u) ? 4u : 2u;
                 QmmSkParams sp{M, w.out_dim, w.in_dim, add_res ? 1u : 0u, sk};
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_a16_[M - 2u]];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_[M - 2u]];
                 [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
                 [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
@@ -3088,7 +3093,7 @@ void Qwen38Model::encode_qmm_q4_f16x(
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 return;
             }
-            uint32_t sk = (w.in_dim >= 12288u) ? 8u : 2u;
+            uint32_t sk = (w.in_dim >= 12288u) ? 4u : 2u;
             QmmSkParams sp{M, w.out_dim, w.in_dim, add_res ? 1u : 0u, sk};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_mma_qmm8_f16x_sk_a16_ : pso_mma_qmm8_f16x_sk_)];
             [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
@@ -3111,7 +3116,7 @@ void Qwen38Model::encode_qmm_q4_f16x(
             return;
         }
         if (use_qmv_mr) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_mr_a16_[M - 2u]];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_mr_[M - 2u]];
             [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
@@ -3277,10 +3282,10 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     const bool a16 = q4_is_aligned16(w);
-    const bool use_qmv_mr = (M == 2u || M == 3u) && a16 &&
+    const bool use_qmv_mr = (M == 2u || M == 3u) &&
                             ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
-                            (pso_qmv_q4_f16x_sk_mr_a16_[M - 2u] != nil);
-    uint32_t sk = (M == 1u) ? 2u : (use_qmv_mr ? ((w.in_dim >= 12288u) ? 4u : 2u) : ((w.in_dim >= 12288u) ? 8u : 2u));
+                            (pso_qmv_q4_f16x_sk_mr_[M - 2u] != nil);
+    uint32_t sk = (M == 1u) ? 2u : ((w.in_dim >= 12288u) ? 4u : 2u);
     QmmSkParams sp{M, w.out_dim, w.in_dim, 1u, sk};
     if (M == 1u) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_qmv_q4_f16x_sk_a16_ : pso_qmv_q4_f16x_sk_)];
@@ -3293,7 +3298,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 8u), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     } else if (use_qmv_mr) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_a16_[M - 2u]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_[M - 2u]];
         [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
@@ -3323,10 +3328,10 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     const bool a16 = q4_is_aligned16(w);
-    const bool use_qmv_mr = (M == 2u || M == 3u) && a16 &&
+    const bool use_qmv_mr = (M == 2u || M == 3u) &&
                             ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
-                            (pso_qmv_q4_f16x_sk_mr_a16_[M - 2u] != nil);
-    uint32_t sk = (M == 1u) ? 2u : (use_qmv_mr ? ((w.in_dim >= 12288u) ? 4u : 2u) : ((w.in_dim >= 12288u) ? 8u : 2u));
+                            (pso_qmv_q4_f16x_sk_mr_[M - 2u] != nil);
+    uint32_t sk = (M == 1u) ? 2u : ((w.in_dim >= 12288u) ? 4u : 2u);
     QmmSkParams sp{M, w.out_dim, w.in_dim, 1u, sk};
     if (M == 1u) {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_qmv_q4_f16x_sk_a16_ : pso_qmv_q4_f16x_sk_)];
@@ -3339,7 +3344,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
         [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 8u), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     } else if (use_qmv_mr) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_a16_[M - 2u]];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x_sk_mr_[M - 2u]];
         [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
@@ -3669,12 +3674,12 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
         //   - M = 2..4 (aligned K%64==0): register-direct coalesced QMV-MR SwiGLU (~446-487 GB/s vs ~395 GB/s mma_qmm8!)
         //   - M = 5..8 (or unaligned): mma_qmm8_swiglu_f16 -> FP16 Split-K down_proj
         QmmParams qp{M, lw.gate_proj.out_dim, lw.gate_proj.in_dim, 0u};
-        const bool use_sw_mr = (M >= 2u && M <= 4u) && sw_a16 &&
+        const bool use_sw_mr = (M >= 2u && M <= 4u) &&
                                ((lw.gate_proj.in_dim & 63u) == 0u) &&
-                               (pso_qmv_q4_swiglu_f16x_mr_a16_[M - 2u] != nil);
+                               (pso_qmv_q4_swiglu_f16x_mr_[M - 2u] != nil);
         if (use_sw_mr) {
             const uint32_t rows_per_tg = (M == 4u) ? 8u : 4u;
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_swiglu_f16x_mr_a16_[M - 2u]];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_swiglu_f16x_mr_[M - 2u]];
             [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.w.buffer offset:lw.gate_proj.w.offset atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.s.buffer offset:lw.gate_proj.s.offset atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.b.buffer offset:lw.gate_proj.b.offset atIndex:2];
@@ -8237,13 +8242,13 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             const uint32_t ac0 = d0.alt_count;
             const int a1_0 = static_cast<int>(d1.alt_id[0]);
             const uint32_t ac1 = d1.alt_count;
-            const float a = std::clamp(mtp_alpha_ema_, 0.50f, 0.92f);
+            const float a = std::clamp(mtp_alpha_ema_, 0.25f, 0.92f);
             const float q1_a0 = (tri_probe && ac0 >= 1u) ? all_dd_mut[4].q_top1 : a;
             const int a0_c1   = (tri_probe && ac0 >= 1u) ? static_cast<int>(all_dd_mut[4].sampled_id) : -1;
             const float q1_a1 = (tri_probe && ac0 >= 2u) ? all_dd_mut[6].q_top1 : a;
             const int a1_c1   = (tri_probe && ac0 >= 2u) ? static_cast<int>(all_dd_mut[6].sampled_id) : -1;
 
-            constexpr float fork_bias = 1.15f;
+            constexpr float fork_bias = 1.12f;
             auto lookup_prob = [](const DraftDist& dd, int tok) -> float {
                 for (uint32_t i = 0; i < dd.count && i < 256u; ++i) {
                     if (static_cast<int>(dd.cands[i].id) == tok) return dd.cands[i].val;
@@ -8315,7 +8320,8 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 do_hybrid_pld = true;
                 used_pld = true;
             } else {
-                // Hardware-adaptive Bayesian E[accepted tokens] / ms(topo) across M=8 & M=4 topologies
+                // Hardware-adaptive Bayesian E[accepted tokens] / ms(topo) across M in {2, 3, 4, 5, 6, 8}
+                // Driven directly by estimate_verify_ms(M) (calibrated for reg4d + qmv_mr) + live ema_cb2_ms_!
                 const float bw_scale = 546.0f / std::clamp(static_cast<float>(ctx_.estimated_bandwidth_gbs()), 60.0f, 1200.0f);
                 const float model_scale = std::clamp(
                     (static_cast<float>(num_layers_) / 64.0f) *
@@ -8326,45 +8332,62 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                     : pre_pos;
                 const float ctx_frac = static_cast<float>(eff_kv) / 126976.0f;
                 const float kv_scale = (kv_bits_ == 16) ? 1.75f : ((kv_bits_ == 4) ? 0.62f : 1.0f);
-                const float fa_scale = (static_cast<float>(num_layers_ / std::max(1, full_attn_interval_)) / 16.0f) *
-                                       (static_cast<float>(num_kv_heads_ * head_dim_) / (4.0f * 256.0f));
-                const float quest_ovh = (sparse_kv_budget_ > 0 && pre_pos > sparse_kv_budget_ + 2048) ? (0.5f * static_cast<float>(pre_pos) / 126976.0f) : 0.0f;
-                const float attn_m8  = (eff_kv >= 1024) ? (36.8f * ctx_frac * kv_scale * fa_scale * bw_scale + quest_ovh) : (0.5f * static_cast<float>(eff_kv) / 1024.0f);
-                const float attn_m4  = (eff_kv >= 1024) ? (19.2f * ctx_frac * kv_scale * fa_scale * bw_scale + quest_ovh) : (0.4f * static_cast<float>(eff_kv) / 1024.0f);
                 const float mtp_frac = ctx_frac;
                 const float mtp_kv_scale = (mtp_kv_bits_ == 4) ? 0.62f : kv_scale;
                 const float mtp_cb1  = (1.9f * bw_scale) + ((eff_kv >= 1024) ? ((tri_probe ? 2.4f : 2.0f) * mtp_frac * mtp_kv_scale * bw_scale) : (tri_probe ? 0.13f : 0.0f));
-                const float cpu_ovl  = allow_pre_cb2 ? 0.05f : 0.65f;
-                const float prior_m8 = 38.0f * model_scale * bw_scale;
-                const float base_m8  = (ema_cb2_ms_ > 0.0f) ? ema_cb2_ms_ : prior_m8;
-                const float base_m4  = std::max(3.0f, base_m8 - 1.5f * model_scale * bw_scale);
-                const float verify_m8 = base_m8 + attn_m8 + mtp_cb1;
-                const float verify_m4 = base_m4 + attn_m4 + mtp_cb1;
-                const float wave_b1  = (bs_enabled_ ? 0.76f : 0.80f) * bw_scale + ((eff_kv >= 1024) ? (0.76f * mtp_frac * mtp_kv_scale * bw_scale) : 0.0f);
-                const float wave_b2  = (bs_enabled_ ? 0.89f : 1.02f) * bw_scale + ((eff_kv >= 1024) ? (1.06f * mtp_frac * mtp_kv_scale * bw_scale) : 0.0f);
-                const float wave_b3  = (bs_enabled_ ? 0.89f : 1.10f) * bw_scale + ((eff_kv >= 1024) ? (1.25f * mtp_frac * mtp_kv_scale * bw_scale) : 0.0f);
-                auto m8_cost = [&](float w_ms) { return verify_m8 + std::max(cpu_ovl, w_ms); };
-                auto m4_cost = [&](float w_ms) { return verify_m4 + std::max(cpu_ovl, w_ms); };
+                const float prior_m8 = 42.9f * model_scale * bw_scale;
+                const float ema_ratio = (ema_cb2_ms_ > 0.0f) ? std::clamp(ema_cb2_ms_ / std::max(prior_m8, 1.0f), 0.72f, 1.38f) : 1.0f;
+                const float quest_ovh = (sparse_kv_budget_ > 0 && pre_pos > sparse_kv_budget_ + 2048) ? (0.5f * static_cast<float>(pre_pos) / 126976.0f) : 0.0f;
+                auto verify_m_ms = [&](int m) -> float {
+                    const float base_only = ((m == 2) ? 34.4f : ((m == 3) ? 38.0f : ((m <= 4) ? 39.9f : 41.9f))) * model_scale * bw_scale;
+                    const float prior_bm  = ((m == 2) ? 35.3f : ((m == 3) ? 38.9f : ((m <= 4) ? 40.8f : 42.9f))) * model_scale * bw_scale;
+                    const float est_tot   = static_cast<float>(estimate_verify_ms(m, /*is_wide=*/false));
+                    const float est_attn  = std::max(0.0f, est_tot - base_only);
+                    return prior_bm * ema_ratio + est_attn + quest_ovh + mtp_cb1;
+                };
+                const float verify_m2 = verify_m_ms(2);
+                const float verify_m3 = verify_m_ms(3);
+                const float verify_m4 = verify_m_ms(4);
+                const float verify_m5 = verify_m_ms(5);
+                const float verify_m8 = verify_m_ms(8);
+                const float wave_b1  = (bs_enabled_ ? 0.80f : 0.85f) * bw_scale + ((eff_kv >= 1024) ? (1.15f * mtp_frac * mtp_kv_scale * bw_scale) : 0.0f);
+                const float wave_b2  = (bs_enabled_ ? 0.92f : 1.05f) * bw_scale + ((eff_kv >= 1024) ? (1.35f * mtp_frac * mtp_kv_scale * bw_scale) : 0.0f);
+                const float wave_b3  = (bs_enabled_ ? 0.95f : 1.15f) * bw_scale + ((eff_kv >= 1024) ? (1.55f * mtp_frac * mtp_kv_scale * bw_scale) : 0.0f);
+                auto ovl_for = [&](int m) -> float { return (allow_pre_cb2 && m == pre_M) ? 0.05f : 0.65f; };
+                auto m2_cost = [&](float w_ms) { return verify_m2 + std::max(ovl_for(2), w_ms); };
+                auto m3_cost = [&](float w_ms) { return verify_m3 + std::max(ovl_for(3), w_ms); };
+                auto m4_cost = [&](float w_ms) { return verify_m4 + std::max(ovl_for(4), w_ms); };
+                auto m5_cost = [&](float w_ms) { return verify_m5 + std::max(ovl_for(5), w_ms); };
+                auto m8_cost = [&](float w_ms) { return verify_m8 + std::max(ovl_for(8), w_ms); };
 
-                const float p01 = q0 * q1;
-                const float a2p = a * a, a3 = a2p * a, a4 = a3 * a, a5 = a4 * a;
+                // 1-layer MTP depth-1 logits come from MTP's own hidden state (slightly flatter than target),
+                // so floor q1 mildly with 0.28*a to avoid prematurely truncating high-EMA streaks to M=2.
+                const float q1_eff = std::max(q1, 0.28f * a);
+                const float p01 = q0 * q1_eff;
+                // Per-hop compounding survival for 1-layer MTP autoregression (preserves M=8 on
+                // high-confidence short-context streaks while downsizing to M=4..5 at 32k-128k).
+                const float d2 = a * 0.88f;
+                const float d3 = d2 * (a * 0.84f);
+                const float d4 = d3 * (a * 0.80f);
+                const float d5 = d4 * (a * 0.76f);
+                const float d6 = d5 * (a * 0.72f);
 
-                float e_lin7 = 1.0f + q0 + p01 * (1.0f + a + a2p + a3 + a4 + a5);
+                float e_lin7 = 1.0f + q0 + p01 * (1.0f + d2 + d3 + d4 + d5 + d6);
                 float r_lin7 = e_lin7 / m8_cost(5.0f * wave_b1);
-                float e_lin5 = 1.0f + q0 + p01 * (1.0f + a + a2p + a3);
+                float e_lin5 = 1.0f + q0 + p01 * (1.0f + d2 + d3 + d4);
                 float r_lin5 = e_lin5 / m8_cost(3.0f * wave_b1);
-                float e_f1   = 1.0f + q0 + p01 * (1.0f + a + a2p) + fork_bias * q0 * p1_a0 * (1.0f + a + a2p);
+                float e_f1   = 1.0f + q0 + p01 * (1.0f + d2 + d3) + fork_bias * q0 * p1_a0 * (1.0f + d2 + d3);
                 float r_f1   = (ac1 >= 1u && p1_a0 > 0.03f) ? (e_f1 / m8_cost(2.0f * wave_b2)) : -1.0f;
-                float e_r52  = 1.0f + q0 + p01 * (1.0f + a + a2p + a3) + fork_bias * p0_a0 * (1.0f + q1_a0);
+                float e_r52  = 1.0f + q0 + p01 * (1.0f + d2 + d3 + d4) + fork_bias * p0_a0 * (1.0f + q1_a0);
                 float c_r52  = tri_probe ? m8_cost(3.0f * wave_b1) : m8_cost(wave_b2 + 2.0f * wave_b1);
                 float r_r52  = (ac0 >= 1u && p0_a0 > 0.03f) ? (e_r52 / c_r52) : -1.0f;
-                float e_r43  = 1.0f + q0 + p01 * (1.0f + a + a2p) + fork_bias * p0_a0 * (1.0f + q1_a0 * (1.0f + a));
+                float e_r43  = 1.0f + q0 + p01 * (1.0f + d2 + d3) + fork_bias * p0_a0 * (1.0f + q1_a0 * (1.0f + d2));
                 float c_r43  = tri_probe ? m8_cost(wave_b2 + wave_b1) : m8_cost(2.0f * wave_b2);
                 float r_r43  = (ac0 >= 1u && p0_a0 > 0.03f) ? (e_r43 / c_r43) : -1.0f;
-                float e_df   = 1.0f + q0 + p01 * (1.0f + a + a2p) + fork_bias * (q0 * p1_a0 + p0_a0 * (1.0f + q1_a0));
+                float e_df   = 1.0f + q0 + p01 * (1.0f + d2 + d3) + fork_bias * (q0 * p1_a0 + p0_a0 * (1.0f + q1_a0));
                 float c_df   = tri_probe ? m8_cost(2.0f * wave_b1) : m8_cost(wave_b2 + wave_b1);
                 float r_df   = (ac0 >= 1u && ac1 >= 1u && p0_a0 > 0.03f && p1_a0 > 0.03f) ? (e_df / c_df) : -1.0f;
-                float e_r3w  = 1.0f + q0 + p01 * (1.0f + a) + fork_bias * (p0_a0 * (1.0f + q1_a0) + p0_a1 * (1.0f + q1_a1));
+                float e_r3w  = 1.0f + q0 + p01 * (1.0f + d2) + fork_bias * (p0_a0 * (1.0f + q1_a0) + p0_a1 * (1.0f + q1_a1));
                 float c_r3w  = tri_probe ? m8_cost(wave_b1) : m8_cost(wave_b3);
                 float r_r3w  = (ac0 >= 2u && p0_a1 > 0.03f) ? (e_r3w / c_r3w) : -1.0f;
                 float e_t3z  = 1.0f + q0 + p01 + fork_bias * (q0 * p1_a0 + p0_a0 * (1.0f + q1_a0) + p0_a1 * (1.0f + q1_a1));
@@ -8372,26 +8395,43 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 float e_r4w  = 1.0f + q0 + p01 + fork_bias * (p0_a0 * (1.0f + q1_a0) + p0_a1 * (1.0f + q1_a1) + p0_a2);
                 float r_r4w  = (tri_probe && ac0 >= 3u && p0_a2 > 0.03f) ? (e_r4w / m8_cost(0.0f)) : -1.0f;
 
-                const bool allow_m4 = (pre_pos >= 4096 || max_depth < 7);
-                float e_m4_l3   = 1.0f + q0 + p01 * (1.0f + a);
-                float r_m4_l3   = allow_m4 ? (e_m4_l3 / m4_cost(wave_b1)) : -1.0f;
+                // M = 4 topologies (always eligible: qmv_mr SwiGLU + 1xBQ24 reg4d is faster than M=8 at ALL contexts!)
+                float e_m4_l3   = 1.0f + q0 + p01 * (1.0f + d2);
+                float r_m4_l3   = e_m4_l3 / m4_cost(wave_b1);
                 float e_m4_rf21 = 1.0f + q0 + p01 + fork_bias * p0_a0;
-                float r_m4_rf21 = (allow_m4 && ac0 >= 1u && p0_a0 > 0.03f) ? (e_m4_rf21 / m4_cost(0.0f)) : -1.0f;
+                float r_m4_rf21 = (ac0 >= 1u && p0_a0 > 0.03f) ? (e_m4_rf21 / m4_cost(0.0f)) : -1.0f;
                 float e_m4_df1  = 1.0f + q0 + p01 + fork_bias * q0 * p1_a0;
-                float r_m4_df1  = (allow_m4 && ac1 >= 1u && p1_a0 > 0.03f) ? (e_m4_df1 / m4_cost(0.0f)) : -1.0f;
+                float r_m4_df1  = (ac1 >= 1u && p1_a0 > 0.03f) ? (e_m4_df1 / m4_cost(0.0f)) : -1.0f;
                 float e_m4_r3w  = 1.0f + q0 + fork_bias * (p0_a0 + p0_a1);
-                float r_m4_r3w  = (allow_m4 && ac0 >= 2u && p0_a1 > 0.03f) ? (e_m4_r3w / m4_cost(0.0f)) : -1.0f;
+                float r_m4_r3w  = (ac0 >= 2u && p0_a1 > 0.03f) ? (e_m4_r3w / m4_cost(0.0f)) : -1.0f;
                 float e_m4_rf12 = 1.0f + q0 + fork_bias * p0_a0 * (1.0f + q1_a0);
-                float r_m4_rf12 = (allow_m4 && tri_probe && ac0 >= 1u && p0_a0 > 0.03f) ? (e_m4_rf12 / m4_cost(0.0f)) : -1.0f;
+                float r_m4_rf12 = (tri_probe && ac0 >= 1u && p0_a0 > 0.03f) ? (e_m4_rf12 / m4_cost(0.0f)) : -1.0f;
 
-                float scores[14] = {r_lin7, r_lin5, r_f1, r_r52, r_r43, r_df, r_r3w, r_t3z, r_r4w,
-                                    r_m4_l3, r_m4_rf21, r_m4_df1, r_m4_r3w, r_m4_rf12};
-                constexpr int kTopoMaxDepth[14] = {7, 5, 4, 5, 4, 4, 3, 2, 2, 3, 2, 2, 1, 2};
-                for (int k = 0; k < 14; ++k) {
+                // M = 2, 3, 5 topologies (unlock qmv_mr M=2..3 full-model speedup + 2xBQ16 M=5 reg4d!)
+                float e_m2_l1   = 1.0f + q0;
+                float r_m2_l1   = e_m2_l1 / m2_cost(0.0f);
+                float e_m3_l2   = 1.0f + q0 + p01;
+                float r_m3_l2   = e_m3_l2 / m3_cost(0.0f);
+                float e_m3_rf   = 1.0f + q0 + fork_bias * p0_a0;
+                float r_m3_rf   = (ac0 >= 1u && p0_a0 > 0.03f) ? (e_m3_rf / m3_cost(0.0f)) : -1.0f;
+                float e_m5_l4   = 1.0f + q0 + p01 * (1.0f + d2 + d3);
+                float r_m5_l4   = e_m5_l4 / m5_cost(2.0f * wave_b1);
+                float e_m5_rf31 = 1.0f + q0 + p01 * (1.0f + d2) + fork_bias * p0_a0;
+                float r_m5_rf31 = (ac0 >= 1u && p0_a0 > 0.03f) ? (e_m5_rf31 / m5_cost(wave_b1)) : -1.0f;
+                float e_m5_rf22 = 1.0f + q0 + p01 + fork_bias * p0_a0 * (1.0f + q1_a0);
+                float r_m5_rf22 = (ac0 >= 1u && p0_a0 > 0.03f) ? (e_m5_rf22 / m5_cost(tri_probe ? 0.0f : wave_b1)) : -1.0f;
+
+                float scores[20] = {r_lin7, r_lin5, r_f1, r_r52, r_r43, r_df, r_r3w, r_t3z, r_r4w,
+                                    r_m4_l3, r_m4_rf21, r_m4_df1, r_m4_r3w, r_m4_rf12,
+                                    r_m2_l1, r_m3_l2, r_m3_rf, r_m5_l4, r_m5_rf31, r_m5_rf22};
+                constexpr int kTopoMaxDepth[20] = {7, 5, 4, 5, 4, 4, 3, 2, 2,
+                                                   3, 2, 2, 1, 2,
+                                                   1, 2, 1, 4, 3, 2};
+                for (int k = 0; k < 20; ++k) {
                     if (kTopoMaxDepth[k] > max_depth) scores[k] = -1.0f;
                 }
                 int best = 0;
-                for (int k = 1; k < 14; ++k) if (scores[k] > scores[best]) best = k;
+                for (int k = 1; k < 20; ++k) if (scores[k] > scores[best]) best = k;
 
                 if (scores[best] < 0.0f) {
                     // Tight max_spec_tokens_ fallback (e.g. max_spec_tokens_ == 2/3): exact depth <= max_depth!
@@ -8508,7 +8548,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                     tid_ptr[2] = a0; skip_expand[2] = 1;
                     tid_ptr[3] = a1; skip_expand[3] = 1;
                     exp_start_d = 16;
-                } else {
+                } else if (best == 13) {
                     M = 4;
                     const int tm4rf12[4] = {-1, 0, 0, 2};
                     std::memcpy(parents, tm4rf12, sizeof(tm4rf12));
@@ -8516,6 +8556,41 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                     tid_ptr[3] = a0_c1; skip_expand[3] = 1;
                     all_dd_mut[2] = all_dd_mut[4];
                     exp_start_d = 16;
+                } else if (best == 14) {
+                    linear_fast = true; M = 2;
+                    parents[0] = -1; parents[1] = 0;
+                    exp_start_d = 16;
+                } else if (best == 15) {
+                    linear_fast = true; M = 3;
+                    parents[0] = -1; parents[1] = 0; parents[2] = 1;
+                    exp_start_d = 16;
+                } else if (best == 16) {
+                    M = 3;
+                    parents[0] = -1; parents[1] = 0; parents[2] = 0;
+                    tid_ptr[2] = a0; skip_expand[2] = 1;
+                    exp_start_d = 16;
+                } else if (best == 17) {
+                    linear_fast = true; M = 5;
+                    for (int i = 0; i < 5; ++i) parents[i] = i - 1;
+                    exp_start_d = 2;
+                } else if (best == 18) {
+                    M = 5;
+                    const int tm5rf31[5] = {-1, 0, 1, 2, 0};
+                    std::memcpy(parents, tm5rf31, sizeof(tm5rf31));
+                    tid_ptr[4] = a0; skip_expand[4] = 1;
+                    exp_start_d = 2;
+                } else {
+                    M = 5;
+                    const int tm5rf22[5] = {-1, 0, 1, 0, 3};
+                    std::memcpy(parents, tm5rf22, sizeof(tm5rf22));
+                    tid_ptr[3] = a0; skip_expand[3] = 1;
+                    if (tri_probe) {
+                        tid_ptr[4] = a0_c1; skip_expand[4] = 1;
+                        all_dd_mut[3] = all_dd_mut[4];
+                        exp_start_d = 16;
+                    } else {
+                        exp_start_d = 1;
+                    }
                 }
             }
 
@@ -8602,23 +8677,20 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 throw std::runtime_error(std::string("Metal MTP verify error: ") + [[cb2.error localizedDescription] UTF8String]);
             }
 
-            // Update shared CB #2 non-attention base EMA smoothly from hardware prior
+            // Update shared CB #2 non-attention base EMA smoothly from hardware prior across ALL M in 2..8
             const double cb2_ms = (cb2.GPUEndTime - cb2.GPUStartTime) * 1000.0;
-            if (cb2_ms > 2.0 && cb2_ms < 500.0 && (M == 4 || M == 8)) {
+            if (cb2_ms > 2.0 && cb2_ms < 500.0 && M >= 2 && M <= 8) {
                 const float bw_s = 546.0f / std::clamp(static_cast<float>(ctx_.estimated_bandwidth_gbs()), 60.0f, 1200.0f);
                 const float ms_s = std::clamp(
                     (static_cast<float>(num_layers_) / 64.0f) *
                     (static_cast<float>(hidden_size_) * static_cast<float>(intermediate_size_) / (5120.0f * 17408.0f)),
                     0.05f, 4.0f);
-                const int ekv = (sparse_kv_budget_ > 0 && pre_pos > sparse_kv_budget_ + 2048) ? sparse_kv_budget_ : pre_pos;
-                const float kvs = (kv_bits_ == 16) ? 1.75f : ((kv_bits_ == 4) ? 0.62f : 1.0f);
-                const float fas = (static_cast<float>(num_layers_ / std::max(1, full_attn_interval_)) / 16.0f) *
-                                  (static_cast<float>(num_kv_heads_ * head_dim_) / (4.0f * 256.0f));
-                const float est_a = (ekv >= 1024)
-                    ? (((M == 4) ? 19.2f : 36.8f) * (static_cast<float>(ekv) / 126976.0f) * kvs * fas * bw_s)
-                    : (0.4f * static_cast<float>(ekv) / 1024.0f);
-                const float prior_m8 = 38.0f * ms_s * bw_s;
-                const float obs_raw = static_cast<float>(cb2_ms) - est_a + ((M == 4) ? (1.5f * ms_s * bw_s) : 0.0f);
+                const float base_only = ((M == 2) ? 34.4f : ((M == 3) ? 38.0f : ((M <= 4) ? 39.9f : 41.9f))) * ms_s * bw_s;
+                const float prior_bm  = ((M == 2) ? 35.3f : ((M == 3) ? 38.9f : ((M <= 4) ? 40.8f : 42.9f))) * ms_s * bw_s;
+                const float prior_m8  = 42.9f * ms_s * bw_s;
+                const float est_tot   = static_cast<float>(estimate_verify_ms(M, /*is_wide=*/false));
+                const float est_a     = std::max(0.0f, est_tot - base_only);
+                const float obs_raw   = (static_cast<float>(cb2_ms) - est_a) * (prior_m8 / std::max(prior_bm, 1.0f));
                 const float obs = std::clamp(obs_raw, 0.70f * prior_m8, 1.50f * prior_m8);
                 const float cur = (ema_cb2_ms_ > 0.0f) ? ema_cb2_ms_ : prior_m8;
                 ema_cb2_ms_ = 0.85f * cur + 0.15f * obs;
@@ -9974,23 +10046,25 @@ double Qwen38Model::estimate_verify_ms(int M, bool is_wide) const {
         const double reg4d_attn_hw  = fa_geom_scale * reg4d_kv_scale * bw_scale;
         if (M == 1) {
             const double base1 = (ema_df_base_ms_[0] > 0.1f)
-                ? (static_cast<double>(ema_df_base_ms_[0]) * (32.0 / 36.8))
+                ? (static_cast<double>(ema_df_base_ms_[0]) * (33.4 / 39.9))
                 : ((ema_df_base_ms_[1] > 0.1f)
-                    ? (static_cast<double>(ema_df_base_ms_[1]) * (32.0 / 40.1))
-                    : (32.0 * mem_hw_scale));
+                    ? (static_cast<double>(ema_df_base_ms_[1]) * (33.4 / 41.9))
+                    : (33.4 * mem_hw_scale));
             const double m1_slope = reg4d_on ? (0.072 * reg4d_attn_hw) : (0.091 * attn_hw_scale);
             return base1 + m1_slope * ctx_k;
         }
         // Keep base4 isolated from ema_df_base_ms_[1] so M=8 excess latency never leaks into M=2..4!
-        const double prior_b4 = (M == 2) ? 33.0 : ((M == 3) ? 34.5 : 36.8);
+        // Calibrated to exact measured Apple9/M4 Max hardware bases with alignment-agnostic qmv_mr + sk=4 Down:
+        //   M=2: 34.4 ms (qmv_mr<2> linear+SwiGLU), M=3: 38.0 ms (qmv_mr<3>), M=4: 39.9 ms (qmv_mr_swiglu<4>+mma), M=5..8: 41.9 ms.
+        const double prior_b4 = (M == 2) ? 34.4 : ((M == 3) ? 38.0 : 39.9);
         const double base4 = (ema_df_base_ms_[0] > 0.1f)
-            ? (static_cast<double>(ema_df_base_ms_[0]) * (prior_b4 / 36.8))
+            ? (static_cast<double>(ema_df_base_ms_[0]) * (prior_b4 / 39.9))
             : (prior_b4 * mem_hw_scale);
         const double base8 = (ema_df_base_ms_[1] > 0.1f)
             ? static_cast<double>(ema_df_base_ms_[1])
             : ((ema_df_base_ms_[0] > 0.1f)
-                ? (static_cast<double>(ema_df_base_ms_[0]) * (40.1 / 36.8))
-                : (40.1 * mem_hw_scale));
+                ? (static_cast<double>(ema_df_base_ms_[0]) * (41.9 / 39.9))
+                : (41.9 * mem_hw_scale));
         if (reg4d_on) {
             const double slope = (M == 2) ? 0.105
                                : ((M <= 4) ? 0.146
@@ -12163,13 +12237,14 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
     const float gdn8_ms = 1.00f * mem_scale;
     const float t1_est = static_cast<float>(estimate_verify_ms(1, /*is_wide=*/false));
     const float t1_ms  = (df_m1_ms_ > 0.1f) ? df_m1_ms_ : std::max(t1_est, 1.0f);
+    const float t2_tot = static_cast<float>(estimate_verify_ms(2, /*is_wide=*/false)) + gdn4_ms + df1_ms;
     const float t4_tot = static_cast<float>(estimate_verify_ms(4, /*is_wide=*/false)) + gdn4_ms + df1_ms;
     const float t8_tot = static_cast<float>(estimate_verify_ms(8, /*is_wide=*/false)) + gdn8_ms + df1_ms;
 
     // Zero-Lag Online Bayes-Risk M=1 Gate + legacy drought throttle (or exact 1-token budget clamp):
-    // triggers single-CB M=1 target decode BEFORE launching CB #1 when M=1 strictly dominates M in {4, 8}.
+    // triggers single-CB M=1 target decode BEFORE launching CB #1 when M=1 strictly dominates M in {2, 4, 8}.
     const bool gate_skip_m1 = (spec_cap > 1 && df_throttle_skip_ <= 0) &&
-        m1_gate_.should_skip_to_m1(t1_ms, t4_tot, t8_tot, 0.0f, last_bonus_entropy_);
+        m1_gate_.should_skip_to_m1(t1_ms, t4_tot, t8_tot, 0.0f, last_bonus_entropy_, 1.0f, t2_tot);
     if (!used_pld && (spec_cap <= 1 || df_throttle_skip_ > 0 || gate_skip_m1)) {
         if (df_throttle_skip_ > 0 && spec_cap > 1) --df_throttle_skip_;
         int next_tok = 0;
@@ -12386,14 +12461,14 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             const int capped_B = std::min(B, spec_cap);
             const float m_ratio = t8_tot / std::max(t4_tot, 1.0f);
             const bool allow_pre_cb2 = (buf_tree_params_ != nil) && (buf_dag_masks_ != nil);
-            const bool dual_pre_cb2 = allow_pre_cb2 && (capped_B == B) && (m_ratio >= 1.12f && m_ratio <= 1.50f);
+            const bool dual_pre_cb2 = allow_pre_cb2 && (capped_B == B) && (m_ratio >= 1.05f && m_ratio <= 1.80f);
             const bool pre_uses_wy = (lin_head_k_dim_ <= 128 && lin_head_v_dim_ == 128 &&
                                       buf_rec_wy_k_[0] != nil && buf_gdn_tree_wy_params_ != nil &&
                                       pso_gdn_tree_wy_verify_m8_ != nil && pso_gdn_tree_wy_commit_ != nil);
             const uint32_t pre_pad0 = (last_m8_pad0_ <= 1u) ? 1u : 2u;
             int pre_M = (capped_B < B)
                 ? capped_B
-                : ((last_m8_chosen_ == 4 || last_m8_chosen_ == B)
+                : ((last_m8_chosen_ >= 2 && last_m8_chosen_ <= B)
                       ? last_m8_chosen_
                       : (((m_ratio >= 1.25f && df_ema_acc_ < 0.55f) ||
                           (m_ratio >= 1.22f && df_ema_acc_ < 0.42f)) ? 4 : B));
@@ -12444,10 +12519,21 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             bool pre_b_wy[2] = { saved_rec_wy[0], saved_rec_wy[1] };
             std::vector<int> pre_a_qp, pre_b_qp;
             if (dual_pre_cb2) {
-                pre_a_M = 4;
-                pre_b_M = B;
-                cb2_pre_a = encode_pre_candidate(4, pre_a_rec, pre_a_pend, pre_a_wy, pre_a_qp);
-                cb2_pre_b = encode_pre_candidate(B, pre_b_rec, pre_b_pend, pre_b_wy, pre_b_qp);
+                if (last_m8_chosen_ >= 2 && last_m8_chosen_ < B) {
+                    pre_a_M = last_m8_chosen_;
+                    if (last_m8_chosen_ <= 3) {
+                        pre_b_M = (last_m8_chosen_ == 2) ? 3 : 4;
+                    } else if (last_m8_chosen_ == 4 && df_ema_acc_ < 0.35f) {
+                        pre_b_M = 2;
+                    } else {
+                        pre_b_M = B;
+                    }
+                } else {
+                    pre_a_M = 4;
+                    pre_b_M = B;
+                }
+                cb2_pre_a = encode_pre_candidate(pre_a_M, pre_a_rec, pre_a_pend, pre_a_wy, pre_a_qp);
+                cb2_pre_b = encode_pre_candidate(pre_b_M, pre_b_rec, pre_b_pend, pre_b_wy, pre_b_qp);
             } else if (allow_pre_cb2) {
                 pre_a_M = pre_M;
                 cb2_pre_a = encode_pre_candidate(pre_M, pre_a_rec, pre_a_pend, pre_a_wy, pre_a_qp);
@@ -12572,9 +12658,16 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             };
 
             const uint32_t dp_m_max = static_cast<uint32_t>(capped_B);
-            const uint32_t dp_m_min = std::min<uint32_t>(4u, dp_m_max);
+            const bool is_m1_recovery_probe = (m1_gate_.consec_skips() > 0);
+            const uint32_t dp_m_min = std::min<uint32_t>(is_m1_recovery_probe ? 4u : 2u, dp_m_max);
             float T_ms_m8[17]{};
-            build_btv_cost_table(T_ms_m8, static_cast<int>(dp_m_max), t1_ms, t4_tot, t8_tot, t8_tot * 1.65f);
+            T_ms_m8[0] = 1.0f;
+            T_ms_m8[1] = std::max(t1_ms, 1.0f);
+            for (uint32_t m = 2u; m <= dp_m_max && m <= 16u; ++m) {
+                const float gm = (m <= 4u) ? gdn4_ms : gdn8_ms;
+                const float tm = static_cast<float>(estimate_verify_ms(static_cast<int>(m), /*is_wide=*/(m > 8u))) + gm + df1_ms;
+                T_ms_m8[m] = std::max(T_ms_m8[m - 1u], tm);
+            }
 
             int extra_det_toks[2]{};
             int num_extra_det = 0;
@@ -12697,8 +12790,11 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                     ? m8_slope
                     : ((M8 <= 4) ? (attn_2d_on ? 0.175 : 0.193) : m8_slope)) * fa_gs * kv_bs_eff * bw_scale;
                 const double gdn_sub = (M8 <= 4) ? static_cast<double>(gdn4_ms) : static_cast<double>(gdn8_ms);
-                const double prior_b = ((M8 <= 4) ? 36.8 : 40.1) * static_cast<double>(mem_scale);
-                const double obs_base = std::clamp(cb2_gpu_ms - attn_slope * ctx_k_ema - gdn_sub, 0.4 * prior_b, 2.5 * prior_b);
+                const double prior_m_base = (M8 == 2) ? 34.4 : ((M8 == 3) ? 38.0 : ((M8 <= 4) ? 39.9 : 41.9));
+                const double canon_base   = (M8 <= 4) ? 39.9 : 41.9;
+                const double prior_b      = prior_m_base * static_cast<double>(mem_scale);
+                const double obs_raw      = std::clamp(cb2_gpu_ms - attn_slope * ctx_k_ema - gdn_sub, 0.4 * prior_b, 2.5 * prior_b);
+                const double obs_base     = obs_raw * (canon_base / prior_m_base);
                 const int bslot = (M8 <= 4) ? 0 : 1;
                 ema_df_base_ms_[bslot] = (ema_df_base_ms_[bslot] > 0.1f)
                     ? (0.80f * ema_df_base_ms_[bslot] + 0.20f * static_cast<float>(obs_base))
