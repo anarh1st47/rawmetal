@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <Metal/Metal.h>
+#include <CommonCrypto/CommonDigest.h>
 
 #include "vision.hpp"
 #include "json.hpp"
@@ -865,16 +866,26 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
     if (len > kMaxImageBytes) throw std::runtime_error("Encoded image exceeds 64 MiB limit");
     ensure_loaded();
 
-    uint64_t h = fnv1a_64(data, len);
+    VisionCacheKey ckey{};
+    CC_SHA256(data, static_cast<CC_LONG>(len), ckey.sha256.data());
+    ckey.byte_len = len;
+    ckey.max_edge = max_edge;
+
+    uint64_t h0 = 0, h1 = 0;
+    std::memcpy(&h0, ckey.sha256.data(), 8);
+    std::memcpy(&h1, ckey.sha256.data() + 8, 8);
+    uint64_t h = h0 ^ (h1 * 0x9E3779B97F4A7C15ull);
+    h = fnv1a_64(&len, sizeof(len), h);
     h = fnv1a_64(&max_edge, sizeof(max_edge), h);
+    if (h == 0ull) h = 1ull;
     {
         std::lock_guard<std::mutex> lk(run_mtx_);
-        auto cit = cache_.find(h);
+        auto cit = cache_.find(ckey);
         if (cit != cache_.end()) {
             lru_order_.erase(cit->second.second);
-            lru_order_.push_front(h);
+            lru_order_.push_front(ckey);
             cit->second.second = lru_order_.begin();
-            return cit->second.first;
+            return *cit->second.first; // shallow copy of shared_ptr<const vector<float>> (16 B, 0 memcpy!)
         }
     }
 
@@ -1056,25 +1067,25 @@ EncodedImage QwenVisionTower::encode_bytes(const uint8_t* data, size_t len, int 
     }
 
     std::lock_guard<std::mutex> lk(run_mtx_);
-    auto cit2 = cache_.find(h);
+    auto cit2 = cache_.find(ckey);
     if (cit2 != cache_.end()) {
         lru_order_.erase(cit2->second.second);
-        lru_order_.push_front(h);
+        lru_order_.push_front(ckey);
         cit2->second.second = lru_order_.begin();
-        return cit2->second.first;
+        return *cit2->second.first;
     }
 
-    EncodedImage enc_img = run_vit(patches_f16, gh, gw, h);
+    auto enc_ptr = std::make_shared<EncodedImage>(run_vit(patches_f16, gh, gw, h));
 
-    // Insert into LRU cache
+    // Insert into LRU cache (verifies full SHA-256 + byte_len + max_edge on hit; zero-copy shared_ptr!)
     if (cache_.size() >= MAX_CACHED_IMAGES) {
-        uint64_t evict_k = lru_order_.back();
+        VisionCacheKey evict_k = lru_order_.back();
         lru_order_.pop_back();
         cache_.erase(evict_k);
     }
-    lru_order_.push_front(h);
-    cache_.emplace(h, std::make_pair(enc_img, lru_order_.begin()));
-    return enc_img;
+    lru_order_.push_front(ckey);
+    cache_.emplace(ckey, std::make_pair(enc_ptr, lru_order_.begin()));
+    return *enc_ptr;
 }
 
 void QwenVisionTower::ensure_scratch(int N) {
@@ -1173,8 +1184,8 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
     result.grid_t = 1;
     result.grid_h = gh;
     result.grid_w = gw;
-    result.embeddings.resize(static_cast<size_t>(N_merged) * out_hidden_size_);
-    size_t out_bytes = result.embeddings.size() * sizeof(float);
+    auto emb_vec = std::make_shared<std::vector<float>>(static_cast<size_t>(N_merged) * out_hidden_size_);
+    size_t out_bytes = emb_vec->size() * sizeof(float);
 
     @autoreleasepool {
         ensure_scratch(N);
@@ -1312,8 +1323,9 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
         [cb commit];
         [cb waitUntilCompleted];
         MetalContext::check_command_buffer(cb, "Vision Tower");
-        std::memcpy(result.embeddings.data(), [(id<MTLBuffer>)b_out_ contents], out_bytes);
+        std::memcpy(emb_vec->data(), [(id<MTLBuffer>)b_out_ contents], out_bytes);
     }
+    result.embeddings_shared = std::move(emb_vec);
 
     return result;
 }

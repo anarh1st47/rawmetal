@@ -694,8 +694,8 @@ void run_candidate_selector(
                 const float inv_sum = 1.0f / sum_q;
                 for (int i = 0; i < keep; ++i) probs[i] *= inv_sum;
 
-                // Apply top_p nucleus truncation + exact renormalization
-                if (top_p > 0.0f && top_p < 1.0f && keep > 1) {
+                // Apply top_p nucleus truncation + exact renormalization (top_p == 0.0f -> greedy top-1!)
+                if (top_p >= 0.0f && top_p < 1.0f && keep > 1) {
                     float cum = 0.0f;
                     int keep_p = keep;
                     for (int i = 0; i < keep; ++i) {

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,7 +18,11 @@ struct EncodedImage {
     int grid_h = 0; // patch grid height (multiple of spatial_merge_size=2)
     int grid_w = 0; // patch grid width  (multiple of spatial_merge_size=2)
     int num_tokens() const { return grid_t * (grid_h / 2) * (grid_w / 2); }
-    std::vector<float> embeddings; // [num_tokens, out_hidden_size] FP32
+    // Shared immutable embedding buffer [num_tokens, out_hidden_size] FP32 (O(1) copy-on-hit!)
+    std::shared_ptr<const std::vector<float>> embeddings_shared;
+    const float* embeddings_data() const { return embeddings_shared ? embeddings_shared->data() : nullptr; }
+    size_t embeddings_size() const { return embeddings_shared ? embeddings_shared->size() : 0u; }
+    bool embeddings_empty() const { return !embeddings_shared || embeddings_shared->empty(); }
 };
 
 struct ModelInfo {

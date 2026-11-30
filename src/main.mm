@@ -400,6 +400,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Error: --cors-origin must not contain CR or LF characters.\n");
         return 1;
     }
+    // Canonicalize & validate --effort so uppercase values like "NONE" match tokenizer.mm's exact checks
+    for (char& c : effort) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (effort == "off") effort = "none";
+    if (effort != "none" && effort != "minimal" && effort != "low" &&
+        effort != "medium" && effort != "high" && effort != "xhigh") {
+        std::fprintf(stderr, "Error: invalid --effort \"%s\" (expected none|minimal|low|medium|high|xhigh).\n",
+                     effort.c_str());
+        return 1;
+    }
     const uint64_t cache_max_bytes = static_cast<uint64_t>(max_disk_cache_gb) * 1024ull * 1024ull * 1024ull;
 
     if (cmd == "build-ane") {
@@ -1361,6 +1370,11 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "Empty prompt after tokenization.\n");
                     return 1;
                 }
+                if (ids.size() > static_cast<size_t>(info.max_seq_len)) {
+                    std::fprintf(stderr, "Error: prompt length %zu exceeds --max-seq %d.\n",
+                                 ids.size(), info.max_seq_len);
+                    return 1;
+                }
 
                 PrefixCacheManager disk_cache(cache_dir, cache_max_bytes);
                 int start_idx = 0;
@@ -1379,7 +1393,8 @@ int main(int argc, char** argv) {
                 StepStats pf{};
                 int argmax_tok = 0;
                 const float* logits = nullptr;
-                if (disk_cache.enabled() && ids.size() >= 32 && start_idx < static_cast<int>(ids.size()) - 1) {
+                const size_t min_save_toks = std::max<size_t>(32u, static_cast<size_t>(min_disk_cache_tokens));
+                if (disk_cache.enabled() && ids.size() >= min_save_toks && start_idx < static_cast<int>(ids.size()) - 1) {
                     int save_len = static_cast<int>(ids.size()) - 1;
                     model->forward(ids.data() + start_idx, save_len - start_idx, nullptr, &pf);
                     std::vector<int> prefix_toks(ids.begin(), ids.begin() + save_len);
@@ -1559,6 +1574,7 @@ int main(int argc, char** argv) {
 
                     // Observe prompt/user tokens in sampler so --presence-penalty behaves consistently with run/serve
                     if (static_cast<size_t>(start_idx) < sampler_observed_len) {
+                        sampler.reset(sc.seed);
                         sampler_observed_len = 0;
                     }
                     for (size_t k = sampler_observed_len; k < ids.size(); ++k) {
@@ -1676,7 +1692,8 @@ int main(int argc, char** argv) {
                     } else if (cached_ids.size() >= 32) {
                         model->save_ram_snapshot(cached_ids, {}, /*pin_priority=*/1);
                     }
-                    if (disk_cache.enabled() && cached_ids.size() >= 64 &&
+                    const size_t min_chat_save_toks = std::max<size_t>(64u, static_cast<size_t>(min_disk_cache_tokens));
+                    if (disk_cache.enabled() && cached_ids.size() >= min_chat_save_toks &&
                         static_cast<int>(cached_ids.size()) == model->position()) {
                         disk_cache.save(*model, cached_ids);
                     }

@@ -178,7 +178,7 @@ struct Json {
         return out;
     }
 
-    void dump_into(std::string& out, bool sort_keys = false) const {
+    void dump_into(std::string& out, bool sort_keys = false, bool spaced = false) const {
         if (is_null()) { out.append("null", 4); return; }
         if (is_bool()) {
             if (as_bool()) out.append("true", 4);
@@ -204,8 +204,11 @@ struct Json {
             out.push_back('[');
             const auto& a = as_array();
             for (size_t i = 0; i < a.size(); ++i) {
-                if (i) out.push_back(',');
-                a[i].dump_into(out, sort_keys);
+                if (i) {
+                    out.push_back(',');
+                    if (spaced) out.push_back(' ');
+                }
+                a[i].dump_into(out, sort_keys, spaced);
             }
             out.push_back(']');
             return;
@@ -219,27 +222,35 @@ struct Json {
             std::sort(entries.begin(), entries.end(),
                       [](const auto* a, const auto* b) { return a->first < b->first; });
             for (size_t i = 0; i < entries.size(); ++i) {
-                if (i) out.push_back(',');
+                if (i) {
+                    out.push_back(',');
+                    if (spaced) out.push_back(' ');
+                }
                 escape_string_into(out, entries[i]->first);
                 out.push_back(':');
-                entries[i]->second.dump_into(out, true);
+                if (spaced) out.push_back(' ');
+                entries[i]->second.dump_into(out, true, spaced);
             }
         } else {
             size_t i = 0;
             for (const auto& [k, v] : o) {
-                if (i++) out.push_back(',');
+                if (i++) {
+                    out.push_back(',');
+                    if (spaced) out.push_back(' ');
+                }
                 escape_string_into(out, k);
                 out.push_back(':');
-                v.dump_into(out, false);
+                if (spaced) out.push_back(' ');
+                v.dump_into(out, false, spaced);
             }
         }
         out.push_back('}');
     }
 
-    std::string dump(bool sort_keys = false) const {
+    std::string dump(bool sort_keys = false, bool spaced = false) const {
         std::string out;
         out.reserve(64);
-        dump_into(out, sort_keys);
+        dump_into(out, sort_keys, spaced);
         return out;
     }
 };

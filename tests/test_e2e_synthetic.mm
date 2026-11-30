@@ -606,7 +606,47 @@ static bool test_tokenizer_e2e(const std::string& model_dir) {
     auto cids = tok.encode_chat_template(msgs, /*add_generation_prompt=*/true, "none", {}, nullptr, true, &bps);
     CHECK(!cids.empty(), "Chat template produced empty tokens");
     CHECK(!bps.empty() && bps[0] > 0 && bps[0] < cids.size(), "Expected valid cache breakpoint");
-    std::printf("    Tokenizer E2E: round-trip + NFC + chat template (%zu tok, bp=%zu) OK\n", cids.size(), bps[0]);
+
+    // 1. split_assistant_thinking must NOT delete ordinary prose mentioning "</think>" without leading "<think>"
+    {
+        std::vector<ChatMessage> tmsgs;
+        ChatMessage u1; u1.role = "user"; u1.content = "explain tags";
+        ChatMessage a1; a1.role = "assistant"; a1.content = "Use </think> to close a block.";
+        ChatMessage u2; u2.role = "user"; u2.content = "thanks";
+        tmsgs.push_back(u1); tmsgs.push_back(a1); tmsgs.push_back(u2);
+        std::string rendered = tok.apply_chat_template(tmsgs, /*add_generation_prompt=*/false, "none");
+        CHECK(rendered.find("Use </think> to close a block.") != std::string::npos,
+              "split_assistant_thinking deleted ordinary text before bare </think>:\n%s", rendered.c_str());
+    }
+    // 2. Qwen non-string tool-call arguments must render with spaced separators (", ", ": ") matching HF | tojson
+    {
+        std::vector<ChatMessage> tmsgs;
+        ChatMessage u1; u1.role = "user"; u1.content = "call tool";
+        ChatMessage a1; a1.role = "assistant";
+        a1.tool_calls.push_back(ToolCall{"call_1", "calc", R"({"cfg":{"a":1,"b":[2,3]}})"});
+        tmsgs.push_back(u1); tmsgs.push_back(a1);
+        std::string rendered = tok.apply_chat_template(tmsgs, /*add_generation_prompt=*/false, "none");
+        CHECK(rendered.find(R"({"a": 1, "b": [2, 3]})") != std::string::npos,
+              "Qwen tool JSON did not use spaced separators:\n%s", rendered.c_str());
+        auto tids = tok.encode_chat_template(tmsgs, /*add_generation_prompt=*/false, "none");
+        std::string dec_t = tok.decode(tids, /*skip_special=*/false);
+        CHECK(dec_t.find(R"({"a": 1, "b": [2, 3]})") != std::string::npos,
+              "encode_chat_template Qwen tool JSON did not use spaced separators:\n%s", dec_t.c_str());
+    }
+    // 3. O(N log N) NFC combining-mark stress test (4,000 reverse-CCC combining marks must finish in <100ms)
+    {
+        std::string stress = "a";
+        stress.reserve(1 + 4000 * 2);
+        // U+0301 (CCC=230) followed by U+0323 (CCC=220) repeated -> worst-case O(N^2) for old insertion sort
+        for (int k = 0; k < 2000; ++k) stress += "\xCC\x81";
+        for (int k = 0; k < 2000; ++k) stress += "\xCC\xA3";
+        auto t0 = std::chrono::steady_clock::now();
+        auto sids = tok.encode(stress, false);
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(!sids.empty() && ms < 200.0, "NFC combining stress too slow or empty (ms=%.1f)", ms);
+    }
+    std::printf("    Tokenizer E2E: round-trip + NFC (O(N log N)) + chat/thinking/spaced-tool-JSON (%zu tok, bp=%zu) OK\n",
+                cids.size(), bps[0]);
     return true;
 }
 

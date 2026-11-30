@@ -1012,7 +1012,7 @@ struct ServerState {
         constexpr size_t kMaxMetaEntries = 256;
         constexpr size_t kMaxEmbedEntries = 4;
         constexpr size_t kMaxEmbedBytes = 64ull * 1024ull * 1024ull;
-        const size_t est_bytes = img.embeddings.size() * sizeof(float);
+        const size_t est_bytes = img.embeddings_size() * sizeof(float);
 
         std::lock_guard<std::mutex> lk(img_cache_mtx);
         const uint64_t tick = ++img_cache_tick;

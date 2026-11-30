@@ -2239,7 +2239,7 @@ kernel void dflash_candidate_select(
                         keep = 1u;
                     } else {
                         prob = (lane < keep) ? (w * (1.0f / sum_q)) : 0.0f;
-                        if (p.top_p > 0.0f && p.top_p < 1.0f && keep > 1u) {
+                        if (p.top_p >= 0.0f && p.top_p < 1.0f && keep > 1u) {
                             const float cum   = simd_prefix_inclusive_sum(prob);
                             const uint hit_p  = simd_min((lane < keep && cum >= p.top_p) ? (lane + 1u) : keep);
                             keep = max(1u, hit_p);

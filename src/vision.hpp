@@ -4,6 +4,7 @@
 #include "model.hpp"
 #include "safetensors.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <list>
@@ -122,10 +123,28 @@ private:
     void ensure_loaded();
     void ensure_scratch(int N);
 
-    // In-memory LRU Vision Feature Cache (up to 16 images -> 0 ms ViT on follow-up turns!)
+    // In-memory LRU Vision Feature Cache (up to 16 images -> 0 ms ViT & zero-copy shared_ptr on hit,
+    // keyed by SHA-256 + byte length + max_edge to eliminate 64-bit hash collision risks!)
+    struct VisionCacheKey {
+        std::array<uint8_t, 32> sha256{};
+        size_t byte_len = 0;
+        int max_edge = 0;
+        bool operator==(const VisionCacheKey& o) const noexcept {
+            return byte_len == o.byte_len && max_edge == o.max_edge && sha256 == o.sha256;
+        }
+    };
+    struct VisionCacheKeyHash {
+        size_t operator()(const VisionCacheKey& k) const noexcept {
+            uint64_t h = 0;
+            std::memcpy(&h, k.sha256.data(), sizeof(h));
+            h ^= static_cast<uint64_t>(k.byte_len) * 0x9E3779B97F4A7C15ull;
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.max_edge)) * 0xBF58476D1CE4E5B9ull;
+            return static_cast<size_t>(h);
+        }
+    };
     static constexpr size_t MAX_CACHED_IMAGES = 16;
-    std::list<uint64_t> lru_order_;
-    std::unordered_map<uint64_t, std::pair<EncodedImage, std::list<uint64_t>::iterator>> cache_;
+    std::list<VisionCacheKey> lru_order_;
+    std::unordered_map<VisionCacheKey, std::pair<std::shared_ptr<const EncodedImage>, std::list<VisionCacheKey>::iterator>, VisionCacheKeyHash> cache_;
 
     EncodedImage run_vit(const std::vector<uint16_t>& patches_f16, int grid_h, int grid_w, uint64_t hash);
 };

@@ -161,6 +161,7 @@ private:
     // All added_tokens (both special:true and special:false) matched during encode(..., parse_special=true)
     std::unordered_map<std::string, int> added_to_id_;
     std::vector<std::string> added_tokens_sorted_; // longest first
+    std::vector<std::pair<std::string, int>> added_by_first_byte_[256]; // longest first per leading byte
     bool added_first_byte_[256] = {};
     // Only added_tokens with "special": true (stripped when skip_special=true; reported by is_special())
     std::unordered_set<int> special_ids_;

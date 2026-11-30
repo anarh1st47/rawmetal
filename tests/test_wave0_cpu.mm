@@ -956,6 +956,127 @@ bool test_hazard_and_dp_regressions() {
     return true;
 }
 
+bool test_sampler_hardening_regressions() {
+    // 1. FP32 accumulator stagnation regression (V=248320, top_p=0.995):
+    // With float cum/acc, 248319 tail tokens at p=2.81895e-8 stagnated cum at 0.993f and
+    // gave the final token ~0.7% probability (~250,000x bias). With double, top_p truncates cleanly.
+    {
+        constexpr int V = 248320;
+        std::vector<float> logits(static_cast<size_t>(V), 0.0f);
+        logits[0] = 17.377f;
+        SamplerConfig cfg{};
+        cfg.temperature = 1.0f;
+        cfg.top_k = 0;
+        cfg.top_p = 0.995f;
+        cfg.seed = 777;
+        Sampler s(cfg);
+
+        std::vector<int> ids;
+        std::vector<double> probs;
+        const size_t keep = s.extract_target_distribution(nullptr, 0, 0, logits.data(), V, ids, probs);
+        // 0.993 + k * 2.81895e-8 >= 0.995 -> k ~ 71,000, strictly < 150,000 (never 248,320!)
+        CHECK(keep > 10000u && keep < 150000u,
+              "double top_p truncation failed on V=248320 stagnation case: keep=%zu", keep);
+
+        // Sample 500 draws: last kept token should appear <= 1 time (expected ~1.4e-5), NOT ~3-4 times!
+        const int last_kept = ids.back();
+        int last_hits = 0;
+        for (int n = 0; n < 500; ++n) {
+            if (s.sample(logits.data(), V) == last_kept) ++last_hits;
+        }
+        CHECK(last_hits <= 1, "tail token stagnation bias detected: last_hits=%d / 500", last_hits);
+    }
+
+    // 2. top_p == 0.0f selects greedy top-1 (with and without penalties)
+    {
+        float logits[4] = {1.0f, 3.0f, 2.5f, 0.5f};
+        SamplerConfig cfg{};
+        cfg.temperature = 0.8f;
+        cfg.top_k = 0;
+        cfg.top_p = 0.0f;
+        cfg.seed = 123;
+        Sampler s(cfg);
+        CHECK(s.is_greedy(), "top_p=0.0f with no penalties should be greedy");
+        for (int n = 0; n < 50; ++n) {
+            CHECK(s.sample(logits, 4) == 1, "top_p=0.0f did not pick argmax=1");
+        }
+        // With presence_penalty=2.0 on token 1 -> token 2 (2.5) beats token 1 (3.0 - 2.0 = 1.0)
+        cfg.presence_penalty = 2.0f;
+        Sampler sp(cfg);
+        sp.observe(1);
+        for (int n = 0; n < 50; ++n) {
+            CHECK(sp.sample(logits, 4) == 2, "top_p=0.0f with presence_penalty did not pick post-penalty argmax=2");
+        }
+    }
+
+    // 3. Unnormalized DraftDist + missing sampled_q subtraction + no forced acceptance on rejection
+    {
+        float logits[3] = {0.0f, 0.0f, -100.0f}; // p(0)=0.5, p(1)=0.5
+        SamplerConfig cfg{};
+        cfg.temperature = 1.0f;
+        cfg.top_k = 0;
+        cfg.top_p = 1.0f;
+        cfg.seed = 42;
+        Sampler s(cfg);
+
+        // Unnormalized draft: raw weights {tok0: 2.0, tok1: 2.0} -> normalized q = {0.5, 0.5} == p!
+        // Without normalization, q(0)=2.0 > p(0)=0.5 caused 75% spurious rejection!
+        DraftDist dd{};
+        dd.count = 2;
+        dd.sampled_id = 0;
+        dd.sampled_q = 2.0f;
+        dd.cands[0] = LogitCand{2.0f, 0u};
+        dd.cands[1] = LogitCand{2.0f, 1u};
+        for (int n = 0; n < 100; ++n) {
+            bool acc = false;
+            int tok = s.sample_or_accept_draft_dist(nullptr, 0, 0, logits, 3, 0, &dd, acc);
+            CHECK(acc && tok == 0, "Normalized identical q=p should accept 100%% (got acc=%d tok=%d)", acc, tok);
+        }
+
+        // Truncated sampled_q: draft_tok=0 NOT in cands ({tok1: 0.2}), sampled_q=0.8 -> normalized q={0:0.8, 1:0.2}.
+        // Target p={0:0.5, 1:0.5}. On rejection of tok 0, residual MUST subtract q(0)=0.8 so tok 0 has 0 residual
+        // and tok 1 MUST be emitted 100% of rejections!
+        DraftDist dd_trunc{};
+        dd_trunc.count = 1;
+        dd_trunc.sampled_id = 0;
+        dd_trunc.sampled_q = 0.8f;
+        dd_trunc.cands[0] = LogitCand{0.2f, 1u};
+        int rej_cnt = 0;
+        for (int n = 0; n < 200; ++n) {
+            bool acc = false;
+            int tok = s.sample_or_accept_draft_dist(nullptr, 0, 0, logits, 3, 0, &dd_trunc, acc);
+            if (!acc) {
+                ++rej_cnt;
+                CHECK(tok == 1, "Rejected truncated sampled_q failed to subtract q(0): emitted tok=%d", tok);
+            }
+        }
+        CHECK(rej_cnt > 20, "Expected rejections when q(0)=0.8 > p(0)=0.5 (got %d/200)", rej_cnt);
+    }
+
+    // 4. Compacted GPU candidates vs full-logit cutoff parity (both must apply max_v - 18.5*T)
+    {
+        float full[4] = {20.0f, 19.0f, 0.0f, -5.0f}; // with T=1, cutoff=1.5 -> only {0, 1} survive!
+        LogitCand cands[4] = {{20.0f, 0u}, {19.0f, 1u}, {0.0f, 2u}, {-5.0f, 3u}};
+        SamplerConfig cfg{};
+        cfg.temperature = 1.0f;
+        cfg.top_k = 0;
+        cfg.top_p = 1.0f;
+        cfg.presence_penalty = 0.5f;
+        Sampler s(cfg);
+        std::vector<int> ids_full, ids_cand;
+        std::vector<double> p_full, p_cand;
+        size_t kf = s.extract_target_distribution(nullptr, 0, 0, full, 4, ids_full, p_full);
+        size_t kc = s.extract_target_distribution(cands, 4, 4, full, 4, ids_cand, p_cand);
+        CHECK(kf == kc && ids_full == ids_cand,
+              "Compacted vs full-logit support mismatch: kf=%zu vs kc=%zu", kf, kc);
+        for (size_t i = 0; i < kf; ++i) {
+            CHECK(std::fabs(p_full[i] - p_cand[i]) < 1e-6,
+                  "Compacted vs full-logit prob mismatch at %zu: %.8f vs %.8f", i, p_full[i], p_cand[i]);
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -985,6 +1106,7 @@ int main() {
     run("1c. q<=0 / NaN draft fallback losslessness (N=200k x 2)", test_q_le_zero_fallback_lossless);
     run("1d. DraftDistLookup duplicate-ID merge (linear+hash, N=150k x 2)", test_draft_dist_lookup_duplicate_merge);
     run("1e. philox4x32_10_u53 strict (0,1) bounds (N=1M)", test_philox_u53_bounds);
+    run("1f. Sampler double top_p, top_p=0, normalized DraftDist & cutoff parity", test_sampler_hardening_regressions);
     run("2.  json.hpp O(N) escape parse, 20k dump & overflow rejection", test_json_regressions);
     run("3.  RadixKvPool lowest-slab, trim, COW retain/rollback & alloc rollback", test_radix_kv_pool_regressions);
     run("4.  SuffixCache arena isolation, non-periodic, Mode-2 & prefix dedup", test_suffix_cache_regressions);

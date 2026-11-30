@@ -356,14 +356,14 @@ int Sampler::sample(const float* logits, int vocab_size) {
     size_t keep = build_distribution(logits, vocab_size);
     if (keep <= 1) return cands_[0].second;
 
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float r = dist(rng_);
-    float acc = 0.0f;
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    const double r = dist(rng_);
+    double acc = 0.0;
     int last_tok = cands_[0].second;
     for (size_t i = 0; i < keep; ++i) {
         if (probs_[i] <= 0.0f) continue;
         last_tok = cands_[i].second;
-        acc += probs_[i];
+        acc += static_cast<double>(probs_[i]);
         if (r <= acc) return last_tok;
     }
     return last_tok;
@@ -401,7 +401,7 @@ size_t Sampler::finalize_candidates(float max_v) {
         }
         if (best_i != 0) std::swap(cands_[0], cands_[best_i]);
     };
-    if (cfg_.temperature <= 0.0f) {
+    if (cfg_.temperature <= 0.0f || cfg_.top_p == 0.0f) {
         move_best_to_front();
         auto best = cands_[0];
         cands_.clear();
@@ -440,18 +440,19 @@ size_t Sampler::finalize_candidates(float max_v) {
         for (float& p : probs_) p *= inv_sum;
         size_t keep = probs_.size();
         if (need_top_p) {
-            float cum = 0.0f;
+            double cum = 0.0;
+            const double top_p_d = static_cast<double>(cfg_.top_p);
             for (size_t i = 0; i < probs_.size(); ++i) {
-                cum += probs_[i];
-                if (cum >= cfg_.top_p) { keep = i + 1; break; }
+                cum += static_cast<double>(probs_[i]);
+                if (cum >= top_p_d) { keep = i + 1; break; }
             }
-            float renorm = 0.0f;
-            for (size_t i = 0; i < keep; ++i) renorm += probs_[i];
-            if (!(renorm > 0.0f) || !std::isfinite(renorm)) {
+            double renorm = 0.0;
+            for (size_t i = 0; i < keep; ++i) renorm += static_cast<double>(probs_[i]);
+            if (!(renorm > 0.0) || !std::isfinite(renorm)) {
                 probs_[0] = 1.0f;
                 return 1;
             }
-            const float inv_r = 1.0f / renorm;
+            const float inv_r = static_cast<float>(1.0 / renorm);
             for (size_t i = 0; i < keep; ++i) probs_[i] *= inv_r;
         }
         return keep;
@@ -560,10 +561,11 @@ size_t Sampler::finalize_candidates(float max_v) {
 
     size_t keep = probs_.size();
     if (need_top_p) {
-        float cum = 0.0f;
+        double cum = 0.0;
+        const double top_p_d = static_cast<double>(cfg_.top_p);
         for (size_t i = 0; i < probs_.size(); ++i) {
-            cum += probs_[i];
-            if (cum >= cfg_.top_p) {
+            cum += static_cast<double>(probs_[i]);
+            if (cum >= top_p_d) {
                 keep = i + 1;
                 break;
             }
@@ -601,6 +603,15 @@ size_t Sampler::build_distribution_from_cands(const LogitCand* gpu_cands, uint32
         cands_.emplace_back(v, id);
     }
     if (cands_.empty()) return 0;
+    // Match build_distribution()'s exact post-penalty support cutoff so compacted GPU verify
+    // and full-logit decode produce identical target distributions p(x).
+    if (cfg_.temperature > 0.0f && std::isfinite(max_v)) {
+        const float cutoff = max_v - 18.5f * cfg_.temperature;
+        cands_.erase(std::remove_if(cands_.begin(), cands_.end(),
+                                    [cutoff](const auto& p) { return !(p.first >= cutoff); }),
+                     cands_.end());
+        if (cands_.empty()) return 0;
+    }
     return finalize_candidates(max_v);
 }
 
@@ -614,73 +625,119 @@ int Sampler::sample_from_cands(const LogitCand* gpu_cands, uint32_t cand_cnt, ui
         keep = build_distribution(full_logits, vocab_size);
     }
     if (keep <= 1) return cands_[0].second;
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float r = dist(rng_);
-    float acc = 0.0f;
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    const double r = dist(rng_);
+    double acc = 0.0;
     int last_tok = cands_[0].second;
     for (size_t i = 0; i < keep; ++i) {
         if (probs_[i] <= 0.0f) continue;
         last_tok = cands_[i].second;
-        acc += probs_[i];
+        acc += static_cast<double>(probs_[i]);
         if (r <= acc) return last_tok;
     }
     return last_tok;
 }
 
 namespace {
-// Stack-allocated fast DraftDist lookup (linear fast-path for tiny support, else 512-slot O(1) hash).
-// Merges duplicate token IDs and filters non-finite/non-positive entries.
+// Stack-allocated fast normalized DraftDist lookup (linear fast-path for tiny support, else 512-slot O(1) hash).
+// Merges duplicate token IDs, optionally folds in a missing sampled_q entry, filters non-finite/non-positive
+// entries, and normalizes to sum == 1.0 so accept and rejection residual use the exact same valid q(y).
 struct DraftDistLookup {
     static constexpr uint32_t CAP = 512u;
     static constexpr uint32_t MASK = CAP - 1u;
     const DraftDist* dd = nullptr;
     uint32_t count = 0u;
     bool use_hash = false;
+    int32_t extra_tok = -1;
+    double  extra_w = 0.0;
+    double  inv_total = 0.0;
     int32_t keys[CAP];
-    float   vals[CAP];
+    double  vals[CAP];
 
-    void init(const DraftDist* d, size_t target_keep) {
+    void init(const DraftDist* d, size_t target_keep, int query_tok = -1) {
         dd = d;
         count = (d != nullptr && d->count <= 256u) ? d->count : 0u;
         use_hash = (count > 12u && target_keep > 16u);
-        if (!use_hash) return;
-        std::memset(keys, 0xFF, sizeof(keys)); // -1 sentinel
-        for (uint32_t j = 0; j < count; ++j) {
-            const float w = d->cands[j].val;
-            if (!std::isfinite(w) || !(w > 0.0f)) continue;
-            const int32_t tok = static_cast<int32_t>(d->cands[j].id);
-            if (tok < 0) continue;
-            uint32_t slot = (static_cast<uint32_t>(tok) * 2654435761u) & MASK;
-            while (keys[slot] != -1 && keys[slot] != tok) {
-                slot = (slot + 1u) & MASK;
+        extra_tok = -1;
+        extra_w = 0.0;
+        inv_total = 0.0;
+        if (count == 0u) return;
+
+        double total_w = 0.0;
+        bool saw_query = false;
+        if (use_hash) {
+            std::memset(keys, 0xFF, sizeof(keys)); // -1 sentinel
+            for (uint32_t j = 0; j < count; ++j) {
+                const double w = static_cast<double>(d->cands[j].val);
+                if (!std::isfinite(w) || !(w > 0.0)) continue;
+                const int32_t tok = static_cast<int32_t>(d->cands[j].id);
+                if (tok < 0) continue;
+                if (tok == query_tok) saw_query = true;
+                total_w += w;
+                uint32_t slot = (static_cast<uint32_t>(tok) * 2654435761u) & MASK;
+                while (keys[slot] != -1 && keys[slot] != tok) {
+                    slot = (slot + 1u) & MASK;
+                }
+                if (keys[slot] == -1) {
+                    keys[slot] = tok;
+                    vals[slot] = w;
+                } else {
+                    vals[slot] += w;
+                }
             }
-            if (keys[slot] == -1) {
-                keys[slot] = tok;
-                vals[slot] = w;
+        } else {
+            for (uint32_t j = 0; j < count; ++j) {
+                const double w = static_cast<double>(d->cands[j].val);
+                const int32_t tok = static_cast<int32_t>(d->cands[j].id);
+                if (tok < 0 || !std::isfinite(w) || !(w > 0.0)) continue;
+                if (tok == query_tok) saw_query = true;
+                total_w += w;
+            }
+        }
+
+        // If the drafted token was truncated outside d->cands but carried a valid sampled_q,
+        // fold it consistently into the same normalized distribution used by both accept & residual!
+        if (!saw_query && query_tok >= 0 &&
+            query_tok == static_cast<int>(d->sampled_id) &&
+            std::isfinite(d->sampled_q) && d->sampled_q > 0.0f) {
+            const double sq = static_cast<double>(d->sampled_q);
+            total_w += sq;
+            if (use_hash) {
+                uint32_t slot = (static_cast<uint32_t>(query_tok) * 2654435761u) & MASK;
+                while (keys[slot] != -1 && keys[slot] != query_tok) {
+                    slot = (slot + 1u) & MASK;
+                }
+                keys[slot] = query_tok;
+                vals[slot] = sq;
             } else {
-                vals[slot] += w;
+                extra_tok = query_tok;
+                extra_w = sq;
             }
+        }
+
+        if (total_w > 1e-12 && std::isfinite(total_w)) {
+            inv_total = 1.0 / total_w;
         }
     }
 
-    float get(int tok) const noexcept {
-        if (count == 0u || tok < 0) return 0.0f;
+    double get(int tok) const noexcept {
+        if (count == 0u || tok < 0 || !(inv_total > 0.0)) return 0.0;
         if (use_hash) {
             uint32_t slot = (static_cast<uint32_t>(tok) * 2654435761u) & MASK;
             while (keys[slot] != -1) {
-                if (keys[slot] == tok) return vals[slot];
+                if (keys[slot] == tok) return vals[slot] * inv_total;
                 slot = (slot + 1u) & MASK;
             }
-            return 0.0f;
+            return 0.0;
         }
-        float sum = 0.0f;
+        double sum = (tok == extra_tok) ? extra_w : 0.0;
         for (uint32_t j = 0; j < count; ++j) {
             if (static_cast<int>(dd->cands[j].id) == tok) {
-                const float w = dd->cands[j].val;
-                if (std::isfinite(w) && w > 0.0f) sum += w;
+                const double w = static_cast<double>(dd->cands[j].val);
+                if (std::isfinite(w) && w > 0.0) sum += w;
             }
         }
-        return sum;
+        return sum * inv_total;
     }
 };
 } // namespace
@@ -698,70 +755,71 @@ int Sampler::sample_or_accept_draft_dist(
         keep = build_distribution(full_logits, vocab_size);
     }
 
-    float p_draft = 0.0f;
-    size_t draft_idx = keep;
+    double p_draft = 0.0;
     for (size_t i = 0; i < keep; ++i) {
         if (cands_[i].second == draft_tok) {
-            p_draft = probs_[i];
-            draft_idx = i;
+            p_draft = static_cast<double>(probs_[i]);
             break;
         }
     }
 
-    // Validate q(draft_tok) against draft_dist; if invalid/zero/mismatched, fall back to exact deterministic delta!
+    // Validate normalized q(draft_tok) against draft_dist; if invalid/zero, fall back to exact deterministic delta!
     const bool has_q = (draft_dist != nullptr && draft_dist->count > 0 && draft_dist->count <= 256);
     DraftDistLookup qlut;
-    if (has_q) qlut.init(draft_dist, keep);
+    if (has_q) qlut.init(draft_dist, keep, draft_tok);
 
     bool use_q = has_q;
-    float q_draft = 1.0f;
+    double q_draft = 1.0;
     if (use_q) {
         q_draft = qlut.get(draft_tok);
-        if (!(q_draft > 0.0f) &&
-            draft_tok == static_cast<int>(draft_dist->sampled_id) &&
-            std::isfinite(draft_dist->sampled_q) && draft_dist->sampled_q > 0.0f) {
-            q_draft = draft_dist->sampled_q;
-        }
-        if (!std::isfinite(q_draft) || !(q_draft > 0.0f)) {
+        if (!std::isfinite(q_draft) || !(q_draft > 0.0)) {
             // Never clamp q<=0 to 1e-30 (which forces 100% accept!): fall back to exact deterministic q=delta(draft_tok).
             use_q = false;
-            q_draft = 1.0f;
+            q_draft = 1.0;
         }
     }
 
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float accept_prob = (p_draft >= q_draft) ? 1.0f : (p_draft / q_draft);
-    if (p_draft > 0.0f && (accept_prob >= 1.0f || dist(rng_) < accept_prob)) {
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    const double accept_prob = (p_draft >= q_draft) ? 1.0 : (p_draft / q_draft);
+    if (p_draft > 0.0 && (accept_prob >= 1.0 || dist(rng_) < accept_prob)) {
         accepted = true;
         return draft_tok;
     }
 
     // Rejected: sample from exact Leviathan residual norm(max(0, p(y) - q(y)))!
     accepted = false;
-    auto lookup_q = [&](int tok) -> float {
-        if (!use_q) return (tok == draft_tok) ? 1.0f : 0.0f;
+    auto lookup_q = [&](int tok) -> double {
+        if (!use_q) return (tok == draft_tok) ? 1.0 : 0.0;
         return qlut.get(tok);
     };
 
-    float rem_sum = 0.0f;
+    double rem_sum = 0.0;
+    int fallback_tok = cands_[0].second;
+    double fallback_p = -1.0;
     // Reuse probs_ in-place to hold residual weights max(0, p(y) - q(y))
     for (size_t i = 0; i < keep; ++i) {
-        float diff = probs_[i] - lookup_q(cands_[i].second);
-        float w = (diff > 0.0f) ? diff : 0.0f;
-        probs_[i] = w;
+        const double pi = static_cast<double>(probs_[i]);
+        if (cands_[i].second != draft_tok && pi > fallback_p) {
+            fallback_p = pi;
+            fallback_tok = cands_[i].second;
+        }
+        const double diff = pi - lookup_q(cands_[i].second);
+        const double w = (diff > 0.0) ? diff : 0.0;
+        probs_[i] = static_cast<float>(w);
         rem_sum += w;
     }
-    if (rem_sum <= 1e-12f) {
-        accepted = (draft_idx < keep);
-        return accepted ? draft_tok : cands_[0].second;
+    if (rem_sum <= 1e-12) {
+        // Never force-accept an already-rejected draft token on FP cancellation!
+        return fallback_tok;
     }
-    float r = dist(rng_) * rem_sum;
-    float acc = 0.0f;
-    int last_tok = cands_[0].second;
+    const double r = dist(rng_) * rem_sum;
+    double acc = 0.0;
+    int last_tok = fallback_tok;
     for (size_t i = 0; i < keep; ++i) {
-        if (probs_[i] <= 0.0f) continue;
+        const double w = static_cast<double>(probs_[i]);
+        if (w <= 0.0) continue;
         last_tok = cands_[i].second;
-        acc += probs_[i];
+        acc += w;
         if (r <= acc) return last_tok;
     }
     return last_tok;
@@ -784,67 +842,69 @@ int Sampler::verify_tree_node_dist(
 
     if (num_children <= 0) {
         if (keep <= 1) return cands_[0].second;
-        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-        float r = dist(rng_), acc = 0.0f;
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        const double r = dist(rng_);
+        double acc = 0.0;
         int last_tok = cands_[0].second;
         for (size_t i = 0; i < keep; ++i) {
             if (probs_[i] <= 0.0f) continue;
             last_tok = cands_[i].second;
-            acc += probs_[i];
+            acc += static_cast<double>(probs_[i]);
             if (r <= acc) return last_tok;
         }
         return last_tok;
     }
 
-    // 1. Test primary child 0 against q0 = child0_dist (or deterministic delta(child_toks[0]) if nullptr/invalid)
+    // 1. Test primary child 0 against normalized q0 = child0_dist (or deterministic delta(child_toks[0]) if nullptr/invalid)
     const int c0 = child_toks[0];
-    float p0 = 0.0f;
-    size_t idx0 = keep;
+    double p0 = 0.0;
     for (size_t i = 0; i < keep; ++i) {
-        if (cands_[i].second == c0) { p0 = probs_[i]; idx0 = i; break; }
+        if (cands_[i].second == c0) { p0 = static_cast<double>(probs_[i]); break; }
     }
     const bool has_q0 = (child0_dist != nullptr && child0_dist->count > 0 && child0_dist->count <= 256);
     DraftDistLookup qlut;
-    if (has_q0) qlut.init(child0_dist, keep);
+    if (has_q0) qlut.init(child0_dist, keep, c0);
 
     bool use_q0 = has_q0;
-    float q0 = 1.0f;
+    double q0 = 1.0;
     if (use_q0) {
         q0 = qlut.get(c0);
-        if (!(q0 > 0.0f) &&
-            c0 == static_cast<int>(child0_dist->sampled_id) &&
-            std::isfinite(child0_dist->sampled_q) && child0_dist->sampled_q > 0.0f) {
-            q0 = child0_dist->sampled_q;
-        }
-        if (!std::isfinite(q0) || !(q0 > 0.0f)) {
+        if (!std::isfinite(q0) || !(q0 > 0.0)) {
             use_q0 = false;
-            q0 = 1.0f;
+            q0 = 1.0;
         }
     }
 
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float acc0 = (p0 >= q0) ? 1.0f : (p0 / q0);
-    if (p0 > 0.0f && (acc0 >= 1.0f || dist(rng_) < acc0)) {
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    const double acc0 = (p0 >= q0) ? 1.0 : (p0 / q0);
+    if (p0 > 0.0 && (acc0 >= 1.0 || dist(rng_) < acc0)) {
         chosen_child = 0;
         return c0;
     }
 
     // Build exact residual r(x) = max(0, p(x) - q0(x)) in probs_[0..keep-1]
-    auto lookup_q0 = [&](int tok) -> float {
-        if (!use_q0) return (tok == c0) ? 1.0f : 0.0f;
+    auto lookup_q0 = [&](int tok) -> double {
+        if (!use_q0) return (tok == c0) ? 1.0 : 0.0;
         return qlut.get(tok);
     };
 
-    float rem_sum = 0.0f;
+    double rem_sum = 0.0;
+    int fallback_tok = cands_[0].second;
+    double fallback_p = -1.0;
     for (size_t i = 0; i < keep; ++i) {
-        float diff = probs_[i] - lookup_q0(cands_[i].second);
-        float w = (diff > 0.0f) ? diff : 0.0f;
-        probs_[i] = w;
+        const double pi = static_cast<double>(probs_[i]);
+        if (cands_[i].second != c0 && pi > fallback_p) {
+            fallback_p = pi;
+            fallback_tok = cands_[i].second;
+        }
+        const double diff = pi - lookup_q0(cands_[i].second);
+        const double w = (diff > 0.0) ? diff : 0.0;
+        probs_[i] = static_cast<float>(w);
         rem_sum += w;
     }
-    if (rem_sum <= 1e-12f) {
-        chosen_child = (idx0 < keep) ? 0 : -1;
-        return (chosen_child == 0) ? c0 : cands_[0].second;
+    if (rem_sum <= 1e-12) {
+        // Never force-accept rejected child 0 on FP cancellation!
+        return fallback_tok;
     }
 
     // 2. Test distinct backup children b = 1..num_children-1 against exact normalized residual r(x)!
@@ -857,34 +917,38 @@ int Sampler::verify_tree_node_dist(
         if (dup) continue;
 
         size_t idxb = keep;
-        float wb = 0.0f;
+        double wb = 0.0;
         for (size_t i = 0; i < keep; ++i) {
-            if (cands_[i].second == cb) { idxb = i; wb = probs_[i]; break; }
+            if (cands_[i].second == cb) { idxb = i; wb = static_cast<double>(probs_[i]); break; }
         }
-        if (wb > 0.0f) {
-            float pb = wb / rem_sum;
-            if (pb >= 1.0f || dist(rng_) < pb) {
+        if (wb > 0.0) {
+            const double pb = wb / rem_sum;
+            if (pb >= 1.0 || dist(rng_) < pb) {
                 chosen_child = b;
                 return cb;
             }
             // Rejected backup child: zero its mass in residual without replacement!
             probs_[idxb] = 0.0f;
             rem_sum -= wb;
-            if (rem_sum <= 1e-12f) {
-                chosen_child = b;
-                return cb;
+            if (rem_sum <= 1e-12) {
+                // Never force-accept rejected backup child `b`!
+                break;
             }
         }
     }
 
     // 3. All children rejected: sample exact bonus token from final residual r(x)!
-    float r = dist(rng_) * rem_sum;
-    float acc = 0.0f;
-    int last_tok = cands_[0].second;
+    if (rem_sum <= 1e-12) {
+        return fallback_tok;
+    }
+    const double r = dist(rng_) * rem_sum;
+    double acc = 0.0;
+    int last_tok = fallback_tok;
     for (size_t i = 0; i < keep; ++i) {
-        if (probs_[i] <= 0.0f) continue;
+        const double w = static_cast<double>(probs_[i]);
+        if (w <= 0.0) continue;
         last_tok = cands_[i].second;
-        acc += probs_[i];
+        acc += w;
         if (r <= acc) return last_tok;
     }
     return last_tok;
@@ -1125,10 +1189,9 @@ int Sampler::verify_tree_node_kantorovich(
     if (!c0_in_s && q_rem > 1e-12 && q0_raw > 0.0) {
         did_step1 = true;
         const double inv_qrem = 1.0 / q_rem;
-        size_t idx0 = keep;
         double p0 = 0.0;
         for (size_t i = 0; i < keep; ++i) {
-            if (cands_[i].second == c0) { idx0 = i; p0 = static_cast<double>(probs_[i]); break; }
+            if (cands_[i].second == c0) { p0 = static_cast<double>(probs_[i]); break; }
         }
         const double q0 = q0_raw * inv_qrem;
         const double acc0 = (p0 >= q0) ? 1.0 : (p0 / q0);
@@ -1175,7 +1238,7 @@ int Sampler::verify_tree_node_kantorovich(
         }
         rem_sum = next_rem;
         if (rem_sum <= 1e-12) {
-            if (idx0 < keep) { chosen_child = 0; return c0; }
+            // Never force-accept rejected child 0 on FP cancellation!
             return cands_[0].second;
         }
     }
@@ -1204,13 +1267,16 @@ int Sampler::verify_tree_node_kantorovich(
             probs_[idxb] = 0.0f;
             rem_sum -= wb;
             if (rem_sum <= 1e-12) {
-                chosen_child = b;
-                return cb;
+                // Never force-accept rejected sibling `b`!
+                break;
             }
         }
     }
 
     // Step 3: All children rejected: sample exact bonus token from final residual!
+    if (rem_sum <= 1e-12) {
+        return cands_[0].second;
+    }
     const double r = dist(rng_) * rem_sum;
     double acc = 0.0;
     int last_tok = cands_[0].second;

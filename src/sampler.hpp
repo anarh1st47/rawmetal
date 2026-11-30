@@ -431,7 +431,8 @@ public:
     float compact_margin() const;
 
     bool is_greedy() const {
-        return cfg_.temperature <= 0.0f && cfg_.presence_penalty == 0.0f && cfg_.repeat_penalty == 1.0f;
+        return (cfg_.temperature <= 0.0f || cfg_.top_p == 0.0f) &&
+               cfg_.presence_penalty == 0.0f && cfg_.repeat_penalty == 1.0f;
     }
 
 private:

@@ -2055,25 +2055,29 @@ void nfc_normalize_cluster_utf8(const unsigned char* s, size_t len, std::string&
         nfc_decomp_append(cp, buf);
         p += sl;
     }
-    // Canonical ordering (stable insertion sort over non-starter runs)
+    // Canonical ordering: O(N log N) stable sort over non-starter runs (eliminates O(N^2) combining-mark DoS!)
     const size_t bn = buf.size();
+    std::vector<std::pair<uint32_t, uint8_t>> ccc_run;
     for (size_t i = 0; i < bn; ) {
-        if (nfc_ccc(buf[i]) == 0) {
+        const uint8_t c0 = nfc_ccc(buf[i]);
+        if (c0 == 0) {
             ++i;
             continue;
         }
         size_t j = i + 1u;
         while (j < bn && nfc_ccc(buf[j]) > 0) ++j;
         if (j - i > 1u) {
-            for (size_t k = i + 1u; k < j; ++k) {
-                const uint32_t val = buf[k];
-                const uint8_t cval = nfc_ccc(val);
-                size_t m = k;
-                while (m > i && nfc_ccc(buf[m - 1u]) > cval) {
-                    buf[m] = buf[m - 1u];
-                    --m;
-                }
-                buf[m] = val;
+            ccc_run.clear();
+            ccc_run.reserve(j - i);
+            for (size_t k = i; k < j; ++k) {
+                ccc_run.emplace_back(buf[k], nfc_ccc(buf[k]));
+            }
+            std::stable_sort(ccc_run.begin(), ccc_run.end(),
+                             [](const std::pair<uint32_t, uint8_t>& a, const std::pair<uint32_t, uint8_t>& b) {
+                                 return a.second < b.second;
+                             });
+            for (size_t k = i; k < j; ++k) {
+                buf[k] = ccc_run[k - i].first;
             }
         }
         i = j;
@@ -2298,6 +2302,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     merge_ht_mask_ = 0;
     added_to_id_.clear();
     added_tokens_sorted_.clear();
+    for (auto& b : added_by_first_byte_) b.clear();
     std::memset(added_first_byte_, 0, sizeof(added_first_byte_));
     special_ids_.clear();
     added_ids_.clear();
@@ -2537,6 +2542,9 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     }
     std::sort(added_tokens_sorted_.begin(), added_tokens_sorted_.end(),
               [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    for (const auto& sp : added_tokens_sorted_) {
+        added_by_first_byte_[static_cast<unsigned char>(sp[0])].emplace_back(sp, added_to_id_.at(sp));
+    }
 
     // 5. Build flat open-addressed token_to_id table (load factor <= 0.5)
     size_t tcap = next_pow2((vocab_count + added_recs.size() + 1u) * 2u);
@@ -3607,15 +3615,16 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool parse_special) 
     size_t plain_start = 0;
     while (pos < text.size()) {
         bool matched = false;
-        if (added_first_byte_[static_cast<unsigned char>(text[pos])]) {
-            for (const auto& sp : added_tokens_sorted_) {
+        const unsigned char ch0 = static_cast<unsigned char>(text[pos]);
+        if (added_first_byte_[ch0]) {
+            for (const auto& [sp, sp_id] : added_by_first_byte_[ch0]) {
                 if (pos + sp.size() <= text.size() &&
                     text.compare(pos, sp.size(), sp) == 0) {
                     if (pos > plain_start) {
                         encode_ordinary_with_scratch(
                             std::string_view(text.data() + plain_start, pos - plain_start), out, scratch);
                     }
-                    out.push_back(added_to_id_.at(sp));
+                    out.push_back(sp_id);
                     pos += sp.size();
                     plain_start = pos;
                     matched = true;
@@ -3817,8 +3826,9 @@ static std::string flatten_message_parts_str(const ChatMessage& m) {
     return s;
 }
 
-// Extract embedded <think>...</think> (or raw ...thought...</think> from CLI/chat history)
-// when assistant.reasoning_content is empty so <think> is never doubled or </think> BPE-split.
+// Extract an explicit leading <think>...</think> block when assistant.reasoning_content is empty
+// so <think> is never doubled or </think> BPE-split, while never deleting ordinary assistant prose
+// that merely mentions "</think>" or precedes an embedded <think> tag, and preserving cache_breakpoint.
 static void split_assistant_thinking(
     const ChatMessage& m,
     std::string& out_rc,
@@ -3829,26 +3839,35 @@ static void split_assistant_thinking(
     if (!out_rc.empty() || out_ip.parts.empty()) return;
     if (out_ip.parts[0].is_image) return;
     const std::string& t0 = out_ip.parts[0].text;
-    size_t close_pos = t0.find("</think>");
+    if (t0.size() < 15u || t0.compare(0, 7, "<think>") != 0) return;
+    size_t close_pos = t0.find("</think>", 7u);
     if (close_pos == std::string::npos) return;
 
-    std::string before = t0.substr(0, close_pos);
-    size_t open_pos = before.rfind("<think>");
-    if (open_pos != std::string::npos) {
-        before = before.substr(open_pos + 7);
-    }
-    out_rc = trim_ws(before);
-
-    std::string after = trim_leading_newlines(t0.substr(close_pos + 8));
+    out_rc = trim_ws(t0.substr(7u, close_pos - 7u));
+    std::string after = trim_leading_newlines(t0.substr(close_pos + 8u));
     if (after.empty()) {
-        out_ip.parts.erase(out_ip.parts.begin());
-        if (!out_ip.orig_indices.empty()) out_ip.orig_indices.erase(out_ip.orig_indices.begin());
-        if (!out_ip.parts.empty() && !out_ip.parts[0].is_image) {
-            out_ip.parts[0].text = trim_leading_newlines(out_ip.parts[0].text);
-            if (out_ip.parts[0].text.empty()) {
-                out_ip.parts.erase(out_ip.parts.begin());
-                if (!out_ip.orig_indices.empty()) out_ip.orig_indices.erase(out_ip.orig_indices.begin());
+        const bool had_bp = out_ip.parts[0].cache_breakpoint;
+        if (out_ip.parts.size() > 1u) {
+            out_ip.parts.erase(out_ip.parts.begin());
+            if (!out_ip.orig_indices.empty()) out_ip.orig_indices.erase(out_ip.orig_indices.begin());
+            if (!out_ip.parts[0].is_image) {
+                out_ip.parts[0].text = trim_leading_newlines(out_ip.parts[0].text);
+                if (out_ip.parts[0].text.empty() && out_ip.parts.size() > 1u) {
+                    const bool bp2 = had_bp || out_ip.parts[0].cache_breakpoint;
+                    out_ip.parts.erase(out_ip.parts.begin());
+                    if (!out_ip.orig_indices.empty()) out_ip.orig_indices.erase(out_ip.orig_indices.begin());
+                    if (bp2) out_ip.parts[0].cache_breakpoint = true;
+                } else if (had_bp) {
+                    out_ip.parts[0].cache_breakpoint = true;
+                }
+            } else if (had_bp) {
+                out_ip.parts[0].cache_breakpoint = true;
             }
+        } else if (had_bp) {
+            out_ip.parts[0].text.clear();
+        } else {
+            out_ip.parts.clear();
+            out_ip.orig_indices.clear();
         }
     } else {
         out_ip.parts[0].text = std::move(after);
@@ -4098,7 +4117,7 @@ std::string Tokenizer::apply_chat_template(
                             if (args.is_object()) {
                                 for (const auto& [k, v] : args.as_object()) {
                                     out += "<parameter=" + k + ">\n";
-                                    out += v.is_string() ? v.as_string() : v.dump();
+                                    out += v.is_string() ? v.as_string() : v.dump(/*sort_keys=*/false, /*spaced=*/true);
                                     out += "\n</parameter>\n";
                                 }
                             }
@@ -5024,7 +5043,7 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
                                     push_ord("<parameter=");
                                     push_ord(ak);
                                     push_ord(">\n");
-                                    push_ord(av.is_string() ? av.as_string() : av.dump());
+                                    push_ord(av.is_string() ? av.as_string() : av.dump(/*sort_keys=*/false, /*spaced=*/true));
                                     push_ord("\n</parameter>\n");
                                 }
                             }

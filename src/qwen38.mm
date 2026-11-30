@@ -7362,10 +7362,10 @@ const float* Qwen38Model::forward_multimodal(
         if (img.content_hash != 0ull) return img.content_hash;
         uint64_t h = RadixKvPool::splitmix64(
             (static_cast<uint64_t>(img.grid_h) << 32) ^ static_cast<uint64_t>(img.grid_w) ^ 0x9E3779B97F4A7C15ull);
-        if (!img.embeddings.empty()) {
+        if (!img.embeddings_empty()) {
             uint32_t b0 = 0, b1 = 0;
-            std::memcpy(&b0, &img.embeddings.front(), sizeof(b0));
-            std::memcpy(&b1, &img.embeddings.back(), sizeof(b1));
+            std::memcpy(&b0, img.embeddings_data(), sizeof(b0));
+            std::memcpy(&b1, img.embeddings_data() + (img.embeddings_size() - 1u), sizeof(b1));
             h = RadixKvPool::splitmix64(h ^ (static_cast<uint64_t>(b0) << 32) ^ static_cast<uint64_t>(b1));
         }
         return h ? h : 1ull;
@@ -7404,7 +7404,7 @@ const float* Qwen38Model::forward_multimodal(
                 throw std::runtime_error("Multimodal image_pad token count mismatch with encoded image");
             }
             const size_t expected_emb = static_cast<size_t>(n_img) * static_cast<size_t>(hidden_size_);
-            if (img.embeddings.size() != expected_emb) {
+            if (img.embeddings_size() != expected_emb) {
                 throw std::runtime_error("Multimodal encoded image embedding size mismatch with model hidden_size");
             }
             for (int k = 0; k < n_img; ++k) {
@@ -7420,7 +7420,7 @@ const float* Qwen38Model::forward_multimodal(
                     all_pos3d[static_cast<size_t>(idx) * 3 + 1] = cur_rope + r;
                     all_pos3d[static_cast<size_t>(idx) * 3 + 2] = cur_rope + c;
                     all_vis_ptrs[static_cast<size_t>(idx)] =
-                        img.embeddings.data() + static_cast<size_t>(k) * hidden_size_;
+                        img.embeddings_data() + static_cast<size_t>(k) * hidden_size_;
                 }
             }
             cur_rope += std::max(llm_gh, llm_gw);
