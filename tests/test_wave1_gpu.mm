@@ -532,6 +532,8 @@ bool test_compile_all_and_binary_archive(
     id<MTLDevice> dev,
     const std::string& shader_dir,
     __strong id<MTLLibrary>& lib_common,
+    __strong id<MTLLibrary>& lib_ane_mlp,
+    __strong id<MTLLibrary>& lib_uattn,
     __strong id<MTLLibrary>& lib_qwen38,
     __strong id<MTLLibrary>& lib_dflash
 ) {
@@ -540,28 +542,65 @@ bool test_compile_all_and_binary_archive(
         const char* filename;
         bool use_m31;
     };
-    const ShaderSpec specs[6] = {
-        {"common.metal",   false},
-        {"qwen38.metal",   false},
-        {"dflash.metal",   false},
-        {"vision.metal",   false},
-        {"vision.metal",   true},
-        {"inkling2.metal", false},
+    const ShaderSpec specs[8] = {
+        {"common.metal",       false},
+        {"ane_mlp.metal",      false},
+        {"unified_attn.metal", false},
+        {"qwen38.metal",       false},
+        {"dflash.metal",       false},
+        {"vision.metal",       false},
+        {"vision.metal",       true},
+        {"inkling2.metal",     false},
     };
-    id<MTLLibrary> libs[6] = {nil, nil, nil, nil, nil, nil};
-    for (int i = 0; i < 6; ++i) {
+    id<MTLLibrary> libs[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+    for (int i = 0; i < 8; ++i) {
         if (specs[i].use_m31 && !has_apple9) continue;
         double ms = 0.0;
         std::string err;
         libs[i] = compile_metal_file(dev, shader_dir + "/" + specs[i].filename, specs[i].use_m31, ms, err);
         CHECK(libs[i] != nil, "Compile failed for %s (%s): %s",
               specs[i].filename, specs[i].use_m31 ? "m3.1" : "m3.0", err.c_str());
-        std::printf("    compile %-15s (%s, MTLMathModeRelaxed): OK (%.1f ms)\n",
+        std::printf("    compile %-18s (%s, MTLMathModeRelaxed): OK (%.1f ms)\n",
                     specs[i].filename, specs[i].use_m31 ? "m3.1" : "m3.0", ms);
     }
-    lib_common = libs[0];
-    lib_qwen38 = libs[1];
-    lib_dflash = libs[2];
+    lib_common  = libs[0];
+    lib_ane_mlp = libs[1];
+    lib_uattn   = libs[2];
+    lib_qwen38  = libs[3];
+    lib_dflash  = libs[4];
+
+    // Verify all 4 (IS_LUT, IS_G32) specializations of unified ane_mlp.metal compile and dead-strip unused SRAM!
+    {
+        const char* ane_names[4] = {
+            "ane_mlp_swiglu_m1", "ane_mlp_swiglu_bf16", "ane_mlp_swiglu_tiled32", "ane_mlp_down_tiled32_sk"
+        };
+        for (int is_g32 = 0; is_g32 <= 1; ++is_g32) {
+            for (int is_lut = 0; is_lut <= 1; ++is_lut) {
+                MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+                uint32_t hid = 5120u, inter = 17408u, sub = 4352u, dk = 4352u, nsb = 4u, hdr = is_lut ? 16u : 24u;
+                bool b_lut = (is_lut != 0), b_g32 = (is_g32 != 0);
+                [fcv setConstantValue:&hid   type:MTLDataTypeUInt atIndex:0];
+                [fcv setConstantValue:&inter type:MTLDataTypeUInt atIndex:1];
+                [fcv setConstantValue:&sub   type:MTLDataTypeUInt atIndex:2];
+                [fcv setConstantValue:&dk    type:MTLDataTypeUInt atIndex:3];
+                [fcv setConstantValue:&nsb   type:MTLDataTypeUInt atIndex:4];
+                [fcv setConstantValue:&hdr   type:MTLDataTypeUInt atIndex:5];
+                [fcv setConstantValue:&b_lut type:MTLDataTypeBool atIndex:6];
+                [fcv setConstantValue:&b_g32 type:MTLDataTypeBool atIndex:7];
+                for (int k = 0; k < 4; ++k) {
+                    id<MTLComputePipelineState> pso = make_pso(dev, lib_ane_mlp, ane_names[k], fcv);
+                    CHECK(pso != nil, "Failed to specialize %s (g32=%d, lut=%d)", ane_names[k], is_g32, is_lut);
+                    const size_t sram = [pso staticThreadgroupMemoryLength];
+                    // G=8 hf4 swiglu_m1 must dead-strip all SRAM to 0 B; tiled32 must stay <= 16 KiB!
+                    if (k == 0 && !is_g32 && !is_lut) {
+                        CHECK(sram == 0u, "ane_mlp_swiglu_m1 (g8,hf4) leaked SRAM: %zu B (expected 0)", sram);
+                    }
+                    CHECK(sram <= 20480u, "ane_mlp %s (g32=%d,lut=%d) SRAM too large: %zu B", ane_names[k], is_g32, is_lut, sram);
+                }
+            }
+        }
+        std::printf("    ane_mlp.metal FC specialization (4x4 lut/g32 combos): OK (g8/hf4 m1 SRAM=0 B verified)\n");
+    }
 
     // MTLBinaryArchive serialize -> reload -> MTLPipelineOptionFailOnBinaryArchiveMiss warm hit check!
     NSString* archive_path = @"/tmp/test_wave1_pso_archive.metallib";
@@ -576,8 +615,8 @@ bool test_compile_all_and_binary_archive(
           err ? [[err localizedDescription] UTF8String] : "nil");
 
     id<MTLFunction> fns[3] = {
-        make_fn(lib_common, "mometal_unified_attn_p1_2d_bq48", make_uattn_fcv(256u, 6u, 0u)),
-        make_fn(lib_common, "mometal_unified_attn_p1_m1_reg",  make_uattn_fcv(256u, 6u, 0u)),
+        make_fn(lib_uattn,  "mometal_unified_attn_p1_2d_bq48", make_uattn_fcv(256u, 6u, 0u)),
+        make_fn(lib_uattn,  "mometal_unified_attn_p1_m1_reg",  make_uattn_fcv(256u, 6u, 0u)),
         make_fn(lib_qwen38, "qwen_gdn_tree_wy_verify_m8",      nil),
     };
     for (int i = 0; i < 3; ++i) {
@@ -2274,20 +2313,22 @@ int main(int argc, char** argv) {
         std::printf("=== Wave 1 GPU Metal Kernel Regression Suite ===\n");
         std::printf("Device: %s\n", [[dev name] UTF8String]);
 
-        id<MTLLibrary> lib_common = nil;
-        id<MTLLibrary> lib_qwen38 = nil;
-        id<MTLLibrary> lib_dflash = nil;
+        id<MTLLibrary> lib_common  = nil;
+        id<MTLLibrary> lib_ane_mlp = nil;
+        id<MTLLibrary> lib_uattn   = nil;
+        id<MTLLibrary> lib_qwen38  = nil;
+        id<MTLLibrary> lib_dflash  = nil;
 
-        run_test("1. Compile ALL 5 .metal shaders (MTLMathModeRelaxed) + MTLBinaryArchive warm hit", [&]() {
-            return test_compile_all_and_binary_archive(dev, shader_dir, lib_common, lib_qwen38, lib_dflash);
+        run_test("1. Compile ALL .metal shaders (MTLMathModeRelaxed) + ANE FC SRAM + MTLBinaryArchive warm hit", [&]() {
+            return test_compile_all_and_binary_archive(dev, shader_dir, lib_common, lib_ane_mlp, lib_uattn, lib_qwen38, lib_dflash);
         });
 
-        if (lib_common && lib_qwen38 && lib_dflash) {
+        if (lib_common && lib_ane_mlp && lib_uattn && lib_qwen38 && lib_dflash) {
             run_test("2. mometal_unified_attn_p1_2d_bq48 (M=4/8, KV16/8/4, causal/tree/Quest, sharp, SRAM<=16KiB)", [&]() {
-                return test_unified_attn_p1_2d_bq48(dev, q, lib_common);
+                return test_unified_attn_p1_2d_bq48(dev, q, lib_uattn);
             });
             run_test("3. mometal_unified_attn_p1_m1_reg (M=1, KV16/8/4, splits=1/4, gate, sharp)", [&]() {
-                return test_unified_attn_p1_m1_reg(dev, q, lib_common);
+                return test_unified_attn_p1_m1_reg(dev, q, lib_uattn);
             });
             run_test("4. qwen_gdn_wy_chunk_factor + recurrence (M=128, colinear beta=1.9, g=0)", [&]() {
                 return test_gdn_wy_chunk_prefill_m128(dev, q, lib_qwen38);

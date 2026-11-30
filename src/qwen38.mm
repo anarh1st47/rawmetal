@@ -445,6 +445,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
 
     std::string shader_dir = MOMETAL_SHADER_DIR;
     ctx_.load_shader_file("common", shader_dir + "/common.metal");
+    ctx_.load_shader_file("unified_attn", shader_dir + "/unified_attn.metal");
     ctx_.load_shader_file("qwen38", shader_dir + "/qwen38.metal");
 
     auto pso_q4_a16 = [&](const std::string& fn, bool is_swiglu = false) -> id {
@@ -580,21 +581,21 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         const uint32_t qm  = kv_bits_to_quant_mode(kv_bits_);
         const std::string key = "d" + std::to_string(head_dim_) + "_g" + std::to_string(gqa) + "_q" + std::to_string(qm);
         pso_unified_attn_p1_ = ctx_.pipeline_u32_constants(
-            "common", "mometal_unified_attn_p1", key,
+            "unified_attn", "mometal_unified_attn_p1", key,
             {{20u, static_cast<uint32_t>(head_dim_)}, {21u, gqa}, {22u, qm}});
         if (head_dim_ == 256) {
             pso_unified_attn_p1_2d_ = ctx_.pipeline_u32_constants(
-                "common", "mometal_unified_attn_p1_2d", key,
+                "unified_attn", "mometal_unified_attn_p1_2d", key,
                 {{20u, 256u}, {21u, gqa}, {22u, qm}});
             pso_unified_attn_p1_2d_bq48_ = ctx_.pipeline_u32_constants(
-                "common", "mometal_unified_attn_p1_2d_bq48", key,
+                "unified_attn", "mometal_unified_attn_p1_2d_bq48", key,
                 {{20u, 256u}, {21u, gqa}, {22u, qm}});
             pso_unified_attn_p1_m1_reg_ = ctx_.pipeline_u32_constants(
-                "common", "mometal_unified_attn_p1_m1_reg", key,
+                "unified_attn", "mometal_unified_attn_p1_m1_reg", key,
                 {{20u, 256u}, {21u, gqa}, {22u, qm}});
         }
         pso_unified_attn_p2_ = ctx_.pipeline_u32_constants(
-            "common", "mometal_unified_attn_combine_p2", "d" + std::to_string(head_dim_),
+            "unified_attn", "mometal_unified_attn_combine_p2", "d" + std::to_string(head_dim_),
             {{20u, static_cast<uint32_t>(head_dim_)}});
     }
 
@@ -818,20 +819,30 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                             ane_fc.push_back({5u, hdr0});
                             ane_sfx += "_w" + std::to_string(hdr0);
                         }
-                        const std::string pfx = std::string(is_nonuniform_lut ? "ane_lut4_" : "ane_hf4_")
-                                              + ((ane_share_->group_rows() == 32u) ? "g32_" : "");
-                        pso_ane_hf4_swiglu_bf16_       = ctx_.pipeline_u32_constants("common", pfx + "swiglu_bf16",      pfx + "swiglu_bf16"      + ane_sfx, ane_fc);
-                        pso_ane_hf4_down_sk4_bf16_     = ctx_.pipeline_u32_constants("common", pfx + "down_sk4_bf16",    pfx + "down_sk4_bf16"    + ane_sfx, ane_fc);
-                        pso_ane_hf4_swiglu_m1_         = ctx_.pipeline_u32_constants("common", pfx + "swiglu_m1",        pfx + "swiglu_m1"        + ane_sfx, ane_fc);
-                        pso_ane_hf4_down_m1_sk_        = ctx_.pipeline_u32_constants("common", pfx + "down_m1_sk",       pfx + "down_m1_sk"       + ane_sfx, ane_fc);
-                        pso_ane_hf4_tiled_gateup_      = ctx_.pipeline_u32_constants("common", pfx + "tiled_gateup",     pfx + "tiled_gateup"     + ane_sfx, ane_fc);
-                        pso_ane_hf4_tiled_down_        = ctx_.pipeline_u32_constants("common", pfx + "tiled_down",       pfx + "tiled_down"       + ane_sfx, ane_fc);
-                        pso_ane_hf4_swiglu_tiled32_    = ctx_.pipeline_u32_constants("common", pfx + "swiglu_tiled32",   pfx + "swiglu_tiled32"   + ane_sfx, ane_fc);
-                        pso_ane_hf4_down_tiled32_sk_   = ctx_.pipeline_u32_constants("common", pfx + "down_tiled32_sk",  pfx + "down_tiled32_sk"  + ane_sfx, ane_fc);
-                        pso_ane_hf4_swiglu_m16_bf16_   = ctx_.pipeline_u32_constants("common", pfx + "swiglu_m16_bf16",  pfx + "swiglu_m16_bf16"  + ane_sfx, ane_fc);
-                        pso_ane_hf4_down_m16_sk4_bf16_ = ctx_.pipeline_u32_constants("common", pfx + "down_m16_sk4_bf16",pfx + "down_m16_sk4_bf16"+ ane_sfx, ane_fc);
-                        pso_ane_hf4_swiglu_m24_bf16_   = ctx_.pipeline_u32_constants("common", pfx + "swiglu_m24_bf16",  pfx + "swiglu_m24_bf16"  + ane_sfx, ane_fc);
-                        pso_ane_hf4_down_m24_sk4_bf16_ = ctx_.pipeline_u32_constants("common", pfx + "down_m24_sk4_bf16",pfx + "down_m24_sk4_bf16"+ ane_sfx, ane_fc);
+                        ctx_.load_shader_file("ane_mlp", shader_dir + "/ane_mlp.metal");
+                        const bool is_g32 = (ane_share_->group_rows() == 32u);
+                        const std::vector<std::pair<uint32_t, bool>> ane_bool_fc = {
+                            {6u, is_nonuniform_lut},
+                            {7u, is_g32}
+                        };
+                        const std::string pfx = std::string(is_nonuniform_lut ? "lut4_" : "hf4_")
+                                              + (is_g32 ? "g32_" : "g8_");
+                        auto make_ane_pso = [&](const std::string& fn) {
+                            return ctx_.pipeline_u32_constants("ane_mlp", "ane_mlp_" + fn,
+                                                               pfx + fn + ane_sfx, ane_fc, ane_bool_fc);
+                        };
+                        pso_ane_hf4_swiglu_bf16_       = make_ane_pso("swiglu_bf16");
+                        pso_ane_hf4_down_sk4_bf16_     = make_ane_pso("down_sk4_bf16");
+                        pso_ane_hf4_swiglu_m1_         = make_ane_pso("swiglu_m1");
+                        pso_ane_hf4_down_m1_sk_        = make_ane_pso("down_m1_sk");
+                        pso_ane_hf4_tiled_gateup_      = make_ane_pso("tiled_gateup");
+                        pso_ane_hf4_tiled_down_        = make_ane_pso("tiled_down");
+                        pso_ane_hf4_swiglu_tiled32_    = make_ane_pso("swiglu_tiled32");
+                        pso_ane_hf4_down_tiled32_sk_   = make_ane_pso("down_tiled32_sk");
+                        pso_ane_hf4_swiglu_m16_bf16_   = make_ane_pso("swiglu_m16_bf16");
+                        pso_ane_hf4_down_m16_sk4_bf16_ = make_ane_pso("down_m16_sk4_bf16");
+                        pso_ane_hf4_swiglu_m24_bf16_   = make_ane_pso("swiglu_m24_bf16");
+                        pso_ane_hf4_down_m24_sk4_bf16_ = make_ane_pso("down_m24_sk4_bf16");
                         for (int i = 0; i < num_layers_; ++i) {
                             std::string ls = "layers." + std::to_string(i) + ".mlp.";
                             skip_prefixes.push_back("model.language_model." + ls);
@@ -1091,10 +1102,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 const uint32_t df_gqa = static_cast<uint32_t>(dcfg.num_heads / std::max(1, dcfg.num_kv_heads));
                 const std::string df_key = "d" + std::to_string(dcfg.head_dim) + "_g" + std::to_string(df_gqa) + "_q0";
                 pso_df_unified_attn_p1_ = ctx_.pipeline_u32_constants(
-                    "common", "mometal_unified_attn_p1", df_key,
+                    "unified_attn", "mometal_unified_attn_p1", df_key,
                     {{20u, static_cast<uint32_t>(dcfg.head_dim)}, {21u, df_gqa}, {22u, 0u}});
                 pso_df_unified_attn_p2_ = ctx_.pipeline_u32_constants(
-                    "common", "mometal_unified_attn_combine_p2", "d" + std::to_string(dcfg.head_dim),
+                    "unified_attn", "mometal_unified_attn_combine_p2", "d" + std::to_string(dcfg.head_dim),
                     {{20u, static_cast<uint32_t>(dcfg.head_dim)}});
             }
             pso_df_topk16_p2_          = ctx_.pipeline("dflash", "dflash_lmhead_topk16_p2");
@@ -1230,17 +1241,17 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 const uint32_t mqm = kv_bits_to_quant_mode(mtp_kv_bits_);
                 const std::string mkey = "d" + std::to_string(head_dim_) + "_g" + std::to_string(gqa) + "_q" + std::to_string(mqm);
                 pso_mtp_unified_attn_p1_ = ctx_.pipeline_u32_constants(
-                    "common", "mometal_unified_attn_p1", mkey,
+                    "unified_attn", "mometal_unified_attn_p1", mkey,
                     {{20u, static_cast<uint32_t>(head_dim_)}, {21u, gqa}, {22u, mqm}});
                 if (head_dim_ == 256 && pso_unified_attn_p1_2d_ != nil) {
                     pso_mtp_unified_attn_p1_2d_ = ctx_.pipeline_u32_constants(
-                        "common", "mometal_unified_attn_p1_2d", mkey,
+                        "unified_attn", "mometal_unified_attn_p1_2d", mkey,
                         {{20u, 256u}, {21u, gqa}, {22u, mqm}});
                     pso_mtp_unified_attn_p1_2d_bq48_ = ctx_.pipeline_u32_constants(
-                        "common", "mometal_unified_attn_p1_2d_bq48", mkey,
+                        "unified_attn", "mometal_unified_attn_p1_2d_bq48", mkey,
                         {{20u, 256u}, {21u, gqa}, {22u, mqm}});
                     pso_mtp_unified_attn_p1_m1_reg_ = ctx_.pipeline_u32_constants(
-                        "common", "mometal_unified_attn_p1_m1_reg", mkey,
+                        "unified_attn", "mometal_unified_attn_p1_m1_reg", mkey,
                         {{20u, 256u}, {21u, gqa}, {22u, mqm}});
                 }
                 pso_mtp_unified_attn_p2_ = pso_unified_attn_p2_;
