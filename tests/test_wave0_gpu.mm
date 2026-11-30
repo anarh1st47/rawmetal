@@ -481,8 +481,11 @@ bool test_quest_select_topk_needle(GpuCtx& g) {
     constexpr uint32_t stride = 1024u;
     constexpr uint32_t needle_pg = 250u;
 
-    id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_qwen38, "qwen_quest_select_topk");
-    CHECK(pso != nil, "failed to create qwen_quest_select_topk PSO");
+    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+    bool is_mblock8 = false;
+    [fcv setConstantValue:&is_mblock8 type:MTLDataTypeBool atIndex:10];
+    id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_qwen38, "qwen_quest_select_topk_unified", fcv);
+    CHECK(pso != nil, "failed to create qwen_quest_select_topk_unified PSO");
 
     std::vector<float> scores(Hkv * 7u * stride, -std::numeric_limits<float>::infinity());
     for (uint32_t hkv = 0; hkv < Hkv; ++hkv) {

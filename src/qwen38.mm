@@ -518,7 +518,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     pso_fa_q_prep_[0][2]  = make_q_prep(false, 2u);
     pso_scatter_embeds_   = ctx_.pipeline("qwen38", "qwen_scatter_embeds");
     pso_kv_copy_page_     = ctx_.pipeline("qwen38", "qwen_kv_copy_page");
-    pso_kv_compact_paged_ = ctx_.pipeline("qwen38", "qwen_kv_compact_paged");
+    pso_kv_compact_paged_ = ctx_.pipeline_u32_constants("qwen38", "qwen_kv_compact_paged_unified", "narrow", {}, {{7u, false}});
     pso_kv_paged_transfer_ = ctx_.pipeline("qwen38", "qwen_kv_paged_transfer");
     pso_copy_hid_path_    = ctx_.pipeline("qwen38", "qwen_copy_hid_path");
 
@@ -533,10 +533,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         }
     }
     if (sparse_kv_budget_ > 0) {
-        pso_quest_score_pages_          = ctx_.pipeline("qwen38", "qwen_quest_score_pages");
-        pso_quest_select_topk_          = ctx_.pipeline("qwen38", "qwen_quest_select_topk");
-        pso_quest_score_pages_mblock8_  = ctx_.pipeline("qwen38", "qwen_quest_score_pages_mblock8");
-        pso_quest_select_topk_mblock8_  = ctx_.pipeline("qwen38", "qwen_quest_select_topk_mblock8");
+        pso_quest_score_pages_          = ctx_.pipeline_u32_constants("qwen38", "qwen_quest_score_pages_unified", "s1",  {}, {{10u, false}});
+        pso_quest_select_topk_          = ctx_.pipeline_u32_constants("qwen38", "qwen_quest_select_topk_unified", "s1",  {}, {{10u, false}});
+        pso_quest_score_pages_mblock8_  = ctx_.pipeline_u32_constants("qwen38", "qwen_quest_score_pages_unified", "mb8", {}, {{10u, true}});
+        pso_quest_select_topk_mblock8_  = ctx_.pipeline_u32_constants("qwen38", "qwen_quest_select_topk_unified", "mb8", {}, {{10u, true}});
     }
     // Note: Q4_a16/base, GDN-WY, Wide-DAG, ANE, MTP, flat-KV, ane_hf4/lut4_*, and BitScreen PSOs are
     // compiled lazily below ONLY for features & weight alignments actually present in the loaded model.
@@ -778,13 +778,13 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             if (ane_ && ane_->ready()) {
                 if (ane_->is_conv4d()) {
                     // Coalesced 32x32 SRAM-transpose 4D conv1x1 planar R16Float IOSurface pack/add kernels
-                    pso_ane_prep_f16_       = ctx_.pipeline("qwen38", "qwen_rmsnorm_ane_prep_f16");
-                    pso_ane_transpose_pack_ = ctx_.pipeline("qwen38", "qwen_ane_transpose_pack_conv4d");
+                    pso_ane_prep_f16_       = ctx_.pipeline_u32_constants("qwen38", "qwen_rmsnorm_ane_prep_f16_unified", "tex", {}, {{8u, false}});
+                    pso_ane_transpose_pack_ = ctx_.pipeline_u32_constants("qwen38", "qwen_ane_pack_conv4d_unified",      "tex", {}, {{8u, false}});
                     pso_ane_add_tiled32_    = ctx_.pipeline("qwen38", "qwen_ane_add_conv4d_tiled32");
                     if (ane_->has_mtl_buffers()) {
                         pso_ane_add_rmsnorm_conv4d_buf_ = ctx_.pipeline("qwen38", "qwen_ane_add_rmsnorm_conv4d_buf");
-                        pso_ane_prep_buf_f16_           = ctx_.pipeline("qwen38", "qwen_rmsnorm_ane_prep_buf_f16");
-                        pso_ane_pack_conv4d_buf_        = ctx_.pipeline("qwen38", "qwen_ane_pack_conv4d_buf");
+                        pso_ane_prep_buf_f16_           = ctx_.pipeline_u32_constants("qwen38", "qwen_rmsnorm_ane_prep_f16_unified", "buf", {}, {{8u, true}});
+                        pso_ane_pack_conv4d_buf_        = ctx_.pipeline_u32_constants("qwen38", "qwen_ane_pack_conv4d_unified",      "buf", {}, {{8u, true}});
                     }
                 } else {
                     pso_ane_pack_         = ctx_.pipeline("qwen38", "qwen_rmsnorm_ane_pack");
@@ -1237,8 +1237,8 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         pso_qmv_q4_f16x_indexed_max_     = ctx_.pipeline("common", "qmv_q4_g64_f16x_indexed_max");
         pso_mtp_sample_draft_            = ctx_.pipeline("common", "mtp_sample_draft_gpu");
         pso_mtp_sample_draft_batch_      = ctx_.pipeline("common", "mtp_sample_draft_batch_gpu");
-        pso_mtp_embed_concat_f16_        = ctx_.pipeline("qwen38", "qwen_mtp_embed_concat_f16");
-        pso_mtp_embed_concat_gather_f16_ = ctx_.pipeline("qwen38", "qwen_mtp_embed_concat_gather_f16");
+        pso_mtp_embed_concat_f16_        = ctx_.pipeline_u32_constants("qwen38", "qwen_mtp_embed_concat_f16_unified", "seq",    {}, {{9u, false}});
+        pso_mtp_embed_concat_gather_f16_ = ctx_.pipeline_u32_constants("qwen38", "qwen_mtp_embed_concat_f16_unified", "gather", {}, {{9u, true}});
         pso_rmsnorm_dual_scatter_f16_    = ctx_.pipeline("qwen38", "qwen_rmsnorm_dual_scatter_f16");
 
         // Lossless KV4 + 4k windowed attention for the 1-layer MTP drafter ONLY (independent of target kv_bits_!)
@@ -1503,7 +1503,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_gdn_prework_replay_wide_    = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_prework_replay_unified", "wide", {}, {{7u, true}});
             pso_fa_q_prep_[0][3]            = make_q_prep(false, 3u);
             pso_fa_kv_prep_paged_[3]        = make_kv_prep(static_cast<uint32_t>(kv_bits_), 3u, true);
-            pso_kv_compact_paged_wide_      = ctx_.pipeline("qwen38", "qwen_kv_compact_paged_wide");
+            pso_kv_compact_paged_wide_      = ctx_.pipeline_u32_constants("qwen38", "qwen_kv_compact_paged_unified", "wide", {}, {{7u, true}});
             if (need_gdn_wy) {
                 pso_gdn_tree_wy_factor_m64_ = ctx_.pipeline("qwen38", "qwen_gdn_tree_wy_factor_m64");
                 pso_gdn_tree_wy_verify_m64_ = ctx_.pipeline("qwen38", "qwen_gdn_tree_wy_verify_m64");
@@ -4887,7 +4887,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
                 [enc setBuffer:(id<MTLBuffer>)lw.post_attn_norm.buffer offset:lw.post_attn_norm.offset atIndex:1];
                 [enc setBuffer:(id<MTLBuffer>)inv1_bind offset:0 atIndex:2];
                 [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:norm_off atIndex:3];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                [enc setBytes:&pp length:sizeof(pp) atIndex:6];
                 [enc setTexture:(id<MTLTexture>)ane_->input_texture(s, sub) atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(sub_m, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -4905,7 +4905,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
                 };
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ane_transpose_pack_];
                 [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:norm_off atIndex:0];
-                [enc setBytes:&pp length:sizeof(pp) atIndex:1];
+                [enc setBytes:&pp length:sizeof(pp) atIndex:3];
                 [enc setTexture:(id<MTLTexture>)ane_->input_texture(s, sub) atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(tgx_tp, tgy_tp, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -7760,7 +7760,7 @@ void Qwen38Model::encode_mtp_tree_expand(
         [enc setBuffer:(id<MTLBuffer>)mtp_.pre_fc_norm_embedding.buffer offset:mtp_.pre_fc_norm_embedding.offset atIndex:5];
         [enc setBuffer:(id<MTLBuffer>)mtp_.pre_fc_norm_hidden.buffer offset:mtp_.pre_fc_norm_hidden.offset atIndex:6];
         [enc setBuffer:(id<MTLBuffer>)buf_mtp_concat_ offset:0 atIndex:7];
-        [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         barrier();
 
@@ -10933,7 +10933,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
                     [enc setBuffer:(id<MTLBuffer>)lw.post_attn_norm.buffer offset:lw.post_attn_norm.offset atIndex:1];
                     [enc setBuffer:(id<MTLBuffer>)inv1_bind offset:0 atIndex:2];
                     [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:norm_off atIndex:3];
-                    [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:6];
                     [enc setTexture:(id<MTLTexture>)ane_->input_texture(s, sub) atIndex:0];
                     [enc dispatchThreadgroups:MTLSizeMake(sub_m, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
@@ -10950,7 +10950,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
                     };
                     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ane_transpose_pack_];
                     [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:norm_off atIndex:0];
-                    [enc setBytes:&pp length:sizeof(pp) atIndex:1];
+                    [enc setBytes:&pp length:sizeof(pp) atIndex:3];
                     [enc setTexture:(id<MTLTexture>)ane_->input_texture(s, sub) atIndex:0];
                     [enc dispatchThreadgroups:MTLSizeMake(tgx_tp, tgy_tp, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
@@ -11593,7 +11593,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
         // 16 FA layers: compact non-contiguous KV pages concurrently (no barrier needed against GDN replay)
         if (path_noncontig) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_kv_compact_paged_wide_];
-            [enc setBytes:&wpr length:sizeof(wpr) atIndex:2];
+            [enc setBytes:&wpr length:sizeof(wpr) atIndex:3];
             for (int L = 0; L < num_layers_; ++L) {
                 if (layers_[L].is_linear) continue;
                 LayerState& st = states_[L];
