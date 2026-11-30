@@ -775,7 +775,7 @@ Inkling2Model::~Inkling2Model() = default;
 
 void Inkling2Model::reset() {
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         for (const auto& vs : visit_states_) {
             id<MTLBuffer> ck = vs.conv_k, cv = vs.conv_v, ca = vs.conv_attn, cm = vs.conv_mlp;
@@ -1938,7 +1938,7 @@ void Inkling2Model::rollback_conv_tapes(int kept_minus_one) {
     size_t d_off  = static_cast<size_t>(kept_minus_one) * d_bytes;
 
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         for (const auto& vs : visit_states_) {
             [blit copyFromBuffer:(id<MTLBuffer>)vs.tape_k    sourceOffset:kv_off toBuffer:(id<MTLBuffer>)vs.conv_k    destinationOffset:0 size:kv_bytes];
@@ -1974,7 +1974,7 @@ const float* Inkling2Model::forward(const int* tokens, int n_tokens, int* out_ar
         }
 
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_chunk(enc, m, pos_, is_last, is_last && (out_argmax != nullptr), false, false, mtp_loaded_);
             if (mtp_loaded_) {
@@ -2039,7 +2039,7 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
 
     // Execute ENTIRE DSpark propose (3 blocks + K Markov steps) AND target M-token verify in ONE command buffer!
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         encode_mtp_propose(enc, anchor_token, K);
         [enc endEncoding];
@@ -2085,7 +2085,7 @@ void Inkling2Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_t
     }
 
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         encode_mtp_observe(enc, kept, pre_pos);
         [enc endEncoding];
@@ -2131,7 +2131,7 @@ bool Inkling2Model::save_state_to_file(const std::string& path, const std::vecto
 
     @autoreleasepool {
         id<MTLBuffer> stage = ctx_.alloc_shared(total_state);
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         size_t off = 0;
         for (const auto& vs : visit_states_) {
@@ -2159,7 +2159,7 @@ bool Inkling2Model::save_state_to_file(const std::string& path, const std::vecto
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.error) return false;
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
 
         namespace fs = std::filesystem;
         std::string tmp_path = path + ".tmp." + std::to_string(getpid());
@@ -2245,7 +2245,7 @@ bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<in
         ifs.read(reinterpret_cast<char*>([stage contents]), static_cast<std::streamsize>(hdr.state_bytes));
         if (!ifs) return false;
 
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         size_t off = 0;
         for (const auto& vs : visit_states_) {
@@ -2275,7 +2275,7 @@ bool Inkling2Model::load_state_from_file(const std::string& path, std::vector<in
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.error) return false;
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) return false;
     }
 
     out_tokens = std::move(loaded_tokens);

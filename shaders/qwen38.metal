@@ -31,6 +31,7 @@ constant uint FC_QWEN_KV_BITS  [[function_constant(0)]]; // 16, 8, or 4
 constant uint FC_QWEN_POS_MODE [[function_constant(1)]]; // 0=seq, 1=mrope, 2=tree(<=16), 3=wide_tree(<=192)
 constant bool FC_QWEN_KV_PAGED [[function_constant(2)]]; // false=flat, true=paged
 constant bool FC_QWEN_Q_HIER   [[function_constant(3)]]; // false=FP32 [M,Hq,D], true=FP16 pre-scaled [Hq,M_pad,D]
+constant uint FC_QWEN_GDN_SLOTS [[function_constant(4)]]; // GDN tree SRAM stack slots (1/2/4 for lazy, 4/7 for HL)
 
 constant bool FC_QWEN_IS_FLAT   = !FC_QWEN_KV_PAGED;
 constant bool FC_QWEN_IS_FLAT_Q = !FC_QWEN_KV_PAGED && (FC_QWEN_KV_BITS != 16u);
@@ -841,43 +842,6 @@ struct GdnNormParams {
     float eps;
 };
 
-kernel void qwen_gdn_rmsnorm_gated(
-    const device float*  y_in   [[buffer(0)]],
-    const device float*  z_in   [[buffer(1)]],
-    const device ushort* weight [[buffer(2)]],
-    device float*        out    [[buffer(3)]],
-    constant GdnNormParams& p   [[buffer(4)]],
-    uint2 tgid                  [[threadgroup_position_in_grid]],
-    uint  lane                  [[thread_index_in_simdgroup]]
-) {
-    uint hv = tgid.x;
-    uint t  = tgid.y;
-    if (hv >= p.Hv || t >= p.M) return;
-
-    ulong off = ((ulong)t * p.Hv + hv) * p.Dv;
-    const device float* yp = y_in + off;
-    const device float* zp = z_in + off;
-    device float* op = out + off;
-
-    float yv[8];
-    const uint n_vec = min((p.Dv + 31u) >> 5, 8u);
-    float sq = 0.0f;
-    for (uint i = 0u; i < n_vec; ++i) {
-        uint idx = i * 32u + lane;
-        float y = (idx < p.Dv) ? yp[idx] : 0.0f;
-        yv[i] = y;
-        sq = fma(y, y, sq);
-    }
-    float inv_rms = rsqrt(simd_sum(sq) / float(p.Dv) + p.eps);
-
-    for (uint i = 0u; i < n_vec; ++i) {
-        uint idx = i * 32u + lane;
-        if (idx < p.Dv) {
-            op[idx] = yv[i] * inv_rms * bf16_to_f32(weight[idx]) * silu_f32(zp[idx]);
-        }
-    }
-}
-
 // FP16-output variant feeding 13.5 TFLOPS qmm_q4_g64_tiled_f16x directly (halves output bandwidth!)
 kernel void qwen_gdn_rmsnorm_gated_f16(
     const device float*  y_in   [[buffer(0)]],
@@ -1308,52 +1272,6 @@ struct MtpConcatParams {
     uint  V;
 };
 
-kernel void qwen_mtp_concat_norm(
-    const device float*  emb   [[buffer(0)]],
-    const device float*  hid   [[buffer(1)]],
-    const device ushort* w_emb [[buffer(2)]],
-    const device ushort* w_hid [[buffer(3)]],
-    device float*        out   [[buffer(4)]], // [M, 2*D]
-    constant MtpConcatParams& p [[buffer(5)]],
-    uint row                   [[threadgroup_position_in_grid]],
-    uint tid                   [[thread_position_in_threadgroup]],
-    uint tg_size               [[threads_per_threadgroup]]
-) {
-    if (row >= p.M) return;
-    const device float* ep = emb + (ulong)row * p.D;
-    const device float* hp = hid + (ulong)row * p.D;
-    device float* op = out + (ulong)row * (2u * p.D);
-
-    float sq_e = 0.0f, sq_h = 0.0f;
-    for (uint i = tid; i < p.D; i += tg_size) {
-        float ve = ep[i], vh = hp[i];
-        sq_e = fma(ve, ve, sq_e);
-        sq_h = fma(vh, vh, sq_h);
-    }
-    sq_e = simd_sum(sq_e);
-    sq_h = simd_sum(sq_h);
-
-    threadgroup float se[32], sh[32];
-    uint sg = tid >> 5, lane = tid & 31u, nsg = tg_size >> 5;
-    if (lane == 0u) { se[sg] = sq_e; sh[sg] = sq_h; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float te = simd_sum((lane < nsg) ? se[lane] : 0.0f);
-        float th = simd_sum((lane < nsg) ? sh[lane] : 0.0f);
-        if (lane == 0u) {
-            se[0] = rsqrt(te / float(p.D) + p.eps);
-            sh[0] = rsqrt(th / float(p.D) + p.eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float ire = se[0], irh = sh[0];
-
-    for (uint i = tid; i < p.D; i += tg_size) {
-        op[i]       = ep[i] * ire * bf16_to_f32(w_emb[i]);
-        op[p.D + i] = hp[i] * irh * bf16_to_f32(w_hid[i]);
-    }
-}
-
 // Fused Q4 Embed + Dual Pre-FC RMSNorm -> FP16 [M, 2*D] for FP16-X mtp.fc!
 kernel void qwen_mtp_embed_concat_f16(
     const device uchar*  emb_W [[buffer(0)]],
@@ -1629,82 +1547,6 @@ struct AneAddNormParams {
     uint  num_pieces;
     float eps;
 };
-
-// Fused ANE output residual add + next layer's input RMSNorm in ONE pass!
-// Eliminates 126 kernel launches, 126 barriers, and 2.5 GB of hid_buf traffic per 1024-tok chunk!
-kernel void qwen_ane_add_and_rmsnorm(
-    texture2d<half, access::read> ane_out0 [[texture(0)]],
-    texture2d<half, access::read> ane_out1 [[texture(1)]],
-    device float*                 hid      [[buffer(0)]],
-    const device ushort*          norm_w   [[buffer(1)]],
-    device float*                 normed   [[buffer(2)]],
-    constant AneAddNormParams&    p        [[buffer(3)]],
-    uint row                               [[threadgroup_position_in_grid]],
-    uint tid                               [[thread_position_in_threadgroup]],
-    uint tg_size                           [[threads_per_threadgroup]]
-) {
-    if (row >= p.M) return;
-    device float* hp = hid + (ulong)row * p.D;
-    device float* np = normed + (ulong)row * p.D;
-
-    threadgroup float smem[32];
-    uint sg = tid >> 5, lane = tid & 31u, nsg = tg_size >> 5;
-
-    if (p.D <= 5120u && tg_size == 256u) {
-        uint n_k = (p.D + 255u) >> 8;
-        float vals[20];
-        float sq = 0.0f;
-        for (uint k = 0; k < n_k; k++) {
-            uint idx = k * 256u + tid;
-            if (idx < p.D) {
-                float av = float(ane_out0.read(uint2(idx, row)).x);
-                if (p.num_pieces > 1u) av += float(ane_out1.read(uint2(idx, row)).x);
-                float h = hp[idx] + av;
-                hp[idx] = h;
-                vals[k] = h;
-                sq = fma(h, h, sq);
-            }
-        }
-        sq = simd_sum(sq);
-        if (lane == 0u) smem[sg] = sq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float tot = simd_sum((lane < nsg) ? smem[lane] : 0.0f);
-            if (lane == 0u) smem[0] = rsqrt(tot / float(p.D) + p.eps);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_rms = smem[0];
-
-        for (uint k = 0; k < n_k; k++) {
-            uint idx = k * 256u + tid;
-            if (idx < p.D) {
-                np[idx] = vals[k] * inv_rms * bf16_to_f32(norm_w[idx]);
-            }
-        }
-    } else {
-        float sq = 0.0f;
-        for (uint idx = tid; idx < p.D; idx += tg_size) {
-            float av = float(ane_out0.read(uint2(idx, row)).x);
-            if (p.num_pieces > 1u) av += float(ane_out1.read(uint2(idx, row)).x);
-            float h = hp[idx] + av;
-            hp[idx] = h;
-            sq = fma(h, h, sq);
-        }
-        sq = simd_sum(sq);
-        if (lane == 0u) smem[sg] = sq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float tot = simd_sum((lane < nsg) ? smem[lane] : 0.0f);
-            if (lane == 0u) smem[0] = rsqrt(tot / float(p.D) + p.eps);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_rms = smem[0];
-
-        for (uint idx = tid; idx < p.D; idx += tg_size) {
-            np[idx] = hp[idx] * inv_rms * bf16_to_f32(norm_w[idx]);
-        }
-    }
-}
 
 // FP16-output variant: adds ANE output + writes FP16 normed directly for 13.5 TFLOPS qmm_q4_g64_tiled_f16x!
 kernel void qwen_ane_add_and_rmsnorm_f16(
@@ -2819,7 +2661,8 @@ inline void qwen_gdn_recurrence_tree_lazy_impl(
     }
 }
 
-kernel void qwen_gdn_recurrence_tree_lazy_s1(
+// Unified lazy tree-GDN recurrence specialized via FC_QWEN_GDN_SLOTS in {1, 2, 4} (replaces 3 wrappers).
+kernel void qwen_gdn_recurrence_tree_lazy_unified(
     const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],
     const device float* qkv_conv [[buffer(2)]], const device float* g_in [[buffer(3)]],
     const device float* beta_in [[buffer(4)]], device ushort* state_io [[buffer(5)]],
@@ -2828,34 +2671,16 @@ kernel void qwen_gdn_recurrence_tree_lazy_s1(
     uint3 gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup ushort4 s_stack[1][4][128];
-    qwen_gdn_recurrence_tree_lazy_impl<1u>(q_in, k_in, qkv_conv, g_in, beta_in, state_io, y_out, p, pr, tp, gid, tid, lane, s_stack);
-}
-
-kernel void qwen_gdn_recurrence_tree_lazy_s2(
-    const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],
-    const device float* qkv_conv [[buffer(2)]], const device float* g_in [[buffer(3)]],
-    const device float* beta_in [[buffer(4)]], device ushort* state_io [[buffer(5)]],
-    device float* y_out [[buffer(6)]], constant GdnRecParams& p [[buffer(7)]],
-    constant PathReplayParams& pr [[buffer(8)]], constant TreeParams& tp [[buffer(9)]],
-    uint3 gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    threadgroup ushort4 s_stack[2][4][128];
-    qwen_gdn_recurrence_tree_lazy_impl<2u>(q_in, k_in, qkv_conv, g_in, beta_in, state_io, y_out, p, pr, tp, gid, tid, lane, s_stack);
-}
-
-kernel void qwen_gdn_recurrence_tree_lazy(
-    const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],
-    const device float* qkv_conv [[buffer(2)]], const device float* g_in [[buffer(3)]],
-    const device float* beta_in [[buffer(4)]], device ushort* state_io [[buffer(5)]],
-    device float* y_out [[buffer(6)]], constant GdnRecParams& p [[buffer(7)]],
-    constant PathReplayParams& pr [[buffer(8)]], constant TreeParams& tp [[buffer(9)]],
-    uint3 gid [[thread_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
-) {
-    threadgroup ushort4 s_stack[4][4][128];
-    qwen_gdn_recurrence_tree_lazy_impl<4u>(q_in, k_in, qkv_conv, g_in, beta_in, state_io, y_out, p, pr, tp, gid, tid, lane, s_stack);
+    if (FC_QWEN_GDN_SLOTS == 1u) {
+        threadgroup ushort4 s_stack[1][4][128];
+        qwen_gdn_recurrence_tree_lazy_impl<1u>(q_in, k_in, qkv_conv, g_in, beta_in, state_io, y_out, p, pr, tp, gid, tid, lane, s_stack);
+    } else if (FC_QWEN_GDN_SLOTS == 2u) {
+        threadgroup ushort4 s_stack[2][4][128];
+        qwen_gdn_recurrence_tree_lazy_impl<2u>(q_in, k_in, qkv_conv, g_in, beta_in, state_io, y_out, p, pr, tp, gid, tid, lane, s_stack);
+    } else {
+        threadgroup ushort4 s_stack[4][4][128];
+        qwen_gdn_recurrence_tree_lazy_impl<4u>(q_in, k_in, qkv_conv, g_in, beta_in, state_io, y_out, p, pr, tp, gid, tid, lane, s_stack);
+    }
 }
 
 // (Tree Q/KV prep unified in qwen_full_attn_q_prep_unified & qwen_full_attn_kv_prep_unified above.)
@@ -3131,30 +2956,78 @@ __attribute__((always_inline)) inline void qwen_hier_flush_qsub(
     }
 }
 
-// GQA-2 Grouped Hierarchical FP16-AMX FlashAttention-2 Prefill (drop-in grid: (gqa, Hkv*(M_pad/64), 1), 256 thr):
-// - When gqa is even: 2 GQA heads x 32 Q-rows = 64 rows/TG -> 2x KV reuse (odd gqa falls back to 1 head x 64 rows)
-// - 1x4 QK^T in FP32 accumulators (pre-scaled Q by scale_log2 -> zero FP16 QK^T overflow!) + In-Register 4-Lane Softmax
-// - Native half4 FMA KV8/KV4 dequant (zero-duplicate 16B KV4) + FP32 O rescale with skip-1.0f fast path + CHUNK_K=512
 template<int KV_BITS>
-inline void qwen_gqa_prefill_flash_hier_impl(
-    const device half*   q_h,
-    const device float*  gate,
-    const device uchar*  k_cache,
-    const device uchar*  v_cache,
-    const device half2*  k_sb,
-    const device half2*  v_sb,
-    device half*         out,
-    device float*        o_f32, // scratch [M, Hq, 256] FP32 (reuses buf_split_o_)
-    constant FullAttnParams& p,
-    uint2 tgid, uint tid, uint lane, uint sg,
-    threadgroup half  (&sKV)[32][264],
-    threadgroup half  (&sP)[64][36],
-    threadgroup float (&sA)[64],
-    threadgroup float (&sMg)[64],
-    threadgroup float (&sLg)[64],
-    threadgroup float (&sAg)[64],
-    threadgroup float (&sAc)[64]
+__attribute__((always_inline)) inline void qwen_hier_ld256_paged(
+    threadgroup half (&sKV)[32][264],
+    const device uchar* slab_kv,
+    const device half2* slab_sb,
+    uint pg_in_slab, uint tile_k, uint kr, uint ch, uint Hkv, uint hkv
 ) {
+    threadgroup half4* dst = (threadgroup half4*)(&sKV[kr][ch * 32u]);
+    if (kr < tile_k) {
+        ulong row = ((ulong)pg_in_slab * Hkv + hkv) * 32ul + kr;
+        if (KV_BITS == 16) {
+            const device uint4* hp = (const device uint4*)(slab_kv + row * 512ul + ch * 64u);
+            threadgroup uint4* dst_u4 = (threadgroup uint4*)(&sKV[kr][ch * 32u]);
+            dst_u4[0] = hp[0]; dst_u4[1] = hp[1]; dst_u4[2] = hp[2]; dst_u4[3] = hp[3];
+        } else if (KV_BITS == 8) {
+            half2 s = slab_sb[row * 4ul + (ch >> 1)];
+            half4 hs = half4(s.x), hb = half4(s.y);
+            const device uint4* qp = (const device uint4*)(slab_kv + row * 256ul + ch * 32u);
+            uint4 u0 = qp[0], u1 = qp[1];
+            dst[0] = fma(half4(as_type<uchar4>(u0.x)), hs, hb);
+            dst[1] = fma(half4(as_type<uchar4>(u0.y)), hs, hb);
+            dst[2] = fma(half4(as_type<uchar4>(u0.z)), hs, hb);
+            dst[3] = fma(half4(as_type<uchar4>(u0.w)), hs, hb);
+            dst[4] = fma(half4(as_type<uchar4>(u1.x)), hs, hb);
+            dst[5] = fma(half4(as_type<uchar4>(u1.y)), hs, hb);
+            dst[6] = fma(half4(as_type<uchar4>(u1.z)), hs, hb);
+            dst[7] = fma(half4(as_type<uchar4>(u1.w)), hs, hb);
+        } else {
+            uint grp64  = ch >> 1;
+            uint half16 = ch & 1u;
+            half2 s = slab_sb[row * 4ul + grp64];
+            half4 hs = half4(s.x), hb = half4(s.y);
+            uint4 u = *(const device uint4*)(slab_kv + row * 128ul + grp64 * 32u + half16 * 16u);
+            threadgroup half4* dst_lo = (threadgroup half4*)(&sKV[kr][grp64 * 64u + half16 * 16u]);
+            threadgroup half4* dst_hi = dst_lo + 8u;
+            uchar4 b0 = as_type<uchar4>(u.x), b1 = as_type<uchar4>(u.y);
+            uchar4 b2 = as_type<uchar4>(u.z), b3 = as_type<uchar4>(u.w);
+            dst_lo[0] = fma(half4(b0 & uchar4(0x0Fu)), hs, hb);
+            dst_lo[1] = fma(half4(b1 & uchar4(0x0Fu)), hs, hb);
+            dst_lo[2] = fma(half4(b2 & uchar4(0x0Fu)), hs, hb);
+            dst_lo[3] = fma(half4(b3 & uchar4(0x0Fu)), hs, hb);
+            dst_hi[0] = fma(half4(b0 >> uchar4(4u)),   hs, hb);
+            dst_hi[1] = fma(half4(b1 >> uchar4(4u)),   hs, hb);
+            dst_hi[2] = fma(half4(b2 >> uchar4(4u)),   hs, hb);
+            dst_hi[3] = fma(half4(b3 >> uchar4(4u)),   hs, hb);
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 8u; i++) dst[i] = half4(0.0h);
+    }
+}
+
+// Unified GQA-2 Grouped Hierarchical FP16-AMX FlashAttention-2 Prefill (replaces 6 flat/paged x KV16/8/4 kernels).
+// Specialized via FC_QWEN_KV_BITS (0) and FC_QWEN_KV_PAGED (2).
+kernel void qwen_gqa_prefill_flash_hier_unified(
+    const device half*      q_h             [[buffer(0)]],
+    const device float*     gate            [[buffer(1)]],
+    device half*            out             [[buffer(2)]],
+    device float*           o_f32           [[buffer(3)]], // scratch [M, Hq, 256] FP32 (reuses buf_split_o_)
+    constant FullAttnParams& p              [[buffer(4)]],
+    const device uchar*     kc_flat         [[buffer(5),  function_constant(FC_QWEN_IS_FLAT)]],
+    const device uchar*     vc_flat         [[buffer(6),  function_constant(FC_QWEN_IS_FLAT)]],
+    const device half2*     ksb_flat        [[buffer(7),  function_constant(FC_QWEN_IS_FLAT_Q)]],
+    const device half2*     vsb_flat        [[buffer(8),  function_constant(FC_QWEN_IS_FLAT_Q)]],
+    constant KvSlabTableRO& slabs           [[buffer(9),  function_constant(FC_QWEN_KV_PAGED)]],
+    const device uint*      phys_page_table [[buffer(10), function_constant(FC_QWEN_KV_PAGED)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half  sKV[32][264], sP[64][36];
+    threadgroup float sA[64], sMg[64], sLg[64], sAg[64], sAc[64];
+
     constexpr uint BQ = 64u, BK = 32u, STR = 264u, CHUNK_K = 512u;
     if (p.Hkv == 0u) return;
     uint gqa = p.Hq / p.Hkv;
@@ -3207,8 +3080,28 @@ inline void qwen_gqa_prefill_flash_hier_impl(
 
         for (uint kb = kb_c; kb < kb_c_end; kb += BK) {
             uint tile_k = min(BK, kb_c_end - kb);
+            uint sidx = 0u, pg_s = 0u;
             // Phase 1: Load K tile into sKV
-            qwen_hier_ld256<KV_BITS>(sKV, k_cache, k_sb, kb, tile_k, kr, ch, p.Hkv, hkv);
+            if (FC_QWEN_KV_PAGED) {
+                uint pt_entry = phys_page_table[kb >> 5];
+                sidx = (pt_entry >> 16) & 15u;
+                pg_s = pt_entry & 0xFFFFu;
+                if (FC_QWEN_KV_BITS == 16u) {
+                    qwen_hier_ld256_paged<16>(sKV, slabs.k_slab[sidx], nullptr, pg_s, tile_k, kr, ch, p.Hkv, hkv);
+                } else if (FC_QWEN_KV_BITS == 8u) {
+                    qwen_hier_ld256_paged<8>(sKV, slabs.k_slab[sidx], slabs.ks_slab[sidx], pg_s, tile_k, kr, ch, p.Hkv, hkv);
+                } else {
+                    qwen_hier_ld256_paged<4>(sKV, slabs.k_slab[sidx], slabs.ks_slab[sidx], pg_s, tile_k, kr, ch, p.Hkv, hkv);
+                }
+            } else {
+                if (FC_QWEN_KV_BITS == 16u) {
+                    qwen_hier_ld256<16>(sKV, kc_flat, nullptr, kb, tile_k, kr, ch, p.Hkv, hkv);
+                } else if (FC_QWEN_KV_BITS == 8u) {
+                    qwen_hier_ld256<8>(sKV, kc_flat, ksb_flat, kb, tile_k, kr, ch, p.Hkv, hkv);
+                } else {
+                    qwen_hier_ld256<4>(sKV, kc_flat, ksb_flat, kb, tile_k, kr, ch, p.Hkv, hkv);
+                }
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #1
 
             // Phase 2: 1x4 QK^T -> s0..s3 accumulated in FP32 (q_h pre-scaled by scale_log2 -> zero FP16 QK^T overflow!)
@@ -3229,7 +3122,23 @@ inline void qwen_gqa_prefill_flash_hier_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #2 (syncs K reads)
 
             // Phase 3: Load V into sKV CONCURRENT with 100% in-register 4-lane online softmax!
-            qwen_hier_ld256<KV_BITS>(sKV, v_cache, v_sb, kb, tile_k, kr, ch, p.Hkv, hkv);
+            if (FC_QWEN_KV_PAGED) {
+                if (FC_QWEN_KV_BITS == 16u) {
+                    qwen_hier_ld256_paged<16>(sKV, slabs.v_slab[sidx], nullptr, pg_s, tile_k, kr, ch, p.Hkv, hkv);
+                } else if (FC_QWEN_KV_BITS == 8u) {
+                    qwen_hier_ld256_paged<8>(sKV, slabs.v_slab[sidx], slabs.vs_slab[sidx], pg_s, tile_k, kr, ch, p.Hkv, hkv);
+                } else {
+                    qwen_hier_ld256_paged<4>(sKV, slabs.v_slab[sidx], slabs.vs_slab[sidx], pg_s, tile_k, kr, ch, p.Hkv, hkv);
+                }
+            } else {
+                if (FC_QWEN_KV_BITS == 16u) {
+                    qwen_hier_ld256<16>(sKV, vc_flat, nullptr, kb, tile_k, kr, ch, p.Hkv, hkv);
+                } else if (FC_QWEN_KV_BITS == 8u) {
+                    qwen_hier_ld256<8>(sKV, vc_flat, vsb_flat, kb, tile_k, kr, ch, p.Hkv, hkv);
+                } else {
+                    qwen_hier_ld256<4>(sKV, vc_flat, vsb_flat, kb, tile_k, kr, ch, p.Hkv, hkv);
+                }
+            }
 
             bool interior = (kb + BK <= p.pos + t0);
             float v0 = s0.thread_elements()[0];
@@ -3360,50 +3269,6 @@ inline void qwen_gqa_prefill_flash_hier_impl(
         first_chunk = false;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-}
-
-kernel void qwen_gqa_prefill_flash_hier_f16_f16(
-    const device half*  q_h   [[buffer(0)]], const device float* gate [[buffer(1)]],
-    const device half*  kc    [[buffer(2)]], const device half*  vc   [[buffer(3)]],
-    device half*        out   [[buffer(4)]], device float*       of32 [[buffer(5)]],
-    constant FullAttnParams& p [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup half  sKV[32][264], sP[64][36];
-    threadgroup float sA[64], sMg[64], sLg[64], sAg[64], sAc[64];
-    qwen_gqa_prefill_flash_hier_impl<16>(q_h, gate, (const device uchar*)kc, (const device uchar*)vc, nullptr, nullptr, out, of32, p, tgid, tid, lane, sg,
-                                         sKV, sP, sA, sMg, sLg, sAg, sAc);
-}
-
-kernel void qwen_gqa_prefill_flash_hier_q8_f16(
-    const device half*   q_h   [[buffer(0)]], const device float*  gate [[buffer(1)]],
-    const device uchar*  kc    [[buffer(2)]], const device uchar*  vc   [[buffer(3)]],
-    const device half2*  ksb   [[buffer(4)]], const device half2*  vsb  [[buffer(5)]],
-    device half*         out   [[buffer(6)]], device float*        of32 [[buffer(7)]],
-    constant FullAttnParams& p [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup half  sKV[32][264], sP[64][36];
-    threadgroup float sA[64], sMg[64], sLg[64], sAg[64], sAc[64];
-    qwen_gqa_prefill_flash_hier_impl<8>(q_h, gate, kc, vc, ksb, vsb, out, of32, p, tgid, tid, lane, sg,
-                                        sKV, sP, sA, sMg, sLg, sAg, sAc);
-}
-
-kernel void qwen_gqa_prefill_flash_hier_q4_f16(
-    const device half*   q_h   [[buffer(0)]], const device float*  gate [[buffer(1)]],
-    const device uchar*  kc    [[buffer(2)]], const device uchar*  vc   [[buffer(3)]],
-    const device half2*  ksb   [[buffer(4)]], const device half2*  vsb  [[buffer(5)]],
-    device half*         out   [[buffer(6)]], device float*        of32 [[buffer(7)]],
-    constant FullAttnParams& p [[buffer(8)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup half  sKV[32][264], sP[64][36];
-    threadgroup float sA[64], sMg[64], sLg[64], sAg[64], sAc[64];
-    qwen_gqa_prefill_flash_hier_impl<4>(q_h, gate, kc, vc, ksb, vsb, out, of32, p, tgid, tid, lane, sg,
-                                        sKV, sP, sA, sMg, sLg, sAg, sAc);
 }
 
 // ============================================================================
@@ -3946,343 +3811,7 @@ kernel void qwen_kv_compact_paged(
     }
 }
 
-// ----------------------------------------------------------------------------
-// 12d. Paged High-Speed Hierarchical Prefill FlashAttention-2 (M >= 64, BK = 32)
-//      Drop-in Grid: (gqa, Hkv * (M_pad / 64), 1), TG: (256, 1, 1)
-//      Buffers: q_h[0], gate[1], slabs(KvSlabTableRO)[2], phys_page_table[3],
-//               out[4], of32[5], FullAttnParams[6]
-// ----------------------------------------------------------------------------
-template<int KV_BITS>
-__attribute__((always_inline)) inline void qwen_hier_ld256_paged(
-    threadgroup half (&sKV)[32][264],
-    const device uchar* slab_kv,
-    const device half2* slab_sb,
-    uint pg_in_slab, uint tile_k, uint kr, uint ch, uint Hkv, uint hkv
-) {
-    threadgroup half4* dst = (threadgroup half4*)(&sKV[kr][ch * 32u]);
-    if (kr < tile_k) {
-        ulong row = ((ulong)pg_in_slab * Hkv + hkv) * 32ul + kr;
-        if (KV_BITS == 16) {
-            const device uint4* hp = (const device uint4*)(slab_kv + row * 512ul + ch * 64u);
-            threadgroup uint4* dst_u4 = (threadgroup uint4*)(&sKV[kr][ch * 32u]);
-            dst_u4[0] = hp[0]; dst_u4[1] = hp[1]; dst_u4[2] = hp[2]; dst_u4[3] = hp[3];
-        } else if (KV_BITS == 8) {
-            half2 s = slab_sb[row * 4ul + (ch >> 1)];
-            half4 hs = half4(s.x), hb = half4(s.y);
-            const device uint4* qp = (const device uint4*)(slab_kv + row * 256ul + ch * 32u);
-            uint4 u0 = qp[0], u1 = qp[1];
-            dst[0] = fma(half4(as_type<uchar4>(u0.x)), hs, hb);
-            dst[1] = fma(half4(as_type<uchar4>(u0.y)), hs, hb);
-            dst[2] = fma(half4(as_type<uchar4>(u0.z)), hs, hb);
-            dst[3] = fma(half4(as_type<uchar4>(u0.w)), hs, hb);
-            dst[4] = fma(half4(as_type<uchar4>(u1.x)), hs, hb);
-            dst[5] = fma(half4(as_type<uchar4>(u1.y)), hs, hb);
-            dst[6] = fma(half4(as_type<uchar4>(u1.z)), hs, hb);
-            dst[7] = fma(half4(as_type<uchar4>(u1.w)), hs, hb);
-        } else {
-            uint grp64  = ch >> 1;
-            uint half16 = ch & 1u;
-            half2 s = slab_sb[row * 4ul + grp64];
-            half4 hs = half4(s.x), hb = half4(s.y);
-            uint4 u = *(const device uint4*)(slab_kv + row * 128ul + grp64 * 32u + half16 * 16u);
-            threadgroup half4* dst_lo = (threadgroup half4*)(&sKV[kr][grp64 * 64u + half16 * 16u]);
-            threadgroup half4* dst_hi = dst_lo + 8u;
-            uchar4 b0 = as_type<uchar4>(u.x), b1 = as_type<uchar4>(u.y);
-            uchar4 b2 = as_type<uchar4>(u.z), b3 = as_type<uchar4>(u.w);
-            dst_lo[0] = fma(half4(b0 & uchar4(0x0Fu)), hs, hb);
-            dst_lo[1] = fma(half4(b1 & uchar4(0x0Fu)), hs, hb);
-            dst_lo[2] = fma(half4(b2 & uchar4(0x0Fu)), hs, hb);
-            dst_lo[3] = fma(half4(b3 & uchar4(0x0Fu)), hs, hb);
-            dst_hi[0] = fma(half4(b0 >> uchar4(4u)),   hs, hb);
-            dst_hi[1] = fma(half4(b1 >> uchar4(4u)),   hs, hb);
-            dst_hi[2] = fma(half4(b2 >> uchar4(4u)),   hs, hb);
-            dst_hi[3] = fma(half4(b3 >> uchar4(4u)),   hs, hb);
-        }
-    } else {
-        #pragma clang loop unroll(full)
-        for (uint i = 0; i < 8u; i++) dst[i] = half4(0.0h);
-    }
-}
-
-template<int KV_BITS>
-inline void qwen_gqa_prefill_flash_hier_paged_impl(
-    const device half*      q_h,
-    const device float*     gate,
-    constant KvSlabTableRO& slabs,
-    const device uint*      phys_page_table,
-    device half*            out,
-    device float*           o_f32,
-    constant FullAttnParams& p,
-    uint2 tgid, uint tid, uint lane, uint sg,
-    threadgroup half  (&sKV)[32][264],
-    threadgroup half  (&sP)[64][36],
-    threadgroup float (&sA)[64],
-    threadgroup float (&sMg)[64],
-    threadgroup float (&sLg)[64],
-    threadgroup float (&sAg)[64],
-    threadgroup float (&sAc)[64]
-) {
-    constexpr uint BQ = 64u, BK = 32u, STR = 264u, CHUNK_K = 512u;
-    if (p.Hkv == 0u) return;
-    uint gqa = p.Hq / p.Hkv;
-    uint n_qt64 = (p.M + BQ - 1u) / BQ;
-    uint M_pad = n_qt64 * BQ;
-    uint qt64 = tgid.y % n_qt64, hkv = tgid.y / n_qt64;
-    bool use_gqa2 = ((gqa & 1u) == 0u);
-    uint h0, t0;
-    if (use_gqa2) {
-        uint pair_idx = tgid.x >> 1;
-        uint sub_q    = tgid.x & 1u;
-        h0 = hkv * gqa + pair_idx * 2u;
-        t0 = qt64 * 64u + sub_q * 32u;
-    } else {
-        h0 = hkv * gqa + tgid.x;
-        t0 = qt64 * 64u;
-    }
-    if (tgid.x >= gqa || hkv >= p.Hkv || t0 >= p.M) return;
-
-    uint qh = sg >> 2, dq = sg & 3u;
-    uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
-
-    if (tid < 64u) { sMg[tid] = -INFINITY; sLg[tid] = 0.0f; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint my_h  = use_gqa2 ? (h0 + qh) : h0;
-    uint my_qt = use_gqa2 ? (dq * 8u) : (sg * 8u);
-    uint my_r  = sg * 8u + fm;
-    uint my_rt = my_qt + fm;
-    const device half* qp_qk = q_h + ((ulong)my_h * M_pad + t0 + my_qt) * 256ul;
-
-    const uint Q_SPAN = use_gqa2 ? 32u : 64u;
-    uint max_kv = p.pos + min(t0 + Q_SPAN, p.M);
-    uint kr = tid >> 3, ch = tid & 7u;
-
-    bool first_chunk = true;
-    for (uint kb_c = 0; kb_c < max_kv; kb_c += CHUNK_K) {
-        uint kb_c_end = min(max_kv, kb_c + CHUNK_K);
-
-        simdgroup_half8x8 O0[8], O1[8], O2[8], O3[8];
-        #pragma clang loop unroll(full)
-        for (uint j = 0; j < 8u; j++) {
-            O0[j] = make_filled_simdgroup_matrix<half,8,8>(0.0h);
-            O1[j] = make_filled_simdgroup_matrix<half,8,8>(0.0h);
-            O2[j] = make_filled_simdgroup_matrix<half,8,8>(0.0h);
-            O3[j] = make_filled_simdgroup_matrix<half,8,8>(0.0h);
-        }
-        float m_r = -INFINITY, l_r = 0.0f;
-
-        for (uint kb = kb_c; kb < kb_c_end; kb += BK) {
-            uint tile_k   = min(BK, kb_c_end - kb);
-            uint pt_entry = phys_page_table[kb >> 5];
-            uint sidx     = (pt_entry >> 16) & 15u;
-            uint pg_s     = pt_entry & 0xFFFFu;
-
-            // Phase 1: Load K tile into sKV (contiguous 32-tok page-major burst!)
-            qwen_hier_ld256_paged<KV_BITS>(sKV, slabs.k_slab[sidx], slabs.ks_slab[sidx], pg_s, tile_k, kr, ch, p.Hkv, hkv);
-            threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #1
-
-            // Phase 2: 1x4 QK^T -> s0..s3 accumulated in FP32 (q_h pre-scaled by scale_log2 -> zero FP16 QK^T overflow!)
-            simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float,8,8>(0.0f), s1 = s0, s2 = s0, s3 = s0;
-            #pragma clang loop unroll(full)
-            for (uint kk = 0; kk < 256u; kk += 8u) {
-                simdgroup_half8x8 qa, k0, k1, k2, k3;
-                simdgroup_load(qa, qp_qk + kk, 256);
-                simdgroup_load(k0, &sKV[0][kk],  STR, ulong2(0,0), true);
-                simdgroup_load(k1, &sKV[8][kk],  STR, ulong2(0,0), true);
-                simdgroup_load(k2, &sKV[16][kk], STR, ulong2(0,0), true);
-                simdgroup_load(k3, &sKV[24][kk], STR, ulong2(0,0), true);
-                simdgroup_multiply_accumulate(s0, qa, k0, s0);
-                simdgroup_multiply_accumulate(s1, qa, k1, s1);
-                simdgroup_multiply_accumulate(s2, qa, k2, s2);
-                simdgroup_multiply_accumulate(s3, qa, k3, s3);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #2
-
-            // Phase 3: Load V into sKV CONCURRENT with 100% in-register 4-lane online softmax!
-            qwen_hier_ld256_paged<KV_BITS>(sKV, slabs.v_slab[sidx], slabs.vs_slab[sidx], pg_s, tile_k, kr, ch, p.Hkv, hkv);
-
-            bool interior = (kb + BK <= p.pos + t0);
-            float v0 = s0.thread_elements()[0];
-            float v1 = s0.thread_elements()[1];
-            float v2 = s1.thread_elements()[0];
-            float v3 = s1.thread_elements()[1];
-            float v4 = s2.thread_elements()[0];
-            float v5 = s2.thread_elements()[1];
-            float v6 = s3.thread_elements()[0];
-            float v7 = s3.thread_elements()[1];
-
-            if (interior) {
-                float lm = max(max(max(v0, v1), max(v2, v3)), max(max(v4, v5), max(v6, v7)));
-                lm = max(lm, simd_shuffle_xor(lm, 1u));
-                lm = max(lm, simd_shuffle_xor(lm, 8u));
-                float mo = m_r, mn = max(mo, lm);
-                float al = (mo == -INFINITY || mn == -INFINITY) ? 0.0f : ((lm > mo) ? exp2(mo - mn) : 1.0f);
-                bool finite_m = (mn != -INFINITY);
-                float p0 = finite_m ? exp2(v0 - mn) : 0.0f;
-                float p1 = finite_m ? exp2(v1 - mn) : 0.0f;
-                float p2 = finite_m ? exp2(v2 - mn) : 0.0f;
-                float p3 = finite_m ? exp2(v3 - mn) : 0.0f;
-                float p4 = finite_m ? exp2(v4 - mn) : 0.0f;
-                float p5 = finite_m ? exp2(v5 - mn) : 0.0f;
-                float p6 = finite_m ? exp2(v6 - mn) : 0.0f;
-                float p7 = finite_m ? exp2(v7 - mn) : 0.0f;
-                float ls = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-                ls += simd_shuffle_xor(ls, 1u);
-                ls += simd_shuffle_xor(ls, 8u);
-                l_r = fma(l_r, al, ls); m_r = mn;
-                *(threadgroup half2*)(&sP[my_r][0u  + fn]) = half2(p0, p1);
-                *(threadgroup half2*)(&sP[my_r][8u  + fn]) = half2(p2, p3);
-                *(threadgroup half2*)(&sP[my_r][16u + fn]) = half2(p4, p5);
-                *(threadgroup half2*)(&sP[my_r][24u + fn]) = half2(p6, p7);
-                if (fn == 0u) sA[my_r] = al;
-            } else {
-                uint gt = t0 + my_rt;
-                bool tok_ok = (gt < p.M);
-                uint lim = tok_ok ? min(tile_k, (p.pos + gt >= kb) ? (p.pos + gt - kb + 1u) : 0u) : 0u;
-                bool ok0 = (0u  + fn < lim), ok1 = (1u  + fn < lim);
-                bool ok2 = (8u  + fn < lim), ok3 = (9u  + fn < lim);
-                bool ok4 = (16u + fn < lim), ok5 = (17u + fn < lim);
-                bool ok6 = (24u + fn < lim), ok7 = (25u + fn < lim);
-                if (!ok0) v0 = -INFINITY; if (!ok1) v1 = -INFINITY;
-                if (!ok2) v2 = -INFINITY; if (!ok3) v3 = -INFINITY;
-                if (!ok4) v4 = -INFINITY; if (!ok5) v5 = -INFINITY;
-                if (!ok6) v6 = -INFINITY; if (!ok7) v7 = -INFINITY;
-                float lm = max(max(max(v0, v1), max(v2, v3)), max(max(v4, v5), max(v6, v7)));
-                lm = max(lm, simd_shuffle_xor(lm, 1u));
-                lm = max(lm, simd_shuffle_xor(lm, 8u));
-                float mo = m_r, mn = max(mo, lm);
-                float al = (mo == -INFINITY || mn == -INFINITY) ? 0.0f : ((lm > mo) ? exp2(mo - mn) : 1.0f);
-                bool finite_m = (mn != -INFINITY);
-                float p0 = (ok0 && finite_m) ? exp2(v0 - mn) : 0.0f;
-                float p1 = (ok1 && finite_m) ? exp2(v1 - mn) : 0.0f;
-                float p2 = (ok2 && finite_m) ? exp2(v2 - mn) : 0.0f;
-                float p3 = (ok3 && finite_m) ? exp2(v3 - mn) : 0.0f;
-                float p4 = (ok4 && finite_m) ? exp2(v4 - mn) : 0.0f;
-                float p5 = (ok5 && finite_m) ? exp2(v5 - mn) : 0.0f;
-                float p6 = (ok6 && finite_m) ? exp2(v6 - mn) : 0.0f;
-                float p7 = (ok7 && finite_m) ? exp2(v7 - mn) : 0.0f;
-                float ls = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
-                ls += simd_shuffle_xor(ls, 1u);
-                ls += simd_shuffle_xor(ls, 8u);
-                l_r = fma(l_r, al, ls); m_r = mn;
-                *(threadgroup half2*)(&sP[my_r][0u  + fn]) = half2(p0, p1);
-                *(threadgroup half2*)(&sP[my_r][8u  + fn]) = half2(p2, p3);
-                *(threadgroup half2*)(&sP[my_r][16u + fn]) = half2(p4, p5);
-                *(threadgroup half2*)(&sP[my_r][24u + fn]) = half2(p6, p7);
-                if (fn == 0u) sA[my_r] = al;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #3
-
-            // Phase 4: Exact FP32 rescale of O (skip when all 4 rows in SG have alpha == 1.0f; zero-guard a == 0.0f!) + PV
-            uint rb = qh * 32u;
-            float a0 = sA[rb+0u+fm], a1 = sA[rb+8u+fm], a2 = sA[rb+16u+fm], a3 = sA[rb+24u+fm];
-            if (simd_any((a0 != 1.0f) || (a1 != 1.0f) || (a2 != 1.0f) || (a3 != 1.0f))) {
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < 8u; j++) {
-                    O0[j].thread_elements()[0] = (a0 == 0.0f) ? 0.0h : f32_to_f16_clamped(float(O0[j].thread_elements()[0]) * a0);
-                    O0[j].thread_elements()[1] = (a0 == 0.0f) ? 0.0h : f32_to_f16_clamped(float(O0[j].thread_elements()[1]) * a0);
-                    O1[j].thread_elements()[0] = (a1 == 0.0f) ? 0.0h : f32_to_f16_clamped(float(O1[j].thread_elements()[0]) * a1);
-                    O1[j].thread_elements()[1] = (a1 == 0.0f) ? 0.0h : f32_to_f16_clamped(float(O1[j].thread_elements()[1]) * a1);
-                    O2[j].thread_elements()[0] = (a2 == 0.0f) ? 0.0h : f32_to_f16_clamped(float(O2[j].thread_elements()[0]) * a2);
-                    O2[j].thread_elements()[1] = (a2 == 0.0f) ? 0.0h : f32_to_f16_clamped(float(O2[j].thread_elements()[1]) * a2);
-                    O3[j].thread_elements()[0] = (a3 == 0.0f) ? 0.0h : f32_to_f16_clamped(float(O3[j].thread_elements()[0]) * a3);
-                    O3[j].thread_elements()[1] = (a3 == 0.0f) ? 0.0h : f32_to_f16_clamped(float(O3[j].thread_elements()[1]) * a3);
-                }
-            }
-            #pragma clang loop unroll(full)
-            for (uint kk = 0; kk < 32u; kk += 8u) {
-                simdgroup_half8x8 p0, p1, p2, p3;
-                simdgroup_load(p0, &sP[rb + 0u][kk],  36);
-                simdgroup_load(p1, &sP[rb + 8u][kk],  36);
-                simdgroup_load(p2, &sP[rb + 16u][kk], 36);
-                simdgroup_load(p3, &sP[rb + 24u][kk], 36);
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < 8u; j++) {
-                    simdgroup_half8x8 vm; simdgroup_load(vm, &sKV[kk][dq * 64u + 8u * j], STR);
-                    simdgroup_multiply_accumulate(O0[j], p0, vm, O0[j]);
-                    simdgroup_multiply_accumulate(O1[j], p1, vm, O1[j]);
-                    simdgroup_multiply_accumulate(O2[j], p2, vm, O2[j]);
-                    simdgroup_multiply_accumulate(O3[j], p3, vm, O3[j]);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup); // Barrier #4
-        }
-
-        if (fn == 0u) {
-            float mg = sMg[my_r], lg = sLg[my_r], mn = max(mg, m_r);
-            float ag = (mg == -INFINITY || mn == -INFINITY) ? 0.0f : exp2(mg - mn);
-            float ac = (m_r == -INFINITY || mn == -INFINITY) ? 0.0f : exp2(m_r - mn);
-            sMg[my_r] = mn;
-            sLg[my_r] = fma(lg, ag, l_r * ac);
-            sAg[my_r] = ag;
-            sAc[my_r] = ac;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        bool is_last_chunk = (kb_c_end >= max_kv);
-        uint rb = qh * 32u;
-        uint hh = use_gqa2 ? (h0 + qh) : h0;
-        uint tb = use_gqa2 ? t0 : (t0 + rb);
-        qwen_hier_flush_qsub(O0, rb +  0u + fm, tb +  0u + fm, hh, dq, fn, first_chunk, is_last_chunk, p, gate, out, o_f32, sLg, sAg, sAc);
-        qwen_hier_flush_qsub(O1, rb +  8u + fm, tb +  8u + fm, hh, dq, fn, first_chunk, is_last_chunk, p, gate, out, o_f32, sLg, sAg, sAc);
-        qwen_hier_flush_qsub(O2, rb + 16u + fm, tb + 16u + fm, hh, dq, fn, first_chunk, is_last_chunk, p, gate, out, o_f32, sLg, sAg, sAc);
-        qwen_hier_flush_qsub(O3, rb + 24u + fm, tb + 24u + fm, hh, dq, fn, first_chunk, is_last_chunk, p, gate, out, o_f32, sLg, sAg, sAc);
-        first_chunk = false;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-}
-
-kernel void qwen_gqa_prefill_flash_hier_paged_f16_f16(
-    const device half*      q_h             [[buffer(0)]],
-    const device float*     gate            [[buffer(1)]],
-    constant KvSlabTableRO& slabs           [[buffer(2)]],
-    const device uint*      phys_page_table [[buffer(3)]],
-    device half*            out             [[buffer(4)]],
-    device float*           of32            [[buffer(5)]],
-    constant FullAttnParams& p              [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup half  sKV[32][264], sP[64][36];
-    threadgroup float sA[64], sMg[64], sLg[64], sAg[64], sAc[64];
-    qwen_gqa_prefill_flash_hier_paged_impl<16>(q_h, gate, slabs, phys_page_table, out, of32, p, tgid, tid, lane, sg,
-                                               sKV, sP, sA, sMg, sLg, sAg, sAc);
-}
-
-kernel void qwen_gqa_prefill_flash_hier_paged_q8_f16(
-    const device half*      q_h             [[buffer(0)]],
-    const device float*     gate            [[buffer(1)]],
-    constant KvSlabTableRO& slabs           [[buffer(2)]],
-    const device uint*      phys_page_table [[buffer(3)]],
-    device half*            out             [[buffer(4)]],
-    device float*           of32            [[buffer(5)]],
-    constant FullAttnParams& p              [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup half  sKV[32][264], sP[64][36];
-    threadgroup float sA[64], sMg[64], sLg[64], sAg[64], sAc[64];
-    qwen_gqa_prefill_flash_hier_paged_impl<8>(q_h, gate, slabs, phys_page_table, out, of32, p, tgid, tid, lane, sg,
-                                              sKV, sP, sA, sMg, sLg, sAg, sAc);
-}
-
-kernel void qwen_gqa_prefill_flash_hier_paged_q4_f16(
-    const device half*      q_h             [[buffer(0)]],
-    const device float*     gate            [[buffer(1)]],
-    constant KvSlabTableRO& slabs           [[buffer(2)]],
-    const device uint*      phys_page_table [[buffer(3)]],
-    device half*            out             [[buffer(4)]],
-    device float*           of32            [[buffer(5)]],
-    constant FullAttnParams& p              [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup half  sKV[32][264], sP[64][36];
-    threadgroup float sA[64], sMg[64], sLg[64], sAg[64], sAc[64];
-    qwen_gqa_prefill_flash_hier_paged_impl<4>(q_h, gate, slabs, phys_page_table, out, of32, p, tgid, tid, lane, sg,
-                                              sKV, sP, sA, sMg, sLg, sAg, sAc);
-}
-
+// (Paged Hierarchical Prefill FA-2 unified in qwen_gqa_prefill_flash_hier_unified above.)
 // (Paged Quest Bounds Builder unified in qwen_quest_build_bounds_unified above.)
 
 // ----------------------------------------------------------------------------
@@ -4545,7 +4074,8 @@ inline void qwen_gdn_recurrence_tree_hl_bf16_impl(
     }
 }
 
-kernel void qwen_gdn_recurrence_tree_hl_bf16(
+// Unified Heavy-Light tree-GDN recurrence specialized via FC_QWEN_GDN_SLOTS in {4, 7} (replaces 2 wrappers).
+kernel void qwen_gdn_recurrence_tree_hl_bf16_unified(
     const device float*       q_in        [[buffer(0)]],
     const device float*       k_in        [[buffer(1)]],
     const device float*       qkv_conv    [[buffer(2)]],
@@ -4561,32 +4091,17 @@ kernel void qwen_gdn_recurrence_tree_hl_bf16(
     uint  tid                             [[thread_index_in_threadgroup]],
     uint  lane                            [[thread_index_in_simdgroup]]
 ) {
-    // 7 * 4 * 64 * 8 = 14,336 B <= 16,384 B (TG = (32, 2, 1) -> 2 TGs/core, EXACT BF16!)
-    threadgroup ushort4 s_stack[7][4][64];
-    qwen_gdn_recurrence_tree_hl_bf16_impl<7u, 64u>(
-        q_in, k_in, qkv_conv, g_in, beta_in, state_in, y_out, p, hp, boundary_io, state_out, gid, tid, lane, s_stack);
-}
-
-kernel void qwen_gdn_recurrence_tree_hl_bf16_s4(
-    const device float*       q_in        [[buffer(0)]],
-    const device float*       k_in        [[buffer(1)]],
-    const device float*       qkv_conv    [[buffer(2)]],
-    const device float*       g_in        [[buffer(3)]],
-    const device float*       beta_in     [[buffer(4)]],
-    const device ushort*      state_in    [[buffer(5)]],
-    device float*             y_out       [[buffer(6)]],
-    constant GdnRecParams&    p           [[buffer(7)]],
-    constant TreeGdnHlParams& hp          [[buffer(8)]],
-    device ushort*            boundary_io [[buffer(9)]],
-    device ushort*            state_out   [[buffer(10)]],
-    uint3 gid                             [[thread_position_in_grid]],
-    uint  tid                             [[thread_index_in_threadgroup]],
-    uint  lane                            [[thread_index_in_simdgroup]]
-) {
-    // 4 * 4 * 128 * 8 = 16,384 B <= 16,384 B (TG = (32, 4, 1) -> 2 TGs/core = 256 thr/core, EXACT BF16!)
-    threadgroup ushort4 s_stack[4][4][128];
-    qwen_gdn_recurrence_tree_hl_bf16_impl<4u, 128u>(
-        q_in, k_in, qkv_conv, g_in, beta_in, state_in, y_out, p, hp, boundary_io, state_out, gid, tid, lane, s_stack);
+    if (FC_QWEN_GDN_SLOTS == 4u) {
+        // 4 * 4 * 128 * 8 = 16,384 B <= 16,384 B (TG = (32, 4, 1) -> 2 TGs/core = 256 thr/core, EXACT BF16!)
+        threadgroup ushort4 s_stack[4][4][128];
+        qwen_gdn_recurrence_tree_hl_bf16_impl<4u, 128u>(
+            q_in, k_in, qkv_conv, g_in, beta_in, state_in, y_out, p, hp, boundary_io, state_out, gid, tid, lane, s_stack);
+    } else {
+        // 7 * 4 * 64 * 8 = 14,336 B <= 16,384 B (TG = (32, 2, 1) -> 2 TGs/core, EXACT BF16!)
+        threadgroup ushort4 s_stack[7][4][64];
+        qwen_gdn_recurrence_tree_hl_bf16_impl<7u, 64u>(
+            q_in, k_in, qkv_conv, g_in, beta_in, state_in, y_out, p, hp, boundary_io, state_out, gid, tid, lane, s_stack);
+    }
 }
 
 // ----------------------------------------------------------------------------

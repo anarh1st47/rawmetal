@@ -561,8 +561,13 @@ bool test_prefill_flash_hier_extreme_qk(GpuCtx& g) {
     constexpr uint32_t kv_len = pos + M; // 576
     const uint32_t M_pad = ceil_div(M, 64u) * 64u;
 
-    id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_qwen38, "qwen_gqa_prefill_flash_hier_f16_f16");
-    CHECK(pso != nil, "failed to create qwen_gqa_prefill_flash_hier_f16_f16 PSO");
+    MTLFunctionConstantValues* fcv = [MTLFunctionConstantValues new];
+    uint32_t kv_bits = 16u;
+    bool kv_paged = false;
+    [fcv setConstantValue:&kv_bits  type:MTLDataTypeUInt atIndex:0];
+    [fcv setConstantValue:&kv_paged type:MTLDataTypeBool atIndex:2];
+    id<MTLComputePipelineState> pso = make_pso(g.dev, g.lib_qwen38, "qwen_gqa_prefill_flash_hier_unified", fcv);
+    CHECK(pso != nil, "failed to create qwen_gqa_prefill_flash_hier_unified PSO");
 
     // Pre-scaled Q [Hq, M_pad, 256] FP16: extreme magnitude -> Q·K reaches +/- 25,600 (would overflow FP16 QK^T
     // or produce exp2(-inf)=0 / 0*inf NaN on chunk rescale without FP32 QK^T & zero-guards!)
@@ -607,11 +612,11 @@ bool test_prefill_flash_hier_extreme_qk(GpuCtx& g) {
     [enc setComputePipelineState:pso];
     [enc setBuffer:bQ offset:0 atIndex:0];
     [enc setBuffer:bG offset:0 atIndex:1];
-    [enc setBuffer:bK offset:0 atIndex:2];
-    [enc setBuffer:bV offset:0 atIndex:3];
-    [enc setBuffer:bO offset:0 atIndex:4];
-    [enc setBuffer:bOf32 offset:0 atIndex:5];
-    [enc setBytes:&fp length:sizeof(fp) atIndex:6];
+    [enc setBuffer:bO offset:0 atIndex:2];
+    [enc setBuffer:bOf32 offset:0 atIndex:3];
+    [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+    [enc setBuffer:bK offset:0 atIndex:5];
+    [enc setBuffer:bV offset:0 atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(gqa, Hkv * (M_pad / 64u), 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc endEncoding];

@@ -1183,8 +1183,7 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
         std::memcpy([(id<MTLBuffer>)b_pwt_ contents], pos_wt.data(), pos_wt.size() * sizeof(float));
         std::memcpy([(id<MTLBuffer>)b_freqs_ contents], rot_freqs.data(), rot_freqs.size() * sizeof(float));
 
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
-        if (!cb) throw std::runtime_error("Failed to create Metal command buffer for Vision Tower");
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!enc) throw std::runtime_error("Failed to create Metal compute encoder for Vision Tower");
         auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
@@ -1312,10 +1311,7 @@ EncodedImage QwenVisionTower::run_vit(const std::vector<uint16_t>& patches_f16, 
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.error) {
-            throw std::runtime_error(std::string("Metal Vision Tower error: ") +
-                                     [[cb.error localizedDescription] UTF8String]);
-        }
+        MetalContext::check_command_buffer(cb, "Vision Tower");
         std::memcpy(result.embeddings.data(), [(id<MTLBuffer>)b_out_ contents], out_bytes);
     }
 

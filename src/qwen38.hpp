@@ -255,8 +255,6 @@ private:
     id mtp_v_cache_ = nil;        // u4 / f16 [max_seq, Hkv, head_dim]
     id mtp_k_sb_ = nil;           // half2 [max_seq, Hkv, head_dim/64] when mtp_kv_bits_ < 16
     id mtp_v_sb_ = nil;           // half2 [max_seq, Hkv, head_dim/64] when mtp_kv_bits_ < 16
-    id mtp_k_bounds_ = nil;       // half2 [max_pages, Hkv, head_dim] when sparse_kv_budget_ > 0
-    int mtp_quest_built_pages_ = 0;
     id buf_mtp_seed_hid_ = nil;   // private f32 [hidden]
     id buf_mtp_last_hid_ = nil;   // private f32 [hidden] (last target normed hidden from forward)
     id buf_mtp_verify_hid_ = nil; // private f32 [MAX_VERIFY, hidden]
@@ -381,6 +379,7 @@ private:
         uint64_t last_used_seq = 0;
         bool kv_valid = false;
         id gdn_buf = nil; // private MTLBuffer holding all linear layers' conv_state + ssm_state (+ mtp_last_hid / DFlash rings)
+        id save_cb = nil; // retained async save blit CB verified before restore so failed blits invalidate the slot
     };
     std::vector<RamSnapshot> ram_snapshots_;
     uint64_t ram_snap_seq_ = 0;
@@ -601,7 +600,6 @@ private:
     id pso_gdn_tree_wy_commit_ = nil;
     id pso_gdn_tree_wy_factor_m64_ = nil;
     id pso_gdn_tree_wy_verify_m64_ = nil;
-    id pso_gdn_norm_ = nil;
     id pso_gdn_norm_f16_ = nil;
     id pso_gdn_norm_f16_in_ = nil;
     // Unified Q-prep ([is_hier 0..1][pos_mode 0=seq,1=mrope,2=tree,3=wide])
@@ -610,13 +608,13 @@ private:
     id pso_fa_kv_prep_paged_[4] = {};
     id pso_fa_kv_prep_mtp_[3] = {};
     id pso_scatter_embeds_ = nil;
-    id pso_fa_prefill_hier_f16_ = nil;
-    id pso_fa_prefill_hier_q_f16_ = nil;
+    // Unified Hierarchical FA-2 prefill (paged target / flat MTP)
+    id pso_fa_prefill_hier_paged_ = nil;
+    id pso_fa_prefill_hier_mtp_ = nil;
     // Paged COW Radix KV utilities
     id pso_kv_copy_page_ = nil;
     id pso_kv_compact_paged_ = nil;
     id pso_kv_paged_transfer_ = nil;
-    id pso_fa_prefill_hier_paged_f16_ = nil;
     // Unified Quest bounds builders (paged target / flat MTP)
     id pso_quest_build_bounds_paged_ = nil;
     id pso_quest_build_bounds_flat_ = nil;
@@ -645,10 +643,8 @@ private:
     id pso_mtp_sample_draft_batch_ = nil;
     id pso_mtp_embed_concat_gather_f16_ = nil;
     id pso_rmsnorm_dual_scatter_f16_ = nil;
-    id pso_mtp_concat_ = nil;
     id pso_ane_pack_ = nil;
     id pso_ane_add_ = nil;
-    id pso_ane_add_norm_ = nil;
     id pso_ane_add_norm_f16_ = nil;
     id pso_ane_prep_f16_ = nil;
     id pso_ane_transpose_pack_ = nil;
@@ -713,6 +709,8 @@ private:
                            bool is_paged, int paged_layer_idx, id k_cache, id v_cache,
                            id k_sb, id v_sb, uint32_t pos_mode, bool use_tree_buf = false,
                            const void* wide_rope_params = nullptr);
+    void encode_fa_prefill_hier(id enc, const FullAttnParams& fp, bool is_paged, int paged_layer_idx,
+                                id k_cache, id v_cache, id k_sb, id v_sb);
     void encode_quest_build_bounds(id enc, const QuestParams& qp, bool is_paged,
                                    int paged_layer_idx, id k_cache, id k_sb, id k_bounds);
 

@@ -491,7 +491,6 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     pso_gdn_rec_      = ctx_.pipeline("qwen38", "qwen_gdn_recurrence");
     pso_gdn_rec_f16_  = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_f16");
     pso_gdn_rec_tree_ = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree");
-    pso_gdn_norm_     = ctx_.pipeline("qwen38", "qwen_gdn_rmsnorm_gated");
     pso_gdn_norm_f16_ = ctx_.pipeline("qwen38", "qwen_gdn_rmsnorm_gated_f16");
     pso_gdn_norm_f16_in_ = ctx_.pipeline("qwen38", "qwen_gdn_rmsnorm_gated_f16_in");
     auto make_q_prep = [&](bool hier, uint32_t pos_mode) {
@@ -503,6 +502,11 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         std::string key = "b" + std::to_string(bits) + "_p" + std::to_string(pos_mode) + (paged ? "_pg" : "_fl");
         return ctx_.pipeline_u32_constants("qwen38", "qwen_full_attn_kv_prep_unified", key,
                                            {{0u, bits}, {1u, pos_mode}}, {{2u, paged}});
+    };
+    auto make_hier_prefill = [&](uint32_t bits, bool paged) {
+        std::string key = "b" + std::to_string(bits) + (paged ? "_pg" : "_fl");
+        return ctx_.pipeline_u32_constants("qwen38", "qwen_gqa_prefill_flash_hier_unified", key,
+                                           {{0u, bits}}, {{2u, paged}});
     };
     auto make_quest_bounds = [&](uint32_t bits, bool paged) {
         std::string key = "b" + std::to_string(bits) + (paged ? "_pg" : "_fl");
@@ -523,11 +527,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
 
     {
         const uint32_t kb = static_cast<uint32_t>(kv_bits_);
-        const std::string pqs = (kv_bits_ == 16) ? "f16" : ((kv_bits_ == 8) ? "q8" : "q4");
-        pso_fa_kv_prep_paged_[0]       = make_kv_prep(kb, 0u, true);
-        pso_fa_kv_prep_paged_[1]       = make_kv_prep(kb, 1u, true);
-        pso_fa_kv_prep_paged_[2]       = make_kv_prep(kb, 2u, true);
-        pso_fa_prefill_hier_paged_f16_ = ctx_.pipeline("qwen38", "qwen_gqa_prefill_flash_hier_paged_" + pqs + "_f16");
+        pso_fa_kv_prep_paged_[0]   = make_kv_prep(kb, 0u, true);
+        pso_fa_kv_prep_paged_[1]   = make_kv_prep(kb, 1u, true);
+        pso_fa_kv_prep_paged_[2]   = make_kv_prep(kb, 2u, true);
+        pso_fa_prefill_hier_paged_ = make_hier_prefill(kb, true);
         if (sparse_kv_budget_ > 0) {
             pso_quest_build_bounds_paged_ = make_quest_bounds(kb, true);
         }
@@ -772,7 +775,6 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 } else {
                     pso_ane_pack_         = ctx_.pipeline("qwen38", "qwen_rmsnorm_ane_pack");
                     pso_ane_add_          = ctx_.pipeline("qwen38", "qwen_ane_add_output");
-                    pso_ane_add_norm_     = ctx_.pipeline("qwen38", "qwen_ane_add_and_rmsnorm");
                     pso_ane_add_norm_f16_ = ctx_.pipeline("qwen38", "qwen_ane_add_and_rmsnorm_f16");
                 }
                 if (ane_share_layers <= 0) {
@@ -1219,17 +1221,15 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         pso_mtp_embed_concat_f16_        = ctx_.pipeline("qwen38", "qwen_mtp_embed_concat_f16");
         pso_mtp_embed_concat_gather_f16_ = ctx_.pipeline("qwen38", "qwen_mtp_embed_concat_gather_f16");
         pso_rmsnorm_dual_scatter_f16_    = ctx_.pipeline("qwen38", "qwen_rmsnorm_dual_scatter_f16");
-        pso_mtp_concat_                  = ctx_.pipeline("qwen38", "qwen_mtp_concat_norm");
 
         // Lossless KV4 + 4k windowed attention for the 1-layer MTP drafter ONLY (independent of target kv_bits_!)
         mtp_kv_bits_ = (head_dim_ == 256) ? 4 : kv_bits_;
         const uint32_t mkb = static_cast<uint32_t>(mtp_kv_bits_);
-        pso_fa_kv_prep_mtp_[0] = make_kv_prep(mkb, 0u, false);
-        pso_fa_kv_prep_mtp_[1] = make_kv_prep(mkb, 1u, false);
-        pso_fa_kv_prep_mtp_[2] = make_kv_prep(mkb, 2u, false);
+        pso_fa_kv_prep_mtp_[0]    = make_kv_prep(mkb, 0u, false);
+        pso_fa_kv_prep_mtp_[1]    = make_kv_prep(mkb, 1u, false);
+        pso_fa_kv_prep_mtp_[2]    = make_kv_prep(mkb, 2u, false);
+        pso_fa_prefill_hier_mtp_  = make_hier_prefill(mkb, false);
         if (mtp_kv_bits_ < 16) {
-            std::string mqs = (mtp_kv_bits_ == 8) ? "q8" : "q4";
-            pso_fa_prefill_hier_q_f16_ = ctx_.pipeline("qwen38", "qwen_gqa_prefill_flash_hier_" + mqs + "_f16");
             if (mtp_kv_bits_ == kv_bits_) {
                 pso_mtp_unified_attn_p1_        = pso_unified_attn_p1_;
                 pso_mtp_unified_attn_p1_2d_     = pso_unified_attn_p1_2d_;
@@ -1257,7 +1257,6 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 pso_mtp_unified_attn_p2_ = pso_unified_attn_p2_;
             }
         } else {
-            pso_fa_prefill_hier_f16_        = ctx_.pipeline("qwen38", "qwen_gqa_prefill_flash_hier_f16_f16");
             pso_mtp_unified_attn_p1_        = pso_unified_attn_p1_;
             pso_mtp_unified_attn_p1_2d_     = pso_unified_attn_p1_2d_;
             pso_mtp_unified_attn_p1_2d_bq48_ = pso_unified_attn_p1_2d_bq48_;
@@ -1279,9 +1278,6 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             mtp_v_sb_ = ctx_.alloc_private(sb_sz);
             kv_bytes += 2 * sb_sz;
         }
-        // MTP uses direct 4k windowed attention (128 sink + 3968 recent) rather than Quest bounds!
-        mtp_k_bounds_ = nil;
-        mtp_quest_built_pages_ = 0;
 
         buf_mtp_seed_hid_   = ctx_.alloc_private(16ull * hidden_size_ * sizeof(float));
         buf_mtp_last_hid_   = ctx_.alloc_private(hidden_size_ * sizeof(float));
@@ -1477,14 +1473,14 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         if ((mtp_loaded_ || dflash_loaded_) && !(need_gdn_wy && !mtp_loaded_)) {
             pso_gdn_prework_lazy_     = ctx_.pipeline("qwen38", "qwen_gdn_prework_lazy");
             pso_gdn_rec_lazy_         = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_lazy");
-            pso_gdn_rec_tree_lazy_    = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree_lazy");
-            pso_gdn_rec_tree_lazy_s1_ = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree_lazy_s1");
-            pso_gdn_rec_tree_lazy_s2_ = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree_lazy_s2");
+            pso_gdn_rec_tree_lazy_    = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_lazy_unified", "s4", {{4u, 4u}});
+            pso_gdn_rec_tree_lazy_s1_ = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_lazy_unified", "s1", {{4u, 1u}});
+            pso_gdn_rec_tree_lazy_s2_ = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_lazy_unified", "s2", {{4u, 2u}});
         }
         if (dflash_loaded_ && pld_enabled_) {
             pso_gdn_prework_tree_wide_      = ctx_.pipeline("qwen38", "qwen_gdn_prework_tree_wide");
-            pso_gdn_rec_tree_hl_bf16_s4_    = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree_hl_bf16_s4");
-            pso_gdn_rec_tree_hl_bf16_       = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_tree_hl_bf16");
+            pso_gdn_rec_tree_hl_bf16_s4_    = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_hl_bf16_unified", "s4", {{4u, 4u}});
+            pso_gdn_rec_tree_hl_bf16_       = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_hl_bf16_unified", "s7", {{4u, 7u}});
             pso_gdn_prework_replay_wide_    = ctx_.pipeline("qwen38", "qwen_gdn_prework_replay_wide");
             pso_fa_q_prep_[0][3]            = make_q_prep(false, 3u);
             pso_fa_kv_prep_paged_[3]        = make_kv_prep(static_cast<uint32_t>(kv_bits_), 3u, true);
@@ -1771,7 +1767,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         kv_bytes += static_cast<size_t>(bs_vocab_) * (bs_kw * 4ull + 8ull);
 
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_lmh_build_bitscreen_];
             [enc setBuffer:(id<MTLBuffer>)lm_head_.w.buffer offset:lm_head_.w.offset atIndex:0];
@@ -1921,11 +1917,14 @@ Qwen38Model::~Qwen38Model() {
         id<MTLCommandQueue> q = (id<MTLCommandQueue>)ctx_.queue();
         if (q) {
             id<MTLCommandBuffer> drain_cb = [q commandBuffer];
-            [drain_cb commit];
-            [drain_cb waitUntilCompleted];
+            if (drain_cb) {
+                [drain_cb commit];
+                [drain_cb waitUntilCompleted];
+            }
         }
     }
     for (auto& s : ram_snapshots_) {
+        s.save_cb = nil;
         kv_pool_.release_pages(s.page_slots);
     }
     // Release ALL Metal buffer references (including keep_warm_bufs_ retaining ANE-Share hwx_bufs
@@ -2310,7 +2309,7 @@ void Qwen38Model::flush_cow_page_copies(std::vector<RadixKvPool::CowCopyOp>& cow
         }
     } guard{this, cow_ops, false};
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         encode_cow_page_copies(enc, cow_ops);
         [enc endEncoding];
@@ -2363,7 +2362,7 @@ void Qwen38Model::ensure_kv_capacity(int needed) {
                 id nkb = ctx_.alloc_private(new_kb_sz);
                 if (states_[i].k_bounds != nil && states_[i].quest_built_pages > 0) {
                     size_t copy_kb = static_cast<size_t>(states_[i].quest_built_pages) * page_kb_bytes;
-                    id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
                     [blit copyFromBuffer:(id<MTLBuffer>)states_[i].k_bounds sourceOffset:0 toBuffer:(id<MTLBuffer>)nkb destinationOffset:0 size:copy_kb];
                     [blit endEncoding];
@@ -2397,7 +2396,7 @@ void Qwen38Model::ensure_kv_capacity(int needed) {
 
             if (mtp_pos_ > 0) {
                 size_t copy_mtp = static_cast<size_t>(mtp_pos_) * mtp_row_kv_bytes;
-                id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
                 [blit copyFromBuffer:(id<MTLBuffer>)mtp_k_cache_ sourceOffset:0 toBuffer:(id<MTLBuffer>)nk destinationOffset:0 size:copy_mtp];
                 [blit copyFromBuffer:(id<MTLBuffer>)mtp_v_cache_ sourceOffset:0 toBuffer:(id<MTLBuffer>)nv destinationOffset:0 size:copy_mtp];
@@ -2429,8 +2428,6 @@ void Qwen38Model::ensure_kv_capacity(int needed) {
                 if (nksb != nil) new_res.push_back(nksb);
                 if (nvsb != nil) new_res.push_back(nvsb);
             }
-            if (mtp_k_bounds_ != nil) old_res.push_back(mtp_k_bounds_);
-            mtp_k_bounds_ = nil;
         }
     }
     kv_cap_ = new_cap;
@@ -2465,8 +2462,6 @@ void Qwen38Model::shrink_kv_capacity(int target_cap) {
             if (mtp_v_cache_ != nil)  { dead_res.push_back(mtp_v_cache_);  mtp_v_cache_ = nil; }
             if (mtp_k_sb_ != nil)     { dead_res.push_back(mtp_k_sb_);     mtp_k_sb_ = nil; }
             if (mtp_v_sb_ != nil)     { dead_res.push_back(mtp_v_sb_);     mtp_v_sb_ = nil; }
-            if (mtp_k_bounds_ != nil) { dead_res.push_back(mtp_k_bounds_); mtp_k_bounds_ = nil; }
-            mtp_quest_built_pages_ = 0;
         }
         if (!dead_res.empty()) {
             replace_resident_buffers(dead_res, {});
@@ -2515,7 +2510,6 @@ void Qwen38Model::shrink_kv_capacity(int target_cap) {
                 if (mtp_k_sb_ != nil) new_res.push_back(mtp_k_sb_);
                 if (mtp_v_sb_ != nil) new_res.push_back(mtp_v_sb_);
             }
-            mtp_quest_built_pages_ = 0;
         }
     }
     kv_cap_ = new_cap;
@@ -2526,7 +2520,7 @@ void Qwen38Model::reset() {
         ane_->drain_all_slots();
     }
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         for (int i = 0; i < num_layers_; ++i) {
             if (layers_[i].is_linear) {
@@ -2546,7 +2540,6 @@ void Qwen38Model::reset() {
                 if (vc != nil) [blit fillBuffer:vc range:NSMakeRange(0, vc.length) value:0];
             }
         }
-        mtp_quest_built_pages_ = 0;
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -3742,17 +3735,15 @@ void Qwen38Model::encode_layer_attn_only(
     id<MTLComputeCommandEncoder> enc = enc_id;
     const LayerWeights& lw = layers_[layer_idx];
     const LayerState& st = states_[layer_idx];
-    const bool use_f16 = true;
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     auto qmm = [&](const Q4Weight& w, id xb, size_t xo, id yb, size_t yo, bool add_r) {
-        if (use_f16) encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
-        else         encode_qmm_q4(enc, w, xb, xo, yb, yo, M, add_r);
+        encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
     };
 
-    // Input RMSNorm: hid_buf -> buf_normed_ (FP16 when M > 24; skipped when fused into qwen_ane_add_and_rmsnorm_f16!)
+    // Input RMSNorm: hid_buf -> buf_normed_ (FP16; skipped when fused into qwen_ane_add_and_rmsnorm_f16!)
     if (!skip_input_norm) {
         NormParams np{M, static_cast<uint32_t>(hidden_size_), rms_eps_};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_rmsnorm_f16_ : pso_rmsnorm_)];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
         [enc setBuffer:(id<MTLBuffer>)hid_buf offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)lw.input_norm.buffer offset:lw.input_norm.offset atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
@@ -3778,7 +3769,7 @@ void Qwen38Model::encode_layer_attn_only(
 
         const uint32_t M_pad = (M + 63u) & ~63u;
         const bool use_hier = (M >= HIER_MIN_M) &&
-                              use_f16 && (M <= 1024u) &&
+                              (M <= 1024u) &&
                               (head_dim_ == 256) && (start_pos >= 1024) && (num_heads_ % num_kv_heads_ == 0) &&
                               (static_cast<size_t>(M_pad) * num_heads_ * head_dim_ * 2u <= [(id<MTLBuffer>)buf_qkv_conv_ length]) &&
                               (static_cast<size_t>(M) * num_heads_ * head_dim_ * 4u <= [(id<MTLBuffer>)buf_split_o_ length]);
@@ -3789,22 +3780,12 @@ void Qwen38Model::encode_layer_attn_only(
         barrier();
 
         if (use_hier) {
-            uint32_t gqa = static_cast<uint32_t>(num_heads_ / num_kv_heads_);
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_prefill_hier_paged_f16_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)st.buf_slab_table offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)buf_split_o_ offset:0 atIndex:5];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(gqa, static_cast<uint32_t>(num_kv_heads_) * (M_pad / 64u), 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            encode_fa_prefill_hier(enc, fp, /*is_paged=*/true, layer_idx, nil, nil, nil, nil);
         } else {
             encode_unified_attn(enc, buf_q_, nil, nil, nil, nil,
                                 buf_z_, buf_attn_out_, M, start_pos, kv_len,
                                 /*is_mtp=*/false, /*is_tree=*/false, /*use_tree_buf=*/false,
-                                /*use_quest=*/false, 0u, 0u, 0u, use_f16, /*paged_layer_idx=*/layer_idx);
+                                /*use_quest=*/false, 0u, 0u, 0u, /*out_f16=*/true, /*paged_layer_idx=*/layer_idx);
         }
         barrier();
 
@@ -3836,7 +3817,7 @@ void Qwen38Model::encode_layer_attn_only(
         [enc setBytes:&qp length:sizeof(qp) atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(2u * ceil_div(lw.in_proj_a.out_dim, 8u), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    } else if (use_f16 && M > 8u && lw.in_proj_a.out_dim == lw.in_proj_b.out_dim) {
+    } else if (M > 8u && lw.in_proj_a.out_dim == lw.in_proj_b.out_dim) {
         QmmParams qp{M, lw.in_proj_a.out_dim, lw.in_proj_a.in_dim, 0u};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_q4_in_proj_ab16_f16x_];
         [enc setBuffer:(id<MTLBuffer>)lw.in_proj_a.w.buffer offset:lw.in_proj_a.w.offset atIndex:0];
@@ -3859,7 +3840,7 @@ void Qwen38Model::encode_layer_attn_only(
 
     const size_t val_f16_bytes = static_cast<size_t>(M) * lin_num_v_heads_ * lin_head_v_dim_ * sizeof(uint16_t);
     const size_t y_f16_off     = (val_f16_bytes + 255ull) & ~255ull;
-    const bool use_gdn_f16     = use_f16 && (M > 8u) &&
+    const bool use_gdn_f16     = (M > 8u) &&
                                  (lin_head_k_dim_ == 128 && lin_head_v_dim_ == 128) &&
                                  (y_f16_off + val_f16_bytes <= [(id<MTLBuffer>)buf_qkv_conv_ length]);
 
@@ -4064,7 +4045,7 @@ void Qwen38Model::encode_layer_attn_only(
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_norm_f16_in_];
             [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:y_f16_off atIndex:0];
         } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_gdn_norm_f16_ : pso_gdn_norm_)];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_norm_f16_];
             [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:0];
         }
         [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:1];
@@ -4788,14 +4769,13 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             return;
         }
-        bool use_f16 = true;
         for (int sub = 0; sub < qs_L[Lp][s]; ++sub) {
             int row0 = sub * blk;
             uint32_t sub_m = static_cast<uint32_t>(std::min(blk, m_tot - row0));
             size_t hid_off  = static_cast<size_t>(row0) * hidden_size_ * sizeof(float);
-            size_t norm_off = static_cast<size_t>(row0) * hidden_size_ * (use_f16 ? sizeof(uint16_t) : sizeof(float));
+            size_t norm_off = static_cast<size_t>(row0) * hidden_size_ * sizeof(uint16_t);
             AneAddNormParams ap{sub_m, static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(n_pieces), rms_eps_};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_ane_add_norm_f16_ : pso_ane_add_norm_)];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_ane_add_norm_f16_];
             [enc setTexture:(id<MTLTexture>)ane_->output_texture(s, sub, 0) atIndex:0];
             [enc setTexture:(id<MTLTexture>)ane_->output_texture(s, sub, n_pieces > 1 ? 1 : 0) atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)hid_bufs[s] offset:hid_off atIndex:0];
@@ -4808,9 +4788,9 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
         // Co-execution GPU tail rows already had layer (L-1) MLP added in place -> just RMSNorm them!
         if (gpu_m_L[Lp][s] > 0) {
             size_t hid_off  = static_cast<size_t>(ane_m_L[Lp][s]) * hidden_size_ * sizeof(float);
-            size_t norm_off = static_cast<size_t>(ane_m_L[Lp][s]) * hidden_size_ * (use_f16 ? sizeof(uint16_t) : sizeof(float));
+            size_t norm_off = static_cast<size_t>(ane_m_L[Lp][s]) * hidden_size_ * sizeof(uint16_t);
             NormParams np{static_cast<uint32_t>(gpu_m_L[Lp][s]), static_cast<uint32_t>(hidden_size_), rms_eps_};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_rmsnorm_f16_ : pso_rmsnorm_)];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
             [enc setBuffer:(id<MTLBuffer>)hid_bufs[s] offset:hid_off atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)lw.input_norm.buffer offset:lw.input_norm.offset atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:norm_off atIndex:2];
@@ -4831,7 +4811,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
         uint32_t has_inv1 = (inv1_buf != nil) ? 1u : 0u;
         id inv1_bind = (inv1_buf != nil) ? inv1_buf : buf_normed_;
 
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         if (wait_ev != nil && wait_val > 0ull) {
             [cb encodeWaitForEvent:wait_ev value:wait_val];
         }
@@ -5067,7 +5047,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
             }
             gdn_cancel_bak = (id<MTLBuffer>)buf_gdn_cancel_bak_;
             @autoreleasepool {
-                id<MTLCommandBuffer> bcb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                id<MTLCommandBuffer> bcb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
                 size_t boff = 0;
                 for (int k = 0; k < num_layers_; ++k) {
@@ -5095,7 +5075,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
     auto restore_gdn_from_bak = [&]() -> bool {
         if (gdn_cancel_bak == nil && pos_ > 0) return false;
         @autoreleasepool {
-            id<MTLCommandBuffer> rcb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> rcb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLBlitCommandEncoder> blit = [rcb blitCommandEncoder];
             size_t boff = 0;
             for (int k = 0; k < num_layers_; ++k) {
@@ -5235,7 +5215,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
             }
 
             // Encode & commit BOTH Half 0 and Half 1 finalize CBs with GPU-side event waits (0 CPU bubble!)
-            id<MTLCommandBuffer> cb_fin0 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb_fin0 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             if (slot_wait_val[0] > 0ull) [cb_fin0 encodeWaitForEvent:slot_ev[0] value:slot_wait_val[0]];
             {
                 id<MTLComputeCommandEncoder> enc = [cb_fin0 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -5273,7 +5253,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
             }
             [cb_fin0 commit];
 
-            id<MTLCommandBuffer> cb_fin1 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb_fin1 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             if (slot_wait_val[1] > 0ull) [cb_fin1 encodeWaitForEvent:slot_ev[1] value:slot_wait_val[1]];
             {
                 id<MTLComputeCommandEncoder> enc = [cb_fin1 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -5488,7 +5468,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
     // Overlap Half 0 finalize (L63 add + Half 0 MTP priming) on GPU WHILE L63 Half 1 is still running on ANE!
     // Half 0 buffers (buf_hidden_, output_texture(0,*)) are completely disjoint from Half 1 (ANE in-flight).
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
@@ -5562,7 +5542,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
 
     // Finalize Half 1 (L63 add + final RMSNorm + lm_head + Half 1 MTP/DFlash commit)
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
@@ -5675,6 +5655,35 @@ void Qwen38Model::encode_fa_kv_prep(
     [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, fp.M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
+void Qwen38Model::encode_fa_prefill_hier(
+    id enc_id, const FullAttnParams& fp, bool is_paged, int paged_layer_idx,
+    id k_cache, id v_cache, id k_sb, id v_sb
+) {
+    id<MTLComputeCommandEncoder> enc = enc_id;
+    const uint32_t gqa = static_cast<uint32_t>(num_heads_ / num_kv_heads_);
+    const uint32_t M_pad = (fp.M + 63u) & ~63u;
+    id pso = is_paged ? pso_fa_prefill_hier_paged_ : pso_fa_prefill_hier_mtp_;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
+    [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)buf_split_o_ offset:0 atIndex:3];
+    [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+    if (is_paged) {
+        [enc setBuffer:(id<MTLBuffer>)states_[paged_layer_idx].buf_slab_table offset:0 atIndex:9];
+        [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:10];
+    } else {
+        [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:6];
+        if (k_sb != nil) {
+            [enc setBuffer:(id<MTLBuffer>)k_sb offset:0 atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)v_sb offset:0 atIndex:8];
+        }
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(gqa, static_cast<uint32_t>(num_kv_heads_) * (M_pad / 64u), 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void Qwen38Model::encode_quest_build_bounds(
     id enc_id, const QuestParams& qp, bool is_paged, int paged_layer_idx,
     id k_cache, id k_sb, id k_bounds
@@ -5704,17 +5713,15 @@ void Qwen38Model::encode_full_attn_layer(
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     const bool is_paged = (paged_layer_idx >= 0);
-    const bool use_f16 = true;
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     auto qmm = [&](const Q4Weight& w, id xb, size_t xo, id yb, size_t yo, bool add_r) {
-        if (use_f16) encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
-        else         encode_qmm_q4(enc, w, xb, xo, yb, yo, M, add_r);
+        encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
     };
 
     // Input RMSNorm (skipped on M=2..8 when fused into previous layer's down_proj Split-K reduce!)
     if (!skip_input_norm) {
         NormParams np{M, static_cast<uint32_t>(hidden_size_), rms_eps_};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_rmsnorm_f16_ : pso_rmsnorm_)];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
         [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)lw.input_norm.buffer offset:lw.input_norm.offset atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
@@ -5751,12 +5758,11 @@ void Qwen38Model::encode_full_attn_layer(
         win_sink, win_recent
     };
 
-    const bool qkv = (k_sb != nil);
     const bool is_tree = (cur_tree_.is_tree != 0u);
     const uint32_t M_pad = (M + 63u) & ~63u;
     const bool use_hier = (!is_tree) &&
                           (M >= HIER_MIN_M) &&
-                          use_f16 && (M <= 1024u) &&
+                          (M <= 1024u) &&
                           (head_dim_ == 256) && (start_pos >= 1024) && (num_heads_ % num_kv_heads_ == 0) &&
                           (static_cast<size_t>(M_pad) * num_heads_ * head_dim_ * 2u <= [(id<MTLBuffer>)buf_qkv_conv_ length]) &&
                           (static_cast<size_t>(M) * num_heads_ * head_dim_ * 4u <= [(id<MTLBuffer>)buf_split_o_ length]);
@@ -5769,39 +5775,7 @@ void Qwen38Model::encode_full_attn_layer(
     barrier();
 
     if (use_hier) {
-        uint32_t gqa = static_cast<uint32_t>(num_heads_ / num_kv_heads_);
-        if (is_paged) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_prefill_hier_paged_f16_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)states_[paged_layer_idx].buf_slab_table offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_kv_page_table_ offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)buf_split_o_ offset:0 atIndex:5];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:6];
-        } else if (qkv) {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_prefill_hier_q_f16_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)k_sb offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)v_sb offset:0 atIndex:5];
-            [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:6];
-            [enc setBuffer:(id<MTLBuffer>)buf_split_o_ offset:0 atIndex:7];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:8];
-        } else {
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fa_prefill_hier_f16_];
-            [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)k_cache offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)v_cache offset:0 atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)buf_split_o_ offset:0 atIndex:5];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:6];
-        }
-        [enc dispatchThreadgroups:MTLSizeMake(gqa, static_cast<uint32_t>(num_kv_heads_) * (M_pad / 64u), 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        encode_fa_prefill_hier(enc, fp, is_paged, paged_layer_idx, k_cache, v_cache, k_sb, v_sb);
     } else {
         if (use_quest) {
             uint32_t recent_start_page = total_pages - QUEST_RECENT_PAGES;
@@ -5837,7 +5811,7 @@ void Qwen38Model::encode_full_attn_layer(
         encode_unified_attn(enc, buf_q_, k_cache, v_cache, k_sb, v_sb,
                             buf_z_, buf_attn_out_, M, start_pos, kv_len,
                             is_mtp, is_tree, use_tree_buf,
-                            use_quest, budget_pages, win_sink, win_sz, use_f16, paged_layer_idx);
+                            use_quest, budget_pages, win_sink, win_sz, /*out_f16=*/true, paged_layer_idx);
     }
     barrier();
 
@@ -5851,7 +5825,7 @@ void Qwen38Model::encode_full_attn_layer(
 
         // Post-attention RMSNorm
         NormParams np{M, static_cast<uint32_t>(hidden_size_), rms_eps_};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_rmsnorm_f16_ : pso_rmsnorm_)];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
         [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)pan.buffer offset:pan.offset atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
@@ -5870,15 +5844,13 @@ void Qwen38Model::encode_chunk(
 ) {
     id<MTLComputeCommandEncoder> enc = enc_id;
     uint32_t M = static_cast<uint32_t>(M_int);
-    const bool use_f16 = true;
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
     auto bind_tree = [&](uint32_t idx) {
         if (use_tree_buf) [enc setBuffer:(id<MTLBuffer>)buf_tree_params_ offset:0 atIndex:idx];
         else              [enc setBytes:&cur_tree_ length:sizeof(cur_tree_) atIndex:idx];
     };
     auto qmm = [&](const Q4Weight& w, id xb, size_t xo, id yb, size_t yo, bool add_r) {
-        if (use_f16) encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
-        else         encode_qmm_q4(enc, w, xb, xo, yb, yo, M, add_r);
+        encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
     };
 
     // 1. Embedding lookup
@@ -5979,7 +5951,7 @@ void Qwen38Model::encode_chunk(
         // Input RMSNorm (skipped when fused into previous layer's down_proj Split-K reduce!)
         if (!skip_in_norm) {
             NormParams np{M, static_cast<uint32_t>(hidden_size_), rms_eps_};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_rmsnorm_f16_ : pso_rmsnorm_)];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
             [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)lw.input_norm.buffer offset:lw.input_norm.offset atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
@@ -6009,7 +5981,7 @@ void Qwen38Model::encode_chunk(
             [enc setBytes:&qp length:sizeof(qp) atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(2u * ceil_div(lw.in_proj_a.out_dim, 8u), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (use_f16 && M > 8u && lw.in_proj_a.out_dim == lw.in_proj_b.out_dim) {
+        } else if (M > 8u && lw.in_proj_a.out_dim == lw.in_proj_b.out_dim) {
             QmmParams qp{M, lw.in_proj_a.out_dim, lw.in_proj_a.in_dim, 0u};
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_q4_in_proj_ab16_f16x_];
             [enc setBuffer:(id<MTLBuffer>)lw.in_proj_a.w.buffer offset:lw.in_proj_a.w.offset atIndex:0];
@@ -6033,7 +6005,7 @@ void Qwen38Model::encode_chunk(
         const bool is_tree = (cur_tree_.is_tree != 0u);
         const size_t val_f16_bytes = static_cast<size_t>(M) * lin_num_v_heads_ * lin_head_v_dim_ * sizeof(uint16_t);
         const size_t y_f16_off     = (val_f16_bytes + 255ull) & ~255ull;
-        const bool use_gdn_f16     = !record_gdn && !is_tree && !use_r7 && use_f16 && (M > 8u) &&
+        const bool use_gdn_f16     = !record_gdn && !is_tree && !use_r7 && (M > 8u) &&
                                      (lin_head_k_dim_ == 128 && lin_head_v_dim_ == 128) &&
                                      (y_f16_off + val_f16_bytes <= [(id<MTLBuffer>)buf_qkv_conv_ length]);
 
@@ -6345,7 +6317,7 @@ void Qwen38Model::encode_chunk(
                 [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_norm_f16_in_];
                 [enc setBuffer:(id<MTLBuffer>)buf_qkv_conv_ offset:y_f16_off atIndex:0];
             } else {
-                [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_gdn_norm_f16_ : pso_gdn_norm_)];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_gdn_norm_f16_];
                 [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:0];
             }
             [enc setBuffer:(id<MTLBuffer>)buf_z_ offset:0 atIndex:1];
@@ -6366,7 +6338,7 @@ void Qwen38Model::encode_chunk(
 
             // Post-attention RMSNorm
             NormParams np{M, static_cast<uint32_t>(hidden_size_), rms_eps_};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_rmsnorm_f16_ : pso_rmsnorm_)];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
             [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)pan.buffer offset:pan.offset atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
@@ -6653,13 +6625,11 @@ void Qwen38Model::encode_mtp_kv_prime(
     id<MTLComputeCommandEncoder> enc = enc_id;
     uint32_t M = static_cast<uint32_t>(M_int);
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
-    const bool use_f16 = true;
     auto qmm = [&](const Q4Weight& w, id xb, size_t xo, id yb, size_t yo, bool add_r) {
-        if (use_f16) encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
-        else         encode_qmm_q4(enc, w, xb, xo, yb, yo, M, add_r);
+        encode_qmm_q4_f16x(enc, w, xb, xo, yb, yo, M, add_r);
     };
 
-    if (use_f16) {
+    {
         MtpConcatParams cp{M, static_cast<uint32_t>(hidden_size_), rms_eps_, static_cast<uint32_t>(vocab_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_embed_concat_f16_];
         [enc setBuffer:(id<MTLBuffer>)embed_tokens_.w.buffer offset:embed_tokens_.w.offset atIndex:0];
@@ -6676,36 +6646,11 @@ void Qwen38Model::encode_mtp_kv_prime(
 
         encode_qmm_q4_f16x(enc, mtp_.fc, buf_mtp_concat_, 0, buf_hidden_, 0, M, false);
         barrier();
-    } else {
-        EmbedParams ep{M, static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(vocab_size_)};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_embed_];
-        [enc setBuffer:(id<MTLBuffer>)embed_tokens_.w.buffer offset:embed_tokens_.w.offset atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)embed_tokens_.s.buffer offset:embed_tokens_.s.offset atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)embed_tokens_.b.buffer offset:embed_tokens_.b.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)tok_buf offset:tok_off atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_emb_ offset:0 atIndex:4];
-        [enc setBytes:&ep length:sizeof(ep) atIndex:5];
-        [enc dispatchThreads:MTLSizeMake(hidden_size_, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        barrier();
-
-        MtpConcatParams cp{M, static_cast<uint32_t>(hidden_size_), rms_eps_, static_cast<uint32_t>(vocab_size_)};
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_concat_];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_emb_ offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)mtp_.pre_fc_norm_embedding.buffer offset:mtp_.pre_fc_norm_embedding.offset atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)mtp_.pre_fc_norm_hidden.buffer offset:mtp_.pre_fc_norm_hidden.offset atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_mtp_concat_ offset:0 atIndex:4];
-        [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        barrier();
-
-        encode_qmm_q4(enc, mtp_.fc, buf_mtp_concat_, 0, buf_hidden_, 0, M, false);
-        barrier();
     }
 
     const LayerWeights& lw = mtp_.layer;
     NormParams np{M, static_cast<uint32_t>(hidden_size_), rms_eps_};
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_f16 ? pso_rmsnorm_f16_ : pso_rmsnorm_)];
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
     [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:0 atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)lw.input_norm.buffer offset:lw.input_norm.offset atIndex:1];
     [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
@@ -6742,8 +6687,7 @@ void Qwen38Model::encode_mtp_steps(
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
     // Fused Q4 Embed + Dual Pre-FC Norm -> FP16 buf_mtp_concat_ + FP16-X mtp.fc
-    const bool use_f16_mtp = true;
-    if (use_f16_mtp) {
+    {
         MtpConcatParams cp{M, static_cast<uint32_t>(hidden_size_), rms_eps_, static_cast<uint32_t>(vocab_size_)};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_embed_concat_f16_];
         [enc setBuffer:(id<MTLBuffer>)embed_tokens_.w.buffer offset:embed_tokens_.w.offset atIndex:0];
@@ -6759,38 +6703,6 @@ void Qwen38Model::encode_mtp_steps(
         barrier();
 
         encode_qmm_q4_f16x(enc, mtp_.fc, buf_mtp_concat_, 0, buf_hidden_, 0, M, false);
-        barrier();
-    } else {
-        // 1. Embed tokens -> buf_mtp_emb_
-        {
-            EmbedParams ep{M, static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(vocab_size_)};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_embed_];
-            [enc setBuffer:(id<MTLBuffer>)embed_tokens_.w.buffer offset:embed_tokens_.w.offset atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)embed_tokens_.s.buffer offset:embed_tokens_.s.offset atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)embed_tokens_.b.buffer offset:embed_tokens_.b.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)tok_buf offset:tok_off atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_mtp_emb_ offset:0 atIndex:4];
-            [enc setBytes:&ep length:sizeof(ep) atIndex:5];
-            [enc dispatchThreads:MTLSizeMake(hidden_size_, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            barrier();
-        }
-
-        // 2. Concat pre_fc_norm_embedding(emb) + pre_fc_norm_hidden(hid) -> buf_mtp_concat_ [M, 2*D]
-        {
-            MtpConcatParams cp{M, static_cast<uint32_t>(hidden_size_), rms_eps_, static_cast<uint32_t>(vocab_size_)};
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mtp_concat_];
-            [enc setBuffer:(id<MTLBuffer>)buf_mtp_emb_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)hid_buf offset:hid_off atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)mtp_.pre_fc_norm_embedding.buffer offset:mtp_.pre_fc_norm_embedding.offset atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)mtp_.pre_fc_norm_hidden.buffer offset:mtp_.pre_fc_norm_hidden.offset atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)buf_mtp_concat_ offset:0 atIndex:4];
-            [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            barrier();
-        }
-
-        // 3. fc(concat) -> buf_hidden_ [M, D]
-        encode_qmm_q4(enc, mtp_.fc, buf_mtp_concat_, 0, buf_hidden_, 0, M, false);
         barrier();
     }
 
@@ -6829,58 +6741,20 @@ void Qwen38Model::encode_mtp_steps(
         encode_fa_kv_prep(enc, lw.k_norm, fp_kv, /*is_paged=*/false, -1,
                           mtp_k_cache_, mtp_v_cache_, mtp_k_sb_, mtp_v_sb_, 0u);
 
-        bool use_vsplit = (kv_len >= 128u && head_dim_ == 256 && (num_heads_ % num_kv_heads_ == 0));
-        bool use_gqa6   = use_vsplit && (num_heads_ == num_kv_heads_ * 6) && (kv_len >= 1024u);
-        uint32_t win_sink   = 0u;
-        uint32_t win_recent = 0u;
-        uint32_t total_pages = ceil_div(kv_len, QUEST_PAGE_SIZE);
-        uint32_t budget_pages = (sparse_kv_budget_ > 0)
-            ? std::clamp<uint32_t>(static_cast<uint32_t>(sparse_kv_budget_) / QUEST_PAGE_SIZE,
-                                   QUEST_SINK_PAGES + QUEST_RECENT_PAGES + 16u, QUEST_MAX_ACTIVE_PAGES)
-            : 0u;
-        bool use_quest = use_gqa6 && (sparse_kv_budget_ > 0) && (mtp_k_bounds_ != nil) &&
-                         (total_pages > budget_pages + 64u) && (total_pages <= QUEST_SCORE_STRIDE);
         FullAttnParams fp{
             1u, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_),
             static_cast<uint32_t>(head_dim_), static_cast<uint32_t>(rotary_dim_),
             q_pos, kv_len, rope_theta_, rms_eps_,
             1.0f / std::sqrt(static_cast<float>(head_dim_)), 1u, rope_delta_,
-            win_sink, win_recent
+            0u, 0u
         };
         encode_fa_q_prep(enc, lw.q_norm, fp, /*is_hier=*/false, 0u);
         barrier();
 
-        if (use_quest) {
-            uint32_t recent_start_page = total_pages - QUEST_RECENT_PAGES;
-            QuestParams qp{
-                kv_len, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(num_kv_heads_), 1u,
-                static_cast<uint32_t>(mtp_quest_built_pages_), recent_start_page, total_pages,
-                QUEST_SINK_PAGES, recent_start_page, budget_pages, QUEST_MAX_ACTIVE_PAGES, QUEST_SCORE_STRIDE
-            };
-            if (qp.end_page > qp.start_page) {
-                encode_quest_build_bounds(enc, qp, /*is_paged=*/false, -1, mtp_k_cache_, mtp_k_sb_, mtp_k_bounds_);
-                barrier();
-                mtp_quest_built_pages_ = static_cast<int>(qp.end_page);
-            }
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_quest_score_pages_];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)mtp_k_bounds_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_quest_scores_ offset:0 atIndex:2];
-            [enc setBytes:&qp length:sizeof(qp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            barrier();
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_quest_select_topk_];
-            [enc setBuffer:(id<MTLBuffer>)buf_quest_scores_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_quest_pages_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_quest_counts_ offset:0 atIndex:2];
-            [enc setBytes:&qp length:sizeof(qp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads_, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            barrier();
-        }
         encode_unified_attn(enc, buf_q_, mtp_k_cache_, mtp_v_cache_, mtp_k_sb_, mtp_v_sb_,
                             buf_z_, buf_attn_out_, 1u, static_cast<int>(q_pos), kv_len,
                             /*is_mtp=*/true, /*is_tree=*/false, /*use_tree_buf=*/false,
-                            use_quest, budget_pages, win_sink, win_recent, /*out_f16=*/true);
+                            /*use_quest=*/false, 0u, 0u, 0u, /*out_f16=*/true);
         barrier();
 
         encode_qmm_q4_f16x(enc, lw.o_proj, buf_attn_out_, 0, buf_hidden_, last_hid_off, 1u, true);
@@ -7333,7 +7207,7 @@ const float* Qwen38Model::forward(const int* tokens, int n_tokens, int* out_argm
         }
 
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_chunk(enc, m, pos_, is_last, is_last && (out_argmax != nullptr), false, false, 0.0f, false, df_src, df_n);
             [enc endEncoding];
@@ -7641,7 +7515,7 @@ const float* Qwen38Model::forward_multimodal(
             : (cur_rope - (pos_ + m));
 
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_chunk(enc, m, pos_, is_last, is_last && (out_argmax != nullptr), false, false, 0.0f, false, df_src, df_n);
             [enc endEncoding];
@@ -7729,7 +7603,7 @@ void Qwen38Model::flush_pending_mtp() {
         const int orig_df_commit = df_pending_commit_;
         const int orig_df_pos = df_pending_pos_;
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             if (pending_path_noncontig_ && pending_path_len_ > 0) {
                 encode_kv_compact_path(enc, pending_kv_pre_pos_, pending_path_, static_cast<int>(pending_path_len_));
@@ -7763,7 +7637,7 @@ void Qwen38Model::flush_pending_mtp() {
 
     int next_mtp_pos = mtp_pos_;
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
@@ -8071,7 +7945,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
         // Flush non-contiguous tree compaction, GDN replay, and hidden-state gather together BEFORE committing
         // KV pages so any subsequent CB error can never re-run encode_kv_compact_path on released tail slots!
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
             encode_kv_compact_path(enc, pending_kv_pre_pos_, pending_path_, static_cast<int>(pending_path_len_));
@@ -8231,7 +8105,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             const int saved_pending_replay_m = pending_replay_m_;
             const bool saved_rec_wy0 = rec_slot_used_wy_[0];
             const bool saved_rec_wy1 = rec_slot_used_wy_[1];
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_root_sync(enc, 1, -1, -1, false);
             pre_draft_mtp_pos = mtp_pos_;
@@ -8260,7 +8134,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
         const int probe1_p[3] = {-1, 0, 1};
         const int probe3_p[8] = {-1, 0, 1, 1, 0, 4, 0, 6};
         @autoreleasepool {
-            id<MTLCommandBuffer> cb1 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb1 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_root_sync(enc1, 1, tri_probe ? 4 : -1, tri_probe ? 6 : -1, true);
             pre_draft_mtp_pos = mtp_pos_;
@@ -8280,7 +8154,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             const bool saved_rec_wy1 = rec_slot_used_wy_[1];
             id<MTLCommandBuffer> cb2_pre = nil;
             if (allow_pre_cb2) {
-                cb2_pre = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                cb2_pre = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc_pre = [cb2_pre computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if (pre_tree) {
                     TreeParams dummy_tp{};
@@ -8611,7 +8485,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             const bool need_expand = (!used_pld || do_hybrid_pld) && (exp_start_d < 16);
             id<MTLCommandBuffer> cb2a = nil;
             if (need_expand) {
-                cb2a = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                cb2a = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc2a = [cb2a computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 encode_mtp_tree_expand(enc2a, parents, M, pre_draft_mtp_pos, is_greedy, draft_temp, scfg_topk, draft_top_p,
                                        cb2a_seed, skip_expand, exp_start_d, 16, exp_kv_cur, exp_kv_slot, exp_kv_mask, false, exp_hid_alias);
@@ -8658,7 +8532,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                     rec_slot_used_wy_[0] = saved_rec_wy0;
                     rec_slot_used_wy_[1] = saved_rec_wy1;
                 }
-                cb2 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                cb2 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if (!linear_fast) cur_tree_ = final_tp;
                 encode_chunk(enc2, M, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
@@ -10603,7 +10477,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
             const float df_topp = 1.0f;
 
             @autoreleasepool {
-                id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 encode_dflash_draft_step(enc, pre_pos, &ia);
                 if (df_use_1cb_ && pso_df_cand_select_ != nil) {
@@ -11057,7 +10931,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
             const uint32_t has_inv1 = (inv1_buf != nil) ? 1u : 0u;
             id inv1_bind = (inv1_buf != nil) ? inv1_buf : buf_normed_;
 
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             if (wait_ev != nil && wait_val > 0ull) {
                 [cb encodeWaitForEvent:wait_ev value:wait_val];
             }
@@ -11309,7 +11183,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
                     }
                 }
 
-                id<MTLCommandBuffer> cb_fin = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                id<MTLCommandBuffer> cb_fin = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 if (slot_wait_val[0] > 0ull) [cb_fin encodeWaitForEvent:slot_ev[0] value:slot_wait_val[0]];
                 if (slot_wait_val[1] > 0ull) [cb_fin encodeWaitForEvent:slot_ev[1] value:slot_wait_val[1]];
                 id<MTLComputeCommandEncoder> enc = [cb_fin computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -11473,7 +11347,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
                     }
                 }
                 auto twf0 = std::chrono::steady_clock::now();
-                id<MTLCommandBuffer> cb_fin = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                id<MTLCommandBuffer> cb_fin = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc = [cb_fin computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if (qs[0] > 0) encode_ane_add_half(enc, 0);
                 if (qs[1] > 0) encode_ane_add_half(enc, 1);
@@ -11515,7 +11389,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
     } else {
         // Mode A: Single-CB GPU-Only Wide-DAG (default --ane-rows 256, keeps 720 tok/s r256 prefill untouched!)
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
@@ -11623,7 +11497,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
             // Exact on-demand single-row LM-head fallback for overflowed / uncompacted rows when M > WIDE_LM_STRIPE
             auto compute_row_full_logits = [&](uint16_t row) -> const float* {
                 @autoreleasepool {
-                    id<MTLCommandBuffer> lcb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                    id<MTLCommandBuffer> lcb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                     id<MTLComputeCommandEncoder> lenc = [lcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                     const size_t x_off = static_cast<size_t>(row) * static_cast<size_t>(hidden_size_) * sizeof(uint16_t);
                     encode_qmm_q4_f16x(lenc, lm_head_, buf_normed_, x_off, buf_logits_, 0, 1u, false);
@@ -11786,7 +11660,7 @@ bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::
 
     // 6. Exact Winning-Path Commit CB: GDN Replay (48L) + Paged KV Compaction (16L) + DFlash Context Commit!
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
 
         // Gather non-contiguous winning rows of buf_df_capture_ in-place (wpr.path[j] >= j strictly increasing!)
         if (dflash_loaded_ && path_noncontig) {
@@ -12263,7 +12137,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 cpu_embed_.gather_f32(tid_ptr, 1, reinterpret_cast<float*>([(id<MTLBuffer>)buf_hidden_ contents]));
             }
 
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             bool need_pre_barrier = false;
             if (pending_sync_ && pending_replay_m_ > 0) {
@@ -12404,7 +12278,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 cpu_embed_.gather_f32(tid_ptr, verify_B, reinterpret_cast<float*>([(id<MTLBuffer>)buf_hidden_ contents]));
             }
 
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             if (df_pending_commit_ > 0) {
                 encode_dflash_context_commit(enc, 0, df_pending_commit_, df_pending_pos_);
@@ -12445,7 +12319,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
 
             // Skip 1-core GPU dflash_candidate_select inside CB #1 on use_m8_tree rounds:
             // CPU NEON computes exact bigram_dot selection + BTV-Sequoia tree in ~8-15 us right after CB #1!
-            id<MTLCommandBuffer> cb1 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb1 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_dflash_draft_step(enc1, pre_pos);
             [enc1 endEncoding];
@@ -12483,7 +12357,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                                             bool out_rec_wy[2],
                                             std::vector<int>& out_qpages) -> id<MTLCommandBuffer> {
                 restore_pre_meta();
-                id<MTLCommandBuffer> cb_c = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                id<MTLCommandBuffer> cb_c = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc2 = [cb_c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 encode_cow_page_copies(enc2, cow_ops);
                 cur_tree_ = TreeParams{};
@@ -12728,7 +12602,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 }
             } else {
                 restore_pre_meta();
-                cb2 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                cb2 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 encode_cow_page_copies(enc2, cow_ops);
                 cur_tree_ = is_linear_m8 ? TreeParams{} : final_tp;
@@ -12802,7 +12676,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
 
             const int verify_B = verify_B_cap;
             verify_K = std::max(1, verify_B - 1);
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_cow_page_copies(enc, cow_ops);
             encode_dflash_draft_step(enc, pre_pos);
@@ -12843,7 +12717,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                 }
             }
 
-            id<MTLCommandBuffer> cb1 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb1 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_dflash_draft_step(enc1, pre_pos);
             [enc1 endEncoding];
@@ -12852,7 +12726,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             const bool allow_pre_cb2 = true;
             id<MTLCommandBuffer> cb2 = nil;
             if (allow_pre_cb2) {
-                cb2 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                cb2 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 encode_cow_page_copies(enc2, cow_ops);
                 encode_chunk(enc2, verify_B, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
@@ -12897,7 +12771,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
             }
 
             if (!allow_pre_cb2) {
-                cb2 = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+                cb2 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 encode_cow_page_copies(enc2, cow_ops);
                 encode_chunk(enc2, verify_B, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
@@ -13190,7 +13064,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         // Non-contiguous M=8 tree branch won: MUST run encode_kv_compact_path() BEFORE kv_pool_.commit_tokens()
         // so speculative source pages past `pre_pos + win_len` are NOT released prior to GPU compaction!
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             if (dflash_loaded_) {
                 const size_t row_bytes = dflash_->config().target_layer_ids.size() *
                                          static_cast<size_t>(hidden_size_) * sizeof(uint16_t);
@@ -13337,7 +13211,7 @@ bool Qwen38Model::save_state_to_file(const std::string& path, const std::vector<
 
     @autoreleasepool {
         id<MTLBuffer> stage = ctx_.alloc_shared_uninit(total_state);
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         // Step 1: Compute-pack all 16 paged full-attention layers into contiguous .micache layout (100% format-compatible!)
         {
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -13410,7 +13284,7 @@ bool Qwen38Model::save_state_to_file(const std::string& path, const std::vector<
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.error) {
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
             return false;
         }
         PrefixCacheHeader hdr{};
@@ -13534,6 +13408,7 @@ void Qwen38Model::invalidate_ram_snapshots_from(int /*write_start_pos*/, int mtp
         if (!s.kv_valid) continue;
         if (mtp_write_start_pos < s.mtp_pos) {
             kv_pool_.release_pages(s.page_slots);
+            s.save_cb = nil;
             s.kv_valid = false;
         }
     }
@@ -13671,7 +13546,20 @@ bool Qwen38Model::save_ram_snapshot(const std::vector<int>& tokens,
 
     // Exact-match deduplication: refresh priority & LRU sequence in O(1) without GPU blit
     for (auto& s : ram_snapshots_) {
-        if (s.kv_valid && s.position == pos_ && s.rope_delta == rope_delta_ &&
+        if (!s.kv_valid) continue;
+        if (s.save_cb != nil) {
+            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
+            if (scb.status >= MTLCommandBufferStatusCompleted) {
+                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+                s.save_cb = nil;
+                if (!ok) {
+                    kv_pool_.release_pages(s.page_slots);
+                    s.kv_valid = false;
+                    continue;
+                }
+            }
+        }
+        if (s.position == pos_ && s.rope_delta == rope_delta_ &&
             s.tokens == tokens && s.image_hashes == image_hashes) {
             s.pin_priority = std::max(s.pin_priority, pin_priority);
             s.last_used_seq = ++ram_snap_seq_;
@@ -13727,12 +13615,13 @@ bool Qwen38Model::save_ram_snapshot(const std::vector<int>& tokens,
     }
 
     RamSnapshot& slot = ram_snapshots_[target_idx];
+    slot.save_cb = nil;
     if (slot_bytes > 0) {
         if (slot.gdn_buf == nil || [(id<MTLBuffer>)slot.gdn_buf length] < slot_bytes) {
             slot.gdn_buf = ctx_.alloc_private(slot_bytes);
         }
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             size_t off = 0;
             for (int i = 0; i < num_layers_; ++i) {
@@ -13760,7 +13649,9 @@ bool Qwen38Model::save_ram_snapshot(const std::vector<int>& tokens,
                 }
             }
             [blit endEncoding];
-            // Async commit on the serial Metal queue strictly orders all subsequent GPU work after this blit
+            // Async commit on the serial Metal queue strictly orders all subsequent GPU work after this blit;
+            // retain cb so restore_best_ram_snapshot verifies error/status and invalidates on any GPU blit fault.
+            slot.save_cb = cb;
             [cb commit];
         }
     }
@@ -13793,8 +13684,20 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
 
     int best_idx = -1;
     for (size_t i = 0; i < ram_snapshots_.size(); ++i) {
-        const RamSnapshot& s = ram_snapshots_[i];
+        RamSnapshot& s = ram_snapshots_[i];
         if (!s.kv_valid) continue;
+        if (s.save_cb != nil) {
+            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
+            if (scb.status >= MTLCommandBufferStatusCompleted) {
+                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+                s.save_cb = nil;
+                if (!ok) {
+                    kv_pool_.release_pages(s.page_slots);
+                    s.kv_valid = false;
+                    continue;
+                }
+            }
+        }
         if (s.position <= 0 || s.position >= static_cast<int>(target_tokens.size())) continue;
         if (mtp_loaded_ && s.mtp_pos > kv_cap_) continue;
         if (s.tokens.size() != static_cast<size_t>(s.position)) continue;
@@ -13829,6 +13732,17 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
     if (best_idx < 0) return 0;
 
     RamSnapshot& best = ram_snapshots_[static_cast<size_t>(best_idx)];
+    if (best.save_cb != nil) {
+        id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)best.save_cb;
+        [scb waitUntilCompleted];
+        const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+        best.save_cb = nil;
+        if (!ok) {
+            kv_pool_.release_pages(best.page_slots);
+            best.kv_valid = false;
+            return 0;
+        }
+    }
     if (ane_ && ane_->ready()) {
         ane_->drain_all_slots();
     }
@@ -13858,7 +13772,7 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
                                      ([(id<MTLBuffer>)best.gdn_buf length] >= df_ring_off + df_ring_bytes);
 
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         if (best.gdn_buf != nil) {
             size_t off = 0;
@@ -13898,14 +13812,13 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.error) {
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
             return 0;
         }
     }
 
     // Preserve Quest page min/max summaries for unchanged shared prefix pages instead of rebuilding from 0
     int preserved_quest_pages = 0;
-    int preserved_mtp_quest_pages = 0;
     if (active_img_sig_ == best.img_sig && rope_delta_ == best.rope_delta) {
         size_t common_toks = 0;
         const size_t min_toks = std::min(token_history_.size(), best.tokens.size());
@@ -13923,10 +13836,6 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
             ++p;
         }
         preserved_quest_pages = static_cast<int>(p);
-        if (mtp_loaded_) {
-            const size_t mtp_common = std::min(common_toks, static_cast<size_t>(std::max(0, best.mtp_pos)));
-            preserved_mtp_quest_pages = static_cast<int>(mtp_common / QUEST_PAGE_SIZE);
-        }
     }
 
     best.last_used_seq = ++ram_snap_seq_;
@@ -13954,7 +13863,6 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
             states_[i].quest_built_pages = std::min(states_[i].quest_built_pages, preserved_quest_pages);
         }
     }
-    mtp_quest_built_pages_ = std::min(mtp_quest_built_pages_, preserved_mtp_quest_pages);
     cur_mrope_buf_ = nil;
     cur_vis_count_ = 0;
     mtp_pos_ = mtp_loaded_ ? best.mtp_pos : 0;
@@ -14067,6 +13975,7 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
 
 void Qwen38Model::clear_ram_snapshots() {
     for (auto& s : ram_snapshots_) {
+        s.save_cb = nil;
         kv_pool_.release_pages(s.page_slots);
     }
     ram_snapshots_.clear();
@@ -14080,7 +13989,7 @@ void Qwen38Model::keep_warm() {
     // on older macOS fall back to non-blocking useResources: batch ping to defeat IOGPU 1s idle unwire.
     if (!ctx_.supports_residency_set()) {
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (!keep_warm_bufs_.empty()) {
                 std::vector<__unsafe_unretained id<MTLResource>> res;
@@ -14280,7 +14189,7 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
             base_off = 0;
         }
 
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)ctx_.queue() commandBuffer];
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
         // Step 1: Blit 48 linear GDN layers + MTP KV/hid + DFlash rings
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         size_t off = base_off;
@@ -14354,7 +14263,7 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
         }
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.error) {
+        if (cb.error || cb.status != MTLCommandBufferStatusCompleted) {
             load_cb_error = true;
         }
     }
@@ -14379,7 +14288,6 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
     pos_ = static_cast<int>(hdr.pos);
     rope_delta_ = loaded_rope_delta;
     for (int i = 0; i < num_layers_; ++i) states_[i].quest_built_pages = 0;
-    mtp_quest_built_pages_ = 0;
     cur_mrope_buf_ = nil;
     cur_vis_count_ = 0;
     mtp_pos_ = (has_mtp_payload && mtp_loaded_) ? static_cast<int>(saved_mtp_pos) : 0;
