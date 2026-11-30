@@ -18,7 +18,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-add_executable(mometal
+add_library(mometal_core STATIC
     src/safetensors.mm
     src/metal_ctx.mm
     src/ane_mlp.mm
@@ -31,17 +31,47 @@ add_executable(mometal
     src/qwen38.mm
     src/inkling2.mm
     src/server.cpp
-    src/main.mm
 )
 
-target_include_directories(mometal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(mometal_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-target_compile_definitions(mometal PRIVATE
+target_compile_definitions(mometal_core PUBLIC
     MOMETAL_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
     MOMETAL_METALLIB_DIR="${CMAKE_CURRENT_BINARY_DIR}"
 )
 
 option(MOMETAL_ENABLE_LTO "Enable ThinLTO in Release builds (AppleClang)" ON)
+
+target_compile_options(mometal_core PRIVATE
+    $<$<CONFIG:Release>:-O3>
+    $<$<CONFIG:Release,RelWithDebInfo>:-fno-math-errno>
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -Wno-unused-function
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+)
+
+if(MOMETAL_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(mometal_core PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+endif()
+
+target_link_libraries(mometal_core PUBLIC
+    "-framework Foundation"
+    "-framework Metal"
+    "-framework CoreFoundation"
+    "-framework CoreGraphics"
+    "-framework ImageIO"
+    "-framework CoreML"
+    "-framework CoreVideo"
+    "-framework IOSurface"
+)
+
+add_executable(mometal
+    src/main.mm
+)
+
+target_link_libraries(mometal PRIVATE mometal_core)
 
 target_compile_options(mometal PRIVATE
     $<$<CONFIG:Release>:-O3>
@@ -61,17 +91,6 @@ endif()
 if(APPLE)
     target_link_options(mometal PRIVATE $<$<CONFIG:Release>:-Wl,-dead_strip>)
 endif()
-
-target_link_libraries(mometal PRIVATE
-    "-framework Foundation"
-    "-framework Metal"
-    "-framework CoreFoundation"
-    "-framework CoreGraphics"
-    "-framework ImageIO"
-    "-framework CoreML"
-    "-framework CoreVideo"
-    "-framework IOSurface"
-)
 
 # Optional build-time .metallib precompilation (eliminates ~1.24 s cold shader compile when MetalToolchain is installed)
 execute_process(
@@ -179,10 +198,36 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
 endif()
 
 include(CTest)
-if(BUILD_TESTING AND EXISTS "${CMAKE_SOURCE_DIR}/tests/run_tests.sh")
-    add_test(
-        NAME wave0_regression
-        COMMAND bash "${CMAKE_SOURCE_DIR}/tests/run_tests.sh"
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    )
+if(BUILD_TESTING)
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/run_tests.sh")
+        add_test(
+            NAME wave0_regression
+            COMMAND bash "${CMAKE_SOURCE_DIR}/tests/run_tests.sh"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_e2e_synthetic.mm")
+        add_executable(test_e2e_synthetic tests/test_e2e_synthetic.mm)
+        target_link_libraries(test_e2e_synthetic PRIVATE mometal_core)
+        target_compile_options(test_e2e_synthetic PRIVATE
+            $<$<CONFIG:Release>:-O2>
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -Wno-unused-function
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+        )
+        if(MOMETAL_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(test_e2e_synthetic PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+            target_link_options(test_e2e_synthetic PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+        endif()
+        if(TARGET mometal_shaders)
+            add_dependencies(test_e2e_synthetic mometal_shaders)
+        endif()
+        add_test(
+            NAME e2e_synthetic
+            COMMAND $<TARGET_FILE:test_e2e_synthetic>
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
 endif()

@@ -202,6 +202,12 @@ std::string query_os_build() {
 }
 
 std::string resolve_pso_cache_dir() {
+    // MTLGPUDebugDevice (MTL_SHADER_VALIDATION=1) crashes inside Apple's _MTLBinaryArchive loader
+    // when opening non-validation PSO archives; disable disk binary archives under shader validation.
+    const char* sv = std::getenv("MTL_SHADER_VALIDATION");
+    if (sv && sv[0] != '\0' && std::string(sv) != "0") {
+        return "";
+    }
     const char* env_dir = std::getenv("MOMETAL_PSO_CACHE_DIR");
     if (env_dir) {
         std::string v(env_dir);
@@ -746,7 +752,8 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
     if (!cache_dir.empty() && !shader_sha16.empty()) {
         auto st = std::make_shared<BinaryArchiveState>();
         st->cache_dir = cache_dir;
-        st->prune_prefix = "pso_archive_" + gpu_slug_ + "_" + os_build_ + "_" + sanitize_slug(tag) + "_";
+        st->prune_prefix = "pso_archive_" + gpu_slug_ + "_" + os_build_ + "_" + sanitize_slug(tag) + "_" +
+                           (use_m31 ? "m31_" : "m30_");
         st->final_filename = st->prune_prefix + shader_sha16 + ".metallib";
         st->final_path = cache_dir + "/" + st->final_filename;
 
