@@ -1451,8 +1451,8 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
         const bool can_read_aned = (access(aned_root.c_str(), R_OK | X_OK) == 0);
         if (!can_read_aned) {
             std::fprintf(stderr,
-                         "[ane-share] Cannot read %s (%s). Single-copy ANE-Share requires SIP disabled + read ACL:\n"
-                         "[ane-share]   sudo chmod -R +a \"user:$USER allow list,search,readattr,readextattr,readsecurity,file_inherit,directory_inherit\" %s\n"
+                         "[ane-share] Cannot read %s (%s). Single-copy ANE-Share needs SIP disabled (check: csrutil status) AND this ACL:\n"
+                         "[ane-share]   sudo chmod -R +a \"user:$USER allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit\" %s\n"
                          "[ane-share] (GPU-only fallback works out of the box with SIP enabled.)\n",
                          aned_root.c_str(), std::strerror(errno), aned_root.c_str());
         }
@@ -1558,8 +1558,9 @@ AneShareManager::AneShareManager(MetalContext& ctx, const std::string& ane_model
                              min_hwx_sz / (1024.0 * 1024.0), max_hwx_sz / (1024.0 * 1024.0), aned_root.c_str());
                 if (saw_eacces || saw_eacces_atomic.load(std::memory_order_relaxed)) {
                     std::fprintf(stderr,
-                                 "[ane-share] Hint: hit EACCES on subdirectories/files under %s (missing file_inherit,directory_inherit ACL).\n",
-                                 aned_root.c_str());
+                                 "[ane-share] Hint: hit EACCES on subdirectories/files under %s. Check SIP (csrutil status) and re-apply the ACL with -R.\n"
+                                 "[ane-share]   Verify: head -c1 \"$(find %s -name model.hwx | head -1)\" >/dev/null; echo $?   (0 = readable)\n",
+                                 aned_root.c_str(), aned_root.c_str());
                 }
                 if (saw_double_size_hwx && !is_lut4_) {
                     std::fprintf(stderr,
