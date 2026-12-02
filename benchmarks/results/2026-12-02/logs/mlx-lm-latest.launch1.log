@@ -1,0 +1,12 @@
+~/Projects/mometal-postprep/benchmarks/engines/mlx-lm-latest/lib/python3.13/site-packages/mlx_lm/server.py:1894: UserWarning: mlx_lm.server is not recommended for production as it only implements basic security checks.
+  warnings.warn(
+2026-12-02 13:58:29,639 - INFO - Starting httpd at 127.0.0.1 on port 8099...
+127.0.0.1 - - [02/Dec/2026 13:58:29] "GET /v1/models HTTP/1.1" 200 -
+2026-12-02 13:58:30,908 - INFO - Prompt Cache: 0 sequences, 0.00 GB
+2026-12-02 13:58:30,908 - INFO - - assistant: 0 sequences, 0.00 GB
+2026-12-02 13:58:30,908 - INFO - - user: 0 sequences, 0.00 GB
+2026-12-02 13:58:30,908 - INFO - - system: 0 sequences, 0.00 GB
+127.0.0.1 - - [02/Dec/2026 13:58:30] "POST /v1/chat/completions HTTP/1.1" 200 -
+2026-12-02 13:58:31,030 - INFO - Prompt processing progress: 15/19
+2026-12-02 13:58:31,072 - INFO - Prompt processing progress: 18/19
+2026-12-02 13:58:31,112 - INFO - Prompt processing progress: 19/19

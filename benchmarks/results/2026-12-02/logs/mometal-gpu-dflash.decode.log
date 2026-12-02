@@ -1,0 +1,156 @@
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 43.8 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=270.1 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.5 ms (overlapped)
+[mometal] GPU warmup complete in 43.1 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=118.3ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=66 (cached=0[none], new=66, tools=0, stream=1, api=openai)...
+[req] prompt=66 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=442.3ms decode=89.3 tok/s spec=292/624(47%,pld=9)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 43.9 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=260.8 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.6 ms (overlapped)
+[mometal] GPU warmup complete in 43.8 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=134.3ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=54 (cached=0[none], new=54, tools=0, stream=1, api=openai)...
+[req] prompt=54 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=285.1ms decode=115.6 tok/s spec=314/478(66%,pld=3)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 43.5 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=263.0 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.5 ms (overlapped)
+[mometal] GPU warmup complete in 44.4 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=118.7ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=284 (cached=0[none], new=284, tools=0, stream=1, api=openai)...
+[req] prompt=284 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=1155.3ms decode=125.8 tok/s spec=316/466(68%,pld=35)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 44.3 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=267.5 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.6 ms (overlapped)
+[mometal] GPU warmup complete in 46.1 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=116.1ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=50 (cached=0[none], new=50, tools=0, stream=1, api=openai)...
+[req] prompt=50 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=285.9ms decode=69.2 tok/s spec=271/767(35%,pld=1)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 46.8 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=265.5 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.6 ms (overlapped)
+[mometal] GPU warmup complete in 42.0 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=117.5ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=66 (cached=0[none], new=66, tools=0, stream=1, api=openai)...
+[req] prompt=66 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=444.3ms decode=90.4 tok/s spec=293/624(47%,pld=11)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 44.8 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=266.9 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.5 ms (overlapped)
+[mometal] GPU warmup complete in 45.9 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=118.3ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=54 (cached=0[none], new=54, tools=0, stream=1, api=openai)...
+[req] prompt=54 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=286.1ms decode=115.9 tok/s spec=314/478(66%,pld=4)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 44.5 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=267.1 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.5 ms (overlapped)
+[mometal] GPU warmup complete in 43.2 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=134.8ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=284 (cached=0[none], new=284, tools=0, stream=1, api=openai)...
+[req] prompt=284 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=1166.2ms decode=125.3 tok/s spec=316/466(68%,pld=35)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 44.3 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=259.6 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.5 ms (overlapped)
+[mometal] GPU warmup complete in 44.2 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=121.1ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=50 (cached=0[none], new=50, tools=0, stream=1, api=openai)...
+[req] prompt=50 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=284.1ms decode=69.0 tok/s spec=271/767(35%,pld=1)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 45.2 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=258.5 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.6 ms (overlapped)
+[mometal] GPU warmup complete in 51.3 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=121.2ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=66 (cached=0[none], new=66, tools=0, stream=1, api=openai)...
+[req] prompt=66 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=443.9ms decode=90.4 tok/s spec=293/624(47%,pld=11)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 44.8 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=262.5 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.5 ms (overlapped)
+[mometal] GPU warmup complete in 45.8 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=115.1ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=54 (cached=0[none], new=54, tools=0, stream=1, api=openai)...
+[req] prompt=54 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=285.2ms decode=115.7 tok/s spec=314/478(66%,pld=3)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 44.5 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=267.0 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.6 ms (overlapped)
+[mometal] GPU warmup complete in 44.9 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=120.3ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=284 (cached=0[none], new=284, tools=0, stream=1, api=openai)...
+[req] prompt=284 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=1153.7ms decode=125.6 tok/s spec=316/466(68%,pld=35)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.
+[dflash] Loaded 5-layer DFlash2 drafter (block=8, win=2048, H=5120, Hq=32/8, D=128, rank=256, topk=16) | Q4=963.3 MiB (disk-cache MAP_SHARED hit) + F16=3.0 MiB (codebooks MAP_SHARED GPU+CPU 0B dirty) in 44.6 ms (12 threads)
+[mometal] GPU: Apple M4 Max (Apple9 | ~40 cores | ~546 GB/s | max working set 37.4 GB)
+[mometal] Model: qwen38 | Q4_AFFINE_G64 (MMA) + GDN-BF16 + KV8 + Vision + DFlash2(b8, 5L, a171c20a07c1bbfb) | layers=64 visits=64 | weights=15.04 GB (mmap) | cache=0.23 GB | load=261.2 ms
+[mometal] Tokenizer loaded (248077 tokens) in 1.5 ms (overlapped)
+[mometal] GPU warmup complete in 44.0 ms
+[mometal] Serving b935172e4bb5dcd0543774a34748fb92422e3027 (qwen38) on http://127.0.0.1:8099
+[req] prefill prompt=19 (cached=0[none], new=19, tools=0, stream=1, api=openai)...
+[req] prompt=19 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=1 tools=0 ttft=120.4ms decode=0.0 tok/s spec=0/2(0%,pld=0)
+[req] prefill prompt=50 (cached=0[none], new=50, tools=0, stream=1, api=openai)...
+[req] prompt=50 (cached=0[none], rest=0.0ms, vis=0.0ms, imgs=0) gen=384 tools=0 ttft=285.6ms decode=69.0 tok/s spec=271/767(35%,pld=1)
+
+[mometal] Shutting down gracefully (0 active connection(s))...
+[mometal] Shutdown complete.

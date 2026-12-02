@@ -1,0 +1,444 @@
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:39:12 Loading · mlx-community/Qwen3.8-27B-4bit
+13:39:14 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:39:15 Weights loaded in 2.30 s.
+13:39:15 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:39:15 Kernel policy for GPU family 9 with 40 cores.
+13:39:15 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:39:15 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:39:15 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:39:15 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:39:15 Warming up · 0 of 15 steps
+13:39:22 Warming up · 1 of 15 steps
+13:39:22 Warming up · 2 of 15 steps
+13:39:22 Warming up · 3 of 15 steps
+13:39:22 Warming up · 4 of 15 steps
+13:39:22 Warming up · 5 of 15 steps
+13:39:23 Warming up · 6 of 15 steps
+13:39:23 Warming up · 7 of 15 steps
+13:39:23 Warming up · 8 of 15 steps
+13:39:24 Warming up · 9 of 15 steps
+13:39:24 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 76.96 76.98 77.22 ms, the table's 77.12 ms
+13:39:24 Warming up · 10 of 15 steps
+13:39:24 Warming up · 11 of 15 steps
+13:39:24 Warming up · 12 of 15 steps
+13:39:25 Warming up · 13 of 15 steps
+13:39:25 Warming up · 14 of 15 steps
+13:39:25 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:39:26 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.9 now in 0.9 s).
+13:39:27 Warming up · 15 of 15 steps
+13:39:27 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:39:28 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:39:28 TTFT of request 1: 118.846 ms: own prefill 116.958, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 1.88792
+13:39:28 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.2 tok/s · 1.0 tok/cycle
+13:39:28 Started · request 2 · input 66 · cached 0 · effort absent → none · thinking off
+13:39:29 TTFT of request 2: 537.588 ms: own prefill 536.528, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 1.05988
+13:39:33 Done · request 2 · input 66 · cached 0 · output 384 · TTFT 0.5s · 97.1 tok/s · 4.6 tok/cycle
+13:39:33 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:39:37 Loading · mlx-community/Qwen3.8-27B-4bit
+13:39:39 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:39:40 Weights loaded in 2.30 s.
+13:39:40 Warming up · 0 of 15 steps
+13:39:40 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:39:40 Kernel policy for GPU family 9 with 40 cores.
+13:39:40 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:39:40 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:39:40 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:39:40 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:39:47 Warming up · 1 of 15 steps
+13:39:47 Warming up · 2 of 15 steps
+13:39:47 Warming up · 3 of 15 steps
+13:39:47 Warming up · 4 of 15 steps
+13:39:47 Warming up · 5 of 15 steps
+13:39:47 Warming up · 6 of 15 steps
+13:39:47 Warming up · 7 of 15 steps
+13:39:48 Warming up · 8 of 15 steps
+13:39:48 Warming up · 9 of 15 steps
+13:39:49 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 78.29 77.67 77.53 ms, the table's 77.12 ms
+13:39:49 Warming up · 10 of 15 steps
+13:39:49 Warming up · 11 of 15 steps
+13:39:49 Warming up · 12 of 15 steps
+13:39:49 Warming up · 13 of 15 steps
+13:39:50 Warming up · 14 of 15 steps
+13:39:50 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:39:51 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 37.4 now in 0.9 s).
+13:39:52 Warming up · 15 of 15 steps
+13:39:52 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:39:53 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:39:53 TTFT of request 1: 113.368 ms: own prefill 112.631, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.736875
+13:39:53 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.3 tok/s · 1.0 tok/cycle
+13:39:53 Started · request 2 · input 54 · cached 0 · effort absent → none · thinking off
+13:39:53 TTFT of request 2: 278.17 ms: own prefill 278.007, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.162749
+13:39:56 Done · request 2 · input 54 · cached 0 · output 384 · TTFT 0.3s · 130.0 tok/s · 6.2 tok/cycle
+13:39:56 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:40:01 Loading · mlx-community/Qwen3.8-27B-4bit
+13:40:02 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:40:03 Warming up · 0 of 15 steps
+13:40:03 Weights loaded in 2.30 s.
+13:40:03 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:40:03 Kernel policy for GPU family 9 with 40 cores.
+13:40:03 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:40:03 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:40:03 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:40:03 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:40:10 Warming up · 1 of 15 steps
+13:40:10 Warming up · 2 of 15 steps
+13:40:10 Warming up · 3 of 15 steps
+13:40:10 Warming up · 4 of 15 steps
+13:40:10 Warming up · 5 of 15 steps
+13:40:11 Warming up · 6 of 15 steps
+13:40:11 Warming up · 7 of 15 steps
+13:40:11 Warming up · 8 of 15 steps
+13:40:12 Warming up · 9 of 15 steps
+13:40:12 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 77.97 77.58 77.55 ms, the table's 77.12 ms
+13:40:12 Warming up · 10 of 15 steps
+13:40:12 Warming up · 11 of 15 steps
+13:40:12 Warming up · 12 of 15 steps
+13:40:13 Warming up · 13 of 15 steps
+13:40:13 Warming up · 14 of 15 steps
+13:40:13 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:40:14 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.9 now in 0.9 s).
+13:40:15 Warming up · 15 of 15 steps
+13:40:15 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:40:16 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:40:16 TTFT of request 1: 115.242 ms: own prefill 114.27, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.9725
+13:40:16 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.8 tok/s · 1.0 tok/cycle
+13:40:16 Started · request 2 · input 284 · cached 0 · effort absent → none · thinking off
+13:40:18 TTFT of request 2: 1205.11 ms: own prefill 1204.95, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.16375
+13:40:21 Done · request 2 · input 284 · cached 0 · output 384 · TTFT 1.2s · 126.3 tok/s · 6.6 tok/cycle
+13:40:21 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:40:25 Loading · mlx-community/Qwen3.8-27B-4bit
+13:40:27 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:40:27 Weights loaded in 2.33 s.
+13:40:28 Warming up · 0 of 15 steps
+13:40:27 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:40:27 Kernel policy for GPU family 9 with 40 cores.
+13:40:27 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:40:27 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:40:27 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:40:27 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:40:35 Warming up · 1 of 15 steps
+13:40:35 Warming up · 2 of 15 steps
+13:40:35 Warming up · 3 of 15 steps
+13:40:35 Warming up · 4 of 15 steps
+13:40:35 Warming up · 5 of 15 steps
+13:40:35 Warming up · 6 of 15 steps
+13:40:35 Warming up · 7 of 15 steps
+13:40:35 Warming up · 8 of 15 steps
+13:40:36 Warming up · 9 of 15 steps
+13:40:36 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 76.99 77.49 76.94 ms, the table's 77.12 ms
+13:40:36 Warming up · 10 of 15 steps
+13:40:36 Warming up · 11 of 15 steps
+13:40:37 Warming up · 12 of 15 steps
+13:40:37 Warming up · 13 of 15 steps
+13:40:37 Warming up · 14 of 15 steps
+13:40:37 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:40:38 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.3 now in 0.9 s).
+13:40:40 Warming up · 15 of 15 steps
+13:40:40 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:40:41 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:40:41 TTFT of request 1: 117.177 ms: own prefill 116.057, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 1.11988
+13:40:41 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.9 tok/s · 1.0 tok/cycle
+13:40:41 Started · request 2 · input 50 · cached 0 · effort absent → none · thinking off
+13:40:41 TTFT of request 2: 283.684 ms: own prefill 283.356, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.327375
+13:40:47 Done · request 2 · input 50 · cached 0 · output 384 · TTFT 0.3s · 70.9 tok/s · 3.4 tok/cycle
+13:40:47 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:40:51 Loading · mlx-community/Qwen3.8-27B-4bit
+13:40:52 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:40:53 Weights loaded in 2.36 s.
+13:40:53 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:40:53 Kernel policy for GPU family 9 with 40 cores.
+13:40:53 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:40:53 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:40:53 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:40:53 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:40:54 Warming up · 0 of 15 steps
+13:41:01 Warming up · 1 of 15 steps
+13:41:01 Warming up · 2 of 15 steps
+13:41:01 Warming up · 3 of 15 steps
+13:41:01 Warming up · 4 of 15 steps
+13:41:01 Warming up · 5 of 15 steps
+13:41:01 Warming up · 6 of 15 steps
+13:41:01 Warming up · 7 of 15 steps
+13:41:01 Warming up · 8 of 15 steps
+13:41:02 Warming up · 9 of 15 steps
+13:41:02 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 78.12 77.45 78.13 ms, the table's 77.12 ms
+13:41:02 Warming up · 10 of 15 steps
+13:41:02 Warming up · 11 of 15 steps
+13:41:03 Warming up · 12 of 15 steps
+13:41:03 Warming up · 13 of 15 steps
+13:41:03 Warming up · 14 of 15 steps
+13:41:03 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:41:04 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.7 now in 0.9 s).
+13:41:06 Warming up · 15 of 15 steps
+13:41:06 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:41:07 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:41:07 TTFT of request 1: 116.764 ms: own prefill 115.909, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.854959
+13:41:07 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.6 tok/s · 1.0 tok/cycle
+13:41:07 Started · request 2 · input 66 · cached 0 · effort absent → none · thinking off
+13:41:07 TTFT of request 2: 534.343 ms: own prefill 534.131, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.211583
+13:41:11 Done · request 2 · input 66 · cached 0 · output 384 · TTFT 0.5s · 96.2 tok/s · 4.6 tok/cycle
+13:41:11 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:41:15 Loading · mlx-community/Qwen3.8-27B-4bit
+13:41:17 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:41:18 Weights loaded in 2.40 s.
+13:41:18 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:41:18 Kernel policy for GPU family 9 with 40 cores.
+13:41:18 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:41:18 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:41:18 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:41:18 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:41:18 Warming up · 0 of 15 steps
+13:41:25 Warming up · 1 of 15 steps
+13:41:25 Warming up · 2 of 15 steps
+13:41:25 Warming up · 3 of 15 steps
+13:41:25 Warming up · 4 of 15 steps
+13:41:26 Warming up · 5 of 15 steps
+13:41:26 Warming up · 6 of 15 steps
+13:41:26 Warming up · 7 of 15 steps
+13:41:26 Warming up · 8 of 15 steps
+13:41:27 Warming up · 9 of 15 steps
+13:41:27 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 78.14 77.75 77.54 ms, the table's 77.12 ms
+13:41:27 Warming up · 10 of 15 steps
+13:41:27 Warming up · 11 of 15 steps
+13:41:27 Warming up · 12 of 15 steps
+13:41:28 Warming up · 13 of 15 steps
+13:41:28 Warming up · 14 of 15 steps
+13:41:28 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:41:29 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.7 now in 1.0 s).
+13:41:30 Warming up · 15 of 15 steps
+13:41:30 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:41:31 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:41:31 TTFT of request 1: 118.618 ms: own prefill 117.635, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.983
+13:41:31 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.2 tok/s · 1.0 tok/cycle
+13:41:31 Started · request 2 · input 54 · cached 0 · effort absent → none · thinking off
+13:41:32 TTFT of request 2: 280.751 ms: own prefill 280.487, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.263624
+13:41:35 Done · request 2 · input 54 · cached 0 · output 384 · TTFT 0.3s · 129.8 tok/s · 6.2 tok/cycle
+13:41:35 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:41:39 Loading · mlx-community/Qwen3.8-27B-4bit
+13:41:41 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:41:41 Weights loaded in 2.40 s.
+13:41:42 Warming up · 0 of 15 steps
+13:41:41 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:41:41 Kernel policy for GPU family 9 with 40 cores.
+13:41:41 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:41:41 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:41:41 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:41:41 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:41:49 Warming up · 1 of 15 steps
+13:41:49 Warming up · 2 of 15 steps
+13:41:49 Warming up · 3 of 15 steps
+13:41:49 Warming up · 4 of 15 steps
+13:41:49 Warming up · 5 of 15 steps
+13:41:49 Warming up · 6 of 15 steps
+13:41:49 Warming up · 7 of 15 steps
+13:41:49 Warming up · 8 of 15 steps
+13:41:50 Warming up · 9 of 15 steps
+13:41:50 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 78.08 77.87 77.78 ms, the table's 77.12 ms
+13:41:50 Warming up · 10 of 15 steps
+13:41:51 Warming up · 11 of 15 steps
+13:41:51 Warming up · 12 of 15 steps
+13:41:51 Warming up · 13 of 15 steps
+13:41:51 Warming up · 14 of 15 steps
+13:41:51 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:41:52 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.5 now in 0.9 s).
+13:41:54 Warming up · 15 of 15 steps
+13:41:54 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:41:55 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:41:55 TTFT of request 1: 115.878 ms: own prefill 114.891, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.987167
+13:41:55 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.9 tok/s · 1.0 tok/cycle
+13:41:55 Started · request 2 · input 284 · cached 0 · effort absent → none · thinking off
+13:41:56 TTFT of request 2: 1206.52 ms: own prefill 1206.31, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.209
+13:41:59 Done · request 2 · input 284 · cached 0 · output 384 · TTFT 1.2s · 125.1 tok/s · 6.5 tok/cycle
+13:41:59 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:42:03 Loading · mlx-community/Qwen3.8-27B-4bit
+13:42:05 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:42:06 Weights loaded in 2.41 s.
+13:42:06 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:42:06 Kernel policy for GPU family 9 with 40 cores.
+13:42:06 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:42:06 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:42:06 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:42:06 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:42:06 Warming up · 0 of 15 steps
+13:42:13 Warming up · 1 of 15 steps
+13:42:13 Warming up · 2 of 15 steps
+13:42:13 Warming up · 3 of 15 steps
+13:42:13 Warming up · 4 of 15 steps
+13:42:13 Warming up · 5 of 15 steps
+13:42:13 Warming up · 6 of 15 steps
+13:42:14 Warming up · 7 of 15 steps
+13:42:14 Warming up · 8 of 15 steps
+13:42:14 Warming up · 9 of 15 steps
+13:42:15 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 78.28 78.00 77.58 ms, the table's 77.12 ms
+13:42:15 Warming up · 10 of 15 steps
+13:42:15 Warming up · 11 of 15 steps
+13:42:15 Warming up · 12 of 15 steps
+13:42:16 Warming up · 13 of 15 steps
+13:42:16 Warming up · 14 of 15 steps
+13:42:16 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:42:17 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.5 now in 0.9 s).
+13:42:18 Warming up · 15 of 15 steps
+13:42:18 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:42:19 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:42:19 TTFT of request 1: 117.547 ms: own prefill 116.662, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.885251
+13:42:19 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 22.0 tok/s · 1.0 tok/cycle
+13:42:19 Started · request 2 · input 50 · cached 0 · effort absent → none · thinking off
+13:42:20 TTFT of request 2: 281.513 ms: own prefill 281.203, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.310833
+13:42:25 Done · request 2 · input 50 · cached 0 · output 384 · TTFT 0.3s · 71.2 tok/s · 3.4 tok/cycle
+13:42:25 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:42:29 Loading · mlx-community/Qwen3.8-27B-4bit
+13:42:31 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:42:32 Weights loaded in 2.46 s.
+13:42:32 Warming up · 0 of 15 steps
+13:42:32 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:42:32 Kernel policy for GPU family 9 with 40 cores.
+13:42:32 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:42:32 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:42:32 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:42:32 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:42:39 Warming up · 1 of 15 steps
+13:42:39 Warming up · 2 of 15 steps
+13:42:39 Warming up · 3 of 15 steps
+13:42:39 Warming up · 4 of 15 steps
+13:42:39 Warming up · 5 of 15 steps
+13:42:39 Warming up · 6 of 15 steps
+13:42:40 Warming up · 7 of 15 steps
+13:42:40 Warming up · 8 of 15 steps
+13:42:40 Warming up · 9 of 15 steps
+13:42:41 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 78.58 78.04 78.59 ms, the table's 77.12 ms
+13:42:41 Warming up · 10 of 15 steps
+13:42:41 Warming up · 11 of 15 steps
+13:42:41 Warming up · 12 of 15 steps
+13:42:41 Warming up · 13 of 15 steps
+13:42:42 Warming up · 14 of 15 steps
+13:42:42 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:42:43 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.3 now in 0.9 s).
+13:42:44 Warming up · 15 of 15 steps
+13:42:44 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:42:45 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:42:45 TTFT of request 1: 118.2 ms: own prefill 117.298, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.901708
+13:42:45 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 22.0 tok/s · 1.0 tok/cycle
+13:42:45 Started · request 2 · input 66 · cached 0 · effort absent → none · thinking off
+13:42:46 TTFT of request 2: 532.855 ms: own prefill 532.678, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.17625
+13:42:50 Done · request 2 · input 66 · cached 0 · output 384 · TTFT 0.5s · 96.7 tok/s · 4.6 tok/cycle
+13:42:50 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:42:54 Loading · mlx-community/Qwen3.8-27B-4bit
+13:42:56 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:42:57 Warming up · 0 of 15 steps
+13:42:56 Weights loaded in 2.48 s.
+13:42:56 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:42:56 Kernel policy for GPU family 9 with 40 cores.
+13:42:56 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:42:56 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:42:56 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:42:56 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:43:04 Warming up · 1 of 15 steps
+13:43:04 Warming up · 2 of 15 steps
+13:43:04 Warming up · 3 of 15 steps
+13:43:04 Warming up · 4 of 15 steps
+13:43:04 Warming up · 5 of 15 steps
+13:43:04 Warming up · 6 of 15 steps
+13:43:04 Warming up · 7 of 15 steps
+13:43:05 Warming up · 8 of 15 steps
+13:43:05 Warming up · 9 of 15 steps
+13:43:05 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 78.04 77.98 77.93 ms, the table's 77.12 ms
+13:43:05 Warming up · 10 of 15 steps
+13:43:06 Warming up · 11 of 15 steps
+13:43:06 Warming up · 12 of 15 steps
+13:43:06 Warming up · 13 of 15 steps
+13:43:07 Warming up · 14 of 15 steps
+13:43:07 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:43:07 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.4 now in 0.9 s).
+13:43:09 Warming up · 15 of 15 steps
+13:43:09 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:43:10 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:43:10 TTFT of request 1: 116.036 ms: own prefill 114.903, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 1.13288
+13:43:10 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.5 tok/s · 1.0 tok/cycle
+13:43:10 Started · request 2 · input 54 · cached 0 · effort absent → none · thinking off
+13:43:10 TTFT of request 2: 280.059 ms: own prefill 279.842, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.217209
+13:43:13 Done · request 2 · input 54 · cached 0 · output 384 · TTFT 0.3s · 129.9 tok/s · 6.2 tok/cycle
+13:43:13 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:43:17 Loading · mlx-community/Qwen3.8-27B-4bit
+13:43:19 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:43:20 Weights loaded in 2.49 s.
+13:43:20 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:43:20 Kernel policy for GPU family 9 with 40 cores.
+13:43:20 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:43:20 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:43:20 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:43:20 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:43:20 Warming up · 0 of 15 steps
+13:43:27 Warming up · 1 of 15 steps
+13:43:27 Warming up · 2 of 15 steps
+13:43:27 Warming up · 3 of 15 steps
+13:43:27 Warming up · 4 of 15 steps
+13:43:27 Warming up · 5 of 15 steps
+13:43:28 Warming up · 6 of 15 steps
+13:43:28 Warming up · 7 of 15 steps
+13:43:28 Warming up · 8 of 15 steps
+13:43:29 Warming up · 9 of 15 steps
+13:43:29 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 77.61 78.31 78.29 ms, the table's 77.12 ms
+13:43:29 Warming up · 10 of 15 steps
+13:43:29 Warming up · 11 of 15 steps
+13:43:29 Warming up · 12 of 15 steps
+13:43:30 Warming up · 13 of 15 steps
+13:43:30 Warming up · 14 of 15 steps
+13:43:30 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:43:31 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.3 now in 0.9 s).
+13:43:32 Warming up · 15 of 15 steps
+13:43:32 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:43:33 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:43:33 TTFT of request 1: 114.789 ms: own prefill 113.721, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 1.06758
+13:43:33 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 21.9 tok/s · 1.0 tok/cycle
+13:43:33 Started · request 2 · input 284 · cached 0 · effort absent → none · thinking off
+13:43:34 TTFT of request 2: 1207.56 ms: own prefill 1207.25, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.307042
+13:43:37 Done · request 2 · input 284 · cached 0 · output 384 · TTFT 1.2s · 126.8 tok/s · 6.6 tok/cycle
+13:43:37 Stopping · releasing engine resources
+Splash model mlx-community/Qwen3.8-27B-4bit is already installed in ~/Library/Application Support/Splash/models/.selections/0a57a0d559f0e598400b0dcf96166d26566f2a24322cdcb4f69b4b30e4edc828
+13:43:42 Loading · mlx-community/Qwen3.8-27B-4bit
+13:43:43 Chat template · patched to render later system messages in place (the original template rejects them), generation prompt 5-7 tokens
+13:43:44 Warming up · 0 of 15 steps
+13:43:44 Weights loaded in 2.49 s.
+13:43:44 Decode cycles verify the rows of the step their measured costs choose (--verify-rows auto): greedy and seeded outputs can differ from run to run.
+13:43:44 Kernel policy for GPU family 9 with 40 cores.
+13:43:44 Decode step costs of 1 lane as an earlier start measured them: 2:8:39.492375 8:8:47.177417 16:16:77.116083
+13:43:44 Decode step costs of 2 lanes as an earlier start measured them: 8:8:50.590375 16:8:81.071875 16:16:80.95875 24:16:111.49175 32:16:144.64475
+13:43:44 Decode step costs of 3 lanes as an earlier start measured them: 8:8:53.928792 16:8:85.038916 24:8:116.198875 24:16:116.433791 32:16:149.325125 48:16:211.769625
+13:43:44 Decode step costs of 4 lanes as an earlier start measured them: 8:8:58.232542 16:8:88.106041 24:8:118.987041 32:8:151.889958 32:16:152.51075 48:16:215.165917 64:16:298.679833
+13:43:51 Warming up · 1 of 15 steps
+13:43:52 Warming up · 2 of 15 steps
+13:43:52 Warming up · 3 of 15 steps
+13:43:52 Warming up · 4 of 15 steps
+13:43:52 Warming up · 5 of 15 steps
+13:43:52 Warming up · 6 of 15 steps
+13:43:52 Warming up · 7 of 15 steps
+13:43:52 Warming up · 8 of 15 steps
+13:43:53 Warming up · 9 of 15 steps
+13:43:53 Decode step costs as an earlier start measured them, checked: a step of 16 rows over 1 lane takes 77.89 77.25 77.07 ms, the table's 77.12 ms
+13:43:53 Warming up · 10 of 15 steps
+13:43:53 Warming up · 11 of 15 steps
+13:43:54 Warming up · 12 of 15 steps
+13:43:54 Warming up · 13 of 15 steps
+13:43:54 Warming up · 14 of 15 steps
+13:43:54 Setting up the Neural Engine FFN split (splash serve --disable-ane keeps the FFN on the GPU).
+13:43:55 Neural Engine FFN split at share 0.53 for chunks of 512 rows or more and 0.76 in two steps from 1024 rows, 1.3% from the GPU alone on the Neural Engine's part (set up as calibrated before, its mixer 38.6 ms a full chunk's layer, 36.4 now in 1.0 s).
+13:43:57 Warming up · 15 of 15 steps
+13:43:57 Ready · mlx-community/Qwen3.8-27B-4bit · context 64K · text only · http://127.0.0.1:8099
+13:43:57 Started · request 1 · input 19 · cached 0 · effort absent → none · thinking off
+13:43:58 TTFT of request 1: 114.478 ms: own prefill 113.325, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 1.15283
+13:43:58 Done · request 1 · input 19 · cached 0 · output 2 · TTFT 0.1s · 22.0 tok/s · 1.0 tok/cycle
+13:43:58 Started · request 2 · input 50 · cached 0 · effort absent → none · thinking off
+13:43:58 TTFT of request 2: 280.512 ms: own prefill 280.234, claim wait 0, decode 0, other prefill 0, unit wait 0, rest 0.278875
+13:44:03 Done · request 2 · input 50 · cached 0 · output 384 · TTFT 0.3s · 71.0 tok/s · 3.4 tok/cycle
+13:44:03 Stopping · releasing engine resources
