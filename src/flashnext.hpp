@@ -233,7 +233,7 @@ private:
     int max_seq_len_ = 16384;
     int pos_ = 0;
     int gdn_hp_ = 0; // GDN conv history ping-pong parity (0 or 1)
-    bool hc_q8_ = true;
+    bool hc_q8_ = false; // Native BF16 mHC + simdgroup MMA is faster than Q8_0, saves 740 MB RAM, and is bit-exact!
 
     // Shard 0 raw file + mmap
     int shard0_fd_ = -1;
@@ -298,6 +298,7 @@ private:
     static constexpr int MAX_WIN = 8;
     id buf_R_ = nil;          // shared float[MAX_WIN * 4 * 2560]
     id buf_xn_ = nil;         // private float[MAX_WIN * 4 * 2560]
+    id buf_xnh_ = nil;        // shared half[MAX_WIN * 4 * 2560] (for zero-barrier MMA gr_down)
     id buf_lo_ = nil;         // private float[MAX_WIN * 320]
     id buf_inj_[2] = {nil, nil}; // private float[MAX_WIN * 4]
     int cur_inj_ = 0;

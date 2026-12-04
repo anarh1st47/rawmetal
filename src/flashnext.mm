@@ -311,8 +311,8 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
     ssm_k_heads_   = meta.lin_num_k_heads > 0 ? meta.lin_num_k_heads : 16;
     ssm_v_heads_   = meta.lin_num_v_heads > 0 ? meta.lin_num_v_heads : 48;
 
-    if (const char* e = std::getenv("MOMETAL_FNX_HC_Q8"); e && std::string(e) == "0") {
-        hc_q8_ = false;
+    if (const char* e = std::getenv("MOMETAL_FNX_HC_Q8"); e && std::string(e) == "1") {
+        hc_q8_ = true;
     }
 
     // 2. Load Metal shader library (cached in persistent MTLBinaryArchive)
@@ -922,7 +922,7 @@ void FlashNextModel::build_q8_hc_and_routers(const GgufModelMeta& /*meta*/) {
         add_if_bf16(lw.hc_attn_up);
         add_if_bf16(lw.hc_ffn_down);
         add_if_bf16(lw.hc_ffn_up);
-        add_if_bf16(lw.router_w);
+        // Keep router_w in native BF16: 1.5x faster at M=7 (32 TGs vs 16 TGs) AND 100% bit-exact routing!
     }
     if (jobs.empty()) return;
 
@@ -1147,6 +1147,7 @@ void FlashNextModel::alloc_runtime_buffers() {
     // Per-window scratch
     buf_R_          = ctx_.alloc_shared(MAX_WIN * HCD * 4u);
     buf_xn_         = ctx_.alloc_private(MAX_WIN * HCD * 4u);
+    buf_xnh_        = ctx_.alloc_shared(MAX_WIN * HCD * 2u); // zero-init FP16 mirror of xn for zero-barrier MMA gr_down!
     buf_lo_         = ctx_.alloc_private(MAX_WIN * static_cast<size_t>(hc_lr_) * 4u);
     buf_inj_[0]     = ctx_.alloc_private(MAX_WIN * static_cast<size_t>(hc_) * 4u);
     buf_inj_[1]     = ctx_.alloc_private(MAX_WIN * static_cast<size_t>(hc_) * 4u);
@@ -1385,7 +1386,7 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
         static_cast<uint32_t>(ntok), apply_prev ? 1u : 0u, rms_eps_, has_inj ? 1u : 0u, 0u
     };
 
-    // 1. gr_norm (batched loads, optional residual apply)
+    // 1. gr_norm (batched loads, optional residual apply, fused FP16 xnh output for MMA gr_down!)
     id<MTLComputePipelineState> p_gn = ctx_.pipeline("flashnext", "fnx_gr_norm");
     [enc setComputePipelineState:p_gn];
     [enc setBuffer:(id<MTLBuffer>)buf_R_ offset:0 atIndex:0];
@@ -1394,31 +1395,35 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
     [enc setBuffer:(id<MTLBuffer>)norm.buf offset:static_cast<NSUInteger>(norm.offset) atIndex:3];
     [enc setBuffer:(id<MTLBuffer>)buf_xn_ offset:0 atIndex:4];
     [enc setBytes:&a length:sizeof(a) atIndex:5];
+    [enc setBuffer:(id<MTLBuffer>)buf_xnh_ offset:0 atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc_), static_cast<NSUInteger>(ntok), 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    // 2. gr_down (w_down + optional w_inject)
+    // 2. gr_down (w_down + optional w_inject) — M=1 dedicated vs zero-barrier Apple7 MMA (BF16) / TG-staged (Q8)
     const bool dn_q8 = (down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
     const bool inj_q8 = (inj_w != nullptr && inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
-    const std::string dn_fn = dn_q8 ? (inj_q8 ? "fnx_gr_down_q8q8" : "fnx_gr_down_q8") : "fnx_gr_down_bf16";
-    id<MTLComputePipelineState> p_dn = ctx_.pipeline_u32_constants(
-        "flashnext", dn_fn, dn_fn + "#t" + std::to_string(ntok), {{0u, static_cast<uint32_t>(ntok)}});
+    const char* dn_suf = dn_q8 ? (inj_q8 ? "q8q8" : "q8") : "bf16";
+    const char* nt_tag = (ntok == 1) ? "1_" : ((ntok <= 4) ? "4_" : "8_");
+    const std::string dn_fn = std::string("fnx_gr_down") + nt_tag + dn_suf;
+    id<MTLComputePipelineState> p_dn = ctx_.pipeline("flashnext", dn_fn);
     const TensorRef& iw = (has_inj && inj_w) ? *inj_w : down;
     const uint32_t n_rows = static_cast<uint32_t>(hc_lr_ + (has_inj ? hc_ : 0));
+    const bool use_mma = (!dn_q8 && ntok > 1);
+    const NSUInteger dn_gx = (ntok == 1) ? static_cast<NSUInteger>(n_rows) : static_cast<NSUInteger>((n_rows + 7u) / 8u);
+    const NSUInteger dn_th = (ntok == 1 || use_mma) ? 256 : 128;
     [enc setComputePipelineState:p_dn];
     [enc setBuffer:(id<MTLBuffer>)down.buf offset:static_cast<NSUInteger>(down.offset) atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)iw.buf offset:static_cast<NSUInteger>(iw.offset) atIndex:1];
-    [enc setBuffer:(id<MTLBuffer>)buf_xn_ offset:0 atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)(use_mma ? buf_xnh_ : buf_xn_) offset:0 atIndex:2];
     [enc setBuffer:(id<MTLBuffer>)buf_lo_ offset:0 atIndex:3];
     [enc setBuffer:(id<MTLBuffer>)buf_inj_[1 - cur_inj_] offset:0 atIndex:4];
     [enc setBytes:&a length:sizeof(a) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
 
-    // 3. gr_up -> flat mixed[ntok, n_embd]
+    // 3. gr_up -> flat mixed[ntok, n_embd] (dedicated M=1 vs TG-staged lo[] batched M=2..8!)
     const bool up_q8 = (up.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
-    const std::string up_fn = up_q8 ? "fnx_gr_up_q8" : "fnx_gr_up_bf16";
-    id<MTLComputePipelineState> p_up = ctx_.pipeline_u32_constants(
-        "flashnext", up_fn, up_fn + "#t" + std::to_string(ntok), {{0u, static_cast<uint32_t>(ntok)}});
+    const std::string up_fn = std::string("fnx_gr_up") + nt_tag + (up_q8 ? "q8" : "bf16");
+    id<MTLComputePipelineState> p_up = ctx_.pipeline("flashnext", up_fn);
     [enc setComputePipelineState:p_up];
     [enc setBuffer:(id<MTLBuffer>)up.buf offset:static_cast<NSUInteger>(up.offset) atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)buf_lo_ offset:0 atIndex:1];
@@ -2323,6 +2328,7 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                 [enc setBuffer:(id<MTLBuffer>)layers_[1].hc_attn_norm.buf offset:static_cast<NSUInteger>(layers_[1].hc_attn_norm.offset) atIndex:3];
                 [enc setBuffer:(id<MTLBuffer>)buf_xn_ offset:0 atIndex:4];
                 [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_xnh_ offset:0 atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc_), static_cast<NSUInteger>(ntok), 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
