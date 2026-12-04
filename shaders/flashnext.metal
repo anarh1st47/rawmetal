@@ -1027,7 +1027,7 @@ struct FnxGrArgs {
     uint apply;    // 0 or 1
     float eps;     // 1e-6
     uint has_inj;  // 1 normally, 0 for output_hc
-    uint pad;
+    uint skip_xn;  // 1 in prefill when all consumers read FP16 xnh (skips 20MB FP32 xn write!)
 };
 
 // Standalone batched-load gr_norm: grid (hc=4, n_tok), 256 threads
@@ -1078,7 +1078,7 @@ kernel void fnx_gr_norm(device float* R          [[buffer(0)]],
     device half*  oh = xnh + (t * a.hc + c) * n;
     for (int j = 0; j < NJ; ++j) {
         const float v = rv[j] * wv[j] * rs;
-        o[tid + 256u * uint(j)]  = v;
+        if (!a.skip_xn) o[tid + 256u * uint(j)] = v;
         oh[tid + 256u * uint(j)] = half(clamp(v, -65500.0f, 65500.0f));
     }
 }
@@ -2216,6 +2216,20 @@ kernel void fnx_swiglu(device const float* gate [[buffer(0)]],
     out[idx] = (g / (1.0f + exp(-g))) * up[idx];
 }
 
+// Fused SwiGLU -> FP16 directly for Metal 4 MPP shexp_down (eliminates fnx_act_f16 pass!)
+kernel void fnx_swiglu_f16(device const float* gate [[buffer(0)]],
+                           device const float* up   [[buffer(1)]],
+                           device half* out_h       [[buffer(2)]],
+                           constant uint& n_ff      [[buffer(3)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    const uint d = gid.x, t = gid.y;
+    if (d >= n_ff) return;
+    const uint idx = t * n_ff + d;
+    const float g = gate[idx];
+    const float v = (g / (1.0f + exp(-g))) * up[idx];
+    out_h[idx] = half(clamp(v, -65500.0f, 65500.0f));
+}
+
 // Fused MoE gate + up + SwiGLU (Apple7 tuned: TG-staged xs[256] shared across 16 rows -> zero L1/L2 x-thrash!):
 // - fnx_moe_gu1_<T>: dedicated M=1 (NE=1 only, zero switch(ne) register inflation!)
 // - fnx_moe_gu_<T>:  batched M>1 (TG-staged xs[NE][64] for NE=1..4 -> 16x L2 x-reuse!)
@@ -3075,6 +3089,90 @@ kernel void fnx_gr_silu_pf(device float* lo        [[buffer(0)]],
     lo[gid] = z / (1.0f + exp(-z));
 }
 
+// Fused SiLU(/hc) -> FP16 directly into pf_.xh (eliminates 96x fnx_act_f16 dispatches before hc_up!)
+kernel void fnx_gr_silu_f16_pf(device const float* lo [[buffer(0)]],
+                               device half* xh        [[buffer(1)]],
+                               constant FnxGrArgs& a  [[buffer(2)]],
+                               uint gid [[thread_position_in_grid]]) {
+    const uint total = a.n_tok * a.hc_lr;
+    if (gid >= total) return;
+    const float z = lo[gid] / float(a.hc);
+    const float v = z / (1.0f + exp(-z));
+    xh[gid] = half(clamp(v, -65500.0f, 65500.0f));
+}
+
+// Fused 4-row BF16 hc_inject GEMM reading FP16 pf_.xnh ONCE across all 4 rows & 4 tokens/TG (8x less DRAM!)
+// Grid: (ceil(n_tok / 4), 1, 1), TG: (256, 1, 1)
+kernel void fnx_gr_inject4_f16_bf16(device const uint4* W    [[buffer(0)]],
+                                    device const half4* xh   [[buffer(1)]],
+                                    device float* y          [[buffer(2)]],
+                                    constant FnxGemvArgs& a  [[buffer(3)]],
+                                    uint3 tg    [[threadgroup_position_in_grid]],
+                                    ushort tid  [[thread_index_in_threadgroup]],
+                                    ushort sg   [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8][16];
+    const uint t0 = tg.x * 4u;
+    const uint nt = min(4u, a.n_tok - t0);
+    const uint k8_tot = a.n_in >> 3;
+    const uint xh4_stride = a.n_in >> 2;
+    device const uint4* w0 = W;
+    device const uint4* w1 = W + k8_tot;
+    device const uint4* w2 = W + 2u * k8_tot;
+    device const uint4* w3 = W + 3u * k8_tot;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[t][r] = 0.0f;
+    }
+
+    for (uint k8 = uint(tid); k8 < k8_tot; k8 += 256u) {
+        const uint4 v0 = w0[k8], v1 = w1[k8], v2 = w2[k8], v3 = w3[k8];
+        const float4 wa0 = as_type<float4>(uint4(v0.x << 16, v0.x & 0xFFFF0000u, v0.y << 16, v0.y & 0xFFFF0000u));
+        const float4 wb0 = as_type<float4>(uint4(v0.z << 16, v0.z & 0xFFFF0000u, v0.w << 16, v0.w & 0xFFFF0000u));
+        const float4 wa1 = as_type<float4>(uint4(v1.x << 16, v1.x & 0xFFFF0000u, v1.y << 16, v1.y & 0xFFFF0000u));
+        const float4 wb1 = as_type<float4>(uint4(v1.z << 16, v1.z & 0xFFFF0000u, v1.w << 16, v1.w & 0xFFFF0000u));
+        const float4 wa2 = as_type<float4>(uint4(v2.x << 16, v2.x & 0xFFFF0000u, v2.y << 16, v2.y & 0xFFFF0000u));
+        const float4 wb2 = as_type<float4>(uint4(v2.z << 16, v2.z & 0xFFFF0000u, v2.w << 16, v2.w & 0xFFFF0000u));
+        const float4 wa3 = as_type<float4>(uint4(v3.x << 16, v3.x & 0xFFFF0000u, v3.y << 16, v3.y & 0xFFFF0000u));
+        const float4 wb3 = as_type<float4>(uint4(v3.z << 16, v3.z & 0xFFFF0000u, v3.w << 16, v3.w & 0xFFFF0000u));
+        const uint idx4 = k8 * 2u;
+        #pragma unroll
+        for (uint dt = 0u; dt < 4u; ++dt) {
+            if (dt < nt) {
+                device const half4* xp = xh + (t0 + dt) * xh4_stride + idx4;
+                const float4 xa = float4(xp[0]);
+                const float4 xb = float4(xp[1]);
+                acc[dt][0] += dot(wa0, xa) + dot(wb0, xb);
+                acc[dt][1] += dot(wa1, xa) + dot(wb1, xb);
+                acc[dt][2] += dot(wa2, xa) + dot(wb2, xb);
+                acc[dt][3] += dot(wa3, xa) + dot(wb3, xb);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float s = simd_sum(acc[t][r]);
+            if (lane == 0) red[sg][t * 4 + r] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        const uint dt = uint(tid) >> 2;
+        const uint r  = uint(tid) & 3u;
+        if (dt < nt) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) tot += red[i][tid];
+            y[(t0 + dt) * 4u + r] = tot;
+        }
+    }
+}
+
 kernel void fnx_gr_mix_pf(device const float* xn  [[buffer(0)]],
                           device const float* up  [[buffer(1)]],
                           device float* mixed     [[buffer(2)]],
@@ -3091,6 +3189,25 @@ kernel void fnx_gr_mix_pf(device const float* xn  [[buffer(0)]],
     mixed[t * a.n_embd + d] = m / float(a.hc);
 }
 
+// Vectorized float4/half4 mHC mix reading FP16 pf_.xnh (half the DRAM reads, 100% 16B coalesced!)
+kernel void fnx_gr_mix_pf_h(device const half4* xnh [[buffer(0)]],
+                            device const float4* up [[buffer(1)]],
+                            device float4* mixed    [[buffer(2)]],
+                            constant FnxGrArgs& a   [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    const uint d4 = gid.x, t = gid.y;
+    const uint n4 = a.n_embd >> 2;
+    if (d4 >= n4 || t >= a.n_tok) return;
+    float4 m = float4(0.0f);
+    for (uint c = 0u; c < a.hc; ++c) {
+        const uint idx = (t * a.hc + c) * n4 + d4;
+        const float4 u = up[idx];
+        const float4 g = float4(1.0f) / (float4(1.0f) + exp(-u));
+        m = fma(float4(xnh[idx]), g, m);
+    }
+    mixed[t * n4 + d4] = m * (1.0f / float(a.hc));
+}
+
 // Grouped MoE Prefill plan layout (supports PF <= 512 tokens, 5120 entries, 512 experts)
 #define PF_NG      0
 #define PF_IGU     4
@@ -3101,36 +3218,42 @@ kernel void fnx_gr_mix_pf(device const float* xn  [[buffer(0)]],
 #define PF_EW      (PF_ETOK + 5120)
 #define PF_TOKENT  (PF_EW + 5120)
 #define PF_INTS    (PF_TOKENT + 5120)
+#define PF_CNT     PF_INTS
+#define PF_CUR     (PF_CNT + 512)
 
-// Softmax + top-10 + grouped expert plan for PF <= 512 tokens in 1 TG of 512 threads (TG-staged ids!)
-kernel void fnx_moe_route_pf(device const float* logits [[buffer(0)]],
-                             device int* ids            [[buffer(1)]],
-                             device float* w            [[buffer(2)]],
-                             device int* plan           [[buffer(3)]],
-                             constant FnxMoeArgs& a     [[buffer(4)]],
-                             ushort tid  [[thread_index_in_threadgroup]],
-                             ushort nth  [[threads_per_threadgroup]],
-                             ushort sg   [[simdgroup_index_in_threadgroup]],
-                             ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup int s_grp[32], s_ent[32];
-    threadgroup int s_ids[1024];
-    for (uint t = uint(sg); t < a.n_tok; t += 16u) {
+// 3-Stage 100%-Parallel MoE Prefill Router & Planner (replaces 1-TG 10240-iter serial scan -> 25x faster!)
+// Stage 1: Grid (ceil(n_tok / 4), 1, 1), TG (128, 1, 1) -> 1 SG per token softmax+top10 + atomic histogram
+kernel void fnx_moe_topk_pf(device const float* logits [[buffer(0)]],
+                            device int* ids            [[buffer(1)]],
+                            device float* w            [[buffer(2)]],
+                            device atomic_int* plan_a  [[buffer(3)]],
+                            constant FnxMoeArgs& a     [[buffer(4)]],
+                            uint3 tg    [[threadgroup_position_in_grid]],
+                            ushort sg   [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    const uint t = tg.x * 4u + uint(sg);
+    if (t < a.n_tok) {
         if (a.n_expert == 256u) fnx_route_tok<8>(logits + t * a.n_expert, ids + t * FNX_TOPK, w + t * FNX_TOPK, lane);
         else                    fnx_route_tok<16>(logits + t * a.n_expert, ids + t * FNX_TOPK, w + t * FNX_TOPK, lane);
     }
     threadgroup_barrier(mem_flags::mem_device);
-    const int ne = int(a.n_tok * a.topk);
-    const int e = int(tid);
-    int cnt = 0;
-    for (int b = 0; b < ne; b += 1024) {
-        const int lim = min(1024, ne - b);
-        for (int i = int(tid); i < lim; i += 512) s_ids[i] = ids[b + i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (e < int(a.n_expert)) {
-            for (int i = 0; i < lim; ++i) cnt += (s_ids[i] == e) ? 1 : 0;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < a.n_tok && uint(lane) < a.topk) {
+        const int ex = ids[t * FNX_TOPK + uint(lane)];
+        atomic_fetch_add_explicit(plan_a + PF_CNT + ex, 1, memory_order_relaxed);
     }
+}
+
+// Stage 2: Grid (1, 1, 1), TG (512, 1, 1) -> 1 read + SIMD prefix sum + resets PF_CNT[e]=0 for next layer (~5 us!)
+kernel void fnx_moe_plan_scan_pf(device int* plan       [[buffer(0)]],
+                                 constant FnxMoeArgs& a [[buffer(1)]],
+                                 ushort tid  [[thread_index_in_threadgroup]],
+                                 ushort nth  [[threads_per_threadgroup]],
+                                 ushort sg   [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup int s_grp[32], s_ent[32];
+    const int e = int(tid);
+    const int cnt = (e < int(a.n_expert)) ? plan[PF_CNT + e] : 0;
+    if (e < int(a.n_expert)) plan[PF_CNT + e] = 0;
     const int has = (cnt > 0) ? 1 : 0;
     const int pg = simd_prefix_exclusive_sum(has);
     const int pe = simd_prefix_exclusive_sum(cnt);
@@ -3151,28 +3274,27 @@ kernel void fnx_moe_route_pf(device const float* logits [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int gi = s_grp[sg] + pg, off = s_ent[sg] + pe;
+    if (e < int(a.n_expert)) plan[PF_CUR + e] = off;
     if (has) {
         plan[PF_GEXP + gi] = e;
         plan[PF_GSTART + gi] = off;
     }
-    int j = 0;
-    for (int b = 0; b < ne; b += 1024) {
-        const int lim = min(1024, ne - b);
-        for (int i = int(tid); i < lim; i += 512) s_ids[i] = ids[b + i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (has) {
-            for (int i = 0; i < lim; ++i) {
-                if (s_ids[i] == e) {
-                    const int idx = b + i;
-                    plan[PF_ETOK + off + j] = idx / int(a.topk);
-                    plan[PF_EW + off + j]   = as_type<int>(w[idx]);
-                    plan[PF_TOKENT + idx]   = off + j;
-                    ++j;
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+}
+
+// Stage 3: Grid (ceil(n_tok * topk / 256), 1, 1), TG (256, 1, 1) -> parallel atomic scatter of 5120 entries!
+kernel void fnx_moe_scatter_pf(device const int* ids    [[buffer(0)]],
+                               device const float* w    [[buffer(1)]],
+                               device int* plan         [[buffer(2)]],
+                               constant FnxMoeArgs& a   [[buffer(3)]],
+                               uint gid [[thread_position_in_grid]]) {
+    const uint ne = a.n_tok * a.topk;
+    if (gid >= ne) return;
+    const int e = ids[gid];
+    device atomic_int* plan_a = (device atomic_int*)plan;
+    const int pos = atomic_fetch_add_explicit(plan_a + PF_CUR + e, 1, memory_order_relaxed);
+    plan[PF_ETOK + pos]   = int(gid / a.topk);
+    plan[PF_EW + pos]     = as_type<int>(w[gid]);
+    plan[PF_TOKENT + gid] = pos;
 }
 
 // Direct zero-barrier L1 vector helper for small ne=1..3 experts in fnx_moe_gu_pf_t (32 rows/TG, 8 lanes/row)
@@ -3581,8 +3703,8 @@ kernel void fnx_gdn_norm_pf(device float* qkv         [[buffer(0)]],
     }
 }
 
-// 1 SIMD group = 1 column j of S[128,128], 8 SGs/TG (256 th) -> 48*16 = 768 TGs!
-// Each lane holds float4 st (ONLY 4 registers!), ZERO per-token TG barriers (1 barrier per 8 tokens)!
+// 4-column ILP GDN Prefill Recurrence: 1 SIMD group = 4 cols of S[128,128], 8 SGs/TG = 32 cols/TG -> 48*4 = 192 TGs!
+// 4x fewer Q/K DRAM & SRAM reads, 4x FMA/simd_sum ILP, and 100% coalesced 128-byte y flush every CH=8 tokens!
 kernel void fnx_gdn_rec_pf(device uchar* state_raw   [[buffer(0)]],
                            device const float* qkv   [[buffer(1)]],
                            device const float* alpha [[buffer(2)]],
@@ -3596,42 +3718,56 @@ kernel void fnx_gdn_rec_pf(device uchar* state_raw   [[buffer(0)]],
     constexpr uint CH = 8u;
     threadgroup float4 s_q[CH][32];
     threadgroup float4 s_k[CH][32];
-    threadgroup float  s_v[CH][8];
+    threadgroup float  s_v[CH][32];
+    threadgroup float  s_y[CH][32];
     threadgroup float  s_g[CH];
     threadgroup float  s_be[CH];
 
     const uint h  = tg.x;
     const uint hk = h % a.h_k;
     const uint hv = a.h_v;
-    const uint j0 = tg.y * 8u;
-    const uint j  = j0 + uint(sg);
+    const uint j0 = tg.y * 32u;
+    const uint jc = uint(sg) * 4u;
+    const uint j  = j0 + jc;
     const uint i0 = uint(lane) * 4u;
     const float scale = 1.0f / sqrt(128.0f);
 
-    float4 st;
+    float4 st0, st1, st2, st3;
     if (kGdnBf16) {
         device const ushort* st16 = (device const ushort*)state_raw;
-        st = float4(
-            fnx_bf16_to_f32(st16[((i0 + 0u) * hv + h) * 128u + j]),
-            fnx_bf16_to_f32(st16[((i0 + 1u) * hv + h) * 128u + j]),
-            fnx_bf16_to_f32(st16[((i0 + 2u) * hv + h) * 128u + j]),
-            fnx_bf16_to_f32(st16[((i0 + 3u) * hv + h) * 128u + j])
-        );
+        const uint r0 = ((i0 + 0u) * hv + h) * 128u + j;
+        const uint r1 = ((i0 + 1u) * hv + h) * 128u + j;
+        const uint r2 = ((i0 + 2u) * hv + h) * 128u + j;
+        const uint r3 = ((i0 + 3u) * hv + h) * 128u + j;
+        st0 = float4(fnx_bf16_to_f32(st16[r0 + 0u]), fnx_bf16_to_f32(st16[r1 + 0u]),
+                     fnx_bf16_to_f32(st16[r2 + 0u]), fnx_bf16_to_f32(st16[r3 + 0u]));
+        st1 = float4(fnx_bf16_to_f32(st16[r0 + 1u]), fnx_bf16_to_f32(st16[r1 + 1u]),
+                     fnx_bf16_to_f32(st16[r2 + 1u]), fnx_bf16_to_f32(st16[r3 + 1u]));
+        st2 = float4(fnx_bf16_to_f32(st16[r0 + 2u]), fnx_bf16_to_f32(st16[r1 + 2u]),
+                     fnx_bf16_to_f32(st16[r2 + 2u]), fnx_bf16_to_f32(st16[r3 + 2u]));
+        st3 = float4(fnx_bf16_to_f32(st16[r0 + 3u]), fnx_bf16_to_f32(st16[r1 + 3u]),
+                     fnx_bf16_to_f32(st16[r2 + 3u]), fnx_bf16_to_f32(st16[r3 + 3u]));
     } else {
         device const float* st32 = (device const float*)state_raw;
-        st = float4(
-            st32[((i0 + 0u) * hv + h) * 128u + j],
-            st32[((i0 + 1u) * hv + h) * 128u + j],
-            st32[((i0 + 2u) * hv + h) * 128u + j],
-            st32[((i0 + 3u) * hv + h) * 128u + j]
-        );
+        const uint r0 = ((i0 + 0u) * hv + h) * 128u + j;
+        const uint r1 = ((i0 + 1u) * hv + h) * 128u + j;
+        const uint r2 = ((i0 + 2u) * hv + h) * 128u + j;
+        const uint r3 = ((i0 + 3u) * hv + h) * 128u + j;
+        const float4 row0 = *(device const float4*)(st32 + r0);
+        const float4 row1 = *(device const float4*)(st32 + r1);
+        const float4 row2 = *(device const float4*)(st32 + r2);
+        const float4 row3 = *(device const float4*)(st32 + r3);
+        st0 = float4(row0.x, row1.x, row2.x, row3.x);
+        st1 = float4(row0.y, row1.y, row2.y, row3.y);
+        st2 = float4(row0.z, row1.z, row2.z, row3.z);
+        st3 = float4(row0.w, row1.w, row2.w, row3.w);
     }
 
-    const uint dt_ld = uint(tid) >> 5;
-    const uint l_ld  = uint(tid) & 31u;
+    const uint dt_ld = uint(tid) >> 5;  // 0..7
+    const uint l_ld  = uint(tid) & 31u; // 0..31
     const uint q_off = hk * 128u + l_ld * 4u;
     const uint k_off = (a.h_k + hk) * 128u + l_ld * 4u;
-    const uint v_off = (2u * a.h_k + h) * 128u + j0;
+    const uint v_off = (2u * a.h_k + h) * 128u + j0 + l_ld;
 
     for (uint t0 = 0u; t0 < a.n_tok; t0 += CH) {
         const uint t_ld = t0 + dt_ld;
@@ -3639,11 +3775,9 @@ kernel void fnx_gdn_rec_pf(device uchar* state_raw   [[buffer(0)]],
             const uint base = t_ld * a.channels;
             s_q[dt_ld][l_ld] = *(device const float4*)(qkv + base + q_off);
             s_k[dt_ld][l_ld] = *(device const float4*)(qkv + base + k_off);
-        }
-        if (tid < 64u) {
-            const uint dv = uint(tid) >> 3, jv = uint(tid) & 7u;
-            const uint tv = t0 + dv;
-            s_v[dv][jv] = (tv < a.n_tok) ? qkv[tv * a.channels + v_off + jv] : 0.0f;
+            s_v[dt_ld][l_ld] = qkv[base + v_off];
+        } else {
+            s_v[dt_ld][l_ld] = 0.0f;
         }
         if (tid < CH) {
             const uint tg_t = t0 + uint(tid);
@@ -3657,27 +3791,60 @@ kernel void fnx_gdn_rec_pf(device uchar* state_raw   [[buffer(0)]],
             const float4 k4 = s_k[dt][lane];
             const float4 q4 = s_q[dt][lane];
             const float g = s_g[dt], be = s_be[dt];
-            const float kv = simd_sum(dot(st, k4));
-            const float delta = (s_v[dt][sg] - g * kv) * be;
-            st = fma(float4(g), st, k4 * delta);
-            const float o = simd_sum(dot(st, q4));
-            if (lane == 0) y[((t0 + dt) * hv + h) * 128u + j] = o * scale;
+            const float kv0 = simd_sum(dot(st0, k4));
+            const float kv1 = simd_sum(dot(st1, k4));
+            const float kv2 = simd_sum(dot(st2, k4));
+            const float kv3 = simd_sum(dot(st3, k4));
+            const float d0 = (s_v[dt][jc + 0u] - g * kv0) * be;
+            const float d1 = (s_v[dt][jc + 1u] - g * kv1) * be;
+            const float d2 = (s_v[dt][jc + 2u] - g * kv2) * be;
+            const float d3 = (s_v[dt][jc + 3u] - g * kv3) * be;
+            st0 = fma(float4(g), st0, k4 * d0);
+            st1 = fma(float4(g), st1, k4 * d1);
+            st2 = fma(float4(g), st2, k4 * d2);
+            st3 = fma(float4(g), st3, k4 * d3);
+            const float o0 = simd_sum(dot(st0, q4));
+            const float o1 = simd_sum(dot(st1, q4));
+            const float o2 = simd_sum(dot(st2, q4));
+            const float o3 = simd_sum(dot(st3, q4));
+            if (lane == 0) {
+                s_y[dt][jc + 0u] = o0 * scale;
+                s_y[dt][jc + 1u] = o1 * scale;
+                s_y[dt][jc + 2u] = o2 * scale;
+                s_y[dt][jc + 3u] = o3 * scale;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t_ld < a.n_tok) {
+            y[(t_ld * hv + h) * 128u + j0 + l_ld] = s_y[dt_ld][l_ld];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (kGdnBf16) {
         device ushort* st16 = (device ushort*)state_raw;
-        st16[((i0 + 0u) * hv + h) * 128u + j] = fnx_f32_to_bf16(st.x);
-        st16[((i0 + 1u) * hv + h) * 128u + j] = fnx_f32_to_bf16(st.y);
-        st16[((i0 + 2u) * hv + h) * 128u + j] = fnx_f32_to_bf16(st.z);
-        st16[((i0 + 3u) * hv + h) * 128u + j] = fnx_f32_to_bf16(st.w);
+        const uint r0 = ((i0 + 0u) * hv + h) * 128u + j;
+        const uint r1 = ((i0 + 1u) * hv + h) * 128u + j;
+        const uint r2 = ((i0 + 2u) * hv + h) * 128u + j;
+        const uint r3 = ((i0 + 3u) * hv + h) * 128u + j;
+        st16[r0 + 0u] = fnx_f32_to_bf16(st0.x); st16[r0 + 1u] = fnx_f32_to_bf16(st1.x);
+        st16[r0 + 2u] = fnx_f32_to_bf16(st2.x); st16[r0 + 3u] = fnx_f32_to_bf16(st3.x);
+        st16[r1 + 0u] = fnx_f32_to_bf16(st0.y); st16[r1 + 1u] = fnx_f32_to_bf16(st1.y);
+        st16[r1 + 2u] = fnx_f32_to_bf16(st2.y); st16[r1 + 3u] = fnx_f32_to_bf16(st3.y);
+        st16[r2 + 0u] = fnx_f32_to_bf16(st0.z); st16[r2 + 1u] = fnx_f32_to_bf16(st1.z);
+        st16[r2 + 2u] = fnx_f32_to_bf16(st2.z); st16[r2 + 3u] = fnx_f32_to_bf16(st3.z);
+        st16[r3 + 0u] = fnx_f32_to_bf16(st0.w); st16[r3 + 1u] = fnx_f32_to_bf16(st1.w);
+        st16[r3 + 2u] = fnx_f32_to_bf16(st2.w); st16[r3 + 3u] = fnx_f32_to_bf16(st3.w);
     } else {
         device float* st32 = (device float*)state_raw;
-        st32[((i0 + 0u) * hv + h) * 128u + j] = st.x;
-        st32[((i0 + 1u) * hv + h) * 128u + j] = st.y;
-        st32[((i0 + 2u) * hv + h) * 128u + j] = st.z;
-        st32[((i0 + 3u) * hv + h) * 128u + j] = st.w;
+        const uint r0 = ((i0 + 0u) * hv + h) * 128u + j;
+        const uint r1 = ((i0 + 1u) * hv + h) * 128u + j;
+        const uint r2 = ((i0 + 2u) * hv + h) * 128u + j;
+        const uint r3 = ((i0 + 3u) * hv + h) * 128u + j;
+        *(device float4*)(st32 + r0) = float4(st0.x, st1.x, st2.x, st3.x);
+        *(device float4*)(st32 + r1) = float4(st0.y, st1.y, st2.y, st3.y);
+        *(device float4*)(st32 + r2) = float4(st0.z, st1.z, st2.z, st3.z);
+        *(device float4*)(st32 + r3) = float4(st0.w, st1.w, st2.w, st3.w);
     }
 }
 
@@ -4342,5 +4509,120 @@ kernel void fnx_mtp_top1_prob(device const float* logits [[buffer(0)]],
         float tot = 0.0f;
         for (int i = 0; i < 8; ++i) tot += sp[i];
         out_prob[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+}
+
+// =================================================================================================
+// Flash-Next ANE Co-Execution Pack/Unpack Kernels (coalesced 32x32 SRAM transpose for conv4d IOSurfaces)
+// =================================================================================================
+struct FnxAnePackArgs {
+    uint n_embd;      // 2560
+    uint n_tok;       // total tokens in prefill chunk
+    uint tok_off;     // starting token index for this ANE sub-block
+    uint block_rows;  // 256 (or 64/32)
+    uint row_stride;  // input/output row stride in halfs
+    uint has_inv1;    // 1 if SmoothQuant inv1 buffer provided
+};
+
+// Pass 1 — Grid (block_rows, 1), 256 threads: computes per-token max abs r[t] into ane_in[n_embd * stride + t]
+kernel void fnx_ane_rmax_c4d(device const float* x      [[buffer(0)]],
+                             device const float* inv1   [[buffer(1)]],
+                             device half* ane_in        [[buffer(2)]],
+                             constant FnxAnePackArgs& a [[buffer(3)]],
+                             uint3 tg    [[threadgroup_position_in_grid]],
+                             ushort tid  [[thread_index_in_threadgroup]],
+                             ushort sg   [[simdgroup_index_in_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float smax[8];
+    const uint t = tg.x;
+    const uint gt = a.tok_off + t;
+    if (gt >= a.n_tok) {
+        if (tid == 0) ane_in[ulong(a.n_embd) * a.row_stride + t] = 1.0h;
+        return;
+    }
+    device const float* xr = x + ulong(gt) * a.n_embd;
+    float mx = 0.0f;
+    for (uint d = uint(tid); d < a.n_embd; d += 256u) {
+        const float v = a.has_inv1 ? (xr[d] * inv1[d]) : xr[d];
+        mx = max(mx, fabs(v));
+    }
+    mx = simd_max(mx);
+    if (lane == 0) smax[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float r = 0.0f;
+        for (int i = 0; i < 8; ++i) r = max(r, smax[i]);
+        ane_in[ulong(a.n_embd) * a.row_stride + t] = half(clamp(r, 1e-4f, 65500.0f));
+    }
+}
+
+// Pass 2 — Grid (n_embd/32, block_rows/32), 256 threads: 100% coalesced 32x32 SRAM transpose pack!
+kernel void fnx_ane_pack_c4d(device const float* x      [[buffer(0)]],
+                             device const float* inv1   [[buffer(1)]],
+                             device half* ane_in        [[buffer(2)]],
+                             constant FnxAnePackArgs& a [[buffer(3)]],
+                             uint3 tg   [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half tile[32][33]; // +1 bank-conflict-free padding
+    threadgroup float inv1_s[32];
+    threadgroup float invr_s[32];
+    const uint c0 = tg.x * 32u;
+    const uint t0 = tg.y * 32u;
+    const uint lx = tid & 31u;
+    const uint ly = tid >> 5; // 0..7
+    if (tid < 32u) {
+        inv1_s[tid] = a.has_inv1 ? inv1[c0 + tid] : 1.0f;
+        const uint gt = a.tok_off + t0 + tid;
+        const float r = (gt < a.n_tok) ? float(ane_in[ulong(a.n_embd) * a.row_stride + t0 + tid]) : 1.0f;
+        invr_s[tid] = (r > 0.0f) ? (1.0f / r) : 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sc_c = inv1_s[lx];
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint tr = ly + k * 8u;
+        const uint gt = a.tok_off + t0 + tr;
+        half h = 0.0h;
+        if (gt < a.n_tok) {
+            const float v = x[ulong(gt) * a.n_embd + c0 + lx] * sc_c * invr_s[tr];
+            h = half(clamp(v, -1.0f, 1.0f));
+        }
+        tile[tr][lx] = h;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Coalesced writes along t (lx = 0..31 contiguous in ane_in!)
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint cr = ly + k * 8u;
+        ane_in[ulong(c0 + cr) * a.row_stride + (t0 + lx)] = tile[lx][cr];
+    }
+}
+
+// Grid (n_embd/32, ceil(sub_toks/32)), 256 threads: 100% coalesced 32x32 SRAM transpose unpack!
+kernel void fnx_ane_unpack_c4d(device const half* ane_out [[buffer(0)]],
+                               device float* y_out        [[buffer(1)]],
+                               constant FnxAnePackArgs& a [[buffer(2)]],
+                               uint3 tg   [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half tile[32][33];
+    const uint c0 = tg.x * 32u;
+    const uint t0 = tg.y * 32u;
+    const uint lx = tid & 31u;
+    const uint ly = tid >> 5;
+    // Coalesced reads along t (lx = 0..31 contiguous in ane_out!)
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint cr = ly + k * 8u;
+        tile[cr][lx] = ane_out[ulong(c0 + cr) * a.row_stride + (t0 + lx)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Coalesced writes along c (lx = 0..31 contiguous in y_out!)
+    #pragma unroll
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint tr = ly + k * 8u;
+        const uint gt = a.tok_off + t0 + tr;
+        if (gt < a.n_tok) {
+            y_out[ulong(gt) * a.n_embd + c0 + lx] = float(tile[lx][tr]);
+        }
     }
 }

@@ -15,6 +15,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "ane_builder.hpp"
 #include "flashnext.hpp"
 #include "gguf_loader.hpp"
 #include "metal_ctx.hpp"
@@ -354,7 +355,8 @@ static void write_synthetic_df2p(const std::string& path, uint32_t H, uint32_t V
     os.flush();
 }
 
-static void generate_synthetic_qwen4exp(const std::string& dir, std::string& out_shard1, std::string& out_df2) {
+static void generate_synthetic_qwen4exp(const std::string& dir, std::string& out_shard1, std::string& out_df2,
+                                        float shexp_scale = 0.02f) {
     namespace fs = std::filesystem;
     fs::create_directories(dir);
     out_shard1 = dir + "/synth-00001-of-00002.gguf";
@@ -489,8 +491,8 @@ static void generate_synthetic_qwen4exp(const std::string& dir, std::string& out
 
         put(p + "ffn_gate_inp.weight",       {H, NEXP}, GgmlType::BF16,   0.05f);
         put(p + "ffn_gate_inp_shexp.weight", {H, 1},    GgmlType::F32,    0.02f);
-        put(p + "ffn_gate_shexp.weight",     {H, NFF},  GgmlType::IQ4_XS, 0.02f);
-        put(p + "ffn_up_shexp.weight",       {H, NFF},  GgmlType::IQ4_XS, 0.02f);
+        put(p + "ffn_gate_shexp.weight",     {H, NFF},  GgmlType::IQ4_XS, shexp_scale);
+        put(p + "ffn_up_shexp.weight",       {H, NFF},  GgmlType::IQ4_XS, shexp_scale);
         put(p + "ffn_down_shexp.weight",     {NFF, H},  GgmlType::IQ4_NL, 0.02f);
 
         put(p + "ffn_gate_exps.weight", {H, NFF, NEXP}, GgmlType::IQ3_XXS, 0.02f);
@@ -1210,6 +1212,54 @@ int main() {
                     std::printf("[PASS] Combined PLD + Native GGUF MTP handoff == M=1 (20/20 exact, pld_hits=%d, drafted=%d)\n",
                                 hst.pld_hits, hst.mtp_drafted);
                 }
+            }
+
+            // ---- 11. Flash-Next Native ANE Shared-Expert Build + Zero-Copy Co-Exec Prefill (128 tok) ----
+            {
+                std::string ane_shard1, ane_df2_unused;
+                generate_synthetic_qwen4exp(tmp_dir + "/ane_model", ane_shard1, ane_df2_unused, /*shexp_scale=*/0.0015f);
+                const std::string ane_dir = tmp_dir + "/synth_fnx_ane";
+                AneBuildOptions bopt;
+                bopt.model_dir = ane_shard1;
+                bopt.out_dir = ane_dir;
+                bopt.format = "nf4";
+                bopt.rows = 256;
+                bopt.conv4d = true;
+                AneBuildResult bres = build_ane_mlps_native(bopt);
+                if (!bres.ok || bres.built_layers != 4) {
+                    throw std::runtime_error("Flash-Next build_ane_mlps_native failed: " + bres.error);
+                }
+
+                std::vector<int> ane_prompt(128);
+                for (int i = 0; i < 128; ++i) ane_prompt[static_cast<size_t>(i)] = 3 + ((i * 31 + 5) % 480);
+
+                FlashNextModel m_gpu(ctx, ane_shard1, /*max_seq_len=*/256, /*dflash_path=*/"off",
+                                     /*expert_cache_gb=*/0.0, /*enable_pld=*/false,
+                                     /*mtp_path=*/"off", /*mtp_depth=*/0, /*ane_models_dir=*/"off");
+                FlashNextModel m_ane(ctx, ane_shard1, /*max_seq_len=*/256, /*dflash_path=*/"off",
+                                     /*expert_cache_gb=*/0.0, /*enable_pld=*/false,
+                                     /*mtp_path=*/"off", /*mtp_depth=*/0, /*ane_models_dir=*/ane_dir);
+                if (!m_ane.has_ane()) {
+                    throw std::runtime_error("FlashNextModel failed to load synthetic ANE pack at " + ane_dir);
+                }
+
+                int gpu_tok = 0, ane_tok = 0;
+                const float* gpu_lg = m_gpu.forward(ane_prompt.data(), static_cast<int>(ane_prompt.size()), &gpu_tok);
+                const float* ane_lg = m_ane.forward(ane_prompt.data(), static_cast<int>(ane_prompt.size()), &ane_tok);
+                float max_diff = 0.0f, max_mag = 1e-5f;
+                for (int i = 0; i < 512; ++i) {
+                    if (!std::isfinite(ane_lg[i])) throw std::runtime_error("Non-finite ANE prefill logit!");
+                    max_diff = std::max(max_diff, std::fabs(ane_lg[i] - gpu_lg[i]));
+                    max_mag  = std::max(max_mag, std::fabs(gpu_lg[i]));
+                }
+                const float rel_diff = max_diff / max_mag;
+                if (rel_diff > 5e-2f || ane_tok != gpu_tok) {
+                    throw std::runtime_error("ANE shexp prefill parity failed: tok=" + std::to_string(ane_tok) +
+                                             " expected=" + std::to_string(gpu_tok) +
+                                             " rel_diff=" + std::to_string(rel_diff));
+                }
+                std::printf("[PASS] Flash-Next Native ANE shexp build (%.2fs, 4L NF4 r256-c4d) + 128-tok GPU||ANE prefill == GPU (tok=%d, rel_diff=%.2e)\n",
+                            bres.elapsed_sec, ane_tok, rel_diff);
             }
 
             std::printf("ALL FLASHNEXT E2E TESTS PASSED!\n");

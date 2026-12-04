@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ane_builder.hpp"
+#include "ane_mlp.hpp"
 #include "gguf_loader.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
@@ -35,7 +37,8 @@ public:
                    double expert_cache_gb = -1.0,
                    bool enable_pld = true,
                    const std::string& mtp_path = "auto",
-                   int mtp_depth = 0);
+                   int mtp_depth = 0,
+                   const std::string& ane_models_dir = "auto");
     ~FlashNextModel() override;
 
     const ModelInfo& info() const override { return info_; }
@@ -47,6 +50,7 @@ public:
 
     bool has_dflash() const override { return df2_loaded_; }
     bool has_native_mtp() const { return mtp_loaded_; }
+    bool has_ane() const { return ane_ && ane_->ready(); }
     bool has_mtp() const override { return df2_loaded_ || mtp_loaded_ || enable_pld_; }
     int mtp_depth() const override {
         return df2_loaded_ ? df2_spec_len_ : (mtp_loaded_ ? mtp_depth_ : (enable_pld_ ? (MAX_WIN - 1) : 0));
@@ -203,6 +207,7 @@ private:
     void init_ple_reader(const GgufModelMeta& meta);
     void init_dflash2(const std::string& dflash_path, const std::string& model_spec);
     void init_mtp(const GgufModelMeta& meta, const std::string& mtp_path, const std::string& model_spec, int mtp_depth);
+    void init_ane(const std::string& ane_models_dir, const std::string& model_spec);
     void alloc_runtime_buffers();
     void build_rope_table();
 
@@ -509,6 +514,10 @@ private:
     int max_spec_tokens_ = 0;
     std::unique_ptr<DFlash2State> df2_;
     std::unique_ptr<MtpState> mtp_;
+
+    // Optional Flash-Next ANE co-execution engine (48-layer shared expert SwiGLU overlapped with GPU MoE!)
+    std::unique_ptr<AneMlpEngine> ane_;
+    uint64_t ane_ev_seq_ = 0;
 
     // In-RAM GPU blit snapshot ring (for instant multi-turn chat/serve prefix reuse)
     std::vector<RamSnapshot> ram_snapshots_;

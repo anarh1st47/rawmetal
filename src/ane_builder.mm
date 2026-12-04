@@ -337,6 +337,18 @@ struct RawTensorMeta {
     uint32_t ggml_type = 0;
 };
 
+static std::string map_qwen4exp_shexp_key(const std::string& gguf_name) {
+    if (gguf_name.rfind("blk.", 0) != 0) return "";
+    size_t dot = gguf_name.find('.', 4);
+    if (dot == std::string::npos) return "";
+    std::string lstr = gguf_name.substr(4, dot - 4);
+    std::string suf = gguf_name.substr(dot + 1);
+    if (suf == "ffn_gate_shexp.weight") return "model.layers." + lstr + ".mlp.gate_proj.weight";
+    if (suf == "ffn_up_shexp.weight")   return "model.layers." + lstr + ".mlp.up_proj.weight";
+    if (suf == "ffn_down_shexp.weight") return "model.layers." + lstr + ".mlp.down_proj.weight";
+    return "";
+}
+
 struct RawShard {
     std::string path;
     void* ptr = nullptr;
@@ -422,8 +434,21 @@ struct RawShard {
         if (m == MAP_FAILED) return false;
         madvise(m, fsz, MADV_SEQUENTIAL);
         std::unordered_map<std::string, RawTensorMeta> parsed_metas;
+        const bool is_qwen4exp = (gm.arch == "qwen4exp");
         for (const auto& te : gm.tensors) {
             if (te.shard_idx != shard_idx) continue;
+            if (is_qwen4exp) {
+                std::string mapped = map_qwen4exp_shexp_key(te.gguf_name);
+                if (mapped.empty() || te.dims.size() != 2) continue;
+                RawTensorMeta tm;
+                tm.is_gguf = true;
+                tm.ggml_type = te.ggml_type;
+                tm.shape = {static_cast<int64_t>(te.dims[0]), static_cast<int64_t>(te.dims[1])};
+                tm.data_off = static_cast<size_t>(te.file_offset);
+                tm.nbytes = static_cast<size_t>(te.nbytes);
+                parsed_metas.emplace(std::move(mapped), std::move(tm));
+                continue;
+            }
             if (!te.quantize_to_q4 || te.is_moe_3d || te.dims.size() != 2) continue;
             RawTensorMeta tm;
             tm.is_gguf = true;
@@ -445,7 +470,8 @@ struct ShardPool {
     std::unordered_map<std::string, std::unique_ptr<RawShard>> shards;
 
     bool load_gguf(const GgufModelMeta& gm) {
-        for (uint32_t si = 0; si < static_cast<uint32_t>(gm.shard_paths.size()); ++si) {
+        const uint32_t max_si = (gm.arch == "qwen4exp") ? 1u : static_cast<uint32_t>(gm.shard_paths.size());
+        for (uint32_t si = 0; si < max_si && si < static_cast<uint32_t>(gm.shard_paths.size()); ++si) {
             auto sh = std::make_unique<RawShard>();
             if (!sh->open_gguf_shard(gm.shard_paths[si], gm, si)) return false;
             shards.emplace("gguf#" + std::to_string(si), std::move(sh));
@@ -2050,6 +2076,15 @@ uint32_t choose_subblocks(uint32_t inter, int rows) {
             if (sub >= min_sub && (sub % 256u) == 0u) return n;
         }
     }
+    // Fallback for MoE shared experts whose inter is a multiple of 128 (e.g. Flash-Next inter=640 -> DK=320)
+    for (uint32_t n : {2u, 1u}) {
+        if ((inter % n) == 0u) {
+            uint32_t sub = inter / n;
+            if (sub >= min_sub && (sub % 128u) == 0u) return n;
+        }
+    }
+    // Small synthetic shared experts (e.g. inter=64/128 in unit tests -> DK=32/64)
+    if (inter >= 64u && (inter % 64u) == 0u) return 1u;
     return 0u;
 }
 
@@ -2554,8 +2589,15 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
         if (cfg_path.empty()) return fail("config.json missing");
         Json cfg = parse_json(read_file_to_string(cfg_path));
         const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
+        const bool is_qwen4exp_cfg = (tc.contains("model_type") && tc["model_type"].is_string() &&
+                                      tc["model_type"].as_string() == "qwen4exp");
         const int64_t hid_i64   = tc["hidden_size"].as_int(0);
-        const int64_t inter_i64 = tc["intermediate_size"].as_int(0);
+        int64_t inter_i64 = tc["intermediate_size"].as_int(0);
+        if (is_qwen4exp_cfg) {
+            const int64_t sh_i64 = tc["shared_expert_intermediate_size"].as_int(0);
+            if (sh_i64 > 0) inter_i64 = sh_i64;
+            else if (inter_i64 <= 0) inter_i64 = tc["moe_intermediate_size"].as_int(0);
+        }
         const int64_t nl_i64    = tc["num_hidden_layers"].as_int(0);
         if (hid_i64 <= 0 || inter_i64 <= 0 || nl_i64 <= 0 || nl_i64 > 4096) {
             return fail("invalid model config dims");
@@ -2758,8 +2800,15 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             }
         }
 
+        const bool is_qwen4exp_cfg = (tc.contains("model_type") && tc["model_type"].is_string() &&
+                                      tc["model_type"].as_string() == "qwen4exp");
         const int64_t hid_i64   = tc["hidden_size"].as_int(0);
-        const int64_t inter_i64 = tc["intermediate_size"].as_int(0);
+        int64_t inter_i64 = tc["intermediate_size"].as_int(0);
+        if (is_qwen4exp_cfg) {
+            const int64_t sh_i64 = tc["shared_expert_intermediate_size"].as_int(0);
+            if (sh_i64 > 0) inter_i64 = sh_i64;
+            else if (inter_i64 <= 0) inter_i64 = tc["moe_intermediate_size"].as_int(0);
+        }
         const int64_t nl_i64    = tc["num_hidden_layers"].as_int(0);
         if (hid_i64 <= 0 || hid_i64 > 131072 || inter_i64 <= 0 || inter_i64 > 1048576 || nl_i64 <= 0 || nl_i64 > 4096) {
             res.error = "Invalid or missing MLP config dims in config.json: hidden_size=" + std::to_string(hid_i64) +
@@ -2794,7 +2843,8 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         GgufModelMeta gguf_meta;
         if (is_gguf) {
             gguf_meta = parse_gguf_model(opts.model_dir);
-            if (gguf_meta.is_moe) {
+            const bool is_qwen4exp = (gguf_meta.arch == "qwen4exp");
+            if (gguf_meta.is_moe && !is_qwen4exp) {
                 res.error = "ANE dense MLP builder is for dense models (MoE GGUF uses GPU MoE kernels)";
                 return res;
             }
@@ -2802,7 +2852,12 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
             canon_model_dir = gguf_meta.shard_paths.front();
             model_fp = gguf_meta.fingerprint;
             for (const auto& te : gguf_meta.tensors) {
-                if (te.quantize_to_q4 && !te.is_moe_3d) {
+                if (is_qwen4exp) {
+                    std::string mapped = map_qwen4exp_shexp_key(te.gguf_name);
+                    if (!mapped.empty()) {
+                        wmap.emplace(std::move(mapped), "gguf#" + std::to_string(te.shard_idx));
+                    }
+                } else if (te.quantize_to_q4 && !te.is_moe_3d) {
                     wmap.emplace(te.canonical_name + ".weight", "gguf#" + std::to_string(te.shard_idx));
                 }
             }

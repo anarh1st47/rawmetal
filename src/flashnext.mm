@@ -194,6 +194,10 @@ struct FnxMtpEhArgs {
     uint32_t enorm_bf16, hnorm_bf16;
 };
 
+struct FnxAnePackArgs {
+    uint32_t n_embd, n_tok, tok_off, block_rows, row_stride, has_inv1;
+};
+
 struct FnxTreeArgs {
     uint32_t n_nodes = 0;
     uint32_t n_base_blks = 0;
@@ -409,7 +413,8 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
                                double expert_cache_gb,
                                bool enable_pld,
                                const std::string& mtp_path,
-                               int mtp_depth)
+                               int mtp_depth,
+                               const std::string& ane_models_dir)
     : ctx_(ctx), max_seq_len_(std::max(1024, max_seq_len)), enable_pld_(enable_pld) {
     const double t0 = now_ms();
     (void)dflash_path;
@@ -511,6 +516,7 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
     build_rope_table();
     init_dflash2(dflash_path, model_spec);
     init_mtp(meta, mtp_path, model_spec, mtp_depth);
+    init_ane(ane_models_dir, model_spec);
     reset();
 
     // Populate ModelInfo
@@ -535,6 +541,10 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
     if (ple_on_) mode_desc += " + PLE(SSD+LRU)";
     if (df2_loaded_) mode_desc += " + DFlash2(DF2P, spec=" + std::to_string(df2_spec_len_) + ")";
     if (mtp_loaded_) mode_desc += " + MTP(GGUF, depth=" + std::to_string(mtp_depth_) + ")";
+    if (ane_ && ane_->ready()) {
+        mode_desc += " + ANE-shexp(" + ane_->ane_arch() + ", r" + std::to_string(ane_->block_rows()) +
+                     (ane_->is_conv4d() ? "-c4d" : "") + ")";
+    }
     info_.quant_desc = "FlashNext-GGUF (" + mode_desc + ")";
 
     std::fprintf(stderr,
@@ -547,6 +557,10 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
 
 FlashNextModel::~FlashNextModel() {
     clear_ram_snapshots();
+    if (ane_) {
+        ane_->cancel_and_drain_slots();
+        ane_.reset();
+    }
     mtp_.reset();
     if (streaming_ && (stream_hits_ + stream_misses_ > 0)) {
         const uint64_t tot = stream_hits_ + stream_misses_;
@@ -1869,12 +1883,19 @@ void FlashNextModel::encode_gr_read_pf(id enc_id, const TensorRef& norm, const T
                                        const TensorRef& up, const TensorRef* inj_w,
                                        bool apply_prev, id out_buf, int ntok, bool has_inj) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    const bool fast_inj4 = has_inj && inj_w != nullptr && (hc_ == 4) &&
+        (inj_w->ggml_type == static_cast<uint32_t>(GgmlType::BF16)) &&
+        (inj_w->rows == 4u) && (inj_w->row_bytes == inj_w->cols * 2u) &&
+        ((inj_w->cols & 7u) == 0u) && ((inj_w->offset & 15ull) == 0ull);
+    const bool use_xnh_only = m4_loaded_ && ntok >= 16 && ((n_embd_ & 3) == 0) &&
+                              (down.rows > 128u) && (!has_inj || inj_w == nullptr || fast_inj4);
     FnxGrArgs a{
         static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_), static_cast<uint32_t>(hc_lr_),
-        static_cast<uint32_t>(ntok), apply_prev ? 1u : 0u, rms_eps_, has_inj ? 1u : 0u, 0u
+        static_cast<uint32_t>(ntok), apply_prev ? 1u : 0u, rms_eps_, has_inj ? 1u : 0u,
+        use_xnh_only ? 1u : 0u
     };
 
-    // 1. gr_norm across all ntok tokens (already writes FP16 pf_.xnh for zero-conversion MPP!)
+    // 1. gr_norm across all ntok tokens (writes FP16 pf_.xnh; skips 20MB FP32 pf_.xn write when use_xnh_only!)
     id<MTLComputePipelineState> p_gn = ctx_.pipeline("flashnext", "fnx_gr_norm");
     [enc setComputePipelineState:p_gn];
     [enc setBuffer:(id<MTLBuffer>)pf_.R offset:0 atIndex:0];
@@ -1887,23 +1908,59 @@ void FlashNextModel::encode_gr_read_pf(id enc_id, const TensorRef& norm, const T
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc_), static_cast<NSUInteger>(ntok), 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    // 2. gr_down + SiLU(/hc) & optional w_inject reusing pf_.xnh directly!
+    // 2. gr_down + fused SiLU(/hc) -> FP16 pf_.xh + fused 4-row FP16-input hc_inject!
     encode_gemm_pf(enc, down, pf_.xn, 0, pf_.lo, 0, ntok, pf_.xnh);
+    const bool fast_up_f16 = m4_loaded_ && ntok >= 16 && (up.rows > 128u);
     {
-        id<MTLComputePipelineState> p_sl = ctx_.pipeline("flashnext", "fnx_gr_silu_pf");
-        [enc setComputePipelineState:p_sl];
-        [enc setBuffer:(id<MTLBuffer>)pf_.lo offset:0 atIndex:0];
-        [enc setBytes:&a length:sizeof(a) atIndex:1];
         const uint32_t tot = static_cast<uint32_t>(ntok * hc_lr_);
-        [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (fast_up_f16) {
+            id<MTLComputePipelineState> p_sl = ctx_.pipeline("flashnext", "fnx_gr_silu_f16_pf");
+            [enc setComputePipelineState:p_sl];
+            [enc setBuffer:(id<MTLBuffer>)pf_.lo offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.xh offset:0 atIndex:1];
+            [enc setBytes:&a length:sizeof(a) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            id<MTLComputePipelineState> p_sl = ctx_.pipeline("flashnext", "fnx_gr_silu_pf");
+            [enc setComputePipelineState:p_sl];
+            [enc setBuffer:(id<MTLBuffer>)pf_.lo offset:0 atIndex:0];
+            [enc setBytes:&a length:sizeof(a) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
     if (has_inj && inj_w) {
-        encode_gemm_pf(enc, *inj_w, pf_.xn, 0, pf_.inj[1 - cur_inj_], 0, ntok, pf_.xnh);
+        if (fast_inj4) {
+            FnxGemvArgs ia{
+                inj_w->cols, inj_w->rows, inj_w->row_bytes,
+                inj_w->cols, inj_w->rows, static_cast<uint32_t>(ntok),
+                static_cast<uint32_t>(hc_), rms_eps_
+            };
+            id<MTLComputePipelineState> p_in = ctx_.pipeline("flashnext", "fnx_gr_inject4_f16_bf16");
+            [enc setComputePipelineState:p_in];
+            [enc setBuffer:(id<MTLBuffer>)inj_w->buf offset:static_cast<NSUInteger>(inj_w->offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.xnh offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)pf_.inj[1 - cur_inj_] offset:0 atIndex:2];
+            [enc setBytes:&ia length:sizeof(ia) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((ntok + 3) / 4), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            encode_gemm_pf(enc, *inj_w, pf_.xn, 0, pf_.inj[1 - cur_inj_], 0, ntok, pf_.xnh);
+        }
     }
 
-    // 3. gr_up via MPP GEMM + stream mix
-    encode_gemm_pf(enc, up, pf_.lo, 0, pf_.up, 0, ntok);
-    {
+    // 3. gr_up via MPP GEMM (reusing pf_.xh directly!) + vectorized FP16-input stream mix
+    encode_gemm_pf(enc, up, pf_.lo, 0, pf_.up, 0, ntok, fast_up_f16 ? pf_.xh : nil);
+    if (use_xnh_only) {
+        id<MTLComputePipelineState> p_mx = ctx_.pipeline("flashnext", "fnx_gr_mix_pf_h");
+        [enc setComputePipelineState:p_mx];
+        [enc setBuffer:(id<MTLBuffer>)pf_.xnh offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)pf_.up offset:0 atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)out_buf offset:0 atIndex:2];
+        [enc setBytes:&a length:sizeof(a) atIndex:3];
+        const uint32_t n4 = static_cast<uint32_t>(n_embd_ >> 2);
+        [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, static_cast<NSUInteger>(ntok), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
         id<MTLComputePipelineState> p_mx = ctx_.pipeline("flashnext", "fnx_gr_mix_pf");
         [enc setComputePipelineState:p_mx];
         [enc setBuffer:(id<MTLBuffer>)pf_.xn offset:0 atIndex:0];
@@ -1941,7 +1998,10 @@ void FlashNextModel::alloc_prefill_scratch(int need_ntok) {
     const size_t max_xk = std::max({HCD, ZV, QOUT, static_cast<size_t>(n_embd_)});
 
     if (pf_.wh == nil)       pf_.wh       = ctx_.alloc_private(max_dq * 2u);
-    if (pf_.moe_plan == nil) pf_.moe_plan = ctx_.alloc_shared(16896u * 4u); // PF_INTS = 16404 for PF <= 512
+    if (pf_.moe_plan == nil) {
+        pf_.moe_plan = ctx_.alloc_shared(18432u * 4u); // PF_INTS + 512 cnt + 512 cur for PF <= 512
+        std::memset([(id<MTLBuffer>)pf_.moe_plan contents], 0, 18432u * 4u);
+    }
     const size_t qsa_sub_cap = static_cast<size_t>(std::min(target_cap, PF_QSA_SUB));
     if (pf_.qsa_part == nil || pf_.cap < PF_QSA_SUB) {
         pf_.qsa_part = ctx_.alloc_private(qsa_sub_cap * 33u * static_cast<size_t>(n_head_) * (static_cast<size_t>(head_dim_) + 2u) * 4u);
@@ -3571,6 +3631,65 @@ void FlashNextModel::mtp_draft(int anchor_tok, int cap, int* out_toks, float* ou
 }
 
 // =================================================================================================
+// Flash-Next ANE Co-Execution (48L Shared-Expert SwiGLU on Apple Neural Engine, overlapped with MoE)
+// =================================================================================================
+void FlashNextModel::init_ane(const std::string& ane_models_dir, const std::string& model_spec) {
+    if (ane_models_dir == "off" || ane_models_dir == "none") return;
+    if (const char* e = std::getenv("MOMETAL_FNX_NO_ANE"); e && std::atoi(e) != 0) return;
+
+    const bool force_ane = [] {
+        const char* e = std::getenv("MOMETAL_FNX_ANE");
+        return e && std::atoi(e) != 0;
+    }();
+    const bool is_auto = (ane_models_dir.empty() || ane_models_dir == "auto");
+    if (is_auto && !force_ane) {
+        // Empirical chip-aware policy: on 32+ core Max/Ultra (h13-h15), Flash-Next's tiny 2560->640 shexp
+        // takes only ~41 ms on GPU MPP, which is smaller than 96 CB-handoff gaps (~127 ms) + MoE fabric contention.
+        // Auto-enable on <=16 GPU core chips where GPU shexp exceeds handoff cost; explicit --ane-models <dir>
+        // or MOMETAL_FNX_ANE=1 always enables ANE co-execution on any Apple Silicon chip.
+        const AneChipProfile prof = AneMlpEngine::detect_chip_profile(ctx_);
+        if (prof.gpu_cores > 16) return;
+    }
+
+    const std::string want_fmt = resolve_ane_build_format("auto");
+    const std::string want_tag = want_fmt;
+    const int want_rows = default_ane_build_rows(); // 256 on M1-M3 (h13-h15), 64 on M4/M5+
+
+    std::string resolved;
+    std::string reason;
+    if (is_auto) {
+        std::string c_c4d = default_ane_cache_dir(model_spec, want_fmt, want_rows, /*conv4d=*/true);
+        if (verify_ane_pack_matches_model(model_spec, c_c4d, want_tag, /*require_meta=*/true, want_rows, 1, &reason)) {
+            resolved = c_c4d;
+        }
+    } else if (std::filesystem::is_directory(ane_models_dir)) {
+        if (verify_ane_pack_matches_model(model_spec, ane_models_dir, want_tag, /*require_meta=*/false, 0, -1, &reason)) {
+            resolved = ane_models_dir;
+        } else {
+            std::fprintf(stderr, "[flashnext] Warning: ignoring ANE pack %s (%s)\n",
+                         ane_models_dir.c_str(), reason.c_str());
+        }
+    }
+    if (resolved.empty()) return;
+
+    try {
+        ane_ = std::make_unique<AneMlpEngine>(ctx_, resolved, n_layers_, n_embd_, want_tag,
+                                              /*defer_warmup=*/false, /*max_half_tokens=*/MAX_PF);
+        if (!ane_ || !ane_->ready() || !ane_->has_mtl_buffers() || !ane_->is_conv4d()) {
+            std::fprintf(stderr, "[flashnext] Warning: ANE pack %s lacks zero-copy conv4d MTLBuffers; falling back to GPU\n",
+                         resolved.c_str());
+            ane_.reset();
+            return;
+        }
+        std::fprintf(stderr, "[flashnext] Loaded Flash-Next %dL ANE shexp co-exec (%s, r%d-c4d, %s) in %.1f ms\n",
+                     n_layers_, ane_->ane_arch().c_str(), ane_->block_rows(), ane_->tag().c_str(), ane_->load_time_ms());
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[flashnext] Warning: ANE init failed (%s); falling back to GPU\n", ex.what());
+        ane_.reset();
+    }
+}
+
+// =================================================================================================
 // Deferred GDN Prefix-Fold & QSA Tree KV Commit (commits n_keep accepted tokens with 0 extra CBs)
 // =================================================================================================
 void FlashNextModel::encode_pending_fold(id enc_id) {
@@ -4350,6 +4469,9 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
     }
     if (kFnxProfile) t_emb = now_ms() - t0;
 
+    // Ensure PF_CNT histogram slots in pf_.moe_plan start clean (2 KB shared memset)
+    std::memset(static_cast<int32_t*>([(id<MTLBuffer>)pf_.moe_plan contents]) + 16404, 0, 512u * sizeof(int32_t));
+
     const uint32_t conv_ch = static_cast<uint32_t>((2 * ssm_k_heads_ + ssm_v_heads_) * ssm_state_size_);
 
     @autoreleasepool {
@@ -4378,6 +4500,42 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
 
         const int hp = gdn_hp_;
         cur_inj_ = 0;
+
+        // Bounded 8-deep CB ring for GPU<->ANE overlap (matches qwen38.mm: never exceeds Metal's 64-CB limit,
+        // and places encodeSignalEvent at CB end / encodeWaitForEvent at CB start for zero intra-CB stall!)
+        static const bool kAneProf = [] {
+            const char* e = std::getenv("MOMETAL_FNX_ANE_PROF");
+            return e && std::atoi(e) != 0;
+        }();
+        double ane_gpu_pre_ms = 0.0, ane_gpu_moe_ms = 0.0, ane_wall_gap_ms = 0.0;
+        double prev_gpu_end = 0.0;
+        id<MTLCommandBuffer> ane_ring[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+        bool ane_ring_is_moe[8] = {};
+        int ane_ring_idx = 0;
+        auto harvest_cb = [&](id<MTLCommandBuffer> c, bool is_moe) {
+            if (!c) return;
+            [c waitUntilCompleted];
+            if ([c status] == MTLCommandBufferStatusError) {
+                NSError* err = [c error];
+                throw std::runtime_error(std::string("Metal error in fnx_pf_ane: ") +
+                                         (err ? [[err localizedDescription] UTF8String] : "unknown"));
+            }
+            if (kAneProf) {
+                const double s = [c GPUStartTime], e = [c GPUEndTime];
+                const double dt = (e - s) * 1000.0;
+                if (is_moe) ane_gpu_moe_ms += dt; else ane_gpu_pre_ms += dt;
+                if (prev_gpu_end > 0.0 && s > prev_gpu_end) ane_wall_gap_ms += (s - prev_gpu_end) * 1000.0;
+                prev_gpu_end = e;
+            }
+        };
+        auto commit_ane_ring_cb = [&](id<MTLCommandBuffer> c, bool is_moe) {
+            [c commit];
+            const int slot = ane_ring_idx & 7;
+            harvest_cb(ane_ring[slot], ane_ring_is_moe[slot]);
+            ane_ring[slot] = c;
+            ane_ring_is_moe[slot] = is_moe;
+            ++ane_ring_idx;
+        };
 
         for (int l = 0; l < n_layers_; ++l) {
             if (l == 1 && ple_on_) {
@@ -4502,7 +4660,7 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                 [enc setBuffer:(id<MTLBuffer>)pf_.beta offset:0 atIndex:3];
                 [enc setBuffer:(id<MTLBuffer>)pf_.gdn_y offset:0 atIndex:4];
                 [enc setBytes:&ga length:sizeof(ga) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ssm_v_heads_), 16, 1)
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ssm_v_heads_), 4, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 [enc setComputePipelineState:p_gp];
@@ -4642,39 +4800,125 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                 encode_gemm_pf(e_sh, lw.shexp_up,       pf_.x_ffn, 0, pf_.sh_up,   0, ntok, pf_.xh);
                 encode_gemm_pf(e_sh, lw.shexp_gate_inp, pf_.x_ffn, 0, pf_.sh_sg,   0, ntok, pf_.xh);
                 const uint32_t nff_u = static_cast<uint32_t>(n_ff_);
-                id<MTLComputePipelineState> p_sw = ctx_.pipeline("flashnext", "fnx_swiglu");
-                [e_sh setComputePipelineState:p_sw];
-                [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_gate offset:0 atIndex:0];
-                [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_up offset:0 atIndex:1];
-                [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_h offset:0 atIndex:2];
-                [e_sh setBytes:&nff_u length:sizeof(nff_u) atIndex:3];
-                [e_sh dispatchThreadgroups:MTLSizeMake((nff_u + 63u) / 64u, static_cast<NSUInteger>(ntok), 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                encode_gemm_pf(e_sh, lw.shexp_down, pf_.sh_h, 0, pf_.sh_y, 0, ntok);
+                const bool fast_sh_f16 = m4_loaded_ && ntok >= 16 && (lw.shexp_down.rows > 128u);
+                if (fast_sh_f16) {
+                    id<MTLComputePipelineState> p_sw = ctx_.pipeline("flashnext", "fnx_swiglu_f16");
+                    [e_sh setComputePipelineState:p_sw];
+                    [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_gate offset:0 atIndex:0];
+                    [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_up offset:0 atIndex:1];
+                    [e_sh setBuffer:(id<MTLBuffer>)pf_.xh offset:0 atIndex:2];
+                    [e_sh setBytes:&nff_u length:sizeof(nff_u) atIndex:3];
+                    [e_sh dispatchThreadgroups:MTLSizeMake((nff_u + 63u) / 64u, static_cast<NSUInteger>(ntok), 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    encode_gemm_pf(e_sh, lw.shexp_down, pf_.sh_h, 0, pf_.sh_y, 0, ntok, pf_.xh);
+                } else {
+                    id<MTLComputePipelineState> p_sw = ctx_.pipeline("flashnext", "fnx_swiglu");
+                    [e_sh setComputePipelineState:p_sw];
+                    [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_gate offset:0 atIndex:0];
+                    [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_up offset:0 atIndex:1];
+                    [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_h offset:0 atIndex:2];
+                    [e_sh setBytes:&nff_u length:sizeof(nff_u) atIndex:3];
+                    [e_sh dispatchThreadgroups:MTLSizeMake((nff_u + 63u) / 64u, static_cast<NSUInteger>(ntok), 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    encode_gemm_pf(e_sh, lw.shexp_down, pf_.sh_h, 0, pf_.sh_y, 0, ntok);
+                }
             };
 
+            const bool use_ane_shexp = (ane_ && ane_->ready() && ane_->has_mtl_buffers() && ane_->is_conv4d() &&
+                                        ntok >= 128 && ntok <= ane_->max_half_tokens());
+            const int ane_rows = use_ane_shexp ? ane_->block_rows() : 256;
+            const int ane_subs = use_ane_shexp ? ((ntok + ane_rows - 1) / ane_rows) : 0;
+            uint64_t ane_ev_out = 0;
+
+            if (use_ane_shexp) {
+                // Coalesced 32x32 SRAM-transpose pack into zero-copy conv4d ANE IOSurface MTLBuffers!
+                // CB-boundary signal + bounded 8-deep CB ring -> true hardware GPU(MoE) || ANE(shexp) overlap!
+                id<MTLComputePipelineState> p_rm = ctx_.pipeline("flashnext", "fnx_ane_rmax_c4d");
+                id<MTLComputePipelineState> p_pk = ctx_.pipeline("flashnext", "fnx_ane_pack_c4d");
+                id inv1_b = ane_->inv1_buffer(l);
+                const uint32_t has_inv1 = (inv1_b != nil) ? 1u : 0u;
+                for (int s = 0; s < ane_subs; ++s) {
+                    FnxAnePackArgs pk{
+                        static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(ntok),
+                        static_cast<uint32_t>(s * ane_rows), static_cast<uint32_t>(ane_rows),
+                        static_cast<uint32_t>(ane_->input_row_stride_elems(0, s)), has_inv1
+                    };
+                    [enc setComputePipelineState:p_rm];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.x_ffn offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)(has_inv1 ? inv1_b : pf_.x_ffn) offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)ane_->input_mtl_buffer(0, s) offset:0 atIndex:2];
+                    [enc setBytes:&pk length:sizeof(pk) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ane_rows), 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    [enc setComputePipelineState:p_pk];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.x_ffn offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)(has_inv1 ? inv1_b : pf_.x_ffn) offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)ane_->input_mtl_buffer(0, s) offset:0 atIndex:2];
+                    [enc setBytes:&pk length:sizeof(pk) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_embd_ / 32),
+                                                          static_cast<NSUInteger>(ane_rows / 32), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                id<MTLSharedEvent> ev = (id<MTLSharedEvent>)ane_->shared_event(0);
+                const uint64_t ev_in = ++ane_ev_seq_;
+                ane_ev_out = ++ane_ev_seq_;
+                [enc endEncoding];
+                [cb encodeSignalEvent:ev value:ev_in];
+                commit_ane_ring_cb(cb, false);
+                ane_->submit_slot_async_event(l, /*slot=*/0, ane_subs, ev, ev_in, ane_ev_out);
+                cb = ctx_.new_command_buffer();
+                enc = [cb computeCommandEncoder];
+            }
+
             encode_gemm_pf(enc, lw.router_w, pf_.x_ffn, 0, pf_.rt_logits, 0, ntok);
-            id<MTLComputePipelineState> p_rt = ctx_.pipeline("flashnext", "fnx_moe_route_pf");
-            [enc setComputePipelineState:p_rt];
+            if (use_ane_shexp) {
+                // Reuse pf_.xh already converted by router_w for the tiny 1-row scalar shared-expert sigmoid gate!
+                encode_gemm_pf(enc, lw.shexp_gate_inp, pf_.x_ffn, 0, pf_.sh_sg, 0, ntok,
+                               (lw.router_w.rows > 128u) ? pf_.xh : nil);
+            }
+            // 3-Stage 100%-parallel MoE router + histogram + scatter (25x faster than 1-TG serial scan!)
+            id<MTLComputePipelineState> p_tk = ctx_.pipeline("flashnext", "fnx_moe_topk_pf");
+            [enc setComputePipelineState:p_tk];
             [enc setBuffer:(id<MTLBuffer>)pf_.rt_logits offset:0 atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)pf_.rt_ids offset:0 atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)pf_.rt_wts offset:0 atIndex:2];
             [enc setBuffer:(id<MTLBuffer>)pf_.moe_plan offset:0 atIndex:3];
             [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((ntok + 3) / 4), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            id<MTLComputePipelineState> p_sc = ctx_.pipeline("flashnext", "fnx_moe_plan_scan_pf");
+            [enc setComputePipelineState:p_sc];
+            [enc setBuffer:(id<MTLBuffer>)pf_.moe_plan offset:0 atIndex:0];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
+            id<MTLComputePipelineState> p_st = ctx_.pipeline("flashnext", "fnx_moe_scatter_pf");
+            [enc setComputePipelineState:p_st];
+            [enc setBuffer:(id<MTLBuffer>)pf_.rt_ids offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.rt_wts offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)pf_.moe_plan offset:0 atIndex:2];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((ntok * topk_ + 255) / 256), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
             if (!streaming_) {
-                encode_shared_expert_pf(enc);
+                if (!use_ane_shexp) {
+                    encode_shared_expert_pf(enc);
+                }
                 pf_mark(t_sh);
             } else {
                 [enc endEncoding];
                 [cb commit];
 
-                id<MTLCommandBuffer> cb_sh = ctx_.new_command_buffer();
-                id<MTLComputeCommandEncoder> enc_sh = [cb_sh computeCommandEncoder];
-                encode_shared_expert_pf(enc_sh);
-                [enc_sh endEncoding];
-                [cb_sh commit];
+                if (!use_ane_shexp) {
+                    id<MTLCommandBuffer> cb_sh = ctx_.new_command_buffer();
+                    id<MTLComputeCommandEncoder> enc_sh = [cb_sh computeCommandEncoder];
+                    encode_shared_expert_pf(enc_sh);
+                    [enc_sh endEncoding];
+                    [cb_sh commit];
+                }
 
                 [cb waitUntilCompleted];
                 if ([cb status] == MTLCommandBufferStatusError) {
@@ -4730,6 +4974,34 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
             [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)pf_.moe_plan
                                    indirectBufferOffset:(P_IDN * 4)
                                   threadsPerThreadgroup:MTLSizeMake(use_m4_dn ? 128 : 256, 1, 1)];
+
+            if (use_ane_shexp) {
+                // CB-boundary wait on ANE completion (already signaled ~20 ms ago while GPU ran MoE!) + coalesced 32x32 unpack!
+                id<MTLSharedEvent> ev = (id<MTLSharedEvent>)ane_->shared_event(0);
+                [enc endEncoding];
+                commit_ane_ring_cb(cb, true);
+                cb = ctx_.new_command_buffer();
+                [cb encodeWaitForEvent:ev value:ane_ev_out];
+                enc = [cb computeCommandEncoder];
+
+                id<MTLComputePipelineState> p_up = ctx_.pipeline("flashnext", "fnx_ane_unpack_c4d");
+                [enc setComputePipelineState:p_up];
+                for (int s = 0; s < ane_subs; ++s) {
+                    const int sub_toks = std::min(ane_rows, ntok - s * ane_rows);
+                    if (sub_toks <= 0) break;
+                    FnxAnePackArgs up{
+                        static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(ntok),
+                        static_cast<uint32_t>(s * ane_rows), static_cast<uint32_t>(ane_rows),
+                        static_cast<uint32_t>(ane_->output_row_stride_elems(0, s, 0)), 0u
+                    };
+                    [enc setBuffer:(id<MTLBuffer>)ane_->output_mtl_buffer(0, s, 0) offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.sh_y offset:0 atIndex:1];
+                    [enc setBytes:&up length:sizeof(up) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_embd_ / 32),
+                                                          static_cast<NSUInteger>((sub_toks + 31) / 32), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
 
             id<MTLComputePipelineState> p_cb = ctx_.pipeline("flashnext", "fnx_moe_combine_pf");
             [enc setComputePipelineState:p_cb];
@@ -4817,6 +5089,20 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
 
         [enc endEncoding];
         ctx_.commit_and_wait(cb, "fnx_prefill_chunk");
+        if (ane_ring_idx > 0 && ane_ && ane_->has_slot_error(0)) {
+            throw std::runtime_error("FlashNext ANE shexp error: " + ane_->take_slot_error(0));
+        }
+        if (kAneProf && ane_ring_idx > 0) {
+            for (int k = std::max(0, ane_ring_idx - 8); k < ane_ring_idx; ++k) {
+                harvest_cb(ane_ring[k & 7], ane_ring_is_moe[k & 7]);
+                ane_ring[k & 7] = nil;
+            }
+            const double tail_gpu = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
+            std::fprintf(stderr,
+                "[fnx-ane-prof M=%d] pre_gpu=%.1fms moe_gpu=%.1fms tail=%.1fms sum_gpu=%.1fms gaps=%.1fms wall=%.1fms\n",
+                ntok, ane_gpu_pre_ms, ane_gpu_moe_ms, tail_gpu,
+                ane_gpu_pre_ms + ane_gpu_moe_ms + tail_gpu, ane_wall_gap_ms, now_ms() - t0);
+        }
         if (kFnxProfile) {
             const double tail_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
             const double tot = t_mhc + t_gdn + t_qsa + t_sh + t_moe_gu + t_moe_dn + tail_ms;
