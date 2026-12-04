@@ -4,6 +4,7 @@
 #include "qwen38.hpp"
 #include "mometal_abi.h"
 #include "ane_builder.hpp"
+#include "gguf_loader.hpp"
 #include "json.hpp"
 #include "ollama_loader.hpp"
 #include "prefix_cache.hpp"
@@ -65,6 +66,13 @@ static inline uint64_t query_physical_ram_bytes() {
 
 static inline uint64_t estimate_model_safetensors_bytes(const std::string& model_dir) {
     if (model_dir.empty()) return 0;
+    if (is_gguf_model_spec(model_dir)) {
+        try {
+            return parse_gguf_model(model_dir).total_bytes;
+        } catch (...) {
+            return 0;
+        }
+    }
     if (is_ollama_model_spec(model_dir)) {
         try {
             return parse_ollama_manifest(model_dir).total_tensor_bytes;

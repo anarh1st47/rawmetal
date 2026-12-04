@@ -1,4 +1,5 @@
 #include "ollama_loader.hpp"
+#include "gguf_loader.hpp"
 #include "json.hpp"
 #include "safetensors.hpp"
 
@@ -239,12 +240,21 @@ OllamaManifest parse_ollama_manifest(const std::string& spec) {
                 int64_t sz = layer["size"].as_int(0);
                 if (sz > 0) out.total_tensor_bytes += static_cast<uint64_t>(sz);
             }
+        } else if (mt == "application/vnd.ollama.image.model") {
+            out.is_gguf = true;
+            out.gguf_blob_path = blobs_dir + "/" + digest_to_blob_filename(dig);
+            if (layer.contains("size") && layer["size"].is_int()) {
+                int64_t sz = layer["size"].as_int(0);
+                if (sz > 0) out.total_tensor_bytes += static_cast<uint64_t>(sz);
+            }
+        } else if (mt == "application/vnd.ollama.image.projector") {
+            out.projector_blob_path = blobs_dir + "/" + digest_to_blob_filename(dig);
         }
     }
 
-    if (out.tensor_blobs.empty()) {
+    if (out.tensor_blobs.empty() && !out.is_gguf) {
         throw std::runtime_error(
-            "Ollama manifest contains no MLX/safetensors tensor layers (GGUF models are not supported here): " +
+            "Ollama manifest contains neither MLX tensor layers nor GGUF model blob: " +
             manifest_path);
     }
 
@@ -256,6 +266,9 @@ OllamaManifest parse_ollama_manifest(const std::string& spec) {
 }
 
 std::string resolve_model_file(const std::string& model_spec, const std::string& filename) {
+    if (is_gguf_model_spec(model_spec)) {
+        return gguf_resolve_model_file(model_spec, filename);
+    }
     if (!is_ollama_model_spec(model_spec)) {
         return model_spec + "/" + filename;
     }
@@ -274,6 +287,9 @@ std::string model_spec_display_name(const std::string& model_spec) {
         } catch (...) {
             return sanitize_id(model_spec);
         }
+    }
+    if (is_gguf_model_spec(model_spec)) {
+        return gguf_spec_display_name(model_spec);
     }
     std::string cleaned = model_spec;
     while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();

@@ -2,8 +2,11 @@
 #import <Metal/Metal.h>
 
 #include "safetensors.hpp"
+#include "gguf_loader.hpp"
 #include "json.hpp"
 #include "ollama_loader.hpp"
+
+#include <cmath>
 
 #include <algorithm>
 #include <atomic>
@@ -845,6 +848,21 @@ void SafetensorsStore::load_file(id device_id, const std::string& path, const st
 
 void SafetensorsStore::load_dir(id device_id, const std::string& dir, const std::vector<std::string>& skip_prefixes,
                                 bool prefetch_now, bool allow_unaligned_q4, bool allow_unaligned_bf16) {
+    if (is_gguf_model_spec(dir)) {
+        bool skips_mtp = false;
+        for (const auto& p : skip_prefixes) {
+            if (p == "mtp.") { skips_mtp = true; break; }
+        }
+        if (!skips_mtp) {
+            std::vector<std::string> base_skips = skip_prefixes;
+            base_skips.push_back("mtp.");
+            load_gguf(device_id, dir, base_skips, {});
+            load_gguf(device_id, dir, {}, {"mtp."});
+        } else {
+            load_gguf(device_id, dir, skip_prefixes, {});
+        }
+        return;
+    }
     if (is_ollama_model_spec(dir)) {
         bool skips_mtp = false;
         for (const auto& p : skip_prefixes) {
@@ -920,6 +938,10 @@ void SafetensorsStore::load_dir_only(id device_id, const std::string& dir,
                                      bool prefetch_now, bool allow_unaligned_q4,
                                      bool allow_unaligned_bf16) {
     if (include_prefixes.empty()) return;
+    if (is_gguf_model_spec(dir)) {
+        load_gguf(device_id, dir, {}, include_prefixes);
+        return;
+    }
     if (is_ollama_model_spec(dir)) {
         load_ollama(device_id, dir, {}, include_prefixes);
         return;
@@ -1064,9 +1086,10 @@ int ollama_cache_mode() {
     return 0;
 }
 
-std::string ollama_q4_cache_path(const OllamaManifest& manifest,
-                                 const std::vector<std::string>& skip_prefixes,
-                                 const std::vector<std::string>& include_prefixes) {
+std::string q4_cache_path_for(const std::string& display_name,
+                              const std::string& fingerprint,
+                              const std::vector<std::string>& skip_prefixes,
+                              const std::vector<std::string>& include_prefixes) {
     std::string root;
     if (const char* cd = std::getenv("MOMETAL_CACHE_DIR"); cd && cd[0] != '\0') {
         root = std::string(cd) + "/ollama-q4";
@@ -1094,7 +1117,13 @@ std::string ollama_q4_cache_path(const OllamaManifest& manifest,
     }
     char hbuf[24];
     std::snprintf(hbuf, sizeof(hbuf), "%016llx", static_cast<unsigned long long>(fh));
-    return root + "/" + manifest.display_name + "-" + manifest.fingerprint + "-" + hbuf + ".q4cache";
+    return root + "/" + display_name + "-" + fingerprint + "-" + hbuf + ".q4cache";
+}
+
+std::string ollama_q4_cache_path(const OllamaManifest& manifest,
+                                 const std::vector<std::string>& skip_prefixes,
+                                 const std::vector<std::string>& include_prefixes) {
+    return q4_cache_path_for(manifest.display_name, manifest.fingerprint, skip_prefixes, include_prefixes);
 }
 
 struct OllamaCacheHeaderV1 {
@@ -2026,6 +2055,580 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
                  static_cast<double>(new_mapped_bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
+void SafetensorsStore::load_gguf(id device_id, const std::string& model_spec,
+                                 const std::vector<std::string>& skip_prefixes,
+                                 const std::vector<std::string>& include_prefixes) {
+    auto t0 = std::chrono::steady_clock::now();
+    GgufModelMeta meta = parse_gguf_model(model_spec);
+    id<MTLDevice> device = device_id;
+    const size_t page_sz = static_cast<size_t>(getpagesize());
+    auto align_page = [page_sz](size_t v) -> size_t { return (v + page_sz - 1u) & ~(page_sz - 1u); };
+    auto align64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+
+    // 0. Fast-path zero-copy MAP_SHARED Q4 cache check (0 B dirty RAM, <0.1s warm load!)
+    const int cache_mode = ollama_cache_mode();
+    const std::string cache_path = (cache_mode >= 0)
+        ? q4_cache_path_for(meta.display_name, meta.fingerprint, skip_prefixes, include_prefixes)
+        : std::string();
+
+    auto try_load_mmap_cache = [&](const std::string& cpath) -> bool {
+        if (cpath.empty()) return false;
+        auto tc0 = std::chrono::steady_clock::now();
+        ScopedFd fd(::open(cpath.c_str(), O_RDONLY));
+        if (fd.fd < 0) return false;
+        struct stat st{};
+        if (fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(OllamaCacheHeaderV1))) {
+            return false;
+        }
+        const size_t fsz = static_cast<size_t>(st.st_size);
+        const size_t aligned_fsz = align_page(fsz);
+        void* ptr = mmap(nullptr, aligned_fsz, PROT_READ, MAP_SHARED, fd.fd, 0);
+        if (ptr == MAP_FAILED) return false;
+
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(ptr);
+        OllamaCacheHeaderV1 hdr{};
+        std::memcpy(&hdr, base, sizeof(hdr));
+        if (std::memcmp(hdr.magic, "MMQ4C001", 8) != 0 || hdr.version != 1u ||
+            hdr.page_size != static_cast<uint32_t>(page_sz) || hdr.num_arenas == 0u ||
+            hdr.num_tensors == 0u || hdr.total_file_size != static_cast<uint64_t>(fsz)) {
+            munmap(ptr, aligned_fsz);
+            return false;
+        }
+
+        size_t cur = sizeof(OllamaCacheHeaderV1);
+        const size_t arenas_bytes = static_cast<size_t>(hdr.num_arenas) * sizeof(OllamaCacheArenaEntry);
+        if (cur > fsz || arenas_bytes > fsz - cur) { munmap(ptr, aligned_fsz); return false; }
+        std::vector<OllamaCacheArenaEntry> a_entries(hdr.num_arenas);
+        std::memcpy(a_entries.data(), base + cur, arenas_bytes);
+        cur += arenas_bytes;
+        for (const auto& ae : a_entries) {
+            if ((ae.file_offset % page_sz) != 0 || (ae.size % page_sz) != 0 || ae.size == 0 ||
+                ae.file_offset > fsz || ae.size > fsz - ae.file_offset) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+        }
+
+        struct ParsedCacheTensor {
+            std::string key;
+            uint32_t arena_idx;
+            size_t offset;
+            size_t nbytes;
+            DType dtype;
+            std::vector<int64_t> shape;
+        };
+        std::vector<ParsedCacheTensor> t_entries;
+        t_entries.reserve(hdr.num_tensors);
+        for (uint32_t ti = 0; ti < hdr.num_tensors; ++ti) {
+            if (cur + sizeof(OllamaCacheTensorEntryHeader) > fsz) { munmap(ptr, aligned_fsz); return false; }
+            OllamaCacheTensorEntryHeader th{};
+            std::memcpy(&th, base + cur, sizeof(th));
+            cur += sizeof(th);
+            if (th.arena_idx >= hdr.num_arenas || th.ndims > 8u || th.key_len == 0u || th.key_len > 4096u) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+            const size_t shape_bytes = static_cast<size_t>(th.ndims) * sizeof(int64_t);
+            if (shape_bytes > fsz - cur || th.key_len > fsz - cur - shape_bytes) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+            ParsedCacheTensor pt;
+            pt.arena_idx = th.arena_idx;
+            pt.offset = static_cast<size_t>(th.offset);
+            pt.nbytes = static_cast<size_t>(th.nbytes);
+            pt.dtype = static_cast<DType>(th.dtype);
+            pt.shape.resize(th.ndims);
+            if (shape_bytes > 0) std::memcpy(pt.shape.data(), base + cur, shape_bytes);
+            cur += shape_bytes;
+            pt.key.assign(reinterpret_cast<const char*>(base + cur), th.key_len);
+            cur += th.key_len;
+            const auto& ae = a_entries[pt.arena_idx];
+            if (pt.offset > ae.size || pt.nbytes > ae.size - pt.offset) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+            t_entries.push_back(std::move(pt));
+        }
+
+        auto region = std::make_shared<MmapRegion>(ptr, aligned_fsz);
+        MappedShard sh;
+        sh.path = cpath;
+        sh.region = region;
+        sh.mmap_ptr = ptr;
+        sh.file_size = fsz;
+        sh.mapped_size = aligned_fsz;
+        sh.mtl_buffer = nil;
+        sh.sub_ranges.reserve(a_entries.size());
+
+        std::atomic<size_t> pf_budget{default_working_set_prefetch_budget(device)};
+        size_t mapped_sum = 0;
+        @autoreleasepool {
+            for (const auto& ae : a_entries) {
+                advise_fd_readahead(fd.fd, static_cast<size_t>(ae.file_offset), static_cast<size_t>(ae.size), &pf_budget);
+                id<MTLBuffer> sub_buf = make_nocopy_weight_buffer(
+                    device, region, static_cast<size_t>(ae.file_offset), static_cast<size_t>(ae.size));
+                if (!sub_buf) return false;
+                sh.sub_ranges.push_back(MappedSubRange{static_cast<size_t>(ae.file_offset), static_cast<size_t>(ae.size), sub_buf});
+                mapped_sum += static_cast<size_t>(ae.size);
+            }
+        }
+        fd.reset();
+
+        tensors_.reserve(tensors_.size() + t_entries.size());
+        for (auto& pt : t_entries) {
+            const auto& sr = sh.sub_ranges[pt.arena_idx];
+            TensorView tv;
+            tv.buffer = sr.mtl_buffer;
+            tv.offset = pt.offset;
+            tv.nbytes = pt.nbytes;
+            tv.host_ptr = base + sr.offset + pt.offset;
+            tv.dtype = pt.dtype;
+            tv.shape = std::move(pt.shape);
+            tensors_[std::move(pt.key)] = std::move(tv);
+        }
+        shards_.push_back(std::move(sh));
+        total_mapped_bytes_ += mapped_sum;
+
+        const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        std::fprintf(stderr,
+                     "[gguf] Loaded %zu tensors from mmap cache (%s) in %.2fs (%.2f GiB zero-copy MAP_SHARED, 0 B dirty RAM)\n",
+                     t_entries.size(), meta.display_name.c_str(), dt_s,
+                     static_cast<double>(mapped_sum) / (1024.0 * 1024.0 * 1024.0));
+        return true;
+    };
+
+    if (cache_mode >= 0 && try_load_mmap_cache(cache_path)) {
+        return;
+    }
+
+    // 1. Filter tensors to load
+    bool skip_moe_exps = false;
+    for (const auto& p : skip_prefixes) {
+        if (p == "*switch_mlp.") { skip_moe_exps = true; break; }
+    }
+    auto keep_tensor = [&](const GgufTensorEntry& te) -> bool {
+        if (skip_moe_exps && te.is_moe_3d) return false;
+        const std::string probe = te.quantize_to_q4 ? (te.canonical_name + ".weight") : te.canonical_name;
+        if (!include_prefixes.empty() && !matches_any_prefix(probe, include_prefixes)) return false;
+        if (!skip_prefixes.empty() && matches_any_prefix(probe, skip_prefixes)) return false;
+        return true;
+    };
+
+    struct GgufPlanItem {
+        const GgufTensorEntry* te = nullptr;
+        uint64_t total_rows = 0;
+        uint32_t K = 0;
+        size_t arena_idx = 0;
+        size_t dst_w_off = 0, dst_w_bytes = 0;
+        size_t dst_s_off = 0, dst_s_bytes = 0;
+        size_t dst_b_off = 0;
+        std::vector<int64_t> w_shape;
+        std::vector<int64_t> sb_shape;
+        DType plain_dtype = DType::BF16;
+    };
+
+    std::vector<GgufPlanItem> plan;
+    plan.reserve(meta.tensors.size());
+    size_t n_q4 = 0, n_moe = 0, n_plain = 0;
+
+    // 2. Pack into 2 GiB Metal arenas with 64-byte alignment (enables _a16 kernels on every weight!)
+    constexpr size_t kMaxArena = 2ull << 30;
+    std::vector<size_t> arena_sizes;
+    auto alloc_in_arena = [&](size_t bytes, size_t& out_arena, size_t& out_off) {
+        const size_t sz = align64(bytes);
+        if (arena_sizes.empty() || (arena_sizes.back() > 0 && arena_sizes.back() + sz > kMaxArena)) {
+            arena_sizes.push_back(0);
+        }
+        out_arena = arena_sizes.size() - 1u;
+        out_off = arena_sizes.back();
+        arena_sizes.back() += sz;
+    };
+
+    for (const auto& te : meta.tensors) {
+        if (!keep_tensor(te)) continue;
+        GgufPlanItem pi;
+        pi.te = &te;
+        if (te.quantize_to_q4) {
+            if (te.dims.size() < 2 || te.dims.size() > 3) {
+                throw std::runtime_error("Expected 2D/3D GGUF weight for " + te.gguf_name);
+            }
+            const uint64_t K = te.dims.back();
+            if ((K % 64ull) != 0ull) {
+                throw std::runtime_error("GGUF Q4 weight inner dim not multiple of 64: " + te.gguf_name + " K=" + std::to_string(K));
+            }
+            uint64_t rows = 1;
+            for (size_t d = 0; d + 1 < te.dims.size(); ++d) rows *= te.dims[d];
+            pi.total_rows = rows;
+            pi.K = static_cast<uint32_t>(K);
+            pi.dst_w_bytes = static_cast<size_t>(rows) * static_cast<size_t>(K / 2ull);
+            pi.dst_s_bytes = static_cast<size_t>(rows) * static_cast<size_t>(K / 64ull) * sizeof(uint16_t);
+            const size_t need = align64(pi.dst_w_bytes) + 2u * align64(pi.dst_s_bytes);
+            size_t base_off = 0;
+            alloc_in_arena(need, pi.arena_idx, base_off);
+            pi.dst_w_off = base_off;
+            pi.dst_s_off = base_off + align64(pi.dst_w_bytes);
+            pi.dst_b_off = pi.dst_s_off + align64(pi.dst_s_bytes);
+
+            if (te.dims.size() == 3) {
+                pi.w_shape  = {static_cast<int64_t>(te.dims[0]), static_cast<int64_t>(te.dims[1]), static_cast<int64_t>(K / 8ull)};
+                pi.sb_shape = {static_cast<int64_t>(te.dims[0]), static_cast<int64_t>(te.dims[1]), static_cast<int64_t>(K / 64ull)};
+                ++n_moe;
+            } else {
+                pi.w_shape  = {static_cast<int64_t>(te.dims[0]), static_cast<int64_t>(K / 8ull)};
+                pi.sb_shape = {static_cast<int64_t>(te.dims[0]), static_cast<int64_t>(K / 64ull)};
+            }
+            ++n_q4;
+        } else {
+            uint64_t nelems = 1;
+            pi.w_shape.reserve(te.dims.size());
+            for (uint64_t d : te.dims) { nelems *= d; pi.w_shape.push_back(static_cast<int64_t>(d)); }
+            pi.K = te.dims.empty() ? 1u : static_cast<uint32_t>(te.dims.back());
+            pi.total_rows = (pi.K > 0) ? (nelems / pi.K) : 1ull;
+            pi.plain_dtype = te.is_router ? DType::F16 : DType::BF16;
+            pi.dst_w_bytes = static_cast<size_t>(nelems) * sizeof(uint16_t);
+            alloc_in_arena(pi.dst_w_bytes, pi.arena_idx, pi.dst_w_off);
+            ++n_plain;
+        }
+        plan.push_back(std::move(pi));
+    }
+    if (plan.empty()) return;
+
+    // 3. Allocate either disk-backed mmap temp cache (when --ollama-cache / MOMETAL_OLLAMA_CACHE=1) or in-RAM Metal arenas
+    const bool build_cache = (cache_mode == 1 && !cache_path.empty());
+    std::vector<id<MTLBuffer>> arenas;
+    std::vector<uint8_t*> arena_ptrs;
+    size_t new_mapped_bytes = 0;
+
+    std::string tmp_cache_path;
+    void* tmp_cache_map = nullptr;
+    size_t tmp_cache_total = 0;
+    struct TmpCacheGuard {
+        std::string* path = nullptr;
+        void** map_ptr = nullptr;
+        size_t* map_sz = nullptr;
+        bool active = false;
+        ~TmpCacheGuard() {
+            if (map_ptr && *map_ptr && *map_ptr != MAP_FAILED && map_sz && *map_sz > 0) {
+                munmap(*map_ptr, *map_sz);
+                *map_ptr = nullptr;
+            }
+            if (active && path && !path->empty()) ::unlink(path->c_str());
+        }
+    } tmp_guard{&tmp_cache_path, &tmp_cache_map, &tmp_cache_total, false};
+
+    if (build_cache) {
+        std::error_code ec_dir;
+        fs::create_directories(fs::path(cache_path).parent_path(), ec_dir);
+        uint32_t total_t = 0;
+        for (const auto& pi : plan) total_t += pi.te->quantize_to_q4 ? 3u : 1u;
+
+        OllamaCacheHeaderV1 ch{};
+        std::memcpy(ch.magic, "MMQ4C001", 8);
+        ch.version = 1u;
+        ch.page_size = static_cast<uint32_t>(page_sz);
+        ch.num_arenas = static_cast<uint32_t>(arena_sizes.size());
+        ch.num_tensors = total_t;
+
+        std::vector<OllamaCacheArenaEntry> a_entries(arena_sizes.size());
+        std::vector<uint8_t> hdr_bytes;
+        hdr_bytes.reserve(sizeof(ch) + a_entries.size() * sizeof(OllamaCacheArenaEntry) + total_t * 96u);
+        auto append_raw = [&](const void* src, size_t n) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(src);
+            hdr_bytes.insert(hdr_bytes.end(), p, p + n);
+        };
+        append_raw(&ch, sizeof(ch));
+        append_raw(a_entries.data(), a_entries.size() * sizeof(OllamaCacheArenaEntry));
+
+        auto append_t = [&](const std::string& key, uint32_t aidx, size_t off, size_t nb, DType dt, const std::vector<int64_t>& sh) {
+            OllamaCacheTensorEntryHeader th{};
+            th.key_len = static_cast<uint32_t>(key.size());
+            th.arena_idx = aidx;
+            th.offset = static_cast<uint64_t>(off);
+            th.nbytes = static_cast<uint64_t>(nb);
+            th.dtype = static_cast<uint32_t>(dt);
+            th.ndims = static_cast<uint32_t>(sh.size());
+            append_raw(&th, sizeof(th));
+            if (!sh.empty()) append_raw(sh.data(), sh.size() * sizeof(int64_t));
+            append_raw(key.data(), key.size());
+        };
+        for (const auto& pi : plan) {
+            if (pi.te->quantize_to_q4) {
+                append_t(pi.te->canonical_name + ".weight", static_cast<uint32_t>(pi.arena_idx), pi.dst_w_off, pi.dst_w_bytes, DType::U32,  pi.w_shape);
+                append_t(pi.te->canonical_name + ".scales", static_cast<uint32_t>(pi.arena_idx), pi.dst_s_off, pi.dst_s_bytes, DType::BF16, pi.sb_shape);
+                append_t(pi.te->canonical_name + ".biases", static_cast<uint32_t>(pi.arena_idx), pi.dst_b_off, pi.dst_s_bytes, DType::BF16, pi.sb_shape);
+            } else {
+                append_t(pi.te->canonical_name, static_cast<uint32_t>(pi.arena_idx), pi.dst_w_off, pi.dst_w_bytes, pi.plain_dtype, pi.w_shape);
+            }
+        }
+        size_t data_cur = align_page(hdr_bytes.size());
+        for (size_t ai = 0; ai < arena_sizes.size(); ++ai) {
+            const size_t asz = std::max(align_page(arena_sizes[ai]), page_sz);
+            a_entries[ai].file_offset = static_cast<uint64_t>(data_cur);
+            a_entries[ai].size = static_cast<uint64_t>(asz);
+            data_cur += asz;
+            new_mapped_bytes += asz;
+        }
+        ch.total_file_size = static_cast<uint64_t>(data_cur);
+        std::memcpy(hdr_bytes.data(), &ch, sizeof(ch));
+        std::memcpy(hdr_bytes.data() + sizeof(ch), a_entries.data(), a_entries.size() * sizeof(OllamaCacheArenaEntry));
+
+        tmp_cache_path = cache_path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+        ScopedFd cfd(::open(tmp_cache_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644));
+        if (cfd.fd < 0) throw std::runtime_error("Failed creating GGUF Q4 cache temp file: " + tmp_cache_path);
+        tmp_guard.active = true;
+        if (::ftruncate(cfd.fd, static_cast<off_t>(data_cur)) != 0) {
+            throw std::runtime_error("ftruncate failed for GGUF Q4 cache (" + std::to_string(data_cur) + " bytes)");
+        }
+        tmp_cache_total = data_cur;
+        tmp_cache_map = mmap(nullptr, data_cur, PROT_READ | PROT_WRITE, MAP_SHARED, cfd.fd, 0);
+        if (tmp_cache_map == MAP_FAILED) {
+            tmp_cache_map = nullptr;
+            throw std::runtime_error("mmap(RW) failed for GGUF Q4 cache temp file: " + tmp_cache_path);
+        }
+        std::memcpy(tmp_cache_map, hdr_bytes.data(), hdr_bytes.size());
+        arena_ptrs.reserve(a_entries.size());
+        uint8_t* mbase = reinterpret_cast<uint8_t*>(tmp_cache_map);
+        for (const auto& ae : a_entries) arena_ptrs.push_back(mbase + ae.file_offset);
+    } else {
+        arenas.reserve(arena_sizes.size());
+        arena_ptrs.reserve(arena_sizes.size());
+        @autoreleasepool {
+            for (size_t sz : arena_sizes) {
+                size_t alloc_sz = std::max<size_t>(align64(sz), 64u);
+                id<MTLBuffer> buf =
+                    [device newBufferWithLength:alloc_sz
+                                        options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
+                if (!buf) throw std::runtime_error("Metal buffer allocation failed during GGUF repack (" + std::to_string(alloc_sz) + " bytes)");
+                uint8_t* ptr = reinterpret_cast<uint8_t*>([buf contents]);
+                if (!ptr) throw std::runtime_error("Metal buffer returned null contents during GGUF repack");
+                arenas.push_back(buf);
+                arena_ptrs.push_back(ptr);
+                new_mapped_bytes += alloc_sz;
+            }
+        }
+    }
+
+    // 4. Mmap all GGUF shards read-only and run striped parallel dequant -> NEON Q4_AFFINE_G64 repack
+    struct ShardMap {
+        void* ptr = MAP_FAILED;
+        size_t size = 0;
+        ~ShardMap() {
+            if (ptr && ptr != MAP_FAILED && size > 0) {
+                madvise(ptr, size, MADV_DONTNEED);
+                munmap(ptr, size);
+            }
+        }
+    };
+    std::vector<ShardMap> shard_maps(meta.shard_paths.size());
+    for (size_t si = 0; si < meta.shard_paths.size(); ++si) {
+        ScopedFd fd(::open(meta.shard_paths[si].c_str(), O_RDONLY));
+        if (fd.fd < 0) throw std::runtime_error("Cannot open GGUF shard: " + meta.shard_paths[si]);
+        struct stat st{};
+        if (fstat(fd.fd, &st) != 0 || st.st_size <= 0) throw std::runtime_error("Invalid GGUF shard: " + meta.shard_paths[si]);
+        size_t fsz = static_cast<size_t>(st.st_size);
+        void* p = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd.fd, 0);
+        if (p == MAP_FAILED) throw std::runtime_error("mmap failed for GGUF shard: " + meta.shard_paths[si]);
+        madvise(p, fsz, MADV_SEQUENTIAL);
+        shard_maps[si].ptr = p;
+        shard_maps[si].size = fsz;
+    }
+
+    // Build flat worklist of (plan_idx, r0, r1) tasks so huge 3D MoE & vocab tensors fan out evenly across all cores
+    struct WorkChunk {
+        size_t plan_idx;
+        uint64_t r0;
+        uint64_t r1;
+    };
+    std::vector<WorkChunk> chunks;
+    chunks.reserve(plan.size() * 4u);
+    constexpr uint64_t kRowStripe = 512ull;
+    for (size_t i = 0; i < plan.size(); ++i) {
+        const auto& pi = plan[i];
+        if (pi.te->quantize_to_q4 && pi.total_rows > kRowStripe) {
+            for (uint64_t r0 = 0; r0 < pi.total_rows; r0 += kRowStripe) {
+                chunks.push_back(WorkChunk{i, r0, std::min(pi.total_rows, r0 + kRowStripe)});
+            }
+        } else {
+            chunks.push_back(WorkChunk{i, 0, pi.total_rows});
+        }
+    }
+
+    const uint32_t gdn_hk = static_cast<uint32_t>(std::max(1, meta.lin_num_k_heads));
+    const uint32_t gdn_hv = static_cast<uint32_t>(std::max(1, meta.lin_num_v_heads));
+    const uint32_t gdn_dk = static_cast<uint32_t>(std::max(1, meta.lin_head_k_dim));
+    const uint32_t gdn_dv = static_cast<uint32_t>(std::max(1, meta.lin_head_v_dim));
+    const uint32_t gdn_ratio = (gdn_hv >= gdn_hk && (gdn_hv % gdn_hk) == 0u) ? (gdn_hv / gdn_hk) : 1u;
+    const uint64_t gdn_qk_rows = 2ull * gdn_hk * gdn_dk;
+    auto map_src_row = [&](GgufVHeadPerm perm, uint64_t dst_r) -> uint64_t {
+        if (gdn_ratio <= 1u || perm == GgufVHeadPerm::NONE || perm == GgufVHeadPerm::OUT_V_COLS || perm == GgufVHeadPerm::VEC_ELEMS) {
+            return dst_r;
+        }
+        if (perm == GgufVHeadPerm::QKV_V_ROWS) {
+            if (dst_r < gdn_qk_rows) return dst_r;
+            const uint64_t vo = dst_r - gdn_qk_rows;
+            const uint64_t hv_hf = vo / gdn_dv;
+            const uint64_t d = vo % gdn_dv;
+            const uint64_t hv_gguf = (hv_hf % gdn_ratio) * gdn_hk + (hv_hf / gdn_ratio);
+            return gdn_qk_rows + hv_gguf * gdn_dv + d;
+        }
+        if (perm == GgufVHeadPerm::Z_V_ROWS) {
+            const uint64_t hv_hf = dst_r / gdn_dv;
+            const uint64_t d = dst_r % gdn_dv;
+            const uint64_t hv_gguf = (hv_hf % gdn_ratio) * gdn_hk + (hv_hf / gdn_ratio);
+            return hv_gguf * gdn_dv + d;
+        }
+        if (perm == GgufVHeadPerm::AB_ROWS) {
+            return (dst_r % gdn_ratio) * gdn_hk + (dst_r / gdn_ratio);
+        }
+        return dst_r;
+    };
+
+    const unsigned hw_thr = std::max(1u, std::thread::hardware_concurrency());
+    const size_t n_w = std::min<size_t>(std::min<size_t>(8u, hw_thr), std::max<size_t>(1u, chunks.size()));
+    std::atomic<size_t> next_chunk{0};
+    std::atomic<bool> abort_flag{false};
+    std::mutex exc_mtx;
+    std::exception_ptr first_exc;
+    std::vector<std::thread> threads;
+    threads.reserve(n_w);
+    {
+        ThreadJoinGuard jg{threads, abort_flag};
+        for (size_t ti = 0; ti < n_w; ++ti) {
+            threads.emplace_back([&]() {
+                std::vector<float> row_f32;
+                std::vector<float> tmp_f32;
+                while (!abort_flag.load(std::memory_order_acquire)) {
+                    size_t ci = next_chunk.fetch_add(1);
+                    if (ci >= chunks.size()) break;
+                    const WorkChunk& wc = chunks[ci];
+                    const GgufPlanItem& pi = plan[wc.plan_idx];
+                    const GgufTensorEntry& te = *pi.te;
+                    try {
+                        const uint8_t* src_base = reinterpret_cast<const uint8_t*>(shard_maps[te.shard_idx].ptr) + te.file_offset;
+                        uint8_t* abase = arena_ptrs[pi.arena_idx];
+                        const size_t row_bytes = ggml_row_bytes(te.ggml_type, pi.K);
+                        if (row_f32.size() < pi.K) row_f32.resize(pi.K);
+
+                        if (te.quantize_to_q4) {
+                            uint32_t* dst_w = reinterpret_cast<uint32_t*>(abase + pi.dst_w_off);
+                            uint16_t* dst_s = reinterpret_cast<uint16_t*>(abase + pi.dst_s_off);
+                            uint16_t* dst_b = reinterpret_cast<uint16_t*>(abase + pi.dst_b_off);
+                            const size_t dw_stride = pi.K / 8u;
+                            const size_t ng64 = pi.K / 64u;
+                            const bool perm_cols = (te.vhead_perm == GgufVHeadPerm::OUT_V_COLS && gdn_ratio > 1u &&
+                                                    pi.K == gdn_hv * gdn_dv);
+                            if (perm_cols && tmp_f32.size() < pi.K) tmp_f32.resize(pi.K);
+                            for (uint64_t r = wc.r0; r < wc.r1; ++r) {
+                                const uint64_t sr = map_src_row(te.vhead_perm, r);
+                                if (perm_cols) {
+                                    gguf_dequantize_row_to_f32(te.ggml_type, src_base + sr * row_bytes, tmp_f32.data(), pi.K);
+                                    for (uint32_t hv_hf = 0; hv_hf < gdn_hv; ++hv_hf) {
+                                        const uint32_t hv_gguf = (hv_hf % gdn_ratio) * gdn_hk + (hv_hf / gdn_ratio);
+                                        std::memcpy(row_f32.data() + hv_hf * gdn_dv,
+                                                    tmp_f32.data() + hv_gguf * gdn_dv,
+                                                    gdn_dv * sizeof(float));
+                                    }
+                                } else {
+                                    gguf_dequantize_row_to_f32(te.ggml_type, src_base + sr * row_bytes, row_f32.data(), pi.K);
+                                }
+                                uint32_t* dwr = dst_w + r * dw_stride;
+                                uint16_t* dsr = dst_s + r * ng64;
+                                uint16_t* dbr = dst_b + r * ng64;
+                                for (size_t g = 0; g < ng64; ++g) {
+                                    quantize_f32_group64_q4_affine(row_f32.data() + g * 64u, dwr + g * 8u, dsr + g, dbr + g);
+                                }
+                            }
+                        } else if (te.is_router) {
+                            uint16_t* dst_f16 = reinterpret_cast<uint16_t*>(abase + pi.dst_w_off);
+                            for (uint64_t r = wc.r0; r < wc.r1; ++r) {
+                                gguf_dequantize_row_to_f32(te.ggml_type, src_base + r * row_bytes, row_f32.data(), pi.K);
+                                uint16_t* dr = dst_f16 + r * pi.K;
+                                for (uint32_t j = 0; j < pi.K; ++j) {
+                                    _Float16 h = static_cast<_Float16>(row_f32[j]);
+                                    std::memcpy(dr + j, &h, 2);
+                                }
+                            }
+                        } else {
+                            uint16_t* dst_bf16 = reinterpret_cast<uint16_t*>(abase + pi.dst_w_off);
+                            const bool perm_vec = (te.vhead_perm == GgufVHeadPerm::VEC_ELEMS && gdn_ratio > 1u &&
+                                                   pi.K == gdn_hv);
+                            for (uint64_t r = wc.r0; r < wc.r1; ++r) {
+                                const uint64_t sr = map_src_row(te.vhead_perm, r);
+                                gguf_dequantize_row_to_f32(te.ggml_type, src_base + sr * row_bytes, row_f32.data(), pi.K);
+                                uint16_t* dr = dst_bf16 + r * pi.K;
+                                if (te.is_ssm_a) {
+                                    for (uint32_t j = 0; j < pi.K; ++j) {
+                                        const uint32_t sj = perm_vec ? ((j % gdn_ratio) * gdn_hk + (j / gdn_ratio)) : j;
+                                        float alog = std::log(std::max(-row_f32[sj], 1e-30f));
+                                        dr[j] = ollama_f32_to_bf16(alog);
+                                    }
+                                } else {
+                                    for (uint32_t j = 0; j < pi.K; ++j) {
+                                        const uint32_t sj = perm_vec ? ((j % gdn_ratio) * gdn_hk + (j / gdn_ratio)) : j;
+                                        dr[j] = ollama_f32_to_bf16(row_f32[sj]);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (...) {
+                        abort_flag.store(true, std::memory_order_release);
+                        std::lock_guard<std::mutex> lk(exc_mtx);
+                        if (!first_exc) first_exc = std::current_exception();
+                        break;
+                    }
+                }
+            });
+        }
+        jg.abort_on_exit = false;
+    }
+    shard_maps.clear();
+    if (first_exc) std::rethrow_exception(first_exc);
+
+    // 5. Commit arenas or atomically finalize mmap cache
+    if (build_cache) {
+        munmap(tmp_cache_map, tmp_cache_total);
+        tmp_cache_map = nullptr;
+        if (::rename(tmp_cache_path.c_str(), cache_path.c_str()) != 0) {
+            throw std::runtime_error("Atomic rename failed for GGUF Q4 cache: " + cache_path);
+        }
+        tmp_guard.active = false;
+        const double dt_build = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr,
+                     "[gguf] Built mmap Q4 cache (%zu Q4 [%zu MoE-3D], %zu plain) in %.2fs -> %s\n",
+                     n_q4, n_moe, n_plain, dt_build, cache_path.c_str());
+        if (!try_load_mmap_cache(cache_path)) {
+            throw std::runtime_error("Failed re-mapping freshly built GGUF Q4 cache: " + cache_path);
+        }
+        return;
+    }
+
+    aligned_copies_.reserve(aligned_copies_.size() + arenas.size());
+    for (id<MTLBuffer> buf : arenas) aligned_copies_.push_back(buf);
+    for (const auto& pi : plan) {
+        id<MTLBuffer> buf = arenas[pi.arena_idx];
+        uint8_t* abase = arena_ptrs[pi.arena_idx];
+        if (pi.te->quantize_to_q4) {
+            TensorView vw{buf, pi.dst_w_off, pi.dst_w_bytes, abase + pi.dst_w_off, DType::U32,  pi.w_shape};
+            TensorView vs{buf, pi.dst_s_off, pi.dst_s_bytes, abase + pi.dst_s_off, DType::BF16, pi.sb_shape};
+            TensorView vb{buf, pi.dst_b_off, pi.dst_s_bytes, abase + pi.dst_b_off, DType::BF16, pi.sb_shape};
+            tensors_[pi.te->canonical_name + ".weight"] = std::move(vw);
+            tensors_[pi.te->canonical_name + ".scales"] = std::move(vs);
+            tensors_[pi.te->canonical_name + ".biases"] = std::move(vb);
+        } else {
+            TensorView v{buf, pi.dst_w_off, pi.dst_w_bytes, abase + pi.dst_w_off, pi.plain_dtype, pi.w_shape};
+            tensors_[pi.te->canonical_name] = std::move(v);
+        }
+    }
+    total_mapped_bytes_ += new_mapped_bytes;
+
+    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr,
+                 "[gguf] Loaded %zu tensors (%zu Q4 [%zu MoE-3D], %zu plain) from %s in %.2fs (%.2f GiB RAM, 0 B SSD)\n",
+                 plan.size(), n_q4, n_moe, n_plain, meta.display_name.c_str(), dt_s,
+                 static_cast<double>(new_mapped_bytes) / (1024.0 * 1024.0 * 1024.0));
+}
+
 std::vector<id> SafetensorsStore::metal_buffers() const {
     std::vector<id> out;
     out.reserve(shards_.size() + aligned_copies_.size());
@@ -2216,7 +2819,7 @@ void CpuMmapQ4Weight::close() {
 
 bool CpuMmapQ4Weight::open(const std::string& model_dir, const std::string& prefix) {
     close();
-    if (is_ollama_model_spec(model_dir)) return false;
+    if (is_ollama_model_spec(model_dir) || is_gguf_model_spec(model_dir)) return false;
     const std::string kw = prefix + ".weight";
     const std::string ks = prefix + ".scales";
     const std::string kb = prefix + ".biases";

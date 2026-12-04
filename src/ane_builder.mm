@@ -1,5 +1,6 @@
 #include "ane_builder.hpp"
 #include "ane_mlp.hpp"
+#include "gguf_loader.hpp"
 #include "json.hpp"
 #include "ollama_loader.hpp"
 #include "safetensors.hpp"
@@ -332,6 +333,8 @@ struct RawTensorMeta {
     std::vector<int64_t> shape;
     size_t data_off = 0;
     size_t nbytes = 0;
+    bool is_gguf = false;
+    uint32_t ggml_type = 0;
 };
 
 struct RawShard {
@@ -406,10 +409,49 @@ struct RawShard {
         size = fsz;
         return true;
     }
+    bool open_gguf_shard(const std::string& p, const GgufModelMeta& gm, uint32_t shard_idx) {
+        if (path == p && ptr) return true;
+        close();
+        int fd = ::open(p.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < 24) { ::close(fd); return false; }
+        size_t fsz = static_cast<size_t>(st.st_size);
+        void* m = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        madvise(m, fsz, MADV_SEQUENTIAL);
+        std::unordered_map<std::string, RawTensorMeta> parsed_metas;
+        for (const auto& te : gm.tensors) {
+            if (te.shard_idx != shard_idx) continue;
+            if (!te.quantize_to_q4 || te.is_moe_3d || te.dims.size() != 2) continue;
+            RawTensorMeta tm;
+            tm.is_gguf = true;
+            tm.ggml_type = te.ggml_type;
+            tm.shape = {static_cast<int64_t>(te.dims[0]), static_cast<int64_t>(te.dims[1])};
+            tm.data_off = static_cast<size_t>(te.file_offset);
+            tm.nbytes = static_cast<size_t>(te.nbytes);
+            parsed_metas.emplace(te.canonical_name + ".weight", std::move(tm));
+        }
+        metas = std::move(parsed_metas);
+        path = p;
+        ptr = m;
+        size = fsz;
+        return true;
+    }
 };
 
 struct ShardPool {
     std::unordered_map<std::string, std::unique_ptr<RawShard>> shards;
+
+    bool load_gguf(const GgufModelMeta& gm) {
+        for (uint32_t si = 0; si < static_cast<uint32_t>(gm.shard_paths.size()); ++si) {
+            auto sh = std::make_unique<RawShard>();
+            if (!sh->open_gguf_shard(gm.shard_paths[si], gm, si)) return false;
+            shards.emplace("gguf#" + std::to_string(si), std::move(sh));
+        }
+        return !shards.empty();
+    }
 
     bool load_needed(const std::string& model_dir,
                      const std::unordered_map<std::string, std::string>& wmap,
@@ -550,6 +592,8 @@ inline float f16_bits_to_scale(uint16_t bits) {
 struct RawWeightRef {
     bool is_q4 = false;
     bool is_nvfp4 = false;
+    bool is_gguf = false;
+    uint32_t ggml_type = 0;
     float global_scale = 1.0f;
     DType w_dtype = DType::UNKNOWN;
     DType s_dtype = DType::UNKNOWN;
@@ -583,6 +627,14 @@ bool resolve_weight_ref(const ShardPool& pool,
     out.K = exp_K;
     out.w_dtype = wm.dtype;
     out.w_ptr = reinterpret_cast<const uint8_t*>(wsh->ptr) + wm.data_off;
+
+    if (wm.is_gguf) {
+        if (wm.shape[1] != static_cast<int64_t>(exp_K)) return false;
+        out.is_gguf = true;
+        out.ggml_type = wm.ggml_type;
+        out.bytes_per_row = static_cast<uint32_t>(ggml_row_bytes(wm.ggml_type, exp_K));
+        return wm.nbytes >= static_cast<size_t>(exp_O) * out.bytes_per_row;
+    }
 
     auto is_float_dtype = [](DType dt) {
         return dt == DType::F16 || dt == DType::BF16 || dt == DType::F32;
@@ -670,6 +722,18 @@ struct WorkerScratch {
 
 // Pass 1 (zero FP32 matrix writes!): stream 4-bit safetensors directly into L1-resident aw[K] via pure NEON 32-wt unpack!
 void accumulate_col_amax(const RawWeightRef& w, float* aw) {
+    if (w.is_gguf) {
+        std::vector<float> tmp(w.K);
+        for (uint32_t r = 0; r < w.O; ++r) {
+            const uint8_t* wr = w.w_ptr + static_cast<size_t>(r) * w.bytes_per_row;
+            gguf_dequantize_row_to_f32(w.ggml_type, wr, tmp.data(), w.K);
+            for (uint32_t k = 0; k < w.K; ++k) {
+                const float a = std::fabs(tmp[k]);
+                if (a > aw[k]) aw[k] = a;
+            }
+        }
+        return;
+    }
     if (w.is_nvfp4) {
         const float* e4m3 = nvfp4_e4m3_lut();
         const float* e2m1 = nvfp4_e2m1_lut();
@@ -778,6 +842,29 @@ inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t
                                      float& out_mean, float& out_rms) {
     if (K == 0u) {
         out_min = out_max = out_mean = out_rms = 0.0f;
+        return;
+    }
+    if (w.is_gguf) {
+        const uint8_t* wr = w.w_ptr + static_cast<size_t>(r) * w.bytes_per_row;
+        thread_local std::vector<float> full_row;
+        if (full_row.size() < w.K) full_row.resize(w.K);
+        gguf_dequantize_row_to_f32(w.ggml_type, wr, full_row.data(), w.K);
+        float mn = 1e38f, mx = -1e38f;
+        double sum = 0.0, sum_sq = 0.0;
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t ck = col0 + k;
+            float v = full_row[ck] * row_scale;
+            if (col_scale) v *= col_scale[ck];
+            dst[k] = v;
+            sum += static_cast<double>(v);
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        out_min = mn;
+        out_max = mx;
+        out_mean = static_cast<float>(sum / static_cast<double>(K));
+        out_rms  = static_cast<float>(std::sqrt(std::max(0.0, sum_sq / static_cast<double>(K))));
         return;
     }
     if (w.is_nvfp4) {
@@ -2461,7 +2548,8 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
         if (tag.empty() || !is_safe_tag(tag)) {
             return fail("invalid tag");
         }
-        const bool is_ollama = is_ollama_model_spec(model_dir);
+        const bool is_gguf   = is_gguf_model_spec(model_dir);
+        const bool is_ollama = !is_gguf && is_ollama_model_spec(model_dir);
         std::string cfg_path = resolve_model_file(model_dir, "config.json");
         if (cfg_path.empty()) return fail("config.json missing");
         Json cfg = parse_json(read_file_to_string(cfg_path));
@@ -2478,7 +2566,9 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
         const size_t min_weight_bytes = (3ull * HID * INTER) / 2ull;
 
         std::string want_fp;
-        if (is_ollama) {
+        if (is_gguf) {
+            want_fp = parse_gguf_model(model_dir).fingerprint;
+        } else if (is_ollama) {
             want_fp = parse_ollama_manifest(model_dir).fingerprint;
         } else {
             std::vector<std::string> shards;
@@ -2602,8 +2692,9 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
     AneBuildResult res;
 
     try {
-        const bool is_ollama = is_ollama_model_spec(opts.model_dir);
-        if (!is_ollama && !fs::is_directory(opts.model_dir)) {
+        const bool is_gguf   = is_gguf_model_spec(opts.model_dir);
+        const bool is_ollama = !is_gguf && is_ollama_model_spec(opts.model_dir);
+        if (!is_gguf && !is_ollama && !fs::is_directory(opts.model_dir)) {
             res.error = "Model directory not found: " + opts.model_dir;
             return res;
         }
@@ -2700,7 +2791,22 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         std::string canon_model_dir = opts.model_dir;
         std::string model_fp;
 
-        if (is_ollama) {
+        GgufModelMeta gguf_meta;
+        if (is_gguf) {
+            gguf_meta = parse_gguf_model(opts.model_dir);
+            if (gguf_meta.is_moe) {
+                res.error = "ANE dense MLP builder is for dense models (MoE GGUF uses GPU MoE kernels)";
+                return res;
+            }
+            shard_root_dir = gguf_meta.meta_dir;
+            canon_model_dir = gguf_meta.shard_paths.front();
+            model_fp = gguf_meta.fingerprint;
+            for (const auto& te : gguf_meta.tensors) {
+                if (te.quantize_to_q4 && !te.is_moe_3d) {
+                    wmap.emplace(te.canonical_name + ".weight", "gguf#" + std::to_string(te.shard_idx));
+                }
+            }
+        } else if (is_ollama) {
             OllamaManifest om = parse_ollama_manifest(opts.model_dir);
             shard_root_dir = om.blobs_dir;
             canon_model_dir = om.manifest_path;
@@ -2835,7 +2941,10 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         }
 
         ShardPool pool;
-        if (!pool.load_needed(shard_root_dir, wmap, pfx, todo)) {
+        const bool pool_ok = is_gguf
+            ? pool.load_gguf(gguf_meta)
+            : pool.load_needed(shard_root_dir, wmap, pfx, todo);
+        if (!pool_ok) {
             if (created_out_dir) {
                 cleanup_stale_tmp_entries(out_dir);
                 std::error_code ec_rm;

@@ -98,7 +98,8 @@ static std::unique_ptr<Model> load_model(
     if (cfg_path.empty()) throw std::runtime_error("config.json not found for model: " + dir);
     Json cfg = parse_json(read_file_to_string(cfg_path));
     std::string mtype = cfg["model_type"].as_string();
-    if (mtype == "qwen3_5" || mtype == "qwen3_5_text") {
+    if (mtype == "qwen3_5" || mtype == "qwen3_5_text" ||
+        mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text") {
         int q_depth = (mtp_depth > 0) ? mtp_depth : 5;
         return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag,
                                              kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir, ane_rows,
@@ -587,7 +588,8 @@ int main(int argc, char** argv) {
                 if (!cfg_path.empty()) {
                     Json cfg = parse_json(read_file_to_string(cfg_path));
                     std::string mtype = cfg["model_type"].as_string();
-                    if (mtype == "qwen3_5" || mtype == "qwen3_5_text") pre_arch = "qwen38";
+                    if (mtype == "qwen3_5" || mtype == "qwen3_5_text" ||
+                        mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text") pre_arch = "qwen38";
                     else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
                 }
             } catch (...) {}

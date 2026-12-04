@@ -106,6 +106,12 @@ public:
                      const std::vector<std::string>& skip_prefixes = {},
                      const std::vector<std::string>& include_prefixes = {});
 
+    // Load a single/sharded GGUF model (or Ollama GGUF manifest) into 64B-aligned Q4_AFFINE_G64 Metal
+    // buffers with optional zero-copy MAP_SHARED Q4 mmap cache (--ollama-cache).
+    void load_gguf(id device, const std::string& model_spec,
+                   const std::vector<std::string>& skip_prefixes = {},
+                   const std::vector<std::string>& include_prefixes = {});
+
     // Load a single .safetensors file (e.g., mtp.safetensors)
     void load_file(id device, const std::string& path, const std::string& key_prefix = "",
                    bool prefetch_now = true, const std::vector<std::string>& skip_prefixes = {},

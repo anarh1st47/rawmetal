@@ -15,6 +15,9 @@ struct OllamaManifest {
     std::string fingerprint;    // 16-hex-char FNV-1a fingerprint of manifest file
     std::unordered_map<std::string, std::string> json_blobs;       // "config.json" -> full blob path
     std::vector<std::pair<std::string, std::string>> tensor_blobs; // (tensor_name, full blob path)
+    bool is_gguf = false;
+    std::string gguf_blob_path;
+    std::string projector_blob_path;
     uint64_t total_tensor_bytes = 0;
 };
 

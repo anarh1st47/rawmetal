@@ -1,0 +1,99 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace mi {
+
+enum class GgmlType : uint32_t {
+    F32     = 0,
+    F16     = 1,
+    Q4_0    = 2,
+    Q4_1    = 3,
+    Q5_0    = 6,
+    Q5_1    = 7,
+    Q8_0    = 8,
+    Q2_K    = 10,
+    Q3_K    = 11,
+    Q4_K    = 12,
+    Q5_K    = 13,
+    Q6_K    = 14,
+    IQ4_NL  = 22,
+    IQ4_XS  = 23,
+    BF16    = 30,
+};
+
+enum class GgufVHeadPerm : uint8_t {
+    NONE = 0,
+    QKV_V_ROWS,    // rows >= 2*Hk*Dk permuted in blocks of Dv (attn_qkv, ssm_conv1d)
+    Z_V_ROWS,      // all Hv*Dv rows permuted in blocks of Dv (attn_gate)
+    AB_ROWS,       // Hv rows permuted 1-by-1 (ssm_alpha, ssm_beta)
+    VEC_ELEMS,     // 1D Hv vector elements permuted 1-by-1 (ssm_a, ssm_dt.bias)
+    OUT_V_COLS,    // Hv*Dv columns permuted in blocks of Dv before Q4 quant (ssm_out)
+};
+
+struct GgufTensorEntry {
+    std::string gguf_name;
+    std::string canonical_name; // mometal HF/MLX name (without .weight suffix for Q4 linear/MoE weights)
+    uint32_t shard_idx = 0;
+    uint64_t file_offset = 0;   // absolute byte offset in shard file
+    uint64_t nbytes = 0;
+    uint32_t ggml_type = 0;
+    std::vector<uint64_t> dims; // row-major shape [E, O, K] or [O, K] or [N] (reversed from GGML ne[])
+    bool quantize_to_q4 = false;
+    bool is_moe_3d = false;     // 3D [E, O, K] expert tensor
+    bool is_router = false;     // keep in FP16 for high-precision MoE routing / shared gate
+    bool is_ssm_a = false;      // GGUF ssm_a stores -exp(A_log); convert to BF16 A_log = log(-x)
+    GgufVHeadPerm vhead_perm = GgufVHeadPerm::NONE;
+};
+
+struct GgufModelMeta {
+    std::vector<std::string> shard_paths;
+    std::string display_name;
+    std::string fingerprint;    // 16-hex-char FNV-1a fingerprint
+    std::string arch;           // "qwen35", "qwen35moe", etc.
+    std::string meta_dir;       // cached directory holding synthesized config.json, tokenizer.json, tokenizer_config.json
+    uint64_t total_bytes = 0;
+
+    int num_layers = 0;
+    int nextn_layers = 0;
+    int hidden_size = 0;
+    int intermediate_size = 0;
+    int moe_intermediate_size = 0;
+    int shared_expert_intermediate_size = 0;
+    int num_experts = 0;
+    int num_experts_per_tok = 0;
+    int lin_num_k_heads = 16;
+    int lin_num_v_heads = 32;
+    int lin_head_k_dim = 128;
+    int lin_head_v_dim = 128;
+    int vocab_size = 0;
+    bool is_moe = false;
+    bool tie_word_embeddings = false;
+
+    std::vector<GgufTensorEntry> tensors;
+    std::unordered_map<std::string, size_t> by_canonical; // canonical_name -> index in tensors
+};
+
+// Returns true if `spec` is a .gguf file, a directory of .gguf files, or an Ollama manifest whose model blob is GGUF.
+bool is_gguf_model_spec(const std::string& spec);
+
+// Parse GGUF shard headers (cached in-process) and lazily synthesize config.json/tokenizer.json/tokenizer_config.json.
+GgufModelMeta parse_gguf_model(const std::string& spec);
+
+// Resolve synthesized metadata file ("config.json", "tokenizer.json", "tokenizer_config.json") for a GGUF spec.
+std::string gguf_resolve_model_file(const std::string& spec, const std::string& filename);
+
+// Clean display name for cache dirs and HTTP model IDs.
+std::string gguf_spec_display_name(const std::string& spec);
+
+// GGML block / row sizing and exact float32 row dequantization.
+const char* ggml_type_name(uint32_t ggml_type);
+bool ggml_type_supported(uint32_t ggml_type);
+size_t ggml_row_bytes(uint32_t ggml_type, size_t n_elems);
+void gguf_dequantize_row_to_f32(uint32_t ggml_type, const uint8_t* src, float* dst, size_t n_elems);
+
+} // namespace mi
