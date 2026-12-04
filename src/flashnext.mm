@@ -1350,8 +1350,8 @@ void FlashNextModel::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64
     NSUInteger tg_threads = 128;
     if (ntok == 1) {
         fn = std::string(use_nr1 ? "fnx_gemv1_" : "fnx_gemv_") + suf;
-        rows_per_tg = use_nr1 ? 4u : 8u;
-        tg_threads = 128;
+        rows_per_tg = use_nr1 ? 4u : gemv_batched_rows_per_tg(w.ggml_type);
+        tg_threads = use_nr1 ? 128 : 256;
     } else if (ntok <= 4) {
         fn = std::string("fnx_gemv4_") + suf;
         rows_per_tg = gemv_batched_rows_per_tg(w.ggml_type);

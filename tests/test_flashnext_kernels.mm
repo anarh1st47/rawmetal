@@ -199,8 +199,8 @@ bool test_all_gemv_quant_formats(MetalContext& ctx) {
 
             FnxGemvArgs a{c.n_in, c.n_out, static_cast<uint32_t>(rb), c.n_in, c.n_out, ntok, 4u, 1e-6f};
             const std::string kname = std::string(ntok == 1 ? "fnx_gemv_" : (ntok <= 4 ? "fnx_gemv4_" : "fnx_gemv8_")) + c.suf;
-            const uint32_t rpt = (ntok == 1) ? 8u : test_gemv_batched_rpt(c.type);
-            const NSUInteger tg_th = (ntok == 1) ? 128 : 256;
+            const uint32_t rpt = test_gemv_batched_rpt(c.type);
+            const NSUInteger tg_th = 256;
             id<MTLComputePipelineState> pso = ctx.pipeline("flashnext", kname);
 
             id<MTLCommandBuffer> cb = ctx.new_command_buffer();
@@ -1704,9 +1704,11 @@ void run_kernel_microbench(MetalContext& ctx) {
     const GemvCase gcases[] = {
         {"lm_head Q5_K  [248320x2560]", "q5_k",   GgmlType::Q5_K,   2560, 248320},
         {"attn_qkv IQ4XS[10240x2560]",  "iq4_xs", GgmlType::IQ4_XS, 2560, 10240},
+        {"attn_gate IQ3S[6144x2560]",   "iq3_s",  GgmlType::IQ3_S,  2560, 6144},
+        {"ssm_out IQ3_S [2560x6144]",   "iq3_s",  GgmlType::IQ3_S,  6144, 2560},
         {"attn_q  Q4_K  [12288x2560]",  "q4_k",   GgmlType::Q4_K,   2560, 12288},
+        {"attn_out Q6_K [2560x6144]",   "q6_k",   GgmlType::Q6_K,   6144, 2560},
         {"ssm_out IQ4_NL[2560x6144]",   "iq4_nl", GgmlType::IQ4_NL, 6144, 2560},
-        {"router  Q8_0  [512x2560]",    "q8_0",   GgmlType::Q8_0,   2560, 512},
         {"router  BF16  [512x2560]",    "bf16",   GgmlType::BF16,   2560, 512},
     };
     for (const auto& c : gcases) {
@@ -1719,8 +1721,8 @@ void run_kernel_microbench(MetalContext& ctx) {
         for (const uint32_t m : {1u, 7u}) {
             FnxGemvArgs a{c.nin, c.nout, uint32_t(rb), c.nin, c.nout, m, 4u, 1e-6f};
             const std::string kname = std::string(m == 1 ? "fnx_gemv_" : "fnx_gemv8_") + c.suf;
-            const uint32_t rpt = (m == 1) ? 8u : test_gemv_batched_rpt(c.type);
-            const NSUInteger tg_th = (m == 1) ? 128 : 256;
+            const uint32_t rpt = test_gemv_batched_rpt(c.type);
+            const NSUInteger tg_th = 256;
             id<MTLComputePipelineState> pso = ctx.pipeline("flashnext", kname);
             double tms = time_gpu_ms(11, [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:pso];
