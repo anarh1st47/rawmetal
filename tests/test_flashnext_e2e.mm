@@ -586,6 +586,51 @@ int main() {
                 }
                 std::printf("[PASS] Wired 12T NVMe streaming arena (64 MiB LRU) == Resident mmap (20/20 tokens, max_logit_diff=%.2e)\n",
                             max_diff);
+
+                // ---- 2b. Profile-Warmed Streaming Arena (STRP v1 expert-profile.bin) + Overlapped shexp ----
+                {
+                    const std::string prof_path = tmp_dir + "/expert-profile.bin";
+                    std::FILE* pf = std::fopen(prof_path.c_str(), "wb");
+                    if (!pf) throw std::runtime_error("Cannot create synthetic expert-profile.bin");
+                    const char magic[4] = {'S', 'T', 'R', 'P'};
+                    const uint32_t hdr[5] = {1u, 4u, 256u, 1024u, 1024u};
+                    std::fwrite(magic, 1, 4, pf);
+                    std::fwrite(hdr, 4, 5, pf);
+                    std::vector<uint16_t> pairs;
+                    pairs.reserve(1024u * 2u);
+                    for (uint16_t e = 0; e < 256; ++e) {
+                        for (uint16_t l = 0; l < 4; ++l) {
+                            pairs.push_back(l);
+                            pairs.push_back(e);
+                        }
+                    }
+                    std::fwrite(pairs.data(), 2, pairs.size(), pf);
+                    std::fclose(pf);
+
+                    ::setenv("MOMETAL_FNX_EXPERT_PROFILE", prof_path.c_str(), 1);
+                    FlashNextModel m_prof(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off", /*expert_cache_gb=*/0.0625);
+                    ::unsetenv("MOMETAL_FNX_EXPERT_PROFILE");
+
+                    int ptok = 0;
+                    (void)m_prof.forward(prompt.data(), static_cast<int>(prompt.size()), &ptok);
+                    if (ptok != base_tokens[0]) throw std::runtime_error("Profile-warmed streaming prompt token mismatch");
+                    for (int s = 0; s < 19; ++s) {
+                        ptok = m_prof.forward_greedy(ptok);
+                        if (ptok != base_tokens[static_cast<size_t>(s + 1)]) {
+                            throw std::runtime_error("Profile-warmed streaming mismatch at step " + std::to_string(s));
+                        }
+                    }
+                    const float* plgn = m_prof.forward(&ptok, 1, nullptr);
+                    float pmax_diff = 0.0f;
+                    for (int i = 0; i < 512; ++i) pmax_diff = std::max(pmax_diff, std::fabs(plgn[i] - base_final_logits[i]));
+                    if (!std::isfinite(pmax_diff) || pmax_diff > 1e-4f || m_prof.stream_hits() == 0) {
+                        throw std::runtime_error("Profile-warmed streaming failed: diff=" + std::to_string(pmax_diff) +
+                                                 " hits=" + std::to_string(m_prof.stream_hits()));
+                    }
+                    std::printf("[PASS] Profile-warmed STRP v1 streaming + overlapped shexp == Resident (20/20, hits=%llu misses=%llu, diff=%.2e)\n",
+                                static_cast<unsigned long long>(m_prof.stream_hits()),
+                                static_cast<unsigned long long>(m_prof.stream_misses()), pmax_diff);
+                }
             }
 
             // ---- 3. Native DF2P DFlash2 Speculative Verify (M=7) + Deferred GDN Fold + QSA Tail Rollback + PLE ----

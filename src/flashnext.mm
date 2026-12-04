@@ -369,7 +369,7 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
     if (!streaming_) {
         load_weights_resident(meta);
     } else {
-        load_weights_streaming(meta, req_cache_gb);
+        load_weights_streaming(meta, req_cache_gb, model_spec);
     }
 
     build_q8_hc_and_routers(meta);
@@ -411,6 +411,13 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
 }
 
 FlashNextModel::~FlashNextModel() {
+    if (streaming_ && (stream_hits_ + stream_misses_ > 0)) {
+        const uint64_t tot = stream_hits_ + stream_misses_;
+        std::fprintf(stderr, "[flashnext] Streaming arena stats: hits=%llu misses=%llu (hit_rate=%.1f%%)\n",
+                     static_cast<unsigned long long>(stream_hits_),
+                     static_cast<unsigned long long>(stream_misses_),
+                     100.0 * static_cast<double>(stream_hits_) / static_cast<double>(tot));
+    }
     stop_io_pool();
     if (ple_fd_ >= 0) {
         ::close(ple_fd_);
@@ -626,22 +633,28 @@ void FlashNextModel::load_weights_resident(const GgufModelMeta& meta) {
         }
     }
 
-    // Attach zero-copy mmap weight chunks to a macOS 15+ MTLResidencySet so Metal keeps clean
-    // mapped pages resident across command buffers with zero per-CB resource-tracking overhead.
-    if (@available(macOS 15.0, *)) {
-        MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
-        rdesc.label = @"mometal.flashnext";
-        rdesc.initialCapacity = static_cast<NSUInteger>(mmap_chunks_.size() + 8);
-        NSError* rerr = nil;
-        id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
-        if (rs) {
-            for (const auto& ch : mmap_chunks_) {
-                [rs addAllocation:(id<MTLBuffer>)ch.buf];
+    // Zero-copy mmap chunks stay clean and demand-paged by default so cold startup takes <1s
+    // without forcing macOS to synchronously wire all 44 GiB on load (opt-in: MOMETAL_FNX_WIRE_ALL=1).
+    const bool wire_all = [] {
+        const char* e = std::getenv("MOMETAL_FNX_WIRE_ALL");
+        return e && std::atoi(e) != 0;
+    }();
+    if (wire_all) {
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+            rdesc.label = @"mometal.flashnext";
+            rdesc.initialCapacity = static_cast<NSUInteger>(mmap_chunks_.size() + 8);
+            NSError* rerr = nil;
+            id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
+            if (rs) {
+                for (const auto& ch : mmap_chunks_) {
+                    [rs addAllocation:(id<MTLBuffer>)ch.buf];
+                }
+                [rs commit];
+                [rs requestResidency];
+                [(id<MTLCommandQueue>)ctx_.queue() addResidencySet:rs];
+                residency_set_ = rs;
             }
-            [rs commit];
-            [rs requestResidency];
-            [(id<MTLCommandQueue>)ctx_.queue() addResidencySet:rs];
-            residency_set_ = rs;
         }
     }
 
@@ -725,7 +738,8 @@ void FlashNextModel::load_weights_resident(const GgufModelMeta& meta) {
 // =================================================================================================
 // Weight Loading: Wired Clock-LFU Streaming Arena + 12-Thread Concurrent NVMe pread Mode
 // =================================================================================================
-void FlashNextModel::load_weights_streaming(const GgufModelMeta& meta, double cache_gb) {
+void FlashNextModel::load_weights_streaming(const GgufModelMeta& meta, double cache_gb,
+                                            const std::string& model_spec) {
     // Enable F_NOCACHE so expert streaming never pollutes macOS file cache
     fcntl(shard0_fd_, F_NOCACHE, 1);
     fcntl(shard0_fd_, F_RDAHEAD, 0);
@@ -927,6 +941,114 @@ void FlashNextModel::load_weights_streaming(const GgufModelMeta& meta, double ca
     std::fprintf(stderr, "[flashnext] Wired streaming arena: %.2f GiB (%zu chunks, %zu slots across %zu size classes, %.1f%% of all %d experts)\n",
                  double(total_alloc) / double(1ull << 30), arena_chunks_.size(), tot_slots, arena_classes_.size(),
                  100.0 * double(tot_slots) / double(n_layers_ * n_expert_), n_layers_ * n_expert_);
+
+    // 4. Pre-warm hottest (layer, expert) pairs from Strata expert-profile.bin (STRP v1) in sorted offset order!
+    const char* no_prof = std::getenv("MOMETAL_FNX_NO_PROFILE_WARM");
+    if (!no_prof || std::atoi(no_prof) == 0) {
+        (void)warm_profile_experts(model_spec);
+    }
+}
+
+size_t FlashNextModel::warm_profile_experts(const std::string& model_spec) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> cands;
+    if (const char* envp = std::getenv("MOMETAL_FNX_EXPERT_PROFILE"); envp && *envp) {
+        cands.emplace_back(envp);
+    }
+    std::error_code ec;
+    fs::path mp(model_spec);
+    if (fs::is_regular_file(mp, ec)) mp = mp.parent_path();
+    if (!mp.empty()) {
+        cands.push_back((mp / "expert-profile.bin").string());
+        cands.push_back((mp.parent_path() / "expert-profile.bin").string());
+        cands.push_back((mp.parent_path().parent_path() / "expert-profile.bin").string());
+    }
+    cands.push_back("/Users/da/Downloads/llm-gpu-npu/strata-data/expert-profile.bin");
+    cands.push_back("/Users/da/Downloads/llm-gpu-npu/repos/Strata/terminal/data/expert-profile.bin");
+    cands.push_back("repos/Strata/terminal/data/expert-profile.bin");
+
+    std::string chosen;
+    std::vector<uint16_t> raw;
+    uint32_t n_ranked = 0;
+    for (const std::string& p : cands) {
+        std::FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) continue;
+        char magic[4] = {};
+        uint32_t hdr[5] = {};
+        bool ok = (std::fread(magic, 1, 4, f) == 4 &&
+                   std::fread(hdr, 4, 5, f) == 5 &&
+                   std::memcmp(magic, "STRP", 4) == 0 &&
+                   hdr[0] == 1u &&
+                   static_cast<int>(hdr[1]) == n_layers_ &&
+                   static_cast<int>(hdr[2]) == n_expert_ &&
+                   hdr[4] <= hdr[3] && hdr[4] > 0u);
+        if (ok) {
+            n_ranked = hdr[4];
+            raw.resize(static_cast<size_t>(n_ranked) * 2u);
+            ok = (std::fread(raw.data(), 2, raw.size(), f) == raw.size());
+        }
+        std::fclose(f);
+        if (ok) {
+            chosen = p;
+            break;
+        }
+    }
+    if (chosen.empty()) return 0;
+
+    const double t0 = now_ms();
+    std::vector<size_t> next_free(arena_classes_.size(), 0);
+    size_t tot_slots = 0;
+    for (const auto& ac : arena_classes_) tot_slots += ac.slots.size();
+    uint32_t* smap_base = static_cast<uint32_t*>([(id<MTLBuffer>)buf_smap_ contents]);
+
+    std::vector<ReadTask> tasks;
+    tasks.reserve(tot_slots * 3u);
+    size_t warmed = 0;
+    uint64_t total_bytes = 0;
+
+    for (uint32_t i = 0; i < n_ranked && warmed < tot_slots; ++i) {
+        const int l = static_cast<int>(raw[static_cast<size_t>(i) * 2u]);
+        const int e = static_cast<int>(raw[static_cast<size_t>(i) * 2u + 1u]);
+        if (l < 0 || l >= n_layers_ || e < 0 || e >= n_expert_) continue;
+        const size_t key = static_cast<size_t>(l * n_expert_ + e);
+        if (expert_slot_[key] >= 0) continue;
+
+        const LayerWeights& lw = layers_[static_cast<size_t>(l)];
+        const size_t c = static_cast<size_t>(lw.arena_cls);
+        if (next_free[c] >= arena_classes_[c].slots.size()) continue;
+
+        const size_t si = next_free[c]++;
+        ArenaSlot& slot = arena_classes_[c].slots[si];
+        slot.layer = l;
+        slot.expert = e;
+        slot.last_use = 1;
+        // Tiered LFU protection: hottest 25% start at freq=12, next 50% at freq=6, tail at freq=2
+        if (warmed * 4u < tot_slots)           slot.freq = 12u;
+        else if (warmed * 4u < tot_slots * 3u) slot.freq = 6u;
+        else                                   slot.freq = 2u;
+
+        expert_slot_[key] = static_cast<int32_t>(si);
+        smap_base[key] = slot.smap_val;
+
+        const uint64_t e64 = static_cast<uint64_t>(e);
+        tasks.push_back({slot.ptr + lw.exp_gate_rel, lw.exp_gate_file_off + e64 * lw.exp_gu_stride, static_cast<size_t>(lw.exp_gu_stride)});
+        tasks.push_back({slot.ptr + lw.exp_up_rel,   lw.exp_up_file_off   + e64 * lw.exp_gu_stride, static_cast<size_t>(lw.exp_gu_stride)});
+        tasks.push_back({slot.ptr + lw.exp_down_rel, lw.exp_down_file_off + e64 * lw.exp_dn_stride, static_cast<size_t>(lw.exp_dn_stride)});
+        total_bytes += 2ull * lw.exp_gu_stride + lw.exp_dn_stride;
+        ++warmed;
+    }
+
+    // Sort by file offset so 12 NVMe worker threads stream sequentially at 5-6 GB/s!
+    std::sort(tasks.begin(), tasks.end(), [](const ReadTask& a, const ReadTask& b) { return a.off < b.off; });
+    fault_in_layer_experts(tasks);
+
+    const double dt_ms = std::max(0.01, now_ms() - t0);
+    std::fprintf(stderr,
+                 "[flashnext] Profile-warmed %zu/%zu arena slots (%.1f%% of all %d experts, %.2f GiB) from %s in %.1f ms (%.2f GB/s)\n",
+                 warmed, tot_slots, 100.0 * double(warmed) / double(n_layers_ * n_expert_),
+                 n_layers_ * n_expert_, double(total_bytes) / double(1ull << 30),
+                 chosen.c_str(), dt_ms, (double(total_bytes) / 1e9) / (dt_ms / 1000.0));
+    return warmed;
 }
 
 // =================================================================================================
@@ -1311,9 +1433,10 @@ void FlashNextModel::reset() {
 // =================================================================================================
 // Streaming Arena Expert Fault-In (12-thread concurrent NVMe pread across gate, up, down)
 // =================================================================================================
-void FlashNextModel::ensure_layer_experts_resident(int layer, const int* plan_host) {
+std::vector<FlashNextModel::ReadTask> FlashNextModel::plan_layer_experts_resident(int layer, const int* plan_host) {
+    std::vector<ReadTask> tasks;
     const int ng = plan_host[P_NG];
-    if (ng <= 0) return;
+    if (ng <= 0) return tasks;
 
     const LayerWeights& lw = layers_[static_cast<size_t>(layer)];
     ArenaClass& cls = arena_classes_[static_cast<size_t>(lw.arena_cls)];
@@ -1338,11 +1461,9 @@ void FlashNextModel::ensure_layer_experts_resident(int layer, const int* plan_ho
             ++stream_misses_;
         }
     }
-    if (misses.empty()) return;
+    if (misses.empty()) return tasks;
 
     // Assign Clock-LFU victim slots for all missed experts
-    struct ReadTask { uint8_t* dst; uint64_t off; size_t len; };
-    std::vector<ReadTask> tasks;
     tasks.reserve(misses.size() * 3u);
     const size_t nslots = cls.slots.size();
 
@@ -1381,12 +1502,21 @@ void FlashNextModel::ensure_layer_experts_resident(int layer, const int* plan_ho
         tasks.push_back({vs.ptr + lw.exp_up_rel,   lw.exp_up_file_off   + e64 * lw.exp_gu_stride, static_cast<size_t>(lw.exp_gu_stride)});
         tasks.push_back({vs.ptr + lw.exp_down_rel, lw.exp_down_file_off + e64 * lw.exp_dn_stride, static_cast<size_t>(lw.exp_dn_stride)});
     }
+    return tasks;
+}
 
+void FlashNextModel::fault_in_layer_experts(const std::vector<ReadTask>& tasks) {
+    if (tasks.empty()) return;
     // Fire ALL gate/up/down reads concurrently across 12 NVMe threads (high queue depth -> 5-6 GB/s!)
     parallel_for_io(static_cast<int>(tasks.size()), [&](int ti) {
         const ReadTask& rt = tasks[static_cast<size_t>(ti)];
         (void)pread_all(shard0_fd_, rt.dst, rt.len, rt.off);
     });
+}
+
+void FlashNextModel::ensure_layer_experts_resident(int layer, const int* plan_host) {
+    auto tasks = plan_layer_experts_resident(layer, plan_host);
+    fault_in_layer_experts(tasks);
 }
 
 // =================================================================================================
@@ -2838,11 +2968,6 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                            true, buf_x_ffn_, ntok, true);
             prof_mark(t_mhc);
 
-            encode_gemv(enc, lw.router_w,       buf_x_ffn_, 0, buf_rt_logits_, 0, ntok);
-            encode_gemv(enc, lw.shexp_gate,     buf_x_ffn_, 0, buf_sh_gate_,   0, ntok);
-            encode_gemv(enc, lw.shexp_up,       buf_x_ffn_, 0, buf_sh_up_,     0, ntok);
-            encode_gemv(enc, lw.shexp_gate_inp, buf_x_ffn_, 0, buf_sh_sg_,     0, ntok, true);
-
             FnxMoeArgs ma{};
             ma.gate_off  = lw.exp_gate_rel;
             ma.up_off    = lw.exp_up_rel;
@@ -2862,6 +2987,23 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
             ma.hc        = static_cast<uint32_t>(hc_);
             ma.eps       = rms_eps_;
 
+            auto encode_shared_expert = [&](id<MTLComputeCommandEncoder> e_sh) {
+                encode_gemv(e_sh, lw.shexp_gate,     buf_x_ffn_, 0, buf_sh_gate_,   0, ntok);
+                encode_gemv(e_sh, lw.shexp_up,       buf_x_ffn_, 0, buf_sh_up_,     0, ntok);
+                encode_gemv(e_sh, lw.shexp_gate_inp, buf_x_ffn_, 0, buf_sh_sg_,     0, ntok, true);
+                const uint32_t nff_u = static_cast<uint32_t>(n_ff_);
+                id<MTLComputePipelineState> p_sw = ctx_.pipeline("flashnext", "fnx_swiglu");
+                [e_sh setComputePipelineState:p_sw];
+                [e_sh setBuffer:(id<MTLBuffer>)buf_sh_gate_ offset:0 atIndex:0];
+                [e_sh setBuffer:(id<MTLBuffer>)buf_sh_up_ offset:0 atIndex:1];
+                [e_sh setBuffer:(id<MTLBuffer>)buf_sh_h_ offset:0 atIndex:2];
+                [e_sh setBytes:&nff_u length:sizeof(nff_u) atIndex:3];
+                [e_sh dispatchThreadgroups:MTLSizeMake((nff_u + 63u) / 64u, static_cast<NSUInteger>(ntok), 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                encode_gemv(e_sh, lw.shexp_down, buf_sh_h_, 0, buf_sh_y_, 0, ntok);
+            };
+
+            encode_gemv(enc, lw.router_w, buf_x_ffn_, 0, buf_rt_logits_, 0, ntok);
             id<MTLComputePipelineState> p_rt = ctx_.pipeline("flashnext", "fnx_moe_route");
             [enc setComputePipelineState:p_rt];
             [enc setBuffer:(id<MTLBuffer>)buf_rt_logits_ offset:0 atIndex:0];
@@ -2871,24 +3013,31 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
             [enc setBytes:&ma length:sizeof(ma) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
-            {
-                const uint32_t nff_u = static_cast<uint32_t>(n_ff_);
-                id<MTLComputePipelineState> p_sw = ctx_.pipeline("flashnext", "fnx_swiglu");
-                [enc setComputePipelineState:p_sw];
-                [enc setBuffer:(id<MTLBuffer>)buf_sh_gate_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_sh_up_ offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_sh_h_ offset:0 atIndex:2];
-                [enc setBytes:&nff_u length:sizeof(nff_u) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((nff_u + 63u) / 64u, static_cast<NSUInteger>(ntok), 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                encode_gemv(enc, lw.shexp_down, buf_sh_h_, 0, buf_sh_y_, 0, ntok);
-            }
-            prof_mark(t_moe_rt_sh);
-
-            if (streaming_) {
+            if (!streaming_) {
+                encode_shared_expert(enc);
+                prof_mark(t_moe_rt_sh);
+            } else {
+                // Zero-bubble GPU pipelining: commit cb (router+route), IMMEDIATELY commit cb_sh (shexp,
+                // touching ONLY dense_buf_) BEFORE waiting on cb -> GPU executes shexp with ZERO idle
+                // bubble during CPU wakeup + plan check + concurrent 12-thread NVMe miss reads!
                 [enc endEncoding];
-                ctx_.commit_and_wait(cb, "fnx_stream_route");
-                ensure_layer_experts_resident(l, static_cast<const int*>([(id<MTLBuffer>)buf_moe_plan_ contents]));
+                [cb commit];
+
+                id<MTLCommandBuffer> cb_sh = ctx_.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc_sh = [cb_sh computeCommandEncoder];
+                encode_shared_expert(enc_sh);
+                [enc_sh endEncoding];
+                [cb_sh commit];
+
+                [cb waitUntilCompleted];
+                if ([cb status] == MTLCommandBufferStatusError) {
+                    throw std::runtime_error("Metal error in fnx_stream_route: " +
+                                             std::string([[cb error].localizedDescription UTF8String]));
+                }
+                auto miss_tasks = plan_layer_experts_resident(l, static_cast<const int*>([(id<MTLBuffer>)buf_moe_plan_ contents]));
+                if (!miss_tasks.empty()) {
+                    fault_in_layer_experts(miss_tasks);
+                }
                 cb = ctx_.new_command_buffer();
                 enc = [cb computeCommandEncoder];
             }
@@ -3298,11 +3447,6 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                               true, pf_.x_ffn, ntok, true);
             pf_mark(t_mhc);
 
-            encode_gemm_pf(enc, lw.router_w,       pf_.x_ffn, 0, pf_.rt_logits, 0, ntok);
-            encode_gemm_pf(enc, lw.shexp_gate,     pf_.x_ffn, 0, pf_.sh_gate,   0, ntok, pf_.xh);
-            encode_gemm_pf(enc, lw.shexp_up,       pf_.x_ffn, 0, pf_.sh_up,     0, ntok, pf_.xh);
-            encode_gemm_pf(enc, lw.shexp_gate_inp, pf_.x_ffn, 0, pf_.sh_sg,     0, ntok, pf_.xh);
-
             FnxMoeArgs ma{};
             ma.gate_off  = lw.exp_gate_rel;
             ma.up_off    = lw.exp_up_rel;
@@ -3322,6 +3466,23 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
             ma.hc        = static_cast<uint32_t>(hc_);
             ma.eps       = rms_eps_;
 
+            auto encode_shared_expert_pf = [&](id<MTLComputeCommandEncoder> e_sh) {
+                encode_gemm_pf(e_sh, lw.shexp_gate,     pf_.x_ffn, 0, pf_.sh_gate, 0, ntok, pf_.xh);
+                encode_gemm_pf(e_sh, lw.shexp_up,       pf_.x_ffn, 0, pf_.sh_up,   0, ntok, pf_.xh);
+                encode_gemm_pf(e_sh, lw.shexp_gate_inp, pf_.x_ffn, 0, pf_.sh_sg,   0, ntok, pf_.xh);
+                const uint32_t nff_u = static_cast<uint32_t>(n_ff_);
+                id<MTLComputePipelineState> p_sw = ctx_.pipeline("flashnext", "fnx_swiglu");
+                [e_sh setComputePipelineState:p_sw];
+                [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_gate offset:0 atIndex:0];
+                [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_up offset:0 atIndex:1];
+                [e_sh setBuffer:(id<MTLBuffer>)pf_.sh_h offset:0 atIndex:2];
+                [e_sh setBytes:&nff_u length:sizeof(nff_u) atIndex:3];
+                [e_sh dispatchThreadgroups:MTLSizeMake((nff_u + 63u) / 64u, static_cast<NSUInteger>(ntok), 1)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                encode_gemm_pf(e_sh, lw.shexp_down, pf_.sh_h, 0, pf_.sh_y, 0, ntok);
+            };
+
+            encode_gemm_pf(enc, lw.router_w, pf_.x_ffn, 0, pf_.rt_logits, 0, ntok);
             id<MTLComputePipelineState> p_rt = ctx_.pipeline("flashnext", "fnx_moe_route_pf");
             [enc setComputePipelineState:p_rt];
             [enc setBuffer:(id<MTLBuffer>)pf_.rt_logits offset:0 atIndex:0];
@@ -3331,24 +3492,28 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
             [enc setBytes:&ma length:sizeof(ma) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
-            {
-                const uint32_t nff_u = static_cast<uint32_t>(n_ff_);
-                id<MTLComputePipelineState> p_sw = ctx_.pipeline("flashnext", "fnx_swiglu");
-                [enc setComputePipelineState:p_sw];
-                [enc setBuffer:(id<MTLBuffer>)pf_.sh_gate offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)pf_.sh_up offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)pf_.sh_h offset:0 atIndex:2];
-                [enc setBytes:&nff_u length:sizeof(nff_u) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((nff_u + 63u) / 64u, static_cast<NSUInteger>(ntok), 1)
-                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                encode_gemm_pf(enc, lw.shexp_down, pf_.sh_h, 0, pf_.sh_y, 0, ntok);
-            }
-            pf_mark(t_sh);
-
-            if (streaming_) {
+            if (!streaming_) {
+                encode_shared_expert_pf(enc);
+                pf_mark(t_sh);
+            } else {
                 [enc endEncoding];
-                ctx_.commit_and_wait(cb, "fnx_pf_stream_route");
-                ensure_layer_experts_resident(l, static_cast<const int*>([(id<MTLBuffer>)pf_.moe_plan contents]));
+                [cb commit];
+
+                id<MTLCommandBuffer> cb_sh = ctx_.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc_sh = [cb_sh computeCommandEncoder];
+                encode_shared_expert_pf(enc_sh);
+                [enc_sh endEncoding];
+                [cb_sh commit];
+
+                [cb waitUntilCompleted];
+                if ([cb status] == MTLCommandBufferStatusError) {
+                    throw std::runtime_error("Metal error in fnx_pf_stream_route: " +
+                                             std::string([[cb error].localizedDescription UTF8String]));
+                }
+                auto miss_tasks = plan_layer_experts_resident(l, static_cast<const int*>([(id<MTLBuffer>)pf_.moe_plan contents]));
+                if (!miss_tasks.empty()) {
+                    fault_in_layer_experts(miss_tasks);
+                }
                 cb = ctx_.new_command_buffer();
                 enc = [cb computeCommandEncoder];
             }

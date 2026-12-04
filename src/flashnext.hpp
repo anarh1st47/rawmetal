@@ -62,6 +62,9 @@ public:
 
     struct DFlash2State; // opaque native DF2P block drafter state
 
+    uint64_t stream_hits() const { return stream_hits_; }
+    uint64_t stream_misses() const { return stream_misses_; }
+
 private:
     struct MmapChunk {
         uint64_t base = 0;
@@ -162,6 +165,12 @@ private:
         uint32_t clock_hand = 0;
     };
 
+    struct ReadTask {
+        uint8_t* dst = nullptr;
+        uint64_t off = 0;
+        size_t len = 0;
+    };
+
     // PLE table (shard 2) with F_NOCACHE direct pread + direct-mapped in-RAM cache
     struct PleCacheEntry {
         uint32_t key = 0xFFFFFFFFu;
@@ -169,7 +178,8 @@ private:
     };
 
     void load_weights_resident(const GgufModelMeta& meta);
-    void load_weights_streaming(const GgufModelMeta& meta, double cache_gb);
+    void load_weights_streaming(const GgufModelMeta& meta, double cache_gb, const std::string& model_spec);
+    size_t warm_profile_experts(const std::string& model_spec);
     void build_q8_hc_and_routers(const GgufModelMeta& meta);
     void init_ple_reader(const GgufModelMeta& meta);
     void init_dflash2(const std::string& dflash_path, const std::string& model_spec);
@@ -189,6 +199,8 @@ private:
     void commit_ple_history(int n_commit, const int* tokens, id normw_buf = nil);
 
     // Streaming arena helpers
+    std::vector<ReadTask> plan_layer_experts_resident(int layer, const int* plan_host);
+    void fault_in_layer_experts(const std::vector<ReadTask>& tasks);
     void ensure_layer_experts_resident(int layer, const int* plan_host);
 
     // Deferred GDN prefix fold (commits previous speculative round's n_keep tokens with 0 extra CBs!)
