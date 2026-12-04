@@ -87,6 +87,7 @@ public:
     void add_suffix_corpus(const int* tokens, int n_tokens) override;
     void init_suffix_delimiters(const Tokenizer& tok) override;
     // Hardware-scaled target verification latency estimate T(M) in ms for tree DP planning
+    double moe_verify_base_prior_ms(int M) const;
     double estimate_verify_ms(int M, bool is_wide = true) const;
 
 private:
