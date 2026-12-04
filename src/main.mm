@@ -65,6 +65,8 @@ static void print_usage() {
         "  --no-pld               Disable suffix-cache & Wide-DAG prompt-lookup speculative drafting\n"
         "  --ollama-cache         Build/use persistent zero-copy mmap Q4 cache (~/.cache/mometal/ollama-q4) for ollama:// models\n"
         "  --no-ollama-cache      Disable reading or writing the Ollama mmap Q4 cache\n"
+        "  --expert-cache-gb X    Strata-style SSD MoE expert cache budget in GiB: auto|0|N (default: auto)\n"
+        "  --expert-pack          Build/use contiguous 4KiB-aligned .mometal_experts file for single-pread NVMe streaming\n"
         "  --suffix-dir DIR       Index source/text directory into suffix cache for speculative drafting (repeatable)\n"
         "  --ane-models DIR       ANE MLP directory: auto|off|<dir> (default: auto; falls back to GPU-only)\n"
         "  --ane-tag TAG          ANE model tag (e.g. hf4, lut4, nf4; default: auto per chip gen)\n"
@@ -281,6 +283,8 @@ int main(int argc, char** argv) {
             else if (a == "--no-pld") enable_pld = false;
             else if (a == "--ollama-cache") ::setenv("MOMETAL_OLLAMA_CACHE", "1", 1);
             else if (a == "--no-ollama-cache") ::setenv("MOMETAL_OLLAMA_CACHE", "0", 1);
+            else if (a == "--expert-cache-gb") ::setenv("MOMETAL_EXPERT_CACHE_GB", next().c_str(), 1);
+            else if (a == "--expert-pack") ::setenv("MOMETAL_EXPERT_PACK", "1", 1);
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-tag") ane_tag = next();
             else if (a == "--ane-rows") { ane_rows = parse_strict_int(next(), a); ane_rows_explicit = true; }

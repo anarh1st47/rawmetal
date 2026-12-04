@@ -27,6 +27,7 @@ add_library(mometal_core STATIC
     src/ane_share.mm
     src/ane_builder.mm
     src/dflash.mm
+    src/moe_pager.mm
     src/vision.mm
     src/tokenizer.mm
     src/sampler.cpp

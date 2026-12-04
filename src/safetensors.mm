@@ -88,7 +88,11 @@ struct ThreadJoinGuard {
 
 bool matches_any_prefix(const std::string& key, const std::vector<std::string>& prefixes) {
     for (const auto& p : prefixes) {
-        if (key.rfind(p, 0) == 0) return true;
+        if (p == "*switch_mlp.") {
+            if (key.find(".layers.") != std::string::npos && key.find(".switch_mlp.") != std::string::npos) return true;
+        } else if (key.rfind(p, 0) == 0) {
+            return true;
+        }
     }
     return false;
 }
@@ -2208,7 +2212,7 @@ void SafetensorsStore::load_gguf(id device_id, const std::string& model_spec,
         if (p == "*switch_mlp.") { skip_moe_exps = true; break; }
     }
     auto keep_tensor = [&](const GgufTensorEntry& te) -> bool {
-        if (skip_moe_exps && te.is_moe_3d) return false;
+        if (skip_moe_exps && te.is_moe_3d && te.canonical_name.find(".layers.") != std::string::npos) return false;
         const std::string probe = te.quantize_to_q4 ? (te.canonical_name + ".weight") : te.canonical_name;
         if (!include_prefixes.empty() && !matches_any_prefix(probe, include_prefixes)) return false;
         if (!skip_prefixes.empty() && matches_any_prefix(probe, skip_prefixes)) return false;

@@ -997,7 +997,49 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         }
     }
 
+    // Strata-style SSD Expert Streaming Arena policy (--expert-cache-gb auto|0|N, --expert-pack)
+    double expert_cache_gb = -1.0; // -1 = auto, 0 = force 100% RAM resident, >0 = cap arena to N GiB
+    if (const char* ec_env = std::getenv("MOMETAL_EXPERT_CACHE_GB"); ec_env && ec_env[0] != '\0') {
+        std::string s(ec_env);
+        if (s == "auto") expert_cache_gb = -1.0;
+        else if (s == "0" || s == "off" || s == "none") expert_cache_gb = 0.0;
+        else expert_cache_gb = std::max(0.0, std::strtod(s.c_str(), nullptr));
+    }
+    bool expert_pack = false;
+    if (const char* ep_env = std::getenv("MOMETAL_EXPERT_PACK"); ep_env && std::strcmp(ep_env, "1") == 0) {
+        expert_pack = true;
+    }
+
+    size_t moe_pager_budget_bytes = 0;
+    if (is_moe_) {
+        const MoeArenaLayout al = MoeExpertPager::compute_layout(
+            static_cast<uint32_t>(hidden_size_), static_cast<uint32_t>(moe_intermediate_size_));
+        const size_t total_exp_bytes = static_cast<size_t>(num_layers_) *
+                                       static_cast<size_t>(moe_num_experts_) * al.slot_bytes;
+        const size_t max_ws = ctx_.recommended_max_working_set_size();
+        const size_t safe_ram = (max_ws > 0) ? static_cast<size_t>(static_cast<double>(max_ws) * 0.78) : (24ull << 30);
+        const size_t est_dense_headroom = (3ull << 30) + static_cast<size_t>(num_layers_) * (32ull << 20);
+        if (expert_cache_gb > 0.0) {
+            moe_pager_budget_bytes = static_cast<size_t>(expert_cache_gb * 1024.0 * 1024.0 * 1024.0);
+        } else if (expert_cache_gb < 0.0) {
+            if (total_exp_bytes + est_dense_headroom > safe_ram) {
+                moe_pager_budget_bytes = (safe_ram > est_dense_headroom + (1ull << 30))
+                    ? (safe_ram - est_dense_headroom)
+                    : (1ull << 30);
+            }
+        }
+        if (moe_pager_budget_bytes > 0) {
+            skip_prefixes.push_back("*switch_mlp.");
+        }
+    }
+
     store_.load_dir(ctx_.device(), model_dir, skip_prefixes, /*prefetch_now=*/true, /*allow_unaligned_q4=*/true);
+
+    if (is_moe_ && moe_pager_budget_bytes > 0) {
+        moe_pager_ = std::make_unique<MoeExpertPager>(
+            ctx_, model_dir, num_layers_, moe_num_experts_, moe_top_k_,
+            hidden_size_, moe_intermediate_size_, moe_pager_budget_bytes, expert_pack);
+    }
 
     std::string lm_pfx = store_.has("language_model.model.norm.weight")
         ? "language_model."
@@ -1960,6 +2002,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         buf_moe_identity_slots_ = ctx_.alloc_shared(e_cnt * sizeof(uint32_t));
         uint32_t* id_ptr = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_moe_identity_slots_ contents]);
         for (size_t e = 0; e < e_cnt; ++e) id_ptr[e] = static_cast<uint32_t>(e);
+        if (moe_pager_) {
+            buf_moe_slot_idx_    = ctx_.alloc_shared(mk_cap * sizeof(uint32_t));
+            buf_moe_exp_to_slot_ = ctx_.alloc_shared(e_cnt * sizeof(uint32_t));
+        }
         kv_bytes += mk_cap * (i_exp * 2u + static_cast<size_t>(hidden_size_) * 2u + 16u) +
                     C_attn * (i_sh * 2u + static_cast<size_t>(hidden_size_) * 4u + 4u);
     }
@@ -2094,7 +2140,14 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     info_.quant_desc = metal4_nax_active_ ? "Q4_AFFINE_G64 (Metal4-NAX) + GDN-BF16"
                                           : "Q4_AFFINE_G64 (MMA) + GDN-BF16";
     if (is_moe_) {
-        info_.quant_desc += " + MoE(" + std::to_string(moe_num_experts_) + "x" + std::to_string(moe_top_k_) + ")";
+        info_.quant_desc += " + MoE(" + std::to_string(moe_num_experts_) + "x" + std::to_string(moe_top_k_);
+        if (moe_pager_) {
+            char pbuf[48];
+            std::snprintf(pbuf, sizeof(pbuf), ", SSD-%.1fGB",
+                          static_cast<double>(moe_pager_->arena_bytes()) / (1024.0 * 1024.0 * 1024.0));
+            info_.quant_desc += pbuf;
+        }
+        info_.quant_desc += ")";
     }
     if (kv_bits_ < 16) {
         info_.quant_desc += " + KV" + std::to_string(kv_bits_);
@@ -2140,7 +2193,8 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     info_.num_visits = num_layers_;
     info_.max_seq_len = max_seq_len_;
     info_.mapped_weight_bytes = store_.total_mapped_bytes() + mtp_store_.total_mapped_bytes() + embed_store_.total_mapped_bytes()
-                              + (dflash_loaded_ ? dflash_->gpu_weight_bytes() : 0ull);
+                              + (dflash_loaded_ ? dflash_->gpu_weight_bytes() : 0ull)
+                              + (moe_pager_ ? moe_pager_->arena_bytes() : 0ull);
     info_.kv_cache_bytes = kv_bytes;
 
     reset();
@@ -2172,6 +2226,7 @@ Qwen38Model::~Qwen38Model() {
         s.save_cb = nil;
         kv_pool_.release_pages(s.page_slots);
     }
+    moe_pager_.reset();
     // Release ALL Metal buffer references (including keep_warm_bufs_ retaining ANE-Share hwx_bufs
     // and tensor views retaining SafetensorsStore/DFlash NoCopy mmaps) BEFORE backing unmaps!
     @autoreleasepool {
@@ -3665,7 +3720,176 @@ void Qwen38Model::encode_moe_q4(id enc_id, const LayerWeights& lw, uint32_t M,
     const uint32_t dn_w_stride  = H * (I_exp >> 3);
     const uint32_t dn_sb_stride = H * (I_exp >> 6);
 
-    if (M <= 8u) {
+    const bool use_pager = (moe_pager_ != nullptr && lw.moe_layer_idx >= 0 && paged_cb_ != nil && paged_enc_ != nil);
+
+    if (use_pager) {
+        // Strata-style SSD-Paged Execution:
+        // Flush Router (+ Shared SwiGLU, and for prefill: token grouping + Shared Down),
+        // resolve cold experts from SSD in parallel into pinned Metal arena, then open a new
+        // command buffer that runs this layer's MoE MLP AND chains into layer L+1 Attn/Router!
+        const MoeArenaLayout& al = moe_pager_->layout();
+        id<MTLBuffer> arena = (id<MTLBuffer>)moe_pager_->arena_buffer();
+
+        if (M > 8u) {
+            MoeExecParams ep_grp{M, H, I_exp, K_top, E, I_sh, 0u, 0u, has_shared ? 1u : 0u, 0u};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_group_tokens_];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_idx_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_w_ offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_offsets_ offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_tok_ offset:0 atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_w_ offset:0 atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_inv_perm_ offset:0 atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_tile_meta_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_indirect_args_ offset:0 atIndex:7];
+            [enc setBytes:&ep_grp length:sizeof(ep_grp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (has_shared) {
+                encode_qmm_q4_f16x(enc, lw.sh_down_proj, buf_moe_sh_inter_, 0, buf_moe_sh_out_, 0, M, /*add_res=*/false);
+            }
+            barrier();
+        }
+
+        // Flush router command buffer so CPU can read buf_moe_topk_idx_
+        {
+            id<MTLCommandBuffer> cb_cur = (id<MTLCommandBuffer>)paged_cb_;
+            [enc endEncoding];
+            [cb_cur commit];
+            [cb_cur waitUntilCompleted];
+            if (cb_cur.error) {
+                throw std::runtime_error(std::string("Metal paged-MoE router error: ") +
+                                         [[cb_cur.error localizedDescription] UTF8String]);
+            }
+        }
+
+        const uint32_t* topk_ptr = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_moe_topk_idx_ contents]);
+
+        if (M <= 8u) {
+            uint32_t* slot_ptr = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_moe_slot_idx_ contents]);
+            moe_pager_->resolve_decode(lw.moe_layer_idx, topk_ptr, M * K_top, slot_ptr);
+
+            id<MTLCommandBuffer> cb_next = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+            enc = [cb_next computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            paged_cb_ = cb_next;
+            paged_enc_ = enc;
+
+            MoeExecParams ep_gu{M, I_exp, H, K_top, E, I_sh, al.w_slot_u32, al.sb_slot_u16, has_shared ? 1u : 0u, 0u};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_qmv_swiglu_f16_];
+            [enc setBuffer:arena offset:al.off_gw atIndex:0];
+            [enc setBuffer:arena offset:al.off_gs atIndex:1];
+            [enc setBuffer:arena offset:al.off_gb atIndex:2];
+            [enc setBuffer:arena offset:al.off_uw atIndex:3];
+            [enc setBuffer:arena offset:al.off_us atIndex:4];
+            [enc setBuffer:arena offset:al.off_ub atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_slot_idx_ offset:0 atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_inter_ offset:0 atIndex:8];
+            [enc setBytes:&ep_gu length:sizeof(ep_gu) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(I_exp, 8u), K_top, M)
+                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            barrier();
+
+            MoeExecParams ep_dn{M, H, I_exp, K_top, E, I_sh, al.w_slot_u32, al.sb_slot_u16, has_shared ? 1u : 0u, 0u};
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_qmv_down_acc_f16_];
+            [enc setBuffer:arena offset:al.off_dw atIndex:0];
+            [enc setBuffer:arena offset:al.off_ds atIndex:1];
+            [enc setBuffer:arena offset:al.off_db atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_inter_ offset:0 atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_slot_idx_ offset:0 atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_w_ offset:0 atIndex:5];
+            if (has_shared) {
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_down_proj.w.buffer offset:lw.sh_down_proj.w.offset atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_down_proj.s.buffer offset:lw.sh_down_proj.s.offset atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_down_proj.b.buffer offset:lw.sh_down_proj.b.offset atIndex:8];
+            } else {
+                [enc setBuffer:arena offset:al.off_dw atIndex:6];
+                [enc setBuffer:arena offset:al.off_ds atIndex:7];
+                [enc setBuffer:arena offset:al.off_db atIndex:8];
+            }
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_inter_ offset:0 atIndex:9];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_gate_ offset:0 atIndex:10];
+            [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:11];
+            [enc setBytes:&ep_dn length:sizeof(ep_dn) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(H, 8u), M, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            barrier();
+        } else {
+            auto waves = moe_pager_->plan_prefill_waves(topk_ptr, M * K_top);
+            uint32_t* e2s_ptr = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_moe_exp_to_slot_ contents]);
+            MoeExecParams ep_gu{M, I_exp, H, K_top, E, I_sh, al.w_slot_u32, al.sb_slot_u16, has_shared ? 1u : 0u, 0u};
+            MoeExecParams ep_dn{M, H, I_exp, K_top, E, I_sh, al.w_slot_u32, al.sb_slot_u16, has_shared ? 1u : 0u, 0u};
+
+            id<MTLCommandBuffer> cb_wave = nil;
+            for (size_t wi = 0; wi < waves.size(); ++wi) {
+                const bool is_last_wave = (wi + 1u == waves.size());
+                moe_pager_->load_prefill_wave(lw.moe_layer_idx, waves[wi], e2s_ptr, is_last_wave);
+
+                cb_wave = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+                enc = [cb_wave computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_grouped_swiglu_f16_];
+                [enc setBuffer:arena offset:al.off_gw atIndex:0];
+                [enc setBuffer:arena offset:al.off_gs atIndex:1];
+                [enc setBuffer:arena offset:al.off_gb atIndex:2];
+                [enc setBuffer:arena offset:al.off_uw atIndex:3];
+                [enc setBuffer:arena offset:al.off_us atIndex:4];
+                [enc setBuffer:arena offset:al.off_ub atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_offsets_ offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_tok_ offset:0 atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_to_slot_ offset:0 atIndex:9];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_inter_ offset:0 atIndex:10];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_tile_meta_ offset:0 atIndex:11];
+                [enc setBytes:&ep_gu length:sizeof(ep_gu) atIndex:12];
+                [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_indirect_args_
+                                       indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier();
+
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_grouped_down_f16_];
+                [enc setBuffer:arena offset:al.off_dw atIndex:0];
+                [enc setBuffer:arena offset:al.off_ds atIndex:1];
+                [enc setBuffer:arena offset:al.off_db atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_inter_ offset:0 atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_offsets_ offset:0 atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_w_ offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_to_slot_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_out_sorted_ offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_tile_meta_ offset:0 atIndex:8];
+                [enc setBytes:&ep_dn length:sizeof(ep_dn) atIndex:9];
+                [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_indirect_args_
+                                       indirectBufferOffset:12
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier();
+
+                if (!is_last_wave) {
+                    [enc endEncoding];
+                    [cb_wave commit];
+                    [cb_wave waitUntilCompleted];
+                    if (cb_wave.error) {
+                        throw std::runtime_error(std::string("Metal paged-MoE prefill wave error: ") +
+                                                 [[cb_wave.error localizedDescription] UTF8String]);
+                    }
+                }
+            }
+            if (!cb_wave) {
+                cb_wave = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+                enc = [cb_wave computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            }
+            paged_cb_ = cb_wave;
+            paged_enc_ = enc;
+
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_scatter_add_f16_];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_out_sorted_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_inv_perm_ offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_out_ offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_gate_ offset:0 atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:4];
+            [enc setBytes:&ep_dn length:sizeof(ep_dn) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(H, 256u), M, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+        }
+    } else if (M <= 8u) {
         // 3a. Decode / Verify (M <= 8): Fused Indexed Routed SwiGLU -> Fused Routed+Shared Down+ResidualAdd
         MoeExecParams ep_gu{M, I_exp, H, K_top, E, I_sh, gu_w_stride, gu_sb_stride, has_shared ? 1u : 0u, 0u};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_qmv_swiglu_f16_];
@@ -6484,6 +6708,7 @@ void Qwen38Model::encode_chunk(
             encode_full_attn_layer(enc, lw, nil, nil, M, start_pos, nil, nil,
                                    skip_in_norm, next_in_norm, dual_f32, st.k_bounds, &st.quest_built_pages,
                                    /*is_mtp=*/false, use_tree_buf, /*paged_layer_idx=*/i);
+            if (paged_enc_ != nil) enc = (id<MTLComputeCommandEncoder>)paged_enc_;
             if (dflash_loaded_ && df_cap_n_rows > 0 && df_cap_src_row >= 0) {
                 int df_slot = dflash_->target_capture_slot(i);
                 if (df_slot >= 0) {
@@ -6822,6 +7047,7 @@ void Qwen38Model::encode_chunk(
         }
 
         encode_mlp_q4(enc, lw, M, next_in_norm, dual_f32);
+        if (paged_enc_ != nil) enc = (id<MTLComputeCommandEncoder>)paged_enc_;
         if (dflash_loaded_ && df_cap_n_rows > 0 && df_cap_src_row >= 0) {
             int df_slot = dflash_->target_capture_slot(i);
             if (df_slot >= 0) {
@@ -7695,7 +7921,14 @@ const float* Qwen38Model::forward(const int* tokens, int n_tokens, int* out_argm
         @autoreleasepool {
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            encode_chunk(enc, m, pos_, is_last, is_last && (out_argmax != nullptr), false, false, 0.0f, false, df_src, df_n);
+            if (moe_pager_) { paged_cb_ = cb; paged_enc_ = enc; }
+            try {
+                encode_chunk(enc, m, pos_, is_last, is_last && (out_argmax != nullptr), false, false, 0.0f, false, df_src, df_n);
+            } catch (...) {
+                paged_cb_ = nil; paged_enc_ = nil;
+                throw;
+            }
+            if (moe_pager_) { cb = (id<MTLCommandBuffer>)paged_cb_; enc = (id<MTLComputeCommandEncoder>)paged_enc_; paged_cb_ = nil; paged_enc_ = nil; }
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -8012,7 +8245,15 @@ const float* Qwen38Model::forward_multimodal(
         @autoreleasepool {
             id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            encode_chunk(enc, m, pos_, is_last, is_last && (out_argmax != nullptr), false, false, 0.0f, false, df_src, df_n);
+            if (moe_pager_) { paged_cb_ = cb; paged_enc_ = enc; }
+            try {
+                encode_chunk(enc, m, pos_, is_last, is_last && (out_argmax != nullptr), false, false, 0.0f, false, df_src, df_n);
+            } catch (...) {
+                paged_cb_ = nil; paged_enc_ = nil;
+                cur_mrope_buf_ = nil; cur_vis_count_ = 0;
+                throw;
+            }
+            if (moe_pager_) { cb = (id<MTLCommandBuffer>)paged_cb_; enc = (id<MTLComputeCommandEncoder>)paged_enc_; paged_cb_ = nil; paged_enc_ = nil; }
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -8605,7 +8846,14 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_root_sync(enc, 1, -1, -1, false);
             pre_draft_mtp_pos = mtp_pos_;
-            encode_chunk(enc, M, pre_pos, true, is_greedy, true, true, v_margin, false, -1, 0, v_rp);
+            if (moe_pager_) { paged_cb_ = cb; paged_enc_ = enc; }
+            try {
+                encode_chunk(enc, M, pre_pos, true, is_greedy, true, true, v_margin, false, -1, 0, v_rp);
+            } catch (...) {
+                paged_cb_ = nil; paged_enc_ = nil;
+                throw;
+            }
+            if (moe_pager_) { cb = (id<MTLCommandBuffer>)paged_cb_; enc = (id<MTLComputeCommandEncoder>)paged_enc_; paged_cb_ = nil; paged_enc_ = nil; }
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -8642,7 +8890,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             [cb1 commit];
 
             // Speculatively pre-encode CB #2 on CPU while GPU executes CB #1
-            const bool allow_pre_cb2 = (sparse_kv_budget_ == 0) && (max_emit >= 8);
+            const bool allow_pre_cb2 = (!moe_pager_) && (sparse_kv_budget_ == 0) && (max_emit >= 8);
             const int pre_M = (last_t7_m_ > 0) ? last_t7_m_ : (is_moe_ ? 2 : ((pre_pos >= 32768) ? 4 : 8));
             const bool pre_tree = (last_t7_m_ > 0) ? last_t7_tree_ : (!is_moe_);
             const int saved_rec_slot = rec_slot_;
@@ -9093,6 +9341,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             const bool pre_hit = (cb2_pre != nil) && (M == pre_M) && ((!linear_fast) == pre_tree) &&
                                  (!pre_tree || pre_uses_wy || final_tp.pad0 <= 2u);
             id<MTLCommandBuffer> cb2 = nil;
+            auto t_paged_verify0 = std::chrono::steady_clock::now();
             if (pre_hit) {
                 if (pre_tree) {
                     std::memcpy([(id<MTLBuffer>)buf_tree_params_ contents], &final_tp, sizeof(final_tp));
@@ -9126,8 +9375,16 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 cb2 = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if (!linear_fast) cur_tree_ = final_tp;
-                encode_chunk(enc2, M, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
-                             -1, 0, v_rp);
+                if (moe_pager_) { paged_cb_ = cb2; paged_enc_ = enc2; }
+                try {
+                    encode_chunk(enc2, M, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
+                                 -1, 0, v_rp);
+                } catch (...) {
+                    paged_cb_ = nil; paged_enc_ = nil;
+                    cur_tree_ = TreeParams{};
+                    throw;
+                }
+                if (moe_pager_) { cb2 = (id<MTLCommandBuffer>)paged_cb_; enc2 = (id<MTLComputeCommandEncoder>)paged_enc_; paged_cb_ = nil; paged_enc_ = nil; }
                 cur_tree_ = TreeParams{};
                 [enc2 endEncoding];
                 [cb2 commit];
@@ -9135,6 +9392,8 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
             last_t7_m_ = M;
             last_t7_tree_ = !linear_fast;
             [cb2 waitUntilCompleted];
+            const double paged_verify_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_paged_verify0).count();
             if ((cb2a && cb2a.error) || cb2.error) {
                 rec_slot_ = saved_rec_slot;
                 pending_replay_m_ = saved_pending_replay_m;
@@ -9154,8 +9413,8 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 throw std::runtime_error(std::string("Metal MTP verify error: ") + [[cb2.error localizedDescription] UTF8String]);
             }
 
-            // Update shared CB #2 non-attention base EMA smoothly from hardware prior across ALL M in 2..8
-            const double cb2_ms = (cb2.GPUEndTime - cb2.GPUStartTime) * 1000.0;
+            // Update shared CB #2 non-attention base EMA smoothly from hardware prior across ALL M in 1..8
+            const double cb2_ms = moe_pager_ ? paged_verify_ms : ((cb2.GPUEndTime - cb2.GPUStartTime) * 1000.0);
             if (cb2_ms > 2.0 && cb2_ms < 500.0 && M >= 1 && M <= 8) {
                 const float bw_s = 546.0f / std::clamp(static_cast<float>(ctx_.estimated_bandwidth_gbs()), 60.0f, 1200.0f);
                 const float ms_s = std::clamp(
@@ -10522,6 +10781,13 @@ double Qwen38Model::moe_verify_base_prior_ms(int M) const {
     const double eff_bw_gbs = std::clamp(ctx_.estimated_bandwidth_gbs(), 60.0, 1200.0) * (is_apple7_ ? 0.41 : 0.55);
     const double m1_ms = (total_b * 1e-9) / (eff_bw_gbs * 1e-3);
     const int m = std::clamp(M, 1, 8);
+    if (moe_pager_) {
+        // Strata SSD-streaming cost curve: fixed per-layer CB sync + cold SSD misses are amortized
+        // across M speculative tokens (flatter growth -> favors M=3..5 to maximize tokens per SSD read!).
+        static constexpr double kPagedMult[9] = {0.0, 1.00, 1.14, 1.28, 1.42, 1.56, 1.70, 1.84, 1.98};
+        const double paged_m1 = m1_ms + static_cast<double>(num_layers_) * 0.75;
+        return paged_m1 * kPagedMult[m];
+    }
     if (m == 1) return m1_ms;
     static constexpr double kDenseA7[9] = {0.0, 1.00, 1.24, 1.46, 1.64, 1.78, 1.90, 2.00, 2.08};
     static constexpr double kDenseA8[9] = {0.0, 1.00, 1.06, 1.15, 1.22, 1.28, 1.32, 1.36, 1.40};
@@ -14280,6 +14546,11 @@ void Qwen38Model::collect_keep_warm_buffers() {
         add_buf(buf_moe_tile_meta_);
         add_buf(buf_moe_indirect_args_);
         add_buf(buf_moe_identity_slots_);
+        if (moe_pager_) {
+            add_buf(moe_pager_->arena_buffer());
+            add_buf(buf_moe_slot_idx_);
+            add_buf(buf_moe_exp_to_slot_);
+        }
     }
     if (ctx_.supports_residency_set()) {
         std::vector<id> res_allocs = keep_warm_bufs_;
@@ -14729,6 +15000,7 @@ void Qwen38Model::clear_ram_snapshots() {
         s.save_cb = nil;
         kv_pool_.release_pages(s.page_slots);
     }
+    if (moe_pager_) moe_pager_->flush_prefetch();
     ram_snapshots_.clear();
     if (kv_pool_.total_token_capacity() > 8192u) {
         trim_empty_kv_slabs(1u);

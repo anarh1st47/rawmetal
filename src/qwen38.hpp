@@ -5,6 +5,7 @@
 #include "dflash.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
+#include "moe_pager.hpp"
 #include "radix_kv.hpp"
 #include "safetensors.hpp"
 #include "suffix_cache.hpp"
@@ -714,6 +715,11 @@ private:
     id buf_moe_tile_meta_      = nil; // private uint2  [E + (C_attn * K_top) / 32 + 16]
     id buf_moe_indirect_args_  = nil; // private uint32 [6] (SwiGLU & Down indirect grids)
     id buf_moe_identity_slots_ = nil; // shared uint32  [E] = {0, 1, ..., E-1}
+    id buf_moe_slot_idx_       = nil; // shared uint32  [C_attn * K_top] (paged decode slot map)
+    id buf_moe_exp_to_slot_    = nil; // shared uint32  [E] (paged prefill wave slot map)
+    std::unique_ptr<MoeExpertPager> moe_pager_;
+    id paged_cb_  = nil; // active MTLCommandBuffer during SSD-paged encode_chunk
+    id paged_enc_ = nil; // active MTLComputeCommandEncoder during SSD-paged encode_chunk
     id pso_moe_router_gemv_f16_   = nil;
     id pso_moe_router_topk_f16_   = nil;
     id pso_moe_qmv_swiglu_f16_    = nil;
