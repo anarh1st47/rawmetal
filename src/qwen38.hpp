@@ -128,6 +128,18 @@ private:
         Q4Weight down_proj;
         int ane_share_idx = -1;
         TensorView post_attn_norm_share;
+
+        // Sparse MoE (active when is_moe == true)
+        bool is_moe = false;
+        int  moe_layer_idx = -1;
+        TensorView router_w;     // [E, H] F16 or BF16
+        TensorView sh_gate_w;    // [H] F16 or BF16 (optional)
+        Q4Weight   sh_gate_proj; // [I_sh, H]
+        Q4Weight   sh_up_proj;   // [I_sh, H]
+        Q4Weight   sh_down_proj; // [H, I_sh]
+        Q4Weight   exps_gate;    // 3D [E, I_exp, H]
+        Q4Weight   exps_up;      // 3D [E, I_exp, H]
+        Q4Weight   exps_down;    // 3D [E, H, I_exp]
     };
 
     struct alignas(8) KvSlabTableHost {
@@ -186,6 +198,13 @@ private:
     int lin_head_k_dim_ = 128;
     int lin_head_v_dim_ = 128;
     int lin_conv_dim_ = 10240;
+    // Sparse MoE hyperparameters (Qwen3.5/3.6/3.8-MoE)
+    bool is_moe_ = false;
+    int  moe_num_experts_ = 0;
+    int  moe_top_k_ = 8;
+    int  moe_intermediate_size_ = 0;
+    int  shared_expert_intermediate_size_ = 0;
+    bool moe_norm_topk_ = true;
     int max_seq_len_ = 8192;
     int kv_cap_ = 0; // Lazy KV capacity grown on demand up to max_seq_len_
     int kv_bits_ = 8; // 16 (FP16), 8 (Q8_G64), or 4 (Q4_G64)
@@ -678,6 +697,31 @@ private:
     id pso_bs_select_cands_ = nil;
     id pso_bs_rescore_q4_ = nil;
     // DFlash 2 block-diffusion drafter pipelines (loaded ONLY when --dflash <dir> is active)
+    // Sparse MoE scratch buffers & Metal pipelines (allocated ONLY when is_moe_ == true)
+    id buf_moe_router_logits_  = nil; // private float [C_attn * E]
+    id buf_moe_topk_idx_       = nil; // shared uint32 [C_attn * K_top]
+    id buf_moe_topk_w_         = nil; // private float [C_attn * K_top]
+    id buf_moe_sh_gate_        = nil; // private float [C_attn]
+    id buf_moe_sh_inter_       = nil; // private half  [C_attn * I_sh]
+    id buf_moe_sh_out_         = nil; // private float [C_attn * H]
+    id buf_moe_inter_          = nil; // private half  [C_attn * K_top * I_exp]
+    id buf_moe_out_sorted_     = nil; // private half  [C_attn * K_top * H]
+    id buf_moe_exp_offsets_    = nil; // private uint32 [E + 1]
+    id buf_moe_sorted_tok_     = nil; // private uint32 [C_attn * K_top]
+    id buf_moe_sorted_w_       = nil; // private float  [C_attn * K_top]
+    id buf_moe_inv_perm_       = nil; // private uint32 [C_attn * K_top]
+    id buf_moe_tile_meta_      = nil; // private uint2  [E + (C_attn * K_top) / 32 + 16]
+    id buf_moe_indirect_args_  = nil; // private uint32 [6] (SwiGLU & Down indirect grids)
+    id buf_moe_identity_slots_ = nil; // shared uint32  [E] = {0, 1, ..., E-1}
+    id pso_moe_router_gemv_f16_   = nil;
+    id pso_moe_router_topk_f16_   = nil;
+    id pso_moe_qmv_swiglu_f16_    = nil;
+    id pso_moe_qmv_down_acc_f16_  = nil;
+    id pso_moe_group_tokens_      = nil;
+    id pso_moe_grouped_swiglu_f16_= nil;
+    id pso_moe_grouped_down_f16_  = nil;
+    id pso_moe_scatter_add_f16_   = nil;
+
     id pso_df_rmsnorm_f16_ = nil;
     id pso_df_sk_reduce_rmsnorm_f16_ = nil;
     id pso_df_conv_prep_f16_ = nil;
@@ -724,6 +768,9 @@ private:
 
     static Q4Weight as_q4(const DFlashQ4Weight& w) { return Q4Weight{w.w, w.s, w.b, w.out_dim, w.in_dim}; }
     Q4Weight load_q4(const SafetensorsStore& st, const std::string& prefix);
+    Q4Weight load_moe_q4(const SafetensorsStore& st, const std::string& prefix);
+    void encode_moe_q4(id enc, const LayerWeights& lw, uint32_t M, const TensorView* next_norm = nullptr,
+                       id dual_out_f32 = nil, size_t hid_off = 0);
     void ensure_kv_capacity(int needed);
     void shrink_kv_capacity(int target_cap);
     bool alloc_kv_slab(uint32_t slab_idx, uint32_t num_pages);

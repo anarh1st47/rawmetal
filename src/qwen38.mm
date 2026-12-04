@@ -446,6 +446,19 @@ Qwen38Model::Q4Weight Qwen38Model::load_q4(const SafetensorsStore& st, const std
     return q;
 }
 
+Qwen38Model::Q4Weight Qwen38Model::load_moe_q4(const SafetensorsStore& st, const std::string& prefix) {
+    Q4Weight q;
+    q.w = st.get(prefix + ".weight");
+    q.s = st.get(prefix + ".scales");
+    q.b = st.get(prefix + ".biases");
+    if (q.w.shape.size() != 3) {
+        throw std::runtime_error("Expected 3D MoE tensor [E, O, K/8] for " + prefix + ".weight");
+    }
+    q.out_dim = static_cast<uint32_t>(q.w.shape[1]);
+    q.in_dim  = static_cast<uint32_t>(q.w.shape[2] * 8);
+    return q;
+}
+
 Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int max_seq_len,
                          const std::string& mtp_dir, int mtp_depth, bool enable_pld,
                          const std::string& ane_models_dir, const std::string& ane_tag,
@@ -619,6 +632,19 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     lin_head_v_dim_     = static_cast<int>(tc["linear_value_head_dim"].as_int(128));
     lin_conv_dim_       = 2 * lin_num_k_heads_ * lin_head_k_dim_ + lin_num_v_heads_ * lin_head_v_dim_;
 
+    // Sparse MoE detection (Qwen3.5/3.6/3.8-MoE GGUF or MLX checkpoints)
+    const std::string mtype_str = cfg["model_type"].as_string();
+    const int n_exp_cfg = static_cast<int>(tc["num_experts"].as_int(0));
+    if (n_exp_cfg > 0 || mtype_str == "qwen3_5_moe" || mtype_str == "qwen3_5_moe_text") {
+        is_moe_ = true;
+        moe_num_experts_ = (n_exp_cfg > 0) ? n_exp_cfg : 256;
+        moe_top_k_ = static_cast<int>(tc["num_experts_per_tok"].as_int(8));
+        moe_intermediate_size_ = static_cast<int>(tc["moe_intermediate_size"].as_int(intermediate_size_));
+        shared_expert_intermediate_size_ = static_cast<int>(tc["shared_expert_intermediate_size"].as_int(moe_intermediate_size_));
+        moe_norm_topk_ = tc.contains("norm_topk_prob") ? tc["norm_topk_prob"].as_bool(true) : true;
+        if (intermediate_size_ <= 0) intermediate_size_ = moe_intermediate_size_;
+    }
+
     double partial_rot = tc["partial_rotary_factor"].as_double(0.25);
     if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
         const auto& rp = tc["rope_parameters"];
@@ -688,7 +714,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
 
     // CoreML/IOSurface ANE MLP accelerator (+ optional single-copy model.hwx sharing when ane_share_layers > 0).
     // When ane_share_layers == 0 (--no-ane-share), load ANE via public CoreML API WITHOUT probing /Library/Caches/com.apple.aned!
-    std::string resolved_ane = ane_models_dir;
+    std::string resolved_ane = is_moe_ ? std::string() : ane_models_dir;
     std::string auto_fmt = resolve_ane_build_format("auto");
     std::string effective_tag = ane_tag;
     if (resolved_ane.empty() || resolved_ane == "off" || resolved_ane == "none") {
@@ -1047,7 +1073,24 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             }
         }
 
-        if (ane_share_ && ane_share_->has_layer(i)) {
+        if (is_moe_) {
+            lw.is_moe = true;
+            lw.moe_layer_idx = i;
+            lw.router_w = store_.get(lp + "mlp.gate.weight");
+            if (store_.has(lp + "mlp.shared_expert_gate.weight")) {
+                lw.sh_gate_w = store_.get(lp + "mlp.shared_expert_gate.weight");
+            }
+            if (store_.has(lp + "mlp.shared_expert.gate_proj.weight")) {
+                lw.sh_gate_proj = load_q4(store_, lp + "mlp.shared_expert.gate_proj");
+                lw.sh_up_proj   = load_q4(store_, lp + "mlp.shared_expert.up_proj");
+                lw.sh_down_proj = load_q4(store_, lp + "mlp.shared_expert.down_proj");
+            }
+            if (store_.has(lp + "mlp.switch_mlp.gate_proj.weight")) {
+                lw.exps_gate = load_moe_q4(store_, lp + "mlp.switch_mlp.gate_proj");
+                lw.exps_up   = load_moe_q4(store_, lp + "mlp.switch_mlp.up_proj");
+                lw.exps_down = load_moe_q4(store_, lp + "mlp.switch_mlp.down_proj");
+            }
+        } else if (ane_share_ && ane_share_->has_layer(i)) {
             lw.ane_share_idx = i;
             id inv1_buf = ane_->inv1_buffer(i);
             if (inv1_buf != nil && lw.post_attn_norm.host_ptr != nullptr) {
@@ -1120,6 +1163,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         kv_bytes += static_cast<size_t>(n_fa) * (2 * slab0_kv + 2 * slab0_sb);
     }
 
+    // Sparse MoE benefits strongly from M=1024 prefill chunks (2x more tokens/expert -> 2x fewer full-expert DRAM sweeps!).
+    if (is_moe_ && !(ane_ && ane_->ready())) {
+        chunk_size_ = std::min(1024, std::max(512, max_seq_len_));
+    }
     // Persistent scratch sizing (computed before MTP scratch so MTP buffers are allocated ONCE at C_attn!)
     // When ANE is active, attention & MTP scratch supports up to 512+64 = 576-tok halves (1152-tok co-exec chunks!)
     // while MLP scratch stays at chunk_size_ (512) to keep peak RAM lean!
@@ -1307,9 +1354,28 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         mtp_.layer.o_proj         = load_q4(*ms, lp + "self_attn.o_proj");
         mtp_.layer.q_norm         = ms->get(lp + "self_attn.q_norm.weight");
         mtp_.layer.k_norm         = ms->get(lp + "self_attn.k_norm.weight");
-        mtp_.layer.gate_proj      = load_q4(*ms, lp + "mlp.gate_proj");
-        mtp_.layer.up_proj        = load_q4(*ms, lp + "mlp.up_proj");
-        mtp_.layer.down_proj      = load_q4(*ms, lp + "mlp.down_proj");
+        if (is_moe_ && ms->has(lp + "mlp.gate.weight")) {
+            mtp_.layer.is_moe = true;
+            mtp_.layer.moe_layer_idx = num_layers_;
+            mtp_.layer.router_w = ms->get(lp + "mlp.gate.weight");
+            if (ms->has(lp + "mlp.shared_expert_gate.weight")) {
+                mtp_.layer.sh_gate_w = ms->get(lp + "mlp.shared_expert_gate.weight");
+            }
+            if (ms->has(lp + "mlp.shared_expert.gate_proj.weight")) {
+                mtp_.layer.sh_gate_proj = load_q4(*ms, lp + "mlp.shared_expert.gate_proj");
+                mtp_.layer.sh_up_proj   = load_q4(*ms, lp + "mlp.shared_expert.up_proj");
+                mtp_.layer.sh_down_proj = load_q4(*ms, lp + "mlp.shared_expert.down_proj");
+            }
+            if (ms->has(lp + "mlp.switch_mlp.gate_proj.weight")) {
+                mtp_.layer.exps_gate = load_moe_q4(*ms, lp + "mlp.switch_mlp.gate_proj");
+                mtp_.layer.exps_up   = load_moe_q4(*ms, lp + "mlp.switch_mlp.up_proj");
+                mtp_.layer.exps_down = load_moe_q4(*ms, lp + "mlp.switch_mlp.down_proj");
+            }
+        } else {
+            mtp_.layer.gate_proj      = load_q4(*ms, lp + "mlp.gate_proj");
+            mtp_.layer.up_proj        = load_q4(*ms, lp + "mlp.up_proj");
+            mtp_.layer.down_proj      = load_q4(*ms, lp + "mlp.down_proj");
+        }
 
         // Compile MTP-only and flat-KV pipelines lazily only when MTP drafter is active
         pso_mma_lmhead_max_f16x_indexed_ = make_lmh_max("mma_qmm8_lmhead_max_f16x_unified", true, false);
@@ -1423,7 +1489,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 scan_q4(lw.v_proj);
                 scan_q4(lw.o_proj);
             }
-            if (lw.ane_share_idx < 0) {
+            if (lw.is_moe) {
+                scan_q4(lw.sh_down_proj);
+                scan_sw_all(lw.sh_gate_proj, lw.sh_up_proj);
+            } else if (lw.ane_share_idx < 0) {
                 scan_q4(lw.down_proj);
                 scan_sw_all(lw.gate_proj, lw.up_proj);
             }
@@ -1449,8 +1518,13 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             scan_q4(mtp_.layer.k_proj);
             scan_q4(mtp_.layer.v_proj);
             scan_q4(mtp_.layer.o_proj);
-            scan_q4(mtp_.layer.down_proj);
-            scan_sw_all(mtp_.layer.gate_proj, mtp_.layer.up_proj);
+            if (mtp_.layer.is_moe) {
+                scan_q4(mtp_.layer.sh_down_proj);
+                scan_sw_all(mtp_.layer.sh_gate_proj, mtp_.layer.sh_up_proj);
+            } else {
+                scan_q4(mtp_.layer.down_proj);
+                scan_sw_all(mtp_.layer.gate_proj, mtp_.layer.up_proj);
+            }
         }
 
         const bool lmh_a16 = q4_is_aligned16(lm_head_);
@@ -1853,6 +1927,42 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         buf_quest_pages_  = ctx_.alloc_private(static_cast<size_t>(num_kv_heads_) * QUEST_MAX_ACTIVE_PAGES * sizeof(uint32_t));
         buf_quest_counts_ = ctx_.alloc_private(static_cast<size_t>(num_kv_heads_) * sizeof(uint32_t));
     }
+    if (is_moe_) {
+        ctx_.load_shader_file("moe", shader_dir + "/moe.metal");
+        pso_moe_router_gemv_f16_    = ctx_.pipeline("moe", "moe_router_gemv_f16");
+        pso_moe_router_topk_f16_    = ctx_.pipeline("moe", "moe_router_topk_only_f16");
+        pso_moe_qmv_swiglu_f16_     = ctx_.pipeline("moe", "moe_qmv_q4_g64_swiglu_f16");
+        pso_moe_qmv_down_acc_f16_   = ctx_.pipeline("moe", "moe_qmv_q4_g64_down_acc_f16");
+        pso_moe_group_tokens_       = ctx_.pipeline("moe", "moe_group_tokens_gpu");
+        pso_moe_grouped_swiglu_f16_ = ctx_.pipeline("moe", "moe_grouped_q4_swiglu_f16");
+        pso_moe_grouped_down_f16_   = ctx_.pipeline("moe", "moe_grouped_q4_down_f16");
+        pso_moe_scatter_add_f16_    = ctx_.pipeline("moe", "moe_scatter_add_sorted_f16");
+
+        const size_t mk_cap = C_attn * static_cast<size_t>(moe_top_k_);
+        const size_t i_exp  = static_cast<size_t>(std::max(64, moe_intermediate_size_));
+        const size_t i_sh   = static_cast<size_t>(std::max(64, shared_expert_intermediate_size_));
+        const size_t e_cnt  = static_cast<size_t>(std::max(1, moe_num_experts_));
+        buf_moe_router_logits_  = ctx_.alloc_private(C_attn * e_cnt * sizeof(float));
+        buf_moe_topk_idx_       = ctx_.alloc_shared(mk_cap * sizeof(uint32_t));
+        buf_moe_topk_w_         = ctx_.alloc_private(mk_cap * sizeof(float));
+        buf_moe_sh_gate_        = ctx_.alloc_private(C_attn * sizeof(float));
+        buf_moe_sh_inter_       = ctx_.alloc_private(C_attn * i_sh * sizeof(uint16_t));
+        buf_moe_sh_out_         = ctx_.alloc_private(C_attn * static_cast<size_t>(hidden_size_) * sizeof(float));
+        buf_moe_inter_          = ctx_.alloc_private(mk_cap * i_exp * sizeof(uint16_t));
+        buf_moe_out_sorted_     = ctx_.alloc_private(mk_cap * static_cast<size_t>(hidden_size_) * sizeof(uint16_t));
+        buf_moe_exp_offsets_    = ctx_.alloc_private((e_cnt + 1u) * sizeof(uint32_t));
+        buf_moe_sorted_tok_     = ctx_.alloc_private(mk_cap * sizeof(uint32_t));
+        buf_moe_sorted_w_       = ctx_.alloc_private(mk_cap * sizeof(float));
+        buf_moe_inv_perm_       = ctx_.alloc_private(mk_cap * sizeof(uint32_t));
+        const size_t max_tiles  = e_cnt + (mk_cap / 32u) + 16u;
+        buf_moe_tile_meta_      = ctx_.alloc_private(max_tiles * 2u * sizeof(uint32_t));
+        buf_moe_indirect_args_  = ctx_.alloc_private(64u);
+        buf_moe_identity_slots_ = ctx_.alloc_shared(e_cnt * sizeof(uint32_t));
+        uint32_t* id_ptr = reinterpret_cast<uint32_t*>([(id<MTLBuffer>)buf_moe_identity_slots_ contents]);
+        for (size_t e = 0; e < e_cnt; ++e) id_ptr[e] = static_cast<uint32_t>(e);
+        kv_bytes += mk_cap * (i_exp * 2u + static_cast<size_t>(hidden_size_) * 2u + 16u) +
+                    C_attn * (i_sh * 2u + static_cast<size_t>(hidden_size_) * 4u + 4u);
+    }
     buf_logits_       = ctx_.alloc_shared(static_cast<size_t>(vocab_size_) * sizeof(float));
     buf_argmax_out_   = ctx_.alloc_shared(16ull * sizeof(uint32_t));
     if (mtp_loaded_ || dflash_loaded_) {
@@ -1980,6 +2090,9 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     info_.model_dir = model_dir;
     info_.quant_desc = metal4_nax_active_ ? "Q4_AFFINE_G64 (Metal4-NAX) + GDN-BF16"
                                           : "Q4_AFFINE_G64 (MMA) + GDN-BF16";
+    if (is_moe_) {
+        info_.quant_desc += " + MoE(" + std::to_string(moe_num_experts_) + "x" + std::to_string(moe_top_k_) + ")";
+    }
     if (kv_bits_ < 16) {
         info_.quant_desc += " + KV" + std::to_string(kv_bits_);
     }
@@ -3420,8 +3533,272 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
     encode_sk_reduce_norm_mt(enc, buf_sk_part_, y_buf, y_off, next_norm, out_f32_buf, out_f16_buf, M, w.out_dim, w.in_dim, sk);
 }
 
+void Qwen38Model::encode_moe_q4(id enc_id, const LayerWeights& lw, uint32_t M,
+                                const TensorView* next_norm, id dual_out_f32, size_t hid_off) {
+    id<MTLComputeCommandEncoder> enc = enc_id;
+    auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+
+    const uint32_t H = static_cast<uint32_t>(hidden_size_);
+    const uint32_t E = static_cast<uint32_t>(moe_num_experts_);
+    const uint32_t K_top = static_cast<uint32_t>(moe_top_k_);
+    const uint32_t I_exp = lw.exps_gate.out_dim > 0u ? lw.exps_gate.out_dim : static_cast<uint32_t>(moe_intermediate_size_);
+    const bool has_shared = (lw.sh_gate_proj.w.buffer != nil && lw.sh_up_proj.w.buffer != nil && lw.sh_down_proj.w.buffer != nil);
+    const uint32_t I_sh = has_shared ? lw.sh_gate_proj.out_dim : 0u;
+    const bool has_sh_gate = (lw.sh_gate_w.buffer != nil);
+
+    // 1a. Full-GPU Parallel Router GEMV + Shared-Expert Sigmoid Gate
+    MoeRouterParams rp{};
+    rp.M = M;
+    rp.H = H;
+    rp.E = E;
+    rp.K_top = K_top;
+    rp.router_is_bf16 = (lw.router_w.dtype == DType::BF16) ? 1u : 0u;
+    rp.norm_topk = moe_norm_topk_ ? 1u : 0u;
+    rp.has_shared_gate = has_sh_gate ? 1u : 0u;
+    {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_router_gemv_f16_];
+        [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)lw.router_w.buffer offset:lw.router_w.offset atIndex:1];
+        if (has_sh_gate) {
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_w.buffer offset:lw.sh_gate_w.offset atIndex:2];
+        } else {
+            [enc setBuffer:(id<MTLBuffer>)lw.router_w.buffer offset:lw.router_w.offset atIndex:2];
+        }
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_router_logits_ offset:0 atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_gate_ offset:0 atIndex:4];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(E, 8u) + 1u, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    }
+    barrier();
+
+    // 1b. Zero-Barrier Register-Resident Top-K + Renormalized Softmax
+    // Paired concurrently with Shared Expert Gate+Up+SwiGLU so 1-SG topk is hidden across the other 31 cores!
+    {
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_router_topk_f16_];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_router_logits_ offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_idx_ offset:0 atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_w_ offset:0 atIndex:2];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
+    // 2. Shared expert Gate+Up+SwiGLU -> buf_moe_sh_inter_ (runs concurrently with router top-K!)
+    if (has_shared) {
+        const bool sw_a16 = q4_pair_aligned16(lw.sh_gate_proj, lw.sh_up_proj);
+        QmmParams qp{M, lw.sh_gate_proj.out_dim, lw.sh_gate_proj.in_dim, 0u};
+        if (M == 1u) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)(sw_a16 ? pso_qmv_q4_swiglu_f16x_a16_ : pso_qmv_q4_swiglu_f16x_)];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.w.buffer offset:lw.sh_gate_proj.w.offset atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.s.buffer offset:lw.sh_gate_proj.s.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.b.buffer offset:lw.sh_gate_proj.b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.w.buffer offset:lw.sh_up_proj.w.offset atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.s.buffer offset:lw.sh_up_proj.s.offset atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.b.buffer offset:lw.sh_up_proj.b.offset atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_inter_ offset:0 atIndex:7];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(I_sh, 8u), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        } else if (M <= 8u) {
+            const bool use_sw_mr = (M >= 2u && M <= 4u) && ((lw.sh_gate_proj.in_dim & 63u) == 0u) &&
+                                   (!is_apple7_ || sw_a16) && (pso_qmv_q4_swiglu_f16x_mr_[M - 2u] != nil);
+            if (use_sw_mr) {
+                const uint32_t rows_per_tg = (M == 4u || (is_apple7_ && M == 2u)) ? 8u : 4u;
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_swiglu_f16x_mr_[M - 2u]];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.w.buffer offset:lw.sh_gate_proj.w.offset atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.s.buffer offset:lw.sh_gate_proj.s.offset atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.b.buffer offset:lw.sh_gate_proj.b.offset atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.w.buffer offset:lw.sh_up_proj.w.offset atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.s.buffer offset:lw.sh_up_proj.s.offset atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.b.buffer offset:lw.sh_up_proj.b.offset atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_inter_ offset:0 atIndex:7];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(I_sh, rows_per_tg), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)(sw_a16 ? pso_mma_qmm8_swiglu_f16_a16_ : pso_mma_qmm8_swiglu_f16_)];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.w.buffer offset:lw.sh_gate_proj.w.offset atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.s.buffer offset:lw.sh_gate_proj.s.offset atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.b.buffer offset:lw.sh_gate_proj.b.offset atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.w.buffer offset:lw.sh_up_proj.w.offset atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.s.buffer offset:lw.sh_up_proj.s.offset atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.b.buffer offset:lw.sh_up_proj.b.offset atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_inter_ offset:0 atIndex:7];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(I_sh, 16u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        } else {
+            const bool use_sw16 = (M <= 16u || (M >= 25u && M <= 32u));
+            const bool use_sw24 = (!use_sw16 && M <= 48u);
+            id sw_pso = use_sw16 ? (sw_a16 ? pso_mma_qmm16_swiglu_f16_a16_ : pso_mma_qmm16_swiglu_f16_)
+                      : (use_sw24 ? (sw_a16 ? pso_mma_qmm24_swiglu_f16_a16_ : pso_mma_qmm24_swiglu_f16_)
+                                  : (sw_a16 ? pso_qmm_q4_swiglu_f16x_a16_ : pso_qmm_q4_swiglu_f16x_));
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)sw_pso];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.w.buffer offset:lw.sh_gate_proj.w.offset atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.s.buffer offset:lw.sh_gate_proj.s.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_gate_proj.b.buffer offset:lw.sh_gate_proj.b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.w.buffer offset:lw.sh_up_proj.w.offset atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.s.buffer offset:lw.sh_up_proj.s.offset atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_up_proj.b.buffer offset:lw.sh_up_proj.b.offset atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_inter_ offset:0 atIndex:7];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+            if (use_sw16) {
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(I_sh, 8u), ceil_div(M, 16u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else if (use_sw24) {
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(I_sh, 8u), ceil_div(M, 24u), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(I_sh, 32u), ceil_div(M, 64u), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
+    }
+    barrier();
+
+    const uint32_t gu_w_stride  = I_exp * (H >> 3);
+    const uint32_t gu_sb_stride = I_exp * (H >> 6);
+    const uint32_t dn_w_stride  = H * (I_exp >> 3);
+    const uint32_t dn_sb_stride = H * (I_exp >> 6);
+
+    if (M <= 8u) {
+        // 3a. Decode / Verify (M <= 8): Fused Indexed Routed SwiGLU -> Fused Routed+Shared Down+ResidualAdd
+        MoeExecParams ep_gu{M, I_exp, H, K_top, E, I_sh, gu_w_stride, gu_sb_stride, has_shared ? 1u : 0u, 0u};
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_qmv_swiglu_f16_];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_gate.w.buffer offset:lw.exps_gate.w.offset atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_gate.s.buffer offset:lw.exps_gate.s.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_gate.b.buffer offset:lw.exps_gate.b.offset atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_up.w.buffer   offset:lw.exps_up.w.offset   atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_up.s.buffer   offset:lw.exps_up.s.offset   atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_up.b.buffer   offset:lw.exps_up.b.offset   atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_idx_ offset:0 atIndex:7];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_inter_ offset:0 atIndex:8];
+        [enc setBytes:&ep_gu length:sizeof(ep_gu) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(I_exp, 8u), K_top, M)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        barrier();
+
+        MoeExecParams ep_dn{M, H, I_exp, K_top, E, I_sh, dn_w_stride, dn_sb_stride, has_shared ? 1u : 0u, 0u};
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_qmv_down_acc_f16_];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_down.w.buffer offset:lw.exps_down.w.offset atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_down.s.buffer offset:lw.exps_down.s.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_down.b.buffer offset:lw.exps_down.b.offset atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_inter_ offset:0 atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_idx_ offset:0 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_w_ offset:0 atIndex:5];
+        if (has_shared) {
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_down_proj.w.buffer offset:lw.sh_down_proj.w.offset atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_down_proj.s.buffer offset:lw.sh_down_proj.s.offset atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)lw.sh_down_proj.b.buffer offset:lw.sh_down_proj.b.offset atIndex:8];
+        } else {
+            [enc setBuffer:(id<MTLBuffer>)lw.exps_down.w.buffer offset:lw.exps_down.w.offset atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)lw.exps_down.s.buffer offset:lw.exps_down.s.offset atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)lw.exps_down.b.buffer offset:lw.exps_down.b.offset atIndex:8];
+        }
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_inter_ offset:0 atIndex:9];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_gate_ offset:0 atIndex:10];
+        [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:11];
+        [enc setBytes:&ep_dn length:sizeof(ep_dn) atIndex:12];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(H, 8u), M, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        barrier();
+    } else {
+        // 3b. Prefill / Wide-DAG (M >= 9): GPU 32-tok Worklist + Indirect BM32xBN32 AMX Grouped SwiGLU/Down -> Gather-Add
+        MoeExecParams ep_grp{M, H, I_exp, K_top, E, I_sh, 0u, 0u, has_shared ? 1u : 0u, 0u};
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_group_tokens_];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_idx_ offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_topk_w_ offset:0 atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_offsets_ offset:0 atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_tok_ offset:0 atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_w_ offset:0 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_inv_perm_ offset:0 atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_tile_meta_ offset:0 atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_indirect_args_ offset:0 atIndex:7];
+        [enc setBytes:&ep_grp length:sizeof(ep_grp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // Shared expert down_proj runs concurrently with token grouping!
+        if (has_shared) {
+            encode_qmm_q4_f16x(enc, lw.sh_down_proj, buf_moe_sh_inter_, 0, buf_moe_sh_out_, 0, M, /*add_res=*/false);
+        }
+        barrier();
+
+        MoeExecParams ep_gu{M, I_exp, H, K_top, E, I_sh, gu_w_stride, gu_sb_stride, has_shared ? 1u : 0u, 0u};
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_grouped_swiglu_f16_];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_gate.w.buffer offset:lw.exps_gate.w.offset atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_gate.s.buffer offset:lw.exps_gate.s.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_gate.b.buffer offset:lw.exps_gate.b.offset atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_up.w.buffer   offset:lw.exps_up.w.offset   atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_up.s.buffer   offset:lw.exps_up.s.offset   atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_up.b.buffer   offset:lw.exps_up.b.offset   atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_offsets_ offset:0 atIndex:7];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_tok_ offset:0 atIndex:8];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_identity_slots_ offset:0 atIndex:9];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_inter_ offset:0 atIndex:10];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_tile_meta_ offset:0 atIndex:11];
+        [enc setBytes:&ep_gu length:sizeof(ep_gu) atIndex:12];
+        [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_indirect_args_
+                               indirectBufferOffset:0
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        barrier();
+
+        MoeExecParams ep_dn{M, H, I_exp, K_top, E, I_sh, dn_w_stride, dn_sb_stride, has_shared ? 1u : 0u, 0u};
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_grouped_down_f16_];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_down.w.buffer offset:lw.exps_down.w.offset atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_down.s.buffer offset:lw.exps_down.s.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)lw.exps_down.b.buffer offset:lw.exps_down.b.offset atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_inter_ offset:0 atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_exp_offsets_ offset:0 atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sorted_w_ offset:0 atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_identity_slots_ offset:0 atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_out_sorted_ offset:0 atIndex:7];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_tile_meta_ offset:0 atIndex:8];
+        [enc setBytes:&ep_dn length:sizeof(ep_dn) atIndex:9];
+        [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_indirect_args_
+                               indirectBufferOffset:12
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        barrier();
+
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_scatter_add_f16_];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_out_sorted_ offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_inv_perm_ offset:0 atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_out_ offset:0 atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_gate_ offset:0 atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:4];
+        [enc setBytes:&ep_dn length:sizeof(ep_dn) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(H, 256u), M, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier();
+    }
+
+    if (next_norm != nullptr) {
+        NormParams np{M, H, rms_eps_};
+        if (dual_out_f32 != nil) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_dual_];
+            [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)next_norm->buffer offset:next_norm->offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
+            [enc setBytes:&np length:sizeof(np) atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)dual_out_f32 offset:0 atIndex:4];
+        } else {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_rmsnorm_f16_];
+            [enc setBuffer:(id<MTLBuffer>)buf_hidden_ offset:hid_off atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)next_norm->buffer offset:next_norm->offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:2];
+            [enc setBytes:&np length:sizeof(np) atIndex:3];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier();
+    }
+}
+
 void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
                                 const TensorView* next_norm, id dual_out_f32, size_t hid_off) {
+    if (lw.is_moe) {
+        encode_moe_q4(enc_id, lw, M, next_norm, dual_out_f32, hid_off);
+        return;
+    }
     id<MTLComputeCommandEncoder> enc = enc_id;
     auto barrier = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
 
@@ -6043,9 +6420,9 @@ void Qwen38Model::encode_chunk(
         }
     }
 
-    // 2. 64 Layers (fuse Split-K reduce + residual + next RMSNorm-F16 across ALL 64 layers for M=1..8!)
-    const bool mlp_can_fuse_norm = (ane_share_ && ane_share_->shared_count() == num_layers_) ||
-                                   (intermediate_size_ >= 6144);
+    // 2. Layers (fuse Split-K reduce + residual + next RMSNorm-F16 across dense layers for M=1..8!)
+    const bool mlp_can_fuse_norm = !is_moe_ && ((ane_share_ && ane_share_->shared_count() == num_layers_) ||
+                                                (intermediate_size_ >= 6144));
     const bool fuse_decode_norms = (M >= 1u && M <= 8u) && mlp_can_fuse_norm;
     const bool fuse_final_dual   = (verify_all_logits && M >= 2u && M <= 8u && fuse_decode_norms);
     const bool fuse_final_m1     = (M == 1u && !verify_all_logits && !mtp_loaded_ && compute_logits && fuse_decode_norms);
@@ -10093,9 +10470,13 @@ double Qwen38Model::estimate_verify_ms(int M, bool is_wide) const {
 
     const double bw_scale = 546.0 / std::clamp(ctx_.estimated_bandwidth_gbs(), 60.0, 1200.0);
     const double core_scale = 40.0 / std::clamp(static_cast<double>(ctx_.estimated_gpu_cores()), 7.0, 128.0);
+    const double eff_inter = is_moe_
+        ? (static_cast<double>(moe_top_k_) * static_cast<double>(moe_intermediate_size_) +
+           static_cast<double>(shared_expert_intermediate_size_))
+        : static_cast<double>(intermediate_size_);
     const double model_scale = std::clamp(
         (static_cast<double>(num_layers_) / 64.0) *
-        (static_cast<double>(hidden_size_) * static_cast<double>(intermediate_size_) / (5120.0 * 17408.0)),
+        (static_cast<double>(hidden_size_) * eff_inter / (5120.0 * 17408.0)),
         0.05, 4.0);
     const double kv_byte_scale = (kv_bits_ == 16) ? 1.75 : ((kv_bits_ == 4) ? 0.62 : 1.0);
     const int num_fa_layers = num_layers_ / std::max(1, full_attn_interval_);
@@ -12302,9 +12683,13 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
     }
 
     // Hardware-generalized M in {1, 4, 8} verify cost estimates (live GPU-timestamp EMA + hw scaling).
+    const double eff_inter = is_moe_
+        ? (static_cast<double>(moe_top_k_) * static_cast<double>(moe_intermediate_size_) +
+           static_cast<double>(shared_expert_intermediate_size_))
+        : static_cast<double>(intermediate_size_);
     const double model_scale = std::clamp(
         (static_cast<double>(num_layers_) / 64.0) *
-        (static_cast<double>(hidden_size_) * static_cast<double>(intermediate_size_) / (5120.0 * 17408.0)),
+        (static_cast<double>(hidden_size_) * eff_inter / (5120.0 * 17408.0)),
         0.05, 4.0);
     const double bw_scale = 546.0 / std::clamp(ctx_.estimated_bandwidth_gbs(), 60.0, 1200.0);
     const float mem_scale = static_cast<float>(model_scale * bw_scale);
@@ -13696,7 +14081,16 @@ void Qwen38Model::collect_keep_warm_buffers() {
             add_tv(lw.q_norm);
             add_tv(lw.k_norm);
         }
-        if (lw.ane_share_idx >= 0 && ane_share_ && ane_share_->has_layer(lw.ane_share_idx)) {
+        if (lw.is_moe) {
+            add_tv(lw.router_w);
+            add_tv(lw.sh_gate_w);
+            add_q4(lw.sh_gate_proj);
+            add_q4(lw.sh_up_proj);
+            add_q4(lw.sh_down_proj);
+            add_q4(lw.exps_gate);
+            add_q4(lw.exps_up);
+            add_q4(lw.exps_down);
+        } else if (lw.ane_share_idx >= 0 && ane_share_ && ane_share_->has_layer(lw.ane_share_idx)) {
             const AneShareLayer& sl = ane_share_->layer(lw.ane_share_idx);
             add_buf(sl.hwx_buf);
             add_buf(sl.buf_scales_offs);
@@ -13774,6 +14168,23 @@ void Qwen38Model::collect_keep_warm_buffers() {
     add_buf(buf_hidden_alt_);
     add_buf(buf_kv_page_table_);
     add_buf(buf_sk_part_sq_);
+    if (is_moe_) {
+        add_buf(buf_moe_router_logits_);
+        add_buf(buf_moe_topk_idx_);
+        add_buf(buf_moe_topk_w_);
+        add_buf(buf_moe_sh_gate_);
+        add_buf(buf_moe_sh_inter_);
+        add_buf(buf_moe_sh_out_);
+        add_buf(buf_moe_inter_);
+        add_buf(buf_moe_out_sorted_);
+        add_buf(buf_moe_exp_offsets_);
+        add_buf(buf_moe_sorted_tok_);
+        add_buf(buf_moe_sorted_w_);
+        add_buf(buf_moe_inv_perm_);
+        add_buf(buf_moe_tile_meta_);
+        add_buf(buf_moe_indirect_args_);
+        add_buf(buf_moe_identity_slots_);
+    }
     if (ctx_.supports_residency_set()) {
         std::vector<id> res_allocs = keep_warm_bufs_;
         if (scratch_heap_ != nil) res_allocs.push_back(scratch_heap_);

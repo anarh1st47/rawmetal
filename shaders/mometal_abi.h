@@ -198,6 +198,30 @@ struct KvPagedTransferParams {
     MOMETAL_U32 pad0;
 };
 
+struct MoeRouterParams {
+    MOMETAL_U32 M;
+    MOMETAL_U32 H;
+    MOMETAL_U32 E;
+    MOMETAL_U32 K_top;
+    MOMETAL_U32 router_is_bf16;
+    MOMETAL_U32 norm_topk;
+    MOMETAL_U32 has_shared_gate;
+    MOMETAL_U32 pad0;
+};
+
+struct MoeExecParams {
+    MOMETAL_U32 M;
+    MOMETAL_U32 N;           // output rows (I_exp for SwiGLU, H for Down)
+    MOMETAL_U32 K;           // inner dim (H for SwiGLU, I_exp for Down)
+    MOMETAL_U32 K_top;
+    MOMETAL_U32 E;           // total routed experts
+    MOMETAL_U32 I_sh;        // shared expert intermediate dim
+    MOMETAL_U32 w_slot_u32;  // stride between expert slots in uint32 elements
+    MOMETAL_U32 sb_slot_u16; // stride between expert slots in uint16 elements
+    MOMETAL_U32 has_shared;  // 1 when shared expert is folded into down_acc / scatter_add
+    MOMETAL_U32 pad0;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(QmmParams)             == 16,  "QmmParams ABI mismatch");
 static_assert(sizeof(QmmSkParams)           == 20,  "QmmSkParams ABI mismatch");
