@@ -1066,6 +1066,152 @@ int main() {
                 }
             }
 
+            // ---- 10. Native qwen4exp GGUF MTP Sidecar (--no-dflash --mtp <sidecar.gguf>) == M=1 Resident ----
+            {
+                const std::string mtp_path = tmp_dir + "/qwen4exp-mtp-sidecar.gguf";
+                {
+                    constexpr uint64_t H = 2560, HC = 4, HCLR = 320, NFF = 640, NEXP = 256;
+                    GgufWriter wm;
+                    wm.add_str("general.architecture", "qwen4exp");
+                    uint64_t mseed = 90001;
+                    auto mput = [&](const std::string& name, std::vector<uint64_t> dims, GgmlType t, float scale, bool ones = false) {
+                        auto& te = wm.add_tensor(name, dims, static_cast<uint32_t>(t));
+                        const uint64_t cols = dims[0];
+                        uint64_t rows = 1;
+                        for (size_t i = 1; i < dims.size(); ++i) rows *= dims[i];
+                        if (ones && t == GgmlType::F32) {
+                            float* pf = reinterpret_cast<float*>(te.data.data());
+                            for (uint64_t i = 0; i < rows * cols; ++i) pf[i] = scale;
+                        } else {
+                            fill_ggml_tensor(static_cast<uint32_t>(t), te.data.data(), static_cast<size_t>(rows),
+                                             static_cast<size_t>(cols), mseed++, scale);
+                        }
+                    };
+                    const std::string p = "blk.4.";
+                    // Add optional shared_head_head OR reuse target lm_head_ with same hot-token scale so
+                    // synthetic MTP gets real multi-token accepts (exercising n_keep >= 2 mtp_catchup!)
+                    mput(p + "nextn.eh_proj.weight",      {2 * H, H},     GgmlType::IQ4_XS, 0.05f);
+                    mput(p + "nextn.enorm.weight",        {H},            GgmlType::F32,    1.0f, true);
+                    mput(p + "nextn.hnorm.weight",        {H, HC},        GgmlType::F32,    1.0f, true);
+                    mput(p + "nextn.hc_head_norm.weight", {H, HC},        GgmlType::F32,    1.0f, true);
+                    mput(p + "nextn.hc_head_down.weight", {HC * H, HCLR}, GgmlType::BF16,   0.04f);
+                    mput(p + "nextn.hc_head_up.weight",   {HCLR, HC * H}, GgmlType::BF16,   0.04f);
+
+                    mput(p + "hc_attn_norm.weight",   {H, HC},        GgmlType::F32,  1.0f, true);
+                    mput(p + "hc_attn_down.weight",   {HC * H, HCLR}, GgmlType::BF16, 0.015f);
+                    mput(p + "hc_attn_up.weight",     {HCLR, HC * H}, GgmlType::BF16, 0.015f);
+                    mput(p + "hc_attn_inject.weight", {HC * H, HC},   GgmlType::BF16, 0.015f);
+
+                    mput(p + "attn_q.weight",          {H, 12288}, GgmlType::Q4_K,   0.02f);
+                    mput(p + "attn_k.weight",          {H, 512},   GgmlType::IQ4_NL, 0.02f);
+                    mput(p + "attn_v.weight",          {H, 512},   GgmlType::IQ4_NL, 0.02f);
+                    mput(p + "indexer.q_proj.weight",  {H, 512},   GgmlType::Q8_0,   0.02f);
+                    mput(p + "indexer.k_proj.weight",  {H, 128},   GgmlType::Q8_0,   0.02f);
+                    mput(p + "attn_q_norm.weight",     {256},      GgmlType::F32,    1.0f, true);
+                    mput(p + "attn_k_norm.weight",     {256},      GgmlType::F32,    1.0f, true);
+                    mput(p + "indexer.q_norm.weight",  {128},      GgmlType::F32,    1.0f, true);
+                    mput(p + "indexer.k_norm.weight",  {128},      GgmlType::F32,    1.0f, true);
+                    mput(p + "attn_output.weight",     {6144, H},  GgmlType::Q4_K,   0.02f);
+
+                    mput(p + "hc_ffn_norm.weight",   {H, HC},        GgmlType::F32,  1.0f, true);
+                    mput(p + "hc_ffn_down.weight",   {HC * H, HCLR}, GgmlType::BF16, 0.015f);
+                    mput(p + "hc_ffn_up.weight",     {HCLR, HC * H}, GgmlType::BF16, 0.015f);
+                    mput(p + "hc_ffn_inject.weight", {HC * H, HC},   GgmlType::BF16, 0.015f);
+
+                    mput(p + "ffn_gate_inp.weight",       {H, NEXP}, GgmlType::BF16,   0.05f);
+                    mput(p + "ffn_gate_inp_shexp.weight", {H, 1},    GgmlType::F32,    0.02f);
+                    mput(p + "ffn_gate_shexp.weight",     {H, NFF},  GgmlType::IQ4_XS, 0.02f);
+                    mput(p + "ffn_up_shexp.weight",       {H, NFF},  GgmlType::IQ4_XS, 0.02f);
+                    mput(p + "ffn_down_shexp.weight",     {NFF, H},  GgmlType::IQ4_NL, 0.02f);
+
+                    mput(p + "ffn_gate_exps.weight", {H, NFF, NEXP}, GgmlType::IQ3_XXS, 0.02f);
+                    mput(p + "ffn_up_exps.weight",   {H, NFF, NEXP}, GgmlType::IQ3_XXS, 0.02f);
+                    mput(p + "ffn_down_exps.weight", {NFF, H, NEXP}, GgmlType::IQ4_NL,  0.02f);
+                    wm.write(mtp_path);
+                }
+
+                ::setenv("MOMETAL_FNX_MTP_CONF", "0.0", 1);
+                FlashNextModel m_mtp(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off",
+                                     /*expert_cache_gb=*/0.0, /*enable_pld=*/false,
+                                     /*mtp_path=*/mtp_path, /*mtp_depth=*/4);
+                ::unsetenv("MOMETAL_FNX_MTP_CONF");
+                if (!m_mtp.has_native_mtp() || m_mtp.has_dflash() || !m_mtp.has_mtp() || m_mtp.mtp_depth() != 4) {
+                    throw std::runtime_error("Native GGUF MTP sidecar failed to load!");
+                }
+
+                // 10a. Greedy 20/20 parity vs M=1 Resident (with full 4-token chained MTP drafting every round!)
+                int tok = 0;
+                (void)m_mtp.forward(prompt.data(), static_cast<int>(prompt.size()), &tok);
+                std::vector<int> mtp_tokens = {tok};
+                StepStats st{};
+                while (mtp_tokens.size() < base_tokens.size()) {
+                    std::vector<int> batch;
+                    m_mtp.forward_mtp_greedy(mtp_tokens.back(), batch, &st);
+                    if (batch.empty()) throw std::runtime_error("MTP forward_mtp_greedy returned 0 tokens!");
+                    for (int t : batch) {
+                        if (mtp_tokens.size() < base_tokens.size()) mtp_tokens.push_back(t);
+                    }
+                }
+                for (size_t i = 0; i < base_tokens.size(); ++i) {
+                    if (mtp_tokens[i] != base_tokens[i]) {
+                        std::fprintf(stderr, "FAIL Native GGUF MTP mismatch at token %zu: got %d expected %d\n",
+                                     i, mtp_tokens[i], base_tokens[i]);
+                        return 1;
+                    }
+                }
+                if (st.mtp_drafted <= 0) throw std::runtime_error("Expected MTP drafted > 0!");
+
+                // 10b. Chunked prefill (32 tokens -> run_prefill_chunk + MTP catch-up) + reset() + lossless sampled MTP
+                m_mtp.reset();
+                std::vector<int> med_prompt(32);
+                for (int i = 0; i < 32; ++i) med_prompt[static_cast<size_t>(i)] = 10 + ((i * 17) % 450);
+                SamplerConfig sc;
+                sc.temperature = 0.7f; sc.top_p = 0.95f; sc.top_k = 40; sc.seed = 77;
+                Sampler sampler(sc);
+                const float* plg = m_mtp.forward(med_prompt.data(), static_cast<int>(med_prompt.size()), nullptr);
+                int cur = sampler.sample(plg, 512);
+                sampler.observe(cur);
+                int n_samp = 1;
+                for (int r = 0; r < 4; ++r) {
+                    std::vector<int> batch;
+                    m_mtp.forward_mtp_sampled(cur, sampler, batch);
+                    if (batch.empty()) throw std::runtime_error("MTP forward_mtp_sampled returned 0 tokens!");
+                    for (int t : batch) {
+                        if (t < 0 || t >= 512) throw std::runtime_error("MTP forward_mtp_sampled out-of-range token!");
+                    }
+                    cur = batch.back();
+                    n_samp += static_cast<int>(batch.size());
+                }
+                std::printf("[PASS] Native GGUF MTP sidecar (blk.4 QSA+MoE+eh_proj, depth=4) == M=1 (20/20 exact, drafted=%d acc=%d, sampled=%d)\n",
+                            st.mtp_drafted, st.mtp_accepted, n_samp);
+
+                // 10c. Combined PLD + Native GGUF MTP handoff (exercises multi-token n_keep >= 2 mtp_catchup!)
+                {
+                    ::setenv("MOMETAL_FNX_MTP_CONF", "0.0", 1);
+                    FlashNextModel m_pld_mtp(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off",
+                                             /*expert_cache_gb=*/0.0, /*enable_pld=*/true,
+                                             /*mtp_path=*/mtp_path, /*mtp_depth=*/4);
+                    ::unsetenv("MOMETAL_FNX_MTP_CONF");
+                    std::vector<int> half_c = prompt;
+                    half_c.insert(half_c.end(), base_tokens.begin(), base_tokens.begin() + 10);
+                    m_pld_mtp.add_suffix_corpus(half_c.data(), static_cast<int>(half_c.size()));
+                    int htok = 0;
+                    (void)m_pld_mtp.forward(prompt.data(), static_cast<int>(prompt.size()), &htok);
+                    std::vector<int> h_tokens = {htok};
+                    StepStats hst{};
+                    while (h_tokens.size() < base_tokens.size()) {
+                        std::vector<int> batch;
+                        m_pld_mtp.forward_mtp_greedy(h_tokens.back(), batch, &hst);
+                        for (int t : batch) if (h_tokens.size() < base_tokens.size()) h_tokens.push_back(t);
+                    }
+                    if (h_tokens != base_tokens || hst.pld_hits <= 0) {
+                        throw std::runtime_error("PLD + Native GGUF MTP handoff mismatch!");
+                    }
+                    std::printf("[PASS] Combined PLD + Native GGUF MTP handoff == M=1 (20/20 exact, pld_hits=%d, drafted=%d)\n",
+                                hst.pld_hits, hst.mtp_drafted);
+                }
+            }
+
             std::printf("ALL FLASHNEXT E2E TESTS PASSED!\n");
         }
     } catch (const std::exception& e) {

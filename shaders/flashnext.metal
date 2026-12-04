@@ -4263,3 +4263,84 @@ kernel void fnx_qsa_commit_tree(device char* kq          [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_device);
     }
 }
+
+// =================================================================================================
+// Native qwen4exp MTP Sidecar Kernels (enorm/hnorm concat -> eh_proj, plus GPU top-1 softmax prob)
+// =================================================================================================
+struct FnxMtpEhArgs {
+    uint  n_embd;
+    uint  hc;
+    uint  n_tok;
+    float eps;
+    uint  enorm_bf16;
+    uint  hnorm_bf16;
+};
+
+// Grid (hc, n_tok), 256 threads: builds [enorm(tok_emb[t]) ; hnorm(h[t,c])] into eh_in[(t*hc+c) * 2*n_embd]
+kernel void fnx_mtp_eh_concat(device const float* tok_emb [[buffer(0)]],
+                              device const float* h_in    [[buffer(1)]],
+                              device const uchar* enorm_p [[buffer(2)]],
+                              device const uchar* hnorm_p [[buffer(3)]],
+                              device float* eh_out        [[buffer(4)]],
+                              constant FnxMtpEhArgs& a    [[buffer(5)]],
+                              uint3 tg    [[threadgroup_position_in_grid]],
+                              ushort tid  [[thread_index_in_threadgroup]],
+                              ushort sg   [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float pe[8], ph[8];
+    const uint c = tg.x, t = tg.y, n = a.n_embd;
+    device const float* ep = tok_emb + t * n;
+    device const float* hp = h_in + (t * a.hc + c) * n;
+    device float* dst = eh_out + (t * a.hc + c) * (2u * n);
+
+    float sse = 0.0f, ssh = 0.0f;
+    for (uint d = uint(tid); d < n; d += 256u) {
+        const float ev = ep[d], hv = hp[d];
+        sse = fma(ev, ev, sse);
+        ssh = fma(hv, hv, ssh);
+    }
+    sse = simd_sum(sse);
+    ssh = simd_sum(ssh);
+    if (lane == 0) { pe[sg] = sse; ph[sg] = ssh; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float te = 0.0f, th = 0.0f;
+    for (int i = 0; i < 8; ++i) { te += pe[i]; th += ph[i]; }
+    const float rse = rsqrt(te / float(n) + a.eps);
+    const float rsh = rsqrt(th / float(n) + a.eps);
+
+    device const float*  enf = (device const float*)enorm_p;
+    device const ushort* enb = (device const ushort*)enorm_p;
+    device const float*  hnf = (device const float*)hnorm_p;
+    device const ushort* hnb = (device const ushort*)hnorm_p;
+    for (uint d = uint(tid); d < n; d += 256u) {
+        const float ew = a.enorm_bf16 ? fnx_bf16_to_f32(enb[d]) : enf[d];
+        const float hw = a.hnorm_bf16 ? fnx_bf16_to_f32(hnb[c * n + d]) : hnf[c * n + d];
+        dst[d]     = ep[d] * rse * ew;
+        dst[n + d] = hp[d] * rsh * hw;
+    }
+}
+
+// Grid (1, 1), 256 threads: computes exact softmax probability of argmax token in out_tok[0]
+kernel void fnx_mtp_top1_prob(device const float* logits [[buffer(0)]],
+                              device const int* out_tok  [[buffer(1)]],
+                              device float* out_prob     [[buffer(2)]],
+                              constant FnxArgmaxArgs& a  [[buffer(3)]],
+                              ushort tid  [[thread_index_in_threadgroup]],
+                              ushort sg   [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sp[8];
+    const int best = out_tok[0];
+    const float mv = logits[uint(best)];
+    float z = 0.0f;
+    for (uint i = uint(tid); i < a.vocab_size; i += 256u) {
+        z += exp(logits[i] - mv);
+    }
+    z = simd_sum(z);
+    if (lane == 0) sp[sg] = z;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += sp[i];
+        out_prob[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+}

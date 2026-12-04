@@ -33,7 +33,9 @@ public:
                    int max_seq_len = 16384,
                    const std::string& dflash_path = "",
                    double expert_cache_gb = -1.0,
-                   bool enable_pld = true);
+                   bool enable_pld = true,
+                   const std::string& mtp_path = "auto",
+                   int mtp_depth = 0);
     ~FlashNextModel() override;
 
     const ModelInfo& info() const override { return info_; }
@@ -44,11 +46,14 @@ public:
     int forward_greedy(int token, StepStats* stats = nullptr) override;
 
     bool has_dflash() const override { return df2_loaded_; }
-    bool has_mtp() const override { return df2_loaded_ || enable_pld_; }
-    int mtp_depth() const override { return df2_loaded_ ? df2_spec_len_ : (enable_pld_ ? (MAX_WIN - 1) : 0); }
+    bool has_native_mtp() const { return mtp_loaded_; }
+    bool has_mtp() const override { return df2_loaded_ || mtp_loaded_ || enable_pld_; }
+    int mtp_depth() const override {
+        return df2_loaded_ ? df2_spec_len_ : (mtp_loaded_ ? mtp_depth_ : (enable_pld_ ? (MAX_WIN - 1) : 0));
+    }
     void set_max_spec_tokens(int max_tokens) override { max_spec_tokens_ = max_tokens; }
     void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
-    bool supports_mtp_sampled() const override { return df2_loaded_ || enable_pld_; }
+    bool supports_mtp_sampled() const override { return df2_loaded_ || mtp_loaded_ || enable_pld_; }
     void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
 
     void set_prefill_cancel_check(std::function<bool()> fn) override { cancel_check_ = std::move(fn); }
@@ -73,6 +78,7 @@ public:
                                    const uint64_t offset[16], int32_t eos_id, uint32_t* out_rows16);
 
     struct DFlash2State; // opaque native DF2P block drafter state
+    struct MtpState;     // opaque native qwen4exp GGUF MTP block drafter state
 
     uint64_t stream_hits() const { return stream_hits_; }
     uint64_t stream_misses() const { return stream_misses_; }
@@ -196,6 +202,7 @@ private:
     void build_q8_hc_and_routers(const GgufModelMeta& meta);
     void init_ple_reader(const GgufModelMeta& meta);
     void init_dflash2(const std::string& dflash_path, const std::string& model_spec);
+    void init_mtp(const GgufModelMeta& meta, const std::string& mtp_path, const std::string& model_spec, int mtp_depth);
     void alloc_runtime_buffers();
     void build_rope_table();
 
@@ -260,6 +267,11 @@ private:
     void df2_context(id taps_buf, uint64_t taps_off, int n, int pos0);
     void df2_draft(int n_new, int pos0, int anchor_tok, Df2DraftOut& out,
                    bool overlap_anchor_ple = false);
+    // Native qwen4exp GGUF MTP block catch-up & chained drafter
+    bool mtp_active() const { return mtp_loaded_ && !df2_loaded_; }
+    void mtp_encode_block(id enc, int ntok, int pos0, bool need_logits, bool need_argmax);
+    void mtp_catchup(const int* toks, int n, int pos0, const float* tgt_h_rows, bool use_pending_first);
+    void mtp_draft(int anchor_tok, int cap, int* out_toks, float* out_probs, int& out_n);
     void alloc_tree_scratch();
     void plan_spec_window(int anchor_token, int cap, int* out_toks, int* out_parent, int& out_M,
                           bool& out_is_tree, bool& out_used_pld, bool& out_row0_prefetched, SuffixResult& out_sr);
@@ -492,8 +504,11 @@ private:
     bool pld_cursor_sess_ = true;
     bool df2_loaded_ = false;
     int df2_spec_len_ = 4;
+    bool mtp_loaded_ = false;
+    int mtp_depth_ = 4;
     int max_spec_tokens_ = 0;
     std::unique_ptr<DFlash2State> df2_;
+    std::unique_ptr<MtpState> mtp_;
 
     // In-RAM GPU blit snapshot ring (for instant multi-turn chat/serve prefix reuse)
     std::vector<RamSnapshot> ram_snapshots_;

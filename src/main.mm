@@ -112,7 +112,7 @@ static std::unique_ptr<Model> load_model(
                                              ane_conv4d, ane_share_explicit);
     }
     if (mtype == "qwen4exp") {
-        return std::make_unique<FlashNextModel>(ctx, dir, max_seq, dflash_dir, -1.0, enable_pld);
+        return std::make_unique<FlashNextModel>(ctx, dir, max_seq, dflash_dir, -1.0, enable_pld, mtp_dir, mtp_depth);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
