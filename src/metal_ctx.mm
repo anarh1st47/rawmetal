@@ -627,13 +627,19 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
 
     id<MTLDevice> dev = (id<MTLDevice>)device_;
     bool use_m31 = false;
+    bool use_m32 = false;
     if (tag == "vision" && supports_apple9_) {
         if (@available(macOS 14.0, *)) {
             use_m31 = true;
         }
     }
+    if (tag == "flashnext") {
+        if (@available(macOS 15.0, *)) {
+            use_m32 = true;
+        }
+    }
 
-    const std::string lib_name = tag + (use_m31 ? "_m31.metallib" : "_m30.metallib");
+    const std::string lib_name = tag + (use_m32 ? "_m32.metallib" : (use_m31 ? "_m31.metallib" : "_m30.metallib"));
     const std::vector<ShaderTreePair> trees = build_shader_tree_pairs(path, lib_name);
 
     id<MTLLibrary> lib = nil;
@@ -686,7 +692,7 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
                             try {
                                 std::string lib_bytes = read_file_to_string(tree.lib_path);
                                 shader_sha16 = sha256_hex16(lib_bytes.data(), lib_bytes.size(),
-                                                            use_m31 ? "v1:lib:m31:" : "v1:lib:m30:");
+                                                            use_m32 ? "v1:lib:m32:" : (use_m31 ? "v1:lib:m31:" : "v1:lib:m30:"));
                             } catch (...) {
                                 shader_sha16.clear();
                             }
@@ -718,9 +724,16 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
                     opts.fastMathEnabled = YES;
 #pragma clang diagnostic pop
                 }
-                // Metal 3.0 across M1-M5 for all LLM kernels; Metal 3.1 bfloat8x8 for vision on Apple9+ (M3/M4/M5)
+                // Metal 3.0 across M1-M5; Metal 3.1 bfloat8x8 for vision on Apple9+; Metal 3.2 device-scope atomics for flashnext on macOS 15+
                 const char* lang_salt = "m30";
-                if (use_m31) {
+                if (use_m32) {
+                    if (@available(macOS 15.0, *)) {
+                        opts.languageVersion = MTLLanguageVersion3_2;
+                        lang_salt = "m32";
+                    } else {
+                        opts.languageVersion = MTLLanguageVersion3_0;
+                    }
+                } else if (use_m31) {
                     if (@available(macOS 14.0, *)) {
                         opts.languageVersion = MTLLanguageVersion3_1;
                         lang_salt = "m31";

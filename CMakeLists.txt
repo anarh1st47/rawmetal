@@ -189,6 +189,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_metallib("unified_attn" "unified_attn.metal" "metal3.0" "m30")
     mometal_add_metallib("qwen38"       "qwen38.metal"       "metal3.0" "m30")
     mometal_add_metallib("moe"          "moe.metal"          "metal3.0" "m30")
+    mometal_add_metallib("flashnext"    "flashnext.metal"    "metal3.2" "m32")
     mometal_add_metallib("dflash"       "dflash.metal"       "metal3.0" "m30")
     mometal_add_metallib("inkling2"     "inkling2.metal"     "metal3.0" "m30")
     mometal_add_metallib("vision"       "vision.metal"       "metal3.0" "m30")
@@ -237,6 +238,26 @@ if(BUILD_TESTING)
         add_test(
             NAME e2e_synthetic
             COMMAND $<TARGET_FILE:test_e2e_synthetic>
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_flashnext_kernels.mm")
+        add_executable(test_flashnext_kernels tests/test_flashnext_kernels.mm)
+        target_link_libraries(test_flashnext_kernels PRIVATE mometal_core)
+        target_compile_options(test_flashnext_kernels PRIVATE
+            $<$<CONFIG:Release>:-O2>
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -Wno-unused-function
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+        )
+        if(TARGET mometal_shaders)
+            add_dependencies(test_flashnext_kernels mometal_shaders)
+        endif()
+        add_test(
+            NAME flashnext_kernels
+            COMMAND $<TARGET_FILE:test_flashnext_kernels>
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         )
     endif()
