@@ -346,7 +346,8 @@ int main(int argc, char** argv) {
             namespace fs = std::filesystem;
             MetalContext ctx;
             const size_t max_ws = ctx.recommended_max_working_set_size();
-            const double safe_gb = (max_ws > 0) ? (static_cast<double>(max_ws) * 0.78 / (1024.0 * 1024.0 * 1024.0)) : 24.0;
+            const double ws_gb = (max_ws > 0) ? (static_cast<double>(max_ws) / (1024.0 * 1024.0 * 1024.0)) : 32.0;
+            const double safe_gb = (max_ws > 0) ? (ws_gb * 0.78) : 24.0;
             std::printf("[mometal] Hardware: %s | max working set %.1f GiB | safe RAM budget %.1f GiB\n\n",
                         ctx.device_name().c_str(),
                         static_cast<double>(max_ws) / (1024.0 * 1024.0 * 1024.0),
@@ -358,6 +359,7 @@ int main(int argc, char** argv) {
                 std::string format;
                 std::string arch;
                 double size_gb = 0.0;
+                double shard0_gb = 0.0;
                 bool supported = false;
                 bool is_moe = false;
                 bool has_mtp = false;
@@ -389,7 +391,19 @@ int main(int argc, char** argv) {
                     dm.status = "unsupported (" + (dm.arch.empty() ? "unknown" : dm.arch) + ")";
                     return;
                 }
-                if (dm.is_moe) {
+                if (dm.arch == "qwen4exp") {
+                    const double w_gb = (dm.shard0_gb > 0.0) ? dm.shard0_gb : dm.size_gb;
+                    if (w_gb + 2.0 <= ws_gb) {
+                        dm.status = "READY (FlashNext ZeroCopy-mmap + DFlash2)";
+                        dm.launch_cmd = "mometal chat --model " + dm.spec + " --dflash auto";
+                    } else {
+                        double arena_gb = std::max(2.0, safe_gb - 6.0);
+                        char sb[96];
+                        std::snprintf(sb, sizeof(sb), "READY (FlashNext SSD-Stream, %.0f GiB arena)", arena_gb);
+                        dm.status = sb;
+                        dm.launch_cmd = "mometal chat --model " + dm.spec + " --expert-cache-gb auto --dflash auto";
+                    }
+                } else if (dm.is_moe) {
                     if (dm.size_gb + 3.5 <= safe_gb) {
                         dm.status = dm.has_mtp ? "READY (MoE RAM + MTP)" : "READY (MoE RAM)";
                         dm.launch_cmd = "mometal chat --model " + dm.spec;
@@ -436,6 +450,7 @@ int main(int argc, char** argv) {
                             dm.format = "Ollama-GGUF";
                             dm.arch = qi.arch;
                             dm.size_gb = static_cast<double>(qi.total_bytes) / (1024.0 * 1024.0 * 1024.0);
+                            dm.shard0_gb = static_cast<double>(qi.shard0_bytes) / (1024.0 * 1024.0 * 1024.0);
                             dm.supported = qi.supported;
                             dm.is_moe = qi.is_moe;
                             dm.has_mtp = (qi.nextn_layers > 0);
@@ -481,6 +496,12 @@ int main(int argc, char** argv) {
                     std::string ext = f.path().extension().string();
                     if (ext == ".safetensors") { has_st = true; total_b += fs::file_size(f.path(), ec); }
                     else if (ext == ".gguf") {
+                        const std::string stem = f.path().stem().string();
+                        const size_t of_pos = stem.rfind("-of-");
+                        if (of_pos != std::string::npos && of_pos >= 6 && stem.size() == of_pos + 9 &&
+                            stem[of_pos - 6] == '-' && stem.substr(of_pos - 5, 5) != "00001") {
+                            continue;
+                        }
                         GgufQuickInfo qi = peek_gguf_model_info(f.path().string());
                         if (qi.valid) {
                             DiscoveredModel dm;
@@ -489,6 +510,7 @@ int main(int argc, char** argv) {
                             dm.format = "GGUF";
                             dm.arch = qi.arch;
                             dm.size_gb = static_cast<double>(qi.total_bytes) / (1024.0 * 1024.0 * 1024.0);
+                            dm.shard0_gb = static_cast<double>(qi.shard0_bytes) / (1024.0 * 1024.0 * 1024.0);
                             dm.supported = qi.supported;
                             dm.is_moe = qi.is_moe;
                             dm.has_mtp = (qi.nextn_layers > 0);
@@ -544,7 +566,15 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            for (const auto& sd : scan_dirs) inspect_dir(sd);
+            for (const auto& sd : scan_dirs) {
+                inspect_dir(sd);
+                std::error_code ec;
+                if (fs::is_directory(sd, ec)) {
+                    for (const auto& sub : fs::directory_iterator(sd, ec)) {
+                        if (sub.is_directory(ec)) inspect_dir(sub.path());
+                    }
+                }
+            }
 
             std::sort(found.begin(), found.end(), [](const DiscoveredModel& a, const DiscoveredModel& b) {
                 if (a.supported != b.supported) return a.supported > b.supported;

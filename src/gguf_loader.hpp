@@ -125,6 +125,7 @@ struct GgufQuickInfo {
     std::string arch;
     std::string display_name;
     uint64_t total_bytes = 0;
+    uint64_t shard0_bytes = 0;
     int num_layers = 0;
     int num_experts = 0;
     int top_k = 0;

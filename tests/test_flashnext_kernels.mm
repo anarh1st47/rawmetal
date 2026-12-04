@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "flashnext.hpp"
 #include "gguf_loader.hpp"
 #include "metal_ctx.hpp"
 
@@ -1166,6 +1167,501 @@ bool test_argmax_and_tap_parity(MetalContext& ctx) {
     return true;
 }
 
+bool test_dflash2_kernels_and_ngram(MetalContext& ctx) {
+    // 1. Compile shaders/flashnext_dflash2.metal cleanly
+    ctx.load_shader_file("fnx_df2", std::string(MOMETAL_SHADER_DIR) + "/flashnext_dflash2.metal");
+
+    // 2. Test Q4_0 fragment-order repacking + fnx_df2_mma4s (Apple7 simdgroup_matrix MMA!)
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    {
+        const uint32_t K = 512, ROWS = 64, NCOL = 8, NB = K / 32, NRT = ROWS / 8;
+        const size_t rb = ggml_row_bytes(static_cast<uint32_t>(GgmlType::Q4_0), K);
+        std::vector<uint8_t> raw(ROWS * rb);
+        fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q4_0), raw.data(), ROWS, K, rng);
+
+        // Repack to fragment order (exact init_dflash2 logic)
+        std::vector<uint32_t> qw(NRT * NB * 32, 0u);
+        std::vector<uint16_t> sc(NRT * NB * 8, 0u);
+        auto code = [&](uint32_t r, uint32_t b, int j) -> uint32_t {
+            const uint8_t* blk = raw.data() + (r * NB + b) * 18u;
+            return (j < 16) ? (blk[2 + j] & 15u) : (blk[2 + j - 16] >> 4);
+        };
+        for (uint32_t rt = 0; rt < NRT; ++rt) {
+            for (uint32_t b = 0; b < NB; ++b) {
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int qid = lane >> 2, fm = (qid & 4) + ((lane >> 1) & 3), fn = (qid & 2) * 2 + (lane & 1) * 2;
+                    uint32_t w = 0u;
+                    for (int s2 = 0; s2 < 4; ++s2)
+                        for (int e = 0; e < 2; ++e) w |= code(rt * 8 + fm, b, 8 * s2 + fn + e) << (4 * (2 * s2 + e));
+                    qw[(rt * NB + b) * 32 + lane] = w;
+                }
+                for (int r8 = 0; r8 < 8; ++r8)
+                    std::memcpy(&sc[(rt * NB + b) * 8 + r8], raw.data() + ((rt * 8 + r8) * NB + b) * 18u, 2);
+            }
+        }
+
+        std::vector<float> xf(NCOL * K);
+        std::vector<__fp16> xh(NCOL * K);
+        for (size_t i = 0; i < xf.size(); ++i) { xf[i] = xdist(rng); xh[i] = __fp16(xf[i]); xf[i] = float(xh[i]); }
+
+        std::vector<float> rowf(K), ref(NCOL * ROWS, 0.0f);
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q4_0), raw.data() + r * rb, rowf.data(), K);
+            for (uint32_t c = 0; c < NCOL; ++c) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; ++k) acc += double(rowf[k]) * double(xf[c * K + k]);
+                ref[c * ROWS + r] = float(acc);
+            }
+        }
+
+        id<MTLBuffer> b_qw = ctx.alloc_shared_copy(qw.data(), qw.size() * 4);
+        id<MTLBuffer> b_sc = ctx.alloc_shared_copy(sc.data(), sc.size() * 2);
+        id<MTLBuffer> b_xh = ctx.alloc_shared_copy(xh.data(), xh.size() * 2);
+        id<MTLBuffer> b_y  = ctx.alloc_shared(NCOL * ROWS * 4);
+        struct { uint32_t K, rows, ys, xs; } ma{K, ROWS, ROWS, K};
+
+        id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_mma4s")];
+        [enc setBuffer:b_qw offset:0 atIndex:0]; [enc setBuffer:b_sc offset:0 atIndex:1];
+        [enc setBuffer:b_xh offset:0 atIndex:2]; [enc setBuffer:b_y offset:0 atIndex:3];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NRT + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "df2_mma4s");
+
+        const float* got = reinterpret_cast<const float*>([b_y contents]);
+        float me = 0.0f, mg = 1e-5f;
+        for (size_t i = 0; i < ref.size(); ++i) { me = std::max(me, std::fabs(got[i] - ref[i])); mg = std::max(mg, std::fabs(ref[i])); }
+        if (!std::isfinite(me) || me / mg > 1e-3f) {
+            std::fprintf(stderr, "FAIL fnx_df2_mma4s: max_err=%.6g rel=%.6g\n", me, me / mg);
+            return false;
+        }
+    }
+
+    // 3. Test Q8_0 fragment-order MMA draft head (fnx_df2_mma8) + Q8_0 repacked GEMM (fnx_df2_mm_q8)
+    {
+        const uint32_t K = 512, ROWS = 128, NCOL = 8, NB = K / 32, NRT = ROWS / 8;
+        const size_t rb = ggml_row_bytes(static_cast<uint32_t>(GgmlType::Q8_0), K);
+        std::vector<uint8_t> raw(ROWS * rb);
+        fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q8_0), raw.data(), ROWS, K, rng);
+
+        std::vector<int8_t> hq(NRT * NB * 32 * 8, 0);
+        std::vector<uint16_t> hsc(NRT * NB * 8, 0);
+        std::vector<int8_t> qs(ROWS * K, 0);
+        std::vector<uint16_t> qsc(ROWS * NB, 0);
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            const uint32_t rt = r / 8, fmr = r % 8;
+            for (uint32_t b = 0; b < NB; ++b) {
+                const uint8_t* blk = raw.data() + (r * NB + b) * 34u;
+                std::memcpy(&qsc[r * NB + b], blk, 2);
+                std::memcpy(qs.data() + r * K + b * 32, blk + 2, 32);
+                std::memcpy(&hsc[(rt * NB + b) * 8 + fmr], blk, 2);
+                const int8_t* q8 = reinterpret_cast<const int8_t*>(blk + 2);
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int qid = lane >> 2, fm = (qid & 4) + ((lane >> 1) & 3), fn = (qid & 2) * 2 + (lane & 1) * 2;
+                    if (uint32_t(fm) != fmr) continue;
+                    int8_t* dst = hq.data() + ((rt * NB + b) * 32 + lane) * 8;
+                    for (int s2 = 0; s2 < 4; ++s2)
+                        for (int e = 0; e < 2; ++e) dst[2 * s2 + e] = q8[8 * s2 + fn + e];
+                }
+            }
+        }
+
+        std::vector<float> xf(NCOL * K);
+        std::vector<__fp16> xh(NCOL * K);
+        for (size_t i = 0; i < xf.size(); ++i) { xf[i] = xdist(rng); xh[i] = __fp16(xf[i]); xf[i] = float(xh[i]); }
+
+        std::vector<float> rowf(K), ref(NCOL * ROWS, 0.0f);
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q8_0), raw.data() + r * rb, rowf.data(), K);
+            for (uint32_t c = 0; c < NCOL; ++c) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; ++k) acc += double(rowf[k]) * double(xf[c * K + k]);
+                ref[c * ROWS + r] = float(acc);
+            }
+        }
+
+        id<MTLBuffer> b_hq  = ctx.alloc_shared_copy(hq.data(), hq.size());
+        id<MTLBuffer> b_hsc = ctx.alloc_shared_copy(hsc.data(), hsc.size() * 2);
+        id<MTLBuffer> b_xh  = ctx.alloc_shared_copy(xh.data(), xh.size() * 2);
+        id<MTLBuffer> b_y1  = ctx.alloc_shared(NCOL * ROWS * 4);
+        id<MTLBuffer> b_qs  = ctx.alloc_shared_copy(qs.data(), qs.size());
+        id<MTLBuffer> b_qsc = ctx.alloc_shared_copy(qsc.data(), qsc.size() * 2);
+        id<MTLBuffer> b_xf  = ctx.alloc_shared_copy(xf.data(), xf.size() * 4);
+        id<MTLBuffer> b_y2  = ctx.alloc_shared(NCOL * ROWS * 4);
+        struct { uint32_t K, rows, ys, xs; } ma{K, ROWS, ROWS, K};
+
+        id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_mma8")];
+        [enc setBuffer:b_hq offset:0 atIndex:0]; [enc setBuffer:b_hsc offset:0 atIndex:1];
+        [enc setBuffer:b_xh offset:0 atIndex:2]; [enc setBuffer:b_y1 offset:0 atIndex:3];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NRT + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        id<MTLComputePipelineState> pm8 = ctx.pipeline_u32_constants("fnx_df2", "fnx_df2_mm_q8", "df2_mm8_t8", {{0u, NCOL}});
+        [enc setComputePipelineState:pm8];
+        [enc setBuffer:b_qs offset:0 atIndex:0]; [enc setBuffer:b_qsc offset:0 atIndex:1];
+        [enc setBuffer:b_xf offset:0 atIndex:2]; [enc setBuffer:b_y2 offset:0 atIndex:3];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((ROWS + 15) / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "df2_mma8_q8");
+
+        const float* g1 = reinterpret_cast<const float*>([b_y1 contents]);
+        const float* g2 = reinterpret_cast<const float*>([b_y2 contents]);
+        float m1 = 0.0f, m2 = 0.0f, mg = 1e-5f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            m1 = std::max(m1, std::fabs(g1[i] - ref[i]));
+            m2 = std::max(m2, std::fabs(g2[i] - ref[i]));
+            mg = std::max(mg, std::fabs(ref[i]));
+        }
+        if (!std::isfinite(m1) || m1 / mg > 1e-3f || !std::isfinite(m2) || m2 / mg > 1e-3f) {
+            std::fprintf(stderr, "FAIL df2_mma8/mm_q8: rel1=%.6g rel2=%.6g\n", m1 / mg, m2 / mg);
+            return false;
+        }
+    }
+
+    // 4. Test PLE compute_ngram_rows exactness (EOS forward cut, -1 null vs token 0, XOR + prime modulo)
+    {
+        const uint64_t mult[3] = {23703573157769ull, 20109073645365ull, 8052911324071ull};
+        const uint64_t vocab[16] = {
+            20000003, 20000023, 20000033, 20000047, 20000059, 20000063, 20000069, 20000077,
+            20000081, 20000093, 20000107, 20000147, 20000153, 20000159, 20000161, 20000171
+        };
+        uint64_t off[16];
+        uint64_t acc = 0;
+        for (int h = 0; h < 16; ++h) { off[h] = acc; acc += vocab[h]; }
+        const int32_t eos = 248044;
+        const int32_t prev[2] = {-1, 100};
+        const int32_t toks[3] = {200, eos, 300};
+        uint32_t rows[3 * 16];
+        FlashNextModel::compute_ngram_rows(toks, prev, 3, mult, vocab, off, eos, rows);
+
+        // Token 0 (t=0): history is (-1, 100, 200) -> s=1: 100, s=2: -1 -> cut -> eos!
+        // Token 2 (t=2): prev was (200, eos), so EOS cut maps BOTH s=1 and s=2 to eos_id!
+        const uint64_t h2_t0 = (uint64_t(200) * mult[0]) ^ (uint64_t(100) * mult[1]);
+        const uint64_t h3_t0 = h2_t0 ^ (uint64_t(eos) * mult[2]);
+        const uint64_t h2_t2 = (uint64_t(300) * mult[0]) ^ (uint64_t(eos) * mult[1]);
+        const uint64_t h3_t2 = h2_t2 ^ (uint64_t(eos) * mult[2]);
+        if (rows[0] != uint32_t(off[0] + (h2_t0 % vocab[0])) ||
+            rows[8] != uint32_t(off[8] + (h3_t0 % vocab[8])) ||
+            rows[2 * 16 + 0] != uint32_t(off[0] + (h2_t2 % vocab[0])) ||
+            rows[2 * 16 + 8] != uint32_t(off[8] + (h3_t2 % vocab[8]))) {
+            std::fprintf(stderr, "FAIL PLE compute_ngram_rows hash/EOS-cut mismatch!\n");
+            return false;
+        }
+    }
+
+    // 5. Test fnx_df2_rms_h, fnx_df2_conv_h, fnx_df2_swiglu_h, fnx_df2_attn_part + merge_h
+    {
+        const uint32_t ROWS = 8, H = 512, GRP = 64, DYN = 2 * (H / GRP);
+        std::vector<float> x(ROWS * H), w(H), dyn(ROWS * DYN), base(2 * H), resid(ROWS * H), u(ROWS * H);
+        for (auto& v : x) v = xdist(rng);
+        for (auto& v : w) v = 0.5f + xdist(rng);
+        for (auto& v : dyn) v = xdist(rng);
+        for (auto& v : base) v = xdist(rng);
+        for (auto& v : resid) v = xdist(rng);
+        for (auto& v : u) v = xdist(rng);
+
+        id<MTLBuffer> bx = ctx.alloc_shared_copy(x.data(), x.size() * 4);
+        id<MTLBuffer> bw = ctx.alloc_shared_copy(w.data(), w.size() * 4);
+        id<MTLBuffer> by = ctx.alloc_shared(ROWS * H * 4);
+        id<MTLBuffer> byh = ctx.alloc_shared(ROWS * H * 2);
+        id<MTLBuffer> bdyn = ctx.alloc_shared_copy(dyn.data(), dyn.size() * 4);
+        id<MTLBuffer> bbase = ctx.alloc_shared_copy(base.data(), base.size() * 4);
+        id<MTLBuffer> bres = ctx.alloc_shared_copy(resid.data(), resid.size() * 4);
+        id<MTLBuffer> bc = ctx.alloc_shared(ROWS * H * 4);
+        id<MTLBuffer> bch = ctx.alloc_shared(ROWS * H * 2);
+        id<MTLBuffer> bu = ctx.alloc_shared_copy(u.data(), u.size() * 4);
+        id<MTLBuffer> bsw = ctx.alloc_shared(ROWS * H * 4);
+        id<MTLBuffer> bswh = ctx.alloc_shared(ROWS * H * 2);
+
+        struct { uint32_t n; float eps; } ra{H, 1e-6f};
+        struct { uint32_t rows, H, group, dyn_stride, has_resid; } ca{ROWS, H, GRP, DYN, 1u};
+        struct { uint32_t n; } sa{ROWS * H};
+
+        id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_rms_h")];
+        [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+        [enc setBuffer:by offset:0 atIndex:2]; [enc setBytes:&ra length:sizeof(ra) atIndex:3];
+        [enc setBuffer:byh offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(ROWS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_conv_h")];
+        [enc setBuffer:by offset:0 atIndex:0]; [enc setBuffer:bdyn offset:0 atIndex:1];
+        [enc setBuffer:bbase offset:0 atIndex:2]; [enc setBuffer:bres offset:0 atIndex:3];
+        [enc setBuffer:bc offset:0 atIndex:4]; [enc setBytes:&ca length:sizeof(ca) atIndex:5];
+        [enc setBuffer:bch offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((ROWS * H + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_swiglu_h")];
+        [enc setBuffer:bc offset:0 atIndex:0]; [enc setBuffer:bu offset:0 atIndex:1];
+        [enc setBuffer:bsw offset:0 atIndex:2]; [enc setBytes:&sa length:sizeof(sa) atIndex:3];
+        [enc setBuffer:bswh offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((ROWS * H + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "df2_elem_ops");
+
+        std::vector<float> ref_y(ROWS * H), ref_c(ROWS * H), ref_sw(ROWS * H);
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            float ss = 0.0f;
+            for (uint32_t d = 0; d < H; ++d) ss += x[r * H + d] * x[r * H + d];
+            float rs = 1.0f / std::sqrt(ss / float(H) + 1e-6f);
+            for (uint32_t d = 0; d < H; ++d) ref_y[r * H + d] = x[r * H + d] * rs * w[d];
+        }
+        const uint32_t groups = H / GRP;
+        for (uint32_t b = 0; b < ROWS; ++b) {
+            for (uint32_t c = 0; c < H; ++c) {
+                float acc = 0.0f;
+                for (uint32_t o = 0; o < 2u; ++o) {
+                    if (b < o) continue;
+                    float k = base[o * H + c] + dyn[b * DYN + o * groups + c / GRP];
+                    acc += k * ref_y[(b - o) * H + c];
+                }
+                ref_c[b * H + c] = resid[b * H + c] + acc;
+                float gv = ref_c[b * H + c];
+                ref_sw[b * H + c] = (gv / (1.0f + std::exp(-gv))) * u[b * H + c];
+            }
+        }
+        const float* gy = reinterpret_cast<const float*>([by contents]);
+        const float* gc = reinterpret_cast<const float*>([bc contents]);
+        const float* gsw = reinterpret_cast<const float*>([bsw contents]);
+        float me = 0.0f;
+        for (size_t i = 0; i < ref_y.size(); ++i) {
+            me = std::max(me, std::fabs(gy[i] - ref_y[i]));
+            me = std::max(me, std::fabs(gc[i] - ref_c[i]));
+            me = std::max(me, std::fabs(gsw[i] - ref_sw[i]));
+        }
+        if (!std::isfinite(me) || me > 1e-4f) {
+            std::fprintf(stderr, "FAIL df2 rms/conv/swiglu: max_err=%.6g\n", me);
+            return false;
+        }
+    }
+
+    // 6. Test fnx_df2_attn_part + fnx_df2_attn_merge_h (context ring + 8 block non-causal keys)
+    {
+        const uint32_t RING = 128, WIN = 96, NCTX = 70, S = 70, NCHUNKS = 3;
+        std::vector<float> q(8 * 32 * 128), kr(RING * 8 * 128), vr(RING * 8 * 128), kb(8 * 8 * 128), vb(8 * 8 * 128);
+        for (auto& v : q)  v = xdist(rng);
+        for (auto& v : kr) v = xdist(rng);
+        for (auto& v : vr) v = xdist(rng);
+        for (auto& v : kb) v = xdist(rng);
+        for (auto& v : vb) v = xdist(rng);
+        const int32_t anchor[2] = {int32_t(S), 0};
+        struct { uint32_t ring, window; } aa{RING, WIN};
+
+        id<MTLBuffer> bq = ctx.alloc_shared_copy(q.data(), q.size() * 4);
+        id<MTLBuffer> bkr = ctx.alloc_shared_copy(kr.data(), kr.size() * 4);
+        id<MTLBuffer> bvr = ctx.alloc_shared_copy(vr.data(), vr.size() * 4);
+        id<MTLBuffer> bkb = ctx.alloc_shared_copy(kb.data(), kb.size() * 4);
+        id<MTLBuffer> bvb = ctx.alloc_shared_copy(vb.data(), vb.size() * 4);
+        id<MTLBuffer> banc = ctx.alloc_shared_copy(anchor, sizeof(anchor));
+        id<MTLBuffer> bpart = ctx.alloc_shared(NCHUNKS * 8 * 32 * 130 * 4);
+        id<MTLBuffer> bout = ctx.alloc_shared(8 * 32 * 128 * 4);
+        id<MTLBuffer> bouth = ctx.alloc_shared(8 * 32 * 128 * 2);
+
+        id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_attn_part")];
+        [enc setBuffer:bq offset:0 atIndex:0]; [enc setBuffer:bkr offset:0 atIndex:1];
+        [enc setBuffer:bvr offset:0 atIndex:2]; [enc setBuffer:bkb offset:0 atIndex:3];
+        [enc setBuffer:bvb offset:0 atIndex:4]; [enc setBuffer:banc offset:0 atIndex:5];
+        [enc setBuffer:bpart offset:0 atIndex:6]; [enc setBytes:&aa length:sizeof(aa) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(8, NCHUNKS, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_attn_merge_h")];
+        [enc setBuffer:bpart offset:0 atIndex:0]; [enc setBuffer:banc offset:0 atIndex:1];
+        [enc setBuffer:bout offset:0 atIndex:2]; [enc setBytes:&aa length:sizeof(aa) atIndex:3];
+        [enc setBuffer:bouth offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "df2_attn");
+
+        const float* got = reinterpret_cast<const float*>([bout contents]);
+        const float scale = 1.0f / std::sqrt(128.0f);
+        float me = 0.0f;
+        for (uint32_t row = 0; row < 8; ++row) {
+            for (uint32_t h = 0; h < 32; ++h) {
+                const uint32_t kvh = h / 4;
+                const uint32_t nkeys = NCTX + 8;
+                std::vector<float> sc(nkeys, -INFINITY);
+                float mx = -INFINITY;
+                for (uint32_t k = 0; k < nkeys; ++k) {
+                    if (k < NCTX && int(k) <= int(S + row) - int(WIN)) continue;
+                    const float* kp = (k < NCTX) ? (kr.data() + ((k % RING) * 8 + kvh) * 128)
+                                                 : (kb.data() + ((k - NCTX) * 8 + kvh) * 128);
+                    float d = 0.0f;
+                    for (uint32_t i = 0; i < 128; ++i) d += q[(row * 32 + h) * 128 + i] * kp[i];
+                    sc[k] = d * scale;
+                    mx = std::max(mx, sc[k]);
+                }
+                float sum = 0.0f;
+                for (uint32_t k = 0; k < nkeys; ++k) {
+                    sc[k] = (sc[k] == -INFINITY) ? 0.0f : std::exp(sc[k] - mx);
+                    sum += sc[k];
+                }
+                for (uint32_t i = 0; i < 128; ++i) {
+                    float o = 0.0f;
+                    for (uint32_t k = 0; k < nkeys; ++k) {
+                        const float* vp = (k < NCTX) ? (vr.data() + ((k % RING) * 8 + kvh) * 128)
+                                                     : (vb.data() + ((k - NCTX) * 8 + kvh) * 128);
+                        o += sc[k] * vp[i];
+                    }
+                    me = std::max(me, std::fabs(got[(row * 32 + h) * 128 + i] - (o / sum)));
+                }
+            }
+        }
+        if (!std::isfinite(me) || me > 1e-4f) {
+            std::fprintf(stderr, "FAIL df2_attn: max_err=%.6g\n", me);
+            return false;
+        }
+    }
+
+    // 7. Test fnx_df2_topk_part + fnx_df2_topk_merge + fnx_df2_select_bf16 + fnx_df2_select_q4
+    {
+        const uint32_t ROWS = 7, DV = 1024, RANK = 256, FULL_V = 2048;
+        std::vector<float> logits(ROWS * DV);
+        for (auto& v : logits) v = xdist(rng) * 5.0f;
+        std::vector<int32_t> vmap(DV);
+        for (uint32_t i = 0; i < DV; ++i) vmap[i] = int32_t(i * 2 + 1); // maps draft id -> odd full id
+
+        id<MTLBuffer> blg = ctx.alloc_shared_copy(logits.data(), logits.size() * 4);
+        id<MTLBuffer> bcv = ctx.alloc_shared(ROWS * 64 * 16 * 4);
+        id<MTLBuffer> bci = ctx.alloc_shared(ROWS * 64 * 16 * 4);
+        id<MTLBuffer> bvm = ctx.alloc_shared_copy(vmap.data(), vmap.size() * 4);
+        id<MTLBuffer> bval = ctx.alloc_shared(ROWS * 16 * 4);
+        id<MTLBuffer> btok = ctx.alloc_shared(ROWS * 16 * 4);
+
+        struct { int n; } tka{int(DV)};
+        struct { int use_map; } tkma{1};
+        id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_topk_part")];
+        [enc setBuffer:blg offset:0 atIndex:0]; [enc setBuffer:bcv offset:0 atIndex:1];
+        [enc setBuffer:bci offset:0 atIndex:2]; [enc setBytes:&tka length:sizeof(tka) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(ROWS, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_topk_merge")];
+        [enc setBuffer:bcv offset:0 atIndex:0]; [enc setBuffer:bci offset:0 atIndex:1];
+        [enc setBuffer:bvm offset:0 atIndex:2]; [enc setBuffer:bval offset:0 atIndex:3];
+        [enc setBuffer:btok offset:0 atIndex:4]; [enc setBytes:&tkma length:sizeof(tkma) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(ROWS, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "df2_topk");
+
+        const float* gval = reinterpret_cast<const float*>([bval contents]);
+        const int32_t* gtok = reinterpret_cast<const int32_t*>([btok contents]);
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            std::vector<std::pair<float, int>> items;
+            for (uint32_t i = 0; i < DV; ++i) items.push_back({logits[r * DV + i], int(i)});
+            std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            for (int k = 0; k < 16; ++k) {
+                if (gtok[r * 16 + k] != vmap[items[k].second] || std::fabs(gval[r * 16 + k] - items[k].first) > 1e-5f) {
+                    std::fprintf(stderr, "FAIL df2_topk row=%u k=%d: got (%d, %g) exp (%d, %g)\n",
+                                 r, k, gtok[r * 16 + k], gval[r * 16 + k], vmap[items[k].second], items[k].first);
+                    return false;
+                }
+            }
+        }
+
+        // Selector BF16 & Q4_0 parity
+        std::vector<float> hp(ROWS * RANK);
+        for (auto& v : hp) v = xdist(rng);
+        std::vector<uint16_t> pred_bf(FULL_V * RANK), succ_bf(FULL_V * RANK);
+        for (size_t i = 0; i < pred_bf.size(); ++i) {
+            float a = xdist(rng), b = xdist(rng);
+            uint32_t ua, ub; std::memcpy(&ua, &a, 4); std::memcpy(&ub, &b, 4);
+            pred_bf[i] = uint16_t(ua >> 16);
+            succ_bf[i] = uint16_t(ub >> 16);
+        }
+        const size_t q4rb = ggml_row_bytes(static_cast<uint32_t>(GgmlType::Q4_0), RANK);
+        std::vector<uint8_t> pred_q4(FULL_V * q4rb), succ_q4(FULL_V * q4rb);
+        fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q4_0), pred_q4.data(), FULL_V, RANK, rng);
+        fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q4_0), succ_q4.data(), FULL_V, RANK, rng);
+
+        const int32_t anc_tok = 17;
+        id<MTLBuffer> bhp = ctx.alloc_shared_copy(hp.data(), hp.size() * 4);
+        id<MTLBuffer> bpbf = ctx.alloc_shared_copy(pred_bf.data(), pred_bf.size() * 2);
+        id<MTLBuffer> bsbf = ctx.alloc_shared_copy(succ_bf.data(), succ_bf.size() * 2);
+        id<MTLBuffer> bpq4 = ctx.alloc_shared_copy(pred_q4.data(), pred_q4.size());
+        id<MTLBuffer> bsq4 = ctx.alloc_shared_copy(succ_q4.data(), succ_q4.size());
+        id<MTLBuffer> banc = ctx.alloc_shared_copy(&anc_tok, 4);
+        id<MTLBuffer> bot1 = ctx.alloc_shared(ROWS * 4), bop1 = ctx.alloc_shared(ROWS * 4);
+        id<MTLBuffer> bot2 = ctx.alloc_shared(ROWS * 4), bop2 = ctx.alloc_shared(ROWS * 4);
+        struct { uint32_t rank, rows; } sela{RANK, ROWS};
+
+        cb = ctx.new_command_buffer();
+        enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_select_bf16")];
+        [enc setBuffer:bhp offset:0 atIndex:0]; [enc setBuffer:bval offset:0 atIndex:1];
+        [enc setBuffer:btok offset:0 atIndex:2]; [enc setBuffer:bpbf offset:0 atIndex:3];
+        [enc setBuffer:bsbf offset:0 atIndex:4]; [enc setBuffer:banc offset:0 atIndex:5];
+        [enc setBuffer:bot1 offset:0 atIndex:6]; [enc setBuffer:bop1 offset:0 atIndex:7];
+        [enc setBytes:&sela length:sizeof(sela) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:ctx.pipeline("fnx_df2", "fnx_df2_select_q4")];
+        [enc setBuffer:bhp offset:0 atIndex:0]; [enc setBuffer:bval offset:0 atIndex:1];
+        [enc setBuffer:btok offset:0 atIndex:2]; [enc setBuffer:bpq4 offset:0 atIndex:3];
+        [enc setBuffer:bsq4 offset:0 atIndex:4]; [enc setBuffer:banc offset:0 atIndex:5];
+        [enc setBuffer:bot2 offset:0 atIndex:6]; [enc setBuffer:bop2 offset:0 atIndex:7];
+        [enc setBytes:&sela length:sizeof(sela) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "df2_select");
+
+        auto bf16f = [](uint16_t h) -> float { uint32_t u = uint32_t(h) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+        const int32_t* ot1 = reinterpret_cast<const int32_t*>([bot1 contents]);
+        const float* op1 = reinterpret_cast<const float*>([bop1 contents]);
+        const int32_t* ot2 = reinterpret_cast<const int32_t*>([bot2 contents]);
+        const float* op2 = reinterpret_cast<const float*>([bop2 contents]);
+        int prev1 = anc_tok, prev2 = anc_tok;
+        std::vector<float> pr(RANK), sr(RANK);
+        for (uint32_t i = 0; i < ROWS; ++i) {
+            // BF16 ref
+            float best1 = -INFINITY, sc1[16]; int bi1 = 0;
+            for (int j = 0; j < 16; ++j) {
+                int t = gtok[i * 16 + j];
+                float acc = gval[i * 16 + j];
+                for (uint32_t d = 0; d < RANK; ++d)
+                    acc += bf16f(pred_bf[prev1 * RANK + d]) * hp[i * RANK + d] * bf16f(succ_bf[t * RANK + d]);
+                sc1[j] = acc;
+                if (acc > best1) { best1 = acc; bi1 = j; }
+            }
+            float z1 = 0.0f; for (int j = 0; j < 16; ++j) z1 += std::exp(sc1[j] - best1);
+            if (ot1[i] != gtok[i * 16 + bi1] || std::fabs(op1[i] - 1.0f / z1) > 1e-4f) {
+                std::fprintf(stderr, "FAIL df2_select_bf16 i=%u\n", i); return false;
+            }
+            prev1 = ot1[i];
+            // Q4 ref
+            gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q4_0), pred_q4.data() + prev2 * q4rb, pr.data(), RANK);
+            float best2 = -INFINITY, sc2[16]; int bi2 = 0;
+            for (int j = 0; j < 16; ++j) {
+                int t = gtok[i * 16 + j];
+                gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q4_0), succ_q4.data() + t * q4rb, sr.data(), RANK);
+                float acc = gval[i * 16 + j];
+                for (uint32_t d = 0; d < RANK; ++d) acc += pr[d] * hp[i * RANK + d] * sr[d];
+                sc2[j] = acc;
+                if (acc > best2) { best2 = acc; bi2 = j; }
+            }
+            float z2 = 0.0f; for (int j = 0; j < 16; ++j) z2 += std::exp(sc2[j] - best2);
+            if (ot2[i] != gtok[i * 16 + bi2] || std::fabs(op2[i] - 1.0f / z2) > 1e-4f) {
+                std::fprintf(stderr, "FAIL df2_select_q4 i=%u\n", i); return false;
+            }
+            prev2 = ot2[i];
+        }
+    }
+
+    std::printf("[PASS] DFlash2 full Metal shader suite (mma4s, mma8, mm_q8, rms/conv/swiglu, attn, topk, select bf16/q4) + PLE n-gram parity\n");
+    return true;
+}
+
 void run_kernel_microbench(MetalContext& ctx) {
     std::printf("\n=== Flash-Next Apple7 Kernel Micro-Benchmark (%s) ===\n", ctx.device_name().c_str());
     std::mt19937 rng(1);
@@ -1323,6 +1819,44 @@ void run_kernel_microbench(MetalContext& ctx) {
                         c.label, m, ng, tms, (wbytes / 1e9) / (tms / 1000.0), wbytes / 1e6);
         }
     }
+
+    // 3. DFlash2 MMA micro-benchmark (Q4_0 layer MLP [10240x2560] & Q8_0 draft head [106240x2560], 8 cols)
+    {
+        const uint32_t K = 2560, NB = K / 32, ROWS_L = 10240, NRT_L = ROWS_L / 8;
+        id<MTLBuffer> bqw = ctx.alloc_shared(size_t(NRT_L) * NB * 32 * 4);
+        id<MTLBuffer> bsc = ctx.alloc_shared(size_t(NRT_L) * NB * 8 * 2);
+        id<MTLBuffer> bxh = ctx.alloc_shared(8 * K * 2);
+        id<MTLBuffer> by  = ctx.alloc_shared(8 * ROWS_L * 4);
+        struct { uint32_t K, rows, ys, xs; } ma{K, ROWS_L, ROWS_L, K};
+        id<MTLComputePipelineState> p4 = ctx.pipeline("fnx_df2", "fnx_df2_mma4s");
+        double t4 = time_gpu_ms(15, [&](id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:p4];
+            [enc setBuffer:bqw offset:0 atIndex:0]; [enc setBuffer:bsc offset:0 atIndex:1];
+            [enc setBuffer:bxh offset:0 atIndex:2]; [enc setBuffer:by offset:0 atIndex:3];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((NRT_L + 1) / 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        double wb4 = double(ROWS_L) * double(NB) * 18.0;
+        std::printf("  %-30s M=8: %6.3f ms  (%6.1f GB/s | %5.1f MB)\n",
+                    "df2_mma4s Q4_0 [10240x2560]", t4, (wb4 / 1e9) / (t4 / 1000.0), wb4 / 1e6);
+
+        const uint32_t ROWS_H = 106240, NRT_H = ROWS_H / 8;
+        id<MTLBuffer> bhq = ctx.alloc_shared(size_t(NRT_H) * NB * 32 * 8);
+        id<MTLBuffer> bhsc = ctx.alloc_shared(size_t(NRT_H) * NB * 8 * 2);
+        id<MTLBuffer> byh = ctx.alloc_shared(8 * ROWS_H * 4);
+        struct { uint32_t K, rows, ys, xs; } mah{K, ROWS_H, ROWS_H, K};
+        id<MTLComputePipelineState> p8 = ctx.pipeline("fnx_df2", "fnx_df2_mma8");
+        double t8 = time_gpu_ms(11, [&](id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:p8];
+            [enc setBuffer:bhq offset:0 atIndex:0]; [enc setBuffer:bhsc offset:0 atIndex:1];
+            [enc setBuffer:bxh offset:0 atIndex:2]; [enc setBuffer:byh offset:0 atIndex:3];
+            [enc setBytes:&mah length:sizeof(mah) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((NRT_H + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        double wb8 = double(ROWS_H) * double(NB) * 34.0;
+        std::printf("  %-30s M=8: %6.3f ms  (%6.1f GB/s | %5.1f MB)\n",
+                    "df2_mma8 Q8_0 [106240x2560]", t8, (wb8 / 1e9) / (t8 / 1000.0), wb8 / 1e6);
+    }
     std::printf("=== End Micro-Benchmark ===\n");
 }
 
@@ -1346,6 +1880,7 @@ int main(int argc, char** argv) {
         if (!test_gdn_step_parity(ctx)) return 1;
         if (!test_qsa_parity(ctx)) return 1;
         if (!test_argmax_and_tap_parity(ctx)) return 1;
+        if (!test_dflash2_kernels_and_ngram(ctx)) return 1;
 
         std::printf("ALL FLASHNEXT KERNEL TESTS PASSED!\n");
         if (do_bench) run_kernel_microbench(ctx);

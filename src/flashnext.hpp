@@ -57,6 +57,8 @@ public:
                                    const uint64_t mult[3], const uint64_t vocab[16],
                                    const uint64_t offset[16], int32_t eos_id, uint32_t* out_rows16);
 
+    struct DFlash2State; // opaque native DF2P block drafter state
+
 private:
     struct MmapChunk {
         uint64_t base = 0;
@@ -163,12 +165,11 @@ private:
         uint8_t raw[180]; // up to Q8_0 (170B) / IQ4_NL (90B)
     };
 
-    struct DFlash2State; // opaque Flash-Next DF2P drafter state (wired in Commit 4)
-
     void load_weights_resident(const GgufModelMeta& meta);
     void load_weights_streaming(const GgufModelMeta& meta, double cache_gb);
     void build_q8_hc_and_routers(const GgufModelMeta& meta);
     void init_ple_reader(const GgufModelMeta& meta);
+    void init_dflash2(const std::string& dflash_path, const std::string& model_spec);
     void alloc_runtime_buffers();
     void build_rope_table();
 
@@ -187,9 +188,19 @@ private:
     // Streaming arena helpers
     void ensure_layer_experts_resident(int layer, const int* plan_host);
 
+    // Deferred GDN prefix fold (commits previous speculative round's n_keep tokens with 0 extra CBs!)
+    void encode_pending_fold(id enc);
+    void flush_pending_fold();
+
+    // Native Flash-Next DFlash2 (DF2P) context & draft passes
+    void df2_context(id taps_buf, uint64_t taps_off, int n, int pos0);
+    void df2_draft(int n_new, int pos0, int anchor_tok, int* out_drafts, float* out_probs);
+
     // Core GPU forward pass for window M = 1..8 tokens
-    // commit_n: 0 = verify only (no state commit), M = commit all M tokens, 1..M-1 = prefix commit
-    void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax, int commit_n, StepStats* stats);
+    // commit_n: 0 = verify only (no state commit), M = commit all M tokens
+    void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
+                    bool head_last_only, int commit_n, bool capture_taps, bool save_gdn_qsa,
+                    StepStats* stats);
     void encode_gr_read(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
                         const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
     void encode_gemv(id enc, const TensorRef& w, id x_buf, uint64_t x_off, id y_buf, uint64_t y_off,
@@ -331,6 +342,20 @@ private:
     id buf_argmax_v_ = nil;   // private float[MAX_WIN * 128]
     id buf_argmax_i_ = nil;   // private uint32[MAX_WIN * 128]
     id buf_argmax_out_ = nil; // shared int32[MAX_WIN]
+
+    // Per-layer GDN verify fold buffers (~18.9 MB total) + QSA tail rollback (~48 KB) + DFlash2 taps (400 KB)
+    id buf_gdn_qkvL_ = nil;        // private float[36 * MAX_WIN * 10240]
+    id buf_gdn_alL_ = nil;         // private float[36 * MAX_WIN * 48]
+    id buf_gdn_beL_ = nil;         // private float[36 * MAX_WIN * 48]
+    id buf_gdn_zL_ = nil;          // private float[36 * MAX_WIN * 6144]
+    id buf_qsa_ikr_save_ = nil;    // shared float[12 * MAX_WIN * 128]
+    std::vector<float> qsa_tail_snap_; // host snapshot [12 * 4 * 128] for exact QSA rollback
+    id buf_taps_ = nil;            // shared float[MAX_WIN * 5 * 2560]
+    int tap_slot_[64] = {};        // layer -> tap index 0..4, or -1
+    int pend_fold_n_ = 0;          // pending GDN prefix-fold tokens from previous speculative verify
+    int df2_pend_taps_ = 0;        // pending un-fed DFlash2 tap rows in buf_taps_[0..n-1]
+    int df2_pend_pos0_ = 0;        // starting position of df2_pend_taps_
+    float df2_conf_ = 0.35f;       // cumulative probability cutoff for DFlash2 draft window (MOMETAL_FNX_DF2_CONF)
 
     // Parallel NVMe I/O thread pool
     std::vector<std::thread> io_workers_;

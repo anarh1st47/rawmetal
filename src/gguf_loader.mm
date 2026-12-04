@@ -1502,10 +1502,13 @@ GgufQuickInfo peek_gguf_model_info(const std::string& spec) {
         std::string display;
         if (!resolve_gguf_shards(spec, shards, display) || shards.empty()) return info;
         info.display_name = display;
-        for (const auto& sp : shards) {
+        for (size_t si = 0; si < shards.size(); ++si) {
             std::error_code ec;
-            auto sz = fs::file_size(sp, ec);
-            if (!ec) info.total_bytes += static_cast<uint64_t>(sz);
+            auto sz = fs::file_size(shards[si], ec);
+            if (!ec) {
+                info.total_bytes += static_cast<uint64_t>(sz);
+                if (si == 0) info.shard0_bytes = static_cast<uint64_t>(sz);
+            }
         }
         BufferedFdReader r(shards[0]);
         char magic[4] = {};
