@@ -7344,8 +7344,9 @@ const float* Qwen38Model::forward(const int* tokens, int n_tokens, int* out_argm
         turn_boundary_pending_ = true;
     }
     // Frequency-aware draft vocab sizing: keep 32k (1.0 ms for 5 drafts) on English/code even if prompt has
-    // occasional rare identifiers (e.g. "tokenizer"=82637); widen immediately when >10% of prompt is multilingual/CJK!
-    if (draft_vocab_size_ < static_cast<uint32_t>(vocab_size_) && offset >= 16) {
+    // occasional rare identifiers (e.g. "tokenizer"=82637); widen immediately when >10% of prompt (>25% for short
+    // prompts with 3..15 non-special tokens, e.g. Russian/CJK chat queries) is multilingual/CJK!
+    if (draft_vocab_size_ < static_cast<uint32_t>(vocab_size_) && offset >= 4) {
         int n_reg = 0, n_gt32 = 0, n_gt64 = 0, n_gt152 = 0;
         for (int i = 0; i < offset; ++i) {
             int tk = tokens[i];
@@ -7355,12 +7356,13 @@ const float* Qwen38Model::forward(const int* tokens, int n_tokens, int* out_argm
             if (tk >= static_cast<int>(MED_DRAFT_VOCAB))  ++n_gt64;
             if (tk >= static_cast<int>(HI_DRAFT_VOCAB))   ++n_gt152;
         }
-        if (n_reg >= 16) {
-            if (n_gt152 * 10 > n_reg) {
+        const int thresh_mul = (n_reg >= 16) ? 10 : 4;
+        if (n_reg >= 3) {
+            if (n_gt152 * thresh_mul > n_reg) {
                 draft_vocab_size_ = static_cast<uint32_t>(vocab_size_);
-            } else if (n_gt64 * 10 > n_reg && draft_vocab_size_ < HI_DRAFT_VOCAB) {
+            } else if (n_gt64 * thresh_mul > n_reg && draft_vocab_size_ < HI_DRAFT_VOCAB) {
                 draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
-            } else if (n_gt32 * 10 > n_reg && draft_vocab_size_ < MED_DRAFT_VOCAB) {
+            } else if (n_gt32 * thresh_mul > n_reg && draft_vocab_size_ < MED_DRAFT_VOCAB) {
                 draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
             }
         }
@@ -8392,12 +8394,16 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 const float mtp_frac = ctx_frac;
                 const float mtp_kv_scale = (mtp_kv_bits_ == 4) ? 0.62f : kv_scale;
                 const float mtp_cb1  = (1.9f * bw_scale) + ((eff_kv >= 1024) ? ((tri_probe ? 2.4f : 2.0f) * mtp_frac * mtp_kv_scale * bw_scale) : (tri_probe ? 0.13f : 0.0f));
-                const float prior_m8 = 42.9f * model_scale * bw_scale;
+                const float p_b2 = is_apple7_ ? 55.3f : 34.4f;
+                const float p_b3 = is_apple7_ ? 61.9f : 38.0f;
+                const float p_b4 = is_apple7_ ? 61.9f : 39.9f;
+                const float p_b8 = is_apple7_ ? 63.4f : 41.9f;
+                const float prior_m8 = (p_b8 + 1.0f) * model_scale * bw_scale;
                 const float ema_ratio = (ema_cb2_ms_ > 0.0f) ? std::clamp(ema_cb2_ms_ / std::max(prior_m8, 1.0f), 0.72f, 1.38f) : 1.0f;
                 const float quest_ovh = (sparse_kv_budget_ > 0 && pre_pos > sparse_kv_budget_ + 2048) ? (0.5f * static_cast<float>(pre_pos) / 126976.0f) : 0.0f;
                 auto verify_m_ms = [&](int m) -> float {
-                    const float base_only = ((m == 2) ? 34.4f : ((m == 3) ? 38.0f : ((m <= 4) ? 39.9f : 41.9f))) * model_scale * bw_scale;
-                    const float prior_bm  = ((m == 2) ? 35.3f : ((m == 3) ? 38.9f : ((m <= 4) ? 40.8f : 42.9f))) * model_scale * bw_scale;
+                    const float base_only = ((m == 2) ? p_b2 : ((m == 3) ? p_b3 : ((m <= 4) ? p_b4 : p_b8))) * model_scale * bw_scale;
+                    const float prior_bm  = ((m == 2) ? (p_b2 + 0.9f) : ((m == 3) ? (p_b3 + 0.9f) : ((m <= 4) ? (p_b4 + 0.9f) : (p_b8 + 1.0f)))) * model_scale * bw_scale;
                     const float est_tot   = static_cast<float>(estimate_verify_ms(m, /*is_wide=*/false));
                     const float est_attn  = std::max(0.0f, est_tot - base_only);
                     return prior_bm * ema_ratio + est_attn + quest_ovh + mtp_cb1;
@@ -10101,27 +10107,33 @@ double Qwen38Model::estimate_verify_ms(int M, bool is_wide) const {
         // On Apple9/M4 Max, reg4d M=2..8 is MMA-bound (~16 TF/s) so KV4 ~= 0.96x KV8 rather than 0.62x.
         const double reg4d_kv_scale = (kv_bits_ == 16) ? 1.50 : ((kv_bits_ == 4) ? 0.96 : 1.0);
         const double reg4d_attn_hw  = fa_geom_scale * reg4d_kv_scale * bw_scale;
+        // Hardware-calibrated M=1..8 base priors (normalized to bw_scale = 546 / BW_GBS):
+        //   - Apple8+ (M2-M5): M=1: 33.4, M=2: 34.4, M=3: 38.0, M=4: 39.9, M=5..8: 41.9 ms (qmv_mr + sk=4 Down).
+        //   - Apple7  (M1):    M=1: 39.2 (53.5ms QMV), M=2: 55.3 (75.5ms lean QMV), M=3..4: 61.9 (84.5ms AMX), M=5..8: 63.4 (86.5ms AMX).
+        const double p_b1 = is_apple7_ ? 39.2 : 33.4;
+        const double p_b2 = is_apple7_ ? 55.3 : 34.4;
+        const double p_b3 = is_apple7_ ? 61.9 : 38.0;
+        const double p_b4 = is_apple7_ ? 61.9 : 39.9;
+        const double p_b8 = is_apple7_ ? 63.4 : 41.9;
         if (M == 1) {
             const double base1 = (ema_df_base_ms_[0] > 0.1f)
-                ? (static_cast<double>(ema_df_base_ms_[0]) * (33.4 / 39.9))
+                ? (static_cast<double>(ema_df_base_ms_[0]) * (p_b1 / p_b4))
                 : ((ema_df_base_ms_[1] > 0.1f)
-                    ? (static_cast<double>(ema_df_base_ms_[1]) * (33.4 / 41.9))
-                    : (33.4 * mem_hw_scale));
+                    ? (static_cast<double>(ema_df_base_ms_[1]) * (p_b1 / p_b8))
+                    : (p_b1 * mem_hw_scale));
             const double m1_slope = reg4d_on ? (0.072 * reg4d_attn_hw) : (0.091 * attn_hw_scale);
             return base1 + m1_slope * ctx_k;
         }
         // Keep base4 isolated from ema_df_base_ms_[1] so M=8 excess latency never leaks into M=2..4!
-        // Calibrated to exact measured Apple9/M4 Max hardware bases with alignment-agnostic qmv_mr + sk=4 Down:
-        //   M=2: 34.4 ms (qmv_mr<2> linear+SwiGLU), M=3: 38.0 ms (qmv_mr<3>), M=4: 39.9 ms (qmv_mr_swiglu<4>+mma), M=5..8: 41.9 ms.
-        const double prior_b4 = (M == 2) ? 34.4 : ((M == 3) ? 38.0 : 39.9);
+        const double prior_b4 = (M == 2) ? p_b2 : ((M == 3) ? p_b3 : p_b4);
         const double base4 = (ema_df_base_ms_[0] > 0.1f)
-            ? (static_cast<double>(ema_df_base_ms_[0]) * (prior_b4 / 39.9))
+            ? (static_cast<double>(ema_df_base_ms_[0]) * (prior_b4 / p_b4))
             : (prior_b4 * mem_hw_scale);
         const double base8 = (ema_df_base_ms_[1] > 0.1f)
             ? static_cast<double>(ema_df_base_ms_[1])
             : ((ema_df_base_ms_[0] > 0.1f)
-                ? (static_cast<double>(ema_df_base_ms_[0]) * (41.9 / 39.9))
-                : (41.9 * mem_hw_scale));
+                ? (static_cast<double>(ema_df_base_ms_[0]) * (p_b8 / p_b4))
+                : (p_b8 * mem_hw_scale));
         if (reg4d_on) {
             const double slope = (M == 2) ? 0.105
                                : ((M <= 4) ? 0.146
@@ -12288,7 +12300,9 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
         0.05, 4.0);
     const double bw_scale = 546.0 / std::clamp(ctx_.estimated_bandwidth_gbs(), 60.0, 1200.0);
     const float mem_scale = static_cast<float>(model_scale * bw_scale);
-    const float df1_prior_ms = ((draft_vocab_size_ > 65536u) ? 5.13f : 3.60f) * static_cast<float>(bw_scale);
+    const float df1_prior_ms = (is_apple7_
+        ? ((draft_vocab_size_ > 65536u) ? 10.6f : 8.8f)
+        : ((draft_vocab_size_ > 65536u) ? 5.13f : 3.60f)) * static_cast<float>(bw_scale);
     const float df1_ms = (ema_df_cb1_ms_ > 0.1f) ? ema_df_cb1_ms_ : df1_prior_ms;
     const float gdn4_ms = 0.93f * mem_scale;
     const float gdn8_ms = 1.00f * mem_scale;
@@ -12300,8 +12314,11 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
 
     // Zero-Lag Online Bayes-Risk M=1 Gate + legacy drought throttle (or exact 1-token budget clamp):
     // triggers single-CB M=1 target decode BEFORE launching CB #1 when M=1 strictly dominates M in {2, 4, 8}.
+    // On Apple7, BTV-Sequoia M=8 tree yields ~1.35-1.45x over the linear geom_yield(accept_lcb) proxy used inside
+    // m1_gate_, so apply a 1.40x tree-yield margin to prevent premature M=1 skips during 2.5-3.0 tok/rnd prose!
+    const float m1_gate_margin = is_apple7_ ? 1.40f : 1.0f;
     const bool gate_skip_m1 = (spec_cap > 1 && df_throttle_skip_ <= 0) &&
-        m1_gate_.should_skip_to_m1(t1_ms, t4_tot, t8_tot, 0.0f, last_bonus_entropy_, 1.0f, t2_tot);
+        m1_gate_.should_skip_to_m1(t1_ms, t4_tot, t8_tot, 0.0f, last_bonus_entropy_, m1_gate_margin, t2_tot);
     if (!used_pld && (spec_cap <= 1 || df_throttle_skip_ > 0 || gate_skip_m1)) {
         if (df_throttle_skip_ > 0 && spec_cap > 1) --df_throttle_skip_;
         int next_tok = 0;
@@ -12847,8 +12864,12 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
                     ? m8_slope
                     : ((M8 <= 4) ? (attn_2d_on ? 0.175 : 0.193) : m8_slope)) * fa_gs * kv_bs_eff * bw_scale;
                 const double gdn_sub = (M8 <= 4) ? static_cast<double>(gdn4_ms) : static_cast<double>(gdn8_ms);
-                const double prior_m_base = (M8 == 2) ? 34.4 : ((M8 == 3) ? 38.0 : ((M8 <= 4) ? 39.9 : 41.9));
-                const double canon_base   = (M8 <= 4) ? 39.9 : 41.9;
+                const double p_b2 = is_apple7_ ? 55.3 : 34.4;
+                const double p_b3 = is_apple7_ ? 61.9 : 38.0;
+                const double p_b4 = is_apple7_ ? 61.9 : 39.9;
+                const double p_b8 = is_apple7_ ? 63.4 : 41.9;
+                const double prior_m_base = (M8 == 2) ? p_b2 : ((M8 == 3) ? p_b3 : ((M8 <= 4) ? p_b4 : p_b8));
+                const double canon_base   = (M8 <= 4) ? p_b4 : p_b8;
                 const double prior_b      = prior_m_base * static_cast<double>(mem_scale);
                 const double obs_raw      = std::clamp(cb2_gpu_ms - attn_slope * ctx_k_ema - gdn_sub, 0.4 * prior_b, 2.5 * prior_b);
                 const double obs_base     = obs_raw * (canon_base / prior_m_base);
@@ -14166,7 +14187,7 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
     turn_boundary_pending_ = true;
     draft_miss_mask_ = 0u;
     draft_vocab_size_ = std::min<uint32_t>(FAST_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
-    if (out_tokens.size() >= 16) {
+    if (out_tokens.size() >= 4) {
         int n_reg = 0, n_gt32 = 0, n_gt64 = 0, n_gt152 = 0;
         for (int tk : out_tokens) {
             if (tk < 0 || static_cast<uint32_t>(tk) >= special_tok_lo_) continue;
@@ -14175,10 +14196,11 @@ int Qwen38Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
             if (tk >= static_cast<int>(MED_DRAFT_VOCAB))  ++n_gt64;
             if (tk >= static_cast<int>(HI_DRAFT_VOCAB))   ++n_gt152;
         }
-        if (n_reg >= 16) {
-            if (n_gt152 * 10 > n_reg) draft_vocab_size_ = static_cast<uint32_t>(vocab_size_);
-            else if (n_gt64 * 10 > n_reg) draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
-            else if (n_gt32 * 10 > n_reg) draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+        const int thresh_mul = (n_reg >= 16) ? 10 : 4;
+        if (n_reg >= 3) {
+            if (n_gt152 * thresh_mul > n_reg) draft_vocab_size_ = static_cast<uint32_t>(vocab_size_);
+            else if (n_gt64 * thresh_mul > n_reg) draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+            else if (n_gt32 * thresh_mul > n_reg) draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
         }
     }
     if (draft_vocab_size_ == MED_DRAFT_VOCAB) {
@@ -14576,7 +14598,7 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
     draft_miss_mask_ = 0u;
     // Apply same frequency-aware draft vocab sizing to restored tokens
     draft_vocab_size_ = std::min<uint32_t>(FAST_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
-    if (out_tokens.size() >= 16) {
+    if (out_tokens.size() >= 4) {
         int n_reg = 0, n_gt32 = 0, n_gt64 = 0, n_gt152 = 0;
         for (int tk : out_tokens) {
             if (tk < 0 || static_cast<uint32_t>(tk) >= special_tok_lo_) continue;
@@ -14585,10 +14607,11 @@ bool Qwen38Model::load_state_from_file(const std::string& path, std::vector<int>
             if (tk >= static_cast<int>(MED_DRAFT_VOCAB))  ++n_gt64;
             if (tk >= static_cast<int>(HI_DRAFT_VOCAB))   ++n_gt152;
         }
-        if (n_reg >= 16) {
-            if (n_gt152 * 10 > n_reg) draft_vocab_size_ = static_cast<uint32_t>(vocab_size_);
-            else if (n_gt64 * 10 > n_reg) draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
-            else if (n_gt32 * 10 > n_reg) draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+        const int thresh_mul = (n_reg >= 16) ? 10 : 4;
+        if (n_reg >= 3) {
+            if (n_gt152 * thresh_mul > n_reg) draft_vocab_size_ = static_cast<uint32_t>(vocab_size_);
+            else if (n_gt64 * thresh_mul > n_reg) draft_vocab_size_ = std::min<uint32_t>(HI_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
+            else if (n_gt32 * thresh_mul > n_reg) draft_vocab_size_ = std::min<uint32_t>(MED_DRAFT_VOCAB, static_cast<uint32_t>(vocab_size_));
         }
     }
     if (draft_vocab_size_ == MED_DRAFT_VOCAB) {

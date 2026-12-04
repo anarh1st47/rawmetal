@@ -45,7 +45,7 @@ static void print_usage() {
         "  mometal serve     --model <dir> [--host 127.0.0.1] [--port 8089] [options]\n"
         "  mometal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows 64|256|32] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n\n"
         "Options:\n"
-        "  --max-tokens N         Max tokens to generate (default: 256)\n"
+        "  --max-tokens N         Max tokens to generate (default: 256 for run, 2048 for chat)\n"
         "  --max-seq N            KV cache capacity for full-attention layers (default: 8192)\n"
         "  --kv-bits N            Full-attention KV cache precision: 16|8|4 (default: 8)\n"
         "  --sparse-kv-budget N   Optional Quest query-aware block-sparse decode budget (0 = exact dense, e.g. 8192 or 12288)\n"
@@ -209,6 +209,7 @@ int main(int argc, char** argv) {
     int mtp_depth = 0; // 0 = auto per arch (5 Qwen, 3 Inkling)
     int port = 8089;
     int max_tokens = 256;
+    bool max_tokens_explicit = false;
     int max_seq = 8192;
     int kv_bits = 8;
     bool kv_bits_explicit = false;
@@ -243,7 +244,7 @@ int main(int argc, char** argv) {
             if (a == "--model" || a == "-m") model_dir = next();
             else if (a == "--prompt" || a == "-p") prompt = next();
             else if (a == "--system") system_prompt = next();
-            else if (a == "--max-tokens" || a == "-n") max_tokens = parse_strict_int(next(), a);
+            else if (a == "--max-tokens" || a == "-n") { max_tokens = parse_strict_int(next(), a); max_tokens_explicit = true; }
             else if (a == "--max-seq") max_seq = parse_strict_int(next(), a);
             else if (a == "--kv-bits") { kv_bits = parse_strict_int(next(), a); kv_bits_explicit = true; }
             else if (a == "--temp") sc.temperature = parse_strict_float(next(), a);
@@ -312,6 +313,10 @@ int main(int argc, char** argv) {
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Argument error: %s\n", ex.what());
         return 1;
+    }
+
+    if (cmd == "chat" && !max_tokens_explicit) {
+        max_tokens = 2048;
     }
 
     if (mtp_explicit && !dflash_explicit && mtp_dir != "off" && mtp_dir != "none") {
