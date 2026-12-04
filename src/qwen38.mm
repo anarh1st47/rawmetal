@@ -5205,6 +5205,11 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
     const int gpu_cores = ctx_.estimated_gpu_cores();
     const bool has_full_ane_share = ane_share_ && (ane_share_->shared_count() == num_layers_);
     const bool use_unified_r64 = (blk == 64) && (gpu_cores >= 16) && (has_full_ane_share || !ane_share_);
+    const bool ane_coexec_r256 = (blk == 256 &&
+                                  ane_->chip_profile().ane_gen > 0 &&
+                                  ane_->chip_profile().ane_gen <= 15 &&
+                                  gpu_cores >= 24 &&
+                                  pos_ < 8192);
     int mA = 0, mB = 0;
     int ane_m[2] = { 0, 0 };
     int gpu_m[2] = { 0, 0 };
@@ -5247,13 +5252,33 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
         mB = n_chunk - blk;
         ane_m[0] = blk; ane_m[1] = blk;
         gpu_m[0] = 0;   gpu_m[1] = mB - blk;
+    } else if (ane_coexec_r256 && n_chunk <= 2 * blk + 2 * single_tail_max) {
+        // 577..640 on M1-M3 Max/Ultra r256: keep qs={1,1} (2 ANE dispatches instead of 3!) + 32..64 GPU tail per half!
+        mA = n_chunk / 2;
+        mB = n_chunk - mA;
+        ane_m[0] = blk; ane_m[1] = blk;
+        gpu_m[0] = mA - blk;
+        gpu_m[1] = mB - blk;
     } else if (2 * blk <= ane_max_half && n_chunk <= 3 * blk) {
         // 577..768 (requires active_subs >= 2 so 2*blk fits ane_max_half): asymmetric qs={1,2} split
         mA = blk;
         mB = n_chunk - blk;
         ane_m[0] = mA; ane_m[1] = mB;
+    } else if (ane_coexec_r256 && 2 * blk <= ane_max_half && n_chunk <= 3 * blk + 2 * single_tail_max) {
+        // 769..896 on M1-M3 Max/Ultra r256 (e.g. 2048 = 1152 + 896!):
+        // In the 2-half alternating pipeline, Half A's GPU overlaps Half B's 2x256 ANE (~2.1s),
+        // while Half B's GPU overlaps Half A's 1x256 ANE (~1.05s). Putting the ENTIRE 1..128 GPU MLP
+        // tail on Half A (mA = 256 + tail <= 384, mB = 512 + 0) hides all GPU MLP behind Half B's
+        // 2x ANE while keeping Half B pure Attn+GDN! Zero extra C_attn RAM!
+        const int tail = n_chunk - 3 * blk;
+        mA = blk + tail;
+        mB = 2 * blk;
+        ane_m[0] = blk;
+        ane_m[1] = 2 * blk;
+        gpu_m[0] = tail;
+        gpu_m[1] = 0;
     } else if (2 * blk <= ane_max_half && n_chunk <= 3 * blk + single_tail_max) {
-        // 769..832 (requires active_subs >= 2): qs={1,2} ({256,512} on ANE) + 1..64 GPU tail on Half B ONLY
+        // 769..832 (non-coexec fallback): qs={1,2} ({256,512} on ANE) + 1..64 GPU tail on Half B ONLY
         mA = blk;
         mB = n_chunk - blk;
         ane_m[0] = blk;
