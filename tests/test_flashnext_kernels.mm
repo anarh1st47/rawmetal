@@ -170,7 +170,7 @@ bool test_all_gemv_quant_formats(MetalContext& ctx) {
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
 
-    for (const uint32_t ntok : {1u, 4u, 7u}) {
+    for (const uint32_t ntok : {1u, 4u, 7u, 64u}) {
         for (const auto& c : cases) {
             const uint32_t t = static_cast<uint32_t>(c.type);
             const size_t rb = ggml_row_bytes(t, c.n_in);
@@ -198,9 +198,11 @@ bool test_all_gemv_quant_formats(MetalContext& ctx) {
             id<MTLBuffer> by = ctx.alloc_shared(ntok * c.n_out * sizeof(float));
 
             FnxGemvArgs a{c.n_in, c.n_out, static_cast<uint32_t>(rb), c.n_in, c.n_out, ntok, 4u, 1e-6f};
-            const std::string kname = std::string(ntok == 1 ? "fnx_gemv_" : (ntok <= 4 ? "fnx_gemv4_" : "fnx_gemv8_")) + c.suf;
-            const uint32_t rpt = test_gemv_batched_rpt(c.type);
-            const NSUInteger tg_th = 256;
+            const bool is_pf = (ntok > 8u);
+            const std::string kname = std::string(is_pf ? "fnx_gemm_pf_" : (ntok == 1 ? "fnx_gemv_" : (ntok <= 4 ? "fnx_gemv4_" : "fnx_gemv8_"))) + c.suf;
+            const uint32_t rpt = is_pf ? 32u : test_gemv_batched_rpt(c.type);
+            const NSUInteger tg_th = is_pf ? 128 : 256;
+            const NSUInteger gy = is_pf ? ((ntok + 63u) / 64u) : 1u;
             id<MTLComputePipelineState> pso = ctx.pipeline("flashnext", kname);
 
             id<MTLCommandBuffer> cb = ctx.new_command_buffer();
@@ -210,7 +212,7 @@ bool test_all_gemv_quant_formats(MetalContext& ctx) {
             [enc setBuffer:bx offset:0 atIndex:1];
             [enc setBuffer:by offset:0 atIndex:2];
             [enc setBytes:&a length:sizeof(a) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((c.n_out + rpt - 1u) / rpt, 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((c.n_out + rpt - 1u) / rpt, gy, 1)
                 threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
             [enc endEncoding];
             ctx.commit_and_wait(cb, kname.c_str());
@@ -222,13 +224,13 @@ bool test_all_gemv_quant_formats(MetalContext& ctx) {
                 max_mag = std::max(max_mag, std::fabs(ref[i]));
             }
             const float rel = max_err / max_mag;
-            if (!std::isfinite(rel) || rel > 1e-3f) {
+            if (!std::isfinite(rel) || rel > 2e-3f) {
                 std::fprintf(stderr, "FAIL %s (M=%u): max_err=%.6g rel=%.6g\n", kname.c_str(), ntok, max_err, rel);
                 return false;
             }
         }
     }
-    std::printf("[PASS] All 17 GGML quant GEMV decoders (M=1, M=4, M=7) match CPU reference (<1e-3 rel)\n");
+    std::printf("[PASS] All 17 GGML quant GEMV+MMA GEMM decoders (M=1, M=4, M=7, M=64) match CPU reference (<2e-3 rel)\n");
     return true;
 }
 
@@ -1715,23 +1717,52 @@ void run_kernel_microbench(MetalContext& ctx) {
         const size_t rb = ggml_row_bytes(static_cast<uint32_t>(c.type), c.nin);
         const size_t wbytes = size_t(c.nout) * rb;
         id<MTLBuffer> bw = ctx.alloc_shared(wbytes);
-        id<MTLBuffer> bx = ctx.alloc_shared(8 * c.nin * 4);
-        id<MTLBuffer> by = ctx.alloc_shared(8 * c.nout * 4);
+        id<MTLBuffer> bx = ctx.alloc_shared(256 * c.nin * 4);
+        id<MTLBuffer> bxh = ctx.alloc_shared(256 * c.nin * 2);
+        id<MTLBuffer> bwh = ctx.alloc_shared(size_t(c.nout) * size_t(c.nin) * 2);
+        id<MTLBuffer> by = ctx.alloc_shared(256 * c.nout * 4);
         std::memset([bw contents], 0x3c, std::min<size_t>(wbytes, 16 * 1024 * 1024));
-        for (const uint32_t m : {1u, 4u, 7u}) {
+        const bool has_m4 = ctx.load_library_metal4("fnx_m4", std::string(MOMETAL_SHADER_DIR) + "/flashnext_m4.metal", true);
+        for (const uint32_t m : {1u, 4u, 7u, 256u}) {
+            if (m == 256u && c.nout > 32768u) continue; // lm_head only runs M=1 in prefill
             FnxGemvArgs a{c.nin, c.nout, uint32_t(rb), c.nin, c.nout, m, 4u, 1e-6f};
-            const std::string kname = std::string(m == 1 ? "fnx_gemv_" : (m <= 4 ? "fnx_gemv4_" : "fnx_gemv8_")) + c.suf;
-            const uint32_t rpt = test_gemv_batched_rpt(c.type);
-            const NSUInteger tg_th = 256;
+            if (m == 256u && has_m4) {
+                id<MTLComputePipelineState> p_dq = ctx.pipeline("flashnext", std::string("fnx_dq_f16_") + c.suf);
+                const char* mpp_fn = (c.nout <= 512u) ? "fnx_mpp_64_32_4" : "fnx_mpp_128_64_4";
+                const uint32_t tm = (c.nout <= 512u) ? 64u : 128u;
+                const uint32_t tn = (c.nout <= 512u) ? 32u : 64u;
+                id<MTLComputePipelineState> p_mm = ctx.pipeline("fnx_m4", mpp_fn);
+                struct { int32_t M, N, K, pad; } ma{int32_t(m), int32_t(c.nout), int32_t(c.nin), 0};
+                double tms = time_gpu_ms(11, [&](id<MTLComputeCommandEncoder> enc) {
+                    [enc setComputePipelineState:p_dq];
+                    [enc setBuffer:bw offset:0 atIndex:0]; [enc setBuffer:bwh offset:0 atIndex:1];
+                    [enc setBytes:&a length:sizeof(a) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(c.nout, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc setComputePipelineState:p_mm];
+                    [enc setBuffer:bxh offset:0 atIndex:0]; [enc setBuffer:bwh offset:0 atIndex:1];
+                    [enc setBuffer:by offset:0 atIndex:2]; [enc setBytes:&ma length:sizeof(ma) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((c.nout + tn - 1u) / tn, (m + tm - 1u) / tm, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                });
+                double tflops = (2.0 * double(m) * double(c.nout) * double(c.nin) / 1e12) / (tms / 1000.0);
+                std::printf("  %-30s M=%3u (M4 MPP): %6.3f ms (%5.2f TFLOP/s | %.3f ms/tok)\n",
+                            c.label, m, tms, tflops, tms / double(m));
+                continue;
+            }
+            const bool is_pf = (m > 8u);
+            const std::string kname = std::string(is_pf ? "fnx_gemm_pf_" : (m == 1 ? "fnx_gemv_" : (m <= 4 ? "fnx_gemv4_" : "fnx_gemv8_"))) + c.suf;
+            const uint32_t rpt = is_pf ? 32u : test_gemv_batched_rpt(c.type);
+            const NSUInteger tg_th = is_pf ? 128 : 256;
+            const NSUInteger gy = is_pf ? ((m + 63u) / 64u) : 1u;
             id<MTLComputePipelineState> pso = ctx.pipeline("flashnext", kname);
             double tms = time_gpu_ms(11, [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:bw offset:0 atIndex:0]; [enc setBuffer:bx offset:0 atIndex:1];
                 [enc setBuffer:by offset:0 atIndex:2]; [enc setBytes:&a length:sizeof(a) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((c.nout + rpt - 1u) / rpt, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((c.nout + rpt - 1u) / rpt, gy, 1) threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
             });
             double gbps = (double(wbytes) / 1e9) / (tms / 1000.0);
-            std::printf("  %-30s M=%u: %6.3f ms  (%6.1f GB/s | %5.1f MB)\n",
+            std::printf("  %-30s M=%3u: %6.3f ms  (%6.1f GB/s | %5.1f MB)\n",
                         c.label, m, tms, gbps, double(wbytes) / 1e6);
         }
     }

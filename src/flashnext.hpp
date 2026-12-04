@@ -186,7 +186,7 @@ private:
 
     // PLE host helpers
     void gather_ple_rows(const int* tokens, int ntok, float* out_emb, int start_t = 0);
-    void commit_ple_history(int n_commit, const int* tokens);
+    void commit_ple_history(int n_commit, const int* tokens, id normw_buf = nil);
 
     // Streaming arena helpers
     void ensure_layer_experts_resident(int layer, const int* plan_host);
@@ -205,10 +205,18 @@ private:
     void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
                     bool head_last_only, int commit_n, bool capture_taps, bool save_gdn_qsa,
                     StepStats* stats, bool row0_prefetched = false);
+    // Fast chunked prefill pass for PF = 9..64 tokens (Apple7 MMA GEMM + grouped MoE prefill)
+    void alloc_prefill_scratch();
+    void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax,
+                           bool capture_taps, StepStats* stats);
     void encode_gr_read(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
                         const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
+    void encode_gr_read_pf(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
+                           const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
     void encode_gemv(id enc, const TensorRef& w, id x_buf, uint64_t x_off, id y_buf, uint64_t y_off,
                      int ntok, bool use_nr1 = false);
+    void encode_gemm_pf(id enc, const TensorRef& w, id x_buf, uint64_t x_off, id y_buf, uint64_t y_off,
+                        int ntok, id xh_ready_buf = nil);
 
     MetalContext& ctx_;
     ModelInfo info_;
@@ -299,7 +307,27 @@ private:
     id buf_ple_hist_ = nil;           // shared float[9 * 10240]
 
     // Per-window scratch buffers (MAX_WIN = 8)
-    static constexpr int MAX_WIN = 8;
+    static constexpr int MAX_WIN    = 8;
+    static constexpr int MAX_PF     = 512;
+    static constexpr int PF_QSA_SUB = 64;
+
+    // Lazily allocated chunked prefill scratch (~215 MB; allocated only on prompts > MAX_WIN tokens)
+    struct PrefillScratch {
+        bool allocated = false;
+        id wh = nil, xh = nil; // reusable FP16 dequant weight & activation buffers for Metal 4 MPP matmul2d
+        id R = nil, xn = nil, xnh = nil, lo = nil, up = nil;
+        id inj[2] = {nil, nil};
+        id x_attn = nil, x_ffn = nil, bo = nil;
+        id qkv = nil, z = nil, alpha = nil, beta = nil, gdn_y = nil;
+        id qfull = nil, kcur = nil, vcur = nil, iqr = nil, ikr = nil;
+        id qcur = nil, qidx = nil, qsa_scores = nil, qsa_ids = nil, qsa_part = nil, qsa_y = nil;
+        id rt_logits = nil, rt_ids = nil, rt_wts = nil, moe_plan = nil, moe_h = nil, moe_ye = nil;
+        id sh_gate = nil, sh_up = nil, sh_h = nil, sh_y = nil, sh_sg = nil;
+        id ple_emb = nil, ple_pkey = nil, ple_pval = nil, ple_kn = nil, ple_qn = nil, ple_gated = nil, ple_normw = nil;
+        id taps = nil;
+    };
+    PrefillScratch pf_;
+    bool m4_loaded_ = false;
     id buf_R_ = nil;          // shared float[MAX_WIN * 4 * 2560]
     id buf_xn_ = nil;         // private float[MAX_WIN * 4 * 2560]
     id buf_xnh_ = nil;        // shared half[MAX_WIN * 4 * 2560] (for zero-barrier MMA gr_down)

@@ -815,8 +815,8 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
     }
 }
 
-bool MetalContext::load_library_metal4(const std::string& tag, const std::string& path) {
-    if (!supports_metal4_) return false;
+bool MetalContext::load_library_metal4(const std::string& tag, const std::string& path, bool allow_all_apple_gpus) {
+    if (!allow_all_apple_gpus && !supports_metal4_) return false;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         if (libraries_.count(tag)) return true;

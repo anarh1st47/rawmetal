@@ -740,6 +740,48 @@ int main() {
                 }
             }
 
+            // ---- 7. Fast Chunked Prefill (PF=64 MMA GEMM + Grouped MoE) == M=1 Sequential Token-by-Token ----
+            {
+                std::vector<int> long_prompt(75);
+                for (int i = 0; i < 75; ++i) long_prompt[static_cast<size_t>(i)] = 3 + ((i * 37 + 11) % 480);
+
+                FlashNextModel m_pf(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/df2_path, /*expert_cache_gb=*/0.0);
+                // 7a. Chunked prefill (64 + 11 -> exercises both full 64-tok chunk and partial 11-tok chunk + PLE + DFlash2!)
+                int pf_tok = 0;
+                const float* pf_lg_ptr = m_pf.forward(long_prompt.data(), static_cast<int>(long_prompt.size()), &pf_tok);
+                std::vector<float> pf_lg(pf_lg_ptr, pf_lg_ptr + 512);
+                std::vector<int> pf_gen = {pf_tok};
+                for (int s = 0; s < 10; ++s) pf_gen.push_back(m_pf.forward_greedy(pf_gen.back()));
+
+                // 7b. Exact M=1 sequential reference
+                m_pf.reset();
+                int seq_tok = 0;
+                const float* seq_lg_ptr = nullptr;
+                for (size_t i = 0; i < long_prompt.size(); ++i) {
+                    seq_lg_ptr = m_pf.forward(&long_prompt[i], 1, &seq_tok);
+                }
+                float max_diff = 0.0f, max_mag = 1e-5f;
+                for (int i = 0; i < 512; ++i) {
+                    max_diff = std::max(max_diff, std::fabs(pf_lg[static_cast<size_t>(i)] - seq_lg_ptr[i]));
+                    max_mag  = std::max(max_mag, std::fabs(seq_lg_ptr[i]));
+                }
+                std::vector<int> seq_gen = {seq_tok};
+                for (int s = 0; s < 10; ++s) seq_gen.push_back(m_pf.forward_greedy(seq_gen.back()));
+
+                if (!std::isfinite(max_diff) || max_diff / max_mag > 5e-3f) {
+                    throw std::runtime_error("Chunked prefill PF=64 vs M=1 logit rel diff=" + std::to_string(max_diff / max_mag));
+                }
+                for (size_t i = 0; i < seq_gen.size(); ++i) {
+                    if (pf_gen[i] != seq_gen[i]) {
+                        std::fprintf(stderr, "FAIL Chunked prefill PF=64 vs M=1 token mismatch at %zu: got %d expected %d\n",
+                                     i, pf_gen[i], seq_gen[i]);
+                        return 1;
+                    }
+                }
+                std::printf("[PASS] Fast Chunked Prefill (PF=64 MMA GEMM + Grouped MoE) == M=1 sequential (75p + 11/11 exact, rel_diff=%.2e)\n",
+                            max_diff / max_mag);
+            }
+
             std::printf("ALL FLASHNEXT E2E TESTS PASSED!\n");
         }
     } catch (const std::exception& e) {

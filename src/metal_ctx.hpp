@@ -85,9 +85,10 @@ public:
     // Opens/creates a persistent disk MTLBinaryArchive keyed by (GPU, macOS build, shader SHA-256).
     void load_shader_file(const std::string& tag, const std::string& path);
 
-    // Non-throwing Metal 4.0 shader loader (macOS 26.0+ & Apple9/Apple10).
-    // Returns false cleanly if unsupported, shader missing, or compile fails so M1-M4 / macOS 15 never fail.
-    bool load_library_metal4(const std::string& tag, const std::string& path);
+    // Non-throwing Metal 4.0 shader loader (macOS 26.0+).
+    // By default restricted to Apple9/Apple10 (for Q4_AFFINE_G64 m4_matmul); pass allow_all_apple_gpus=true
+    // for portable MetalPerformancePrimitives (mpp::tensor_ops::matmul2d) kernels that run on Apple7+.
+    bool load_library_metal4(const std::string& tag, const std::string& path, bool allow_all_apple_gpus = false);
 
     // Get or create compute pipeline state (falls back to empty MTLFunctionConstantValues when needed).
     // Uses persistent MTLBinaryArchive + optional MTLComputePipelineDescriptor compiler hints.
