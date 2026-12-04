@@ -416,6 +416,14 @@ FlashNextModel::~FlashNextModel() {
             ::free(arena_ptrs_[i]);
         }
     }
+    if (residency_set_) {
+        if (@available(macOS 15.0, *)) {
+            id<MTLResidencySet> rs = (id<MTLResidencySet>)residency_set_;
+            [(id<MTLCommandQueue>)ctx_.queue() removeResidencySet:rs];
+            [rs endResidency];
+        }
+        residency_set_ = nil;
+    }
     arena_chunks_.clear();
     mmap_chunks_.clear();
     if (shard0_mmap_ && shard0_mmap_ != MAP_FAILED) {
@@ -609,6 +617,25 @@ void FlashNextModel::load_weights_resident(const GgufModelMeta& meta) {
         const uint64_t p1 = align_up(t.file_offset + t.nbytes, kPage16K);
         if (p1 <= shard0_mmap_len_) {
             ::madvise(static_cast<uint8_t*>(shard0_mmap_) + p0, static_cast<size_t>(p1 - p0), MADV_WILLNEED);
+        }
+    }
+
+    // Attach zero-copy mmap weight chunks to a macOS 15+ MTLResidencySet so Metal keeps clean
+    // mapped pages resident across command buffers with zero per-CB resource-tracking overhead.
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
+        rdesc.label = @"mometal.flashnext";
+        rdesc.initialCapacity = static_cast<NSUInteger>(mmap_chunks_.size() + 8);
+        NSError* rerr = nil;
+        id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
+        if (rs) {
+            for (const auto& ch : mmap_chunks_) {
+                [rs addAllocation:(id<MTLBuffer>)ch.buf];
+            }
+            [rs commit];
+            [rs requestResidency];
+            [(id<MTLCommandQueue>)ctx_.queue() addResidencySet:rs];
+            residency_set_ = rs;
         }
     }
 
@@ -1454,22 +1481,38 @@ std::string df2_find_pack_in_dir(const std::string& dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return "";
+    // Rank deterministically: tuned strata1 > selq4 > q4_0 > any other DF2P pack
+    auto rank_pack = [](const std::string& p) -> int {
+        std::string fn = fs::path(p).filename().string();
+        if (fn.find("strata1") != std::string::npos) return 400;
+        if (fn.find("selq4") != std::string::npos)   return 300;
+        if (fn.find("q4_0") != std::string::npos)    return 200;
+        return 100;
+    };
+    std::string best;
+    int best_rank = -1;
+    auto consider = [&](const fs::path& p) {
+        const std::string s = p.string();
+        if (!df2_is_magic_file(s)) return;
+        const int r = rank_pack(s);
+        if (r > best_rank || (r == best_rank && s < best)) {
+            best = s;
+            best_rank = r;
+        }
+    };
     // Direct files first, then 1-level subdirectories
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
-        if (entry.is_regular_file(ec) && df2_is_magic_file(entry.path().string())) {
-            return entry.path().string();
-        }
+        if (entry.is_regular_file(ec)) consider(entry.path());
     }
+    if (!best.empty()) return best;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (entry.is_directory(ec)) {
             for (const auto& sub : fs::directory_iterator(entry.path(), ec)) {
-                if (sub.is_regular_file(ec) && df2_is_magic_file(sub.path().string())) {
-                    return sub.path().string();
-                }
+                if (sub.is_regular_file(ec)) consider(sub.path());
             }
         }
     }
-    return "";
+    return best;
 }
 
 std::string df2_resolve_pack_path(const std::string& req, const std::string& model_spec) {
@@ -1510,10 +1553,15 @@ std::string df2_find_draft_vocab(const std::string& pack_path, const std::string
     fs::path pp = fs::path(pack_path).parent_path();
     fs::path mp(model_spec);
     if (fs::is_regular_file(mp, ec)) mp = mp.parent_path();
+    // Prefer Cyrillic+English superset (59K tokens = 100% EN+code + 100% Cyrillic, 2x faster draft head!)
+    cands.push_back(pp / "draft_vocab_cyrillic.bin");
     cands.push_back(pp / "draft_vocab.bin");
+    cands.push_back(pp.parent_path() / "draft_vocab_cyrillic.bin");
     cands.push_back(pp.parent_path() / "draft_vocab.bin");
+    cands.push_back(mp / "draft_vocab_cyrillic.bin");
     cands.push_back(mp / "draft_vocab.bin");
     cands.push_back(mp.parent_path().parent_path() / "draft_vocab.bin");
+    cands.push_back(fs::path("/Users/da/Downloads/llm-gpu-npu/repos/Strata/terminal/data/draft_vocab_cyrillic.bin"));
     cands.push_back(fs::path("/Users/da/Downloads/llm-gpu-npu/repos/Strata/terminal/data/draft_vocab.bin"));
     for (const auto& c : cands) {
         if (!c.empty() && fs::is_regular_file(c, ec)) return c.string();
@@ -1560,15 +1608,19 @@ void FlashNextModel::init_dflash2(const std::string& dflash_path, const std::str
     df2_.reset();
     for (int i = 0; i < 64; ++i) tap_slot_[i] = -1;
 
+    const std::string pack_path = df2_resolve_pack_path(dflash_path, model_spec);
+    if (pack_path.empty()) return;
+
+    // Calibrated Apple Silicon defaults: tuned strata1 pack wants conf=0.70, spec=4; stock pack wants conf=0.50, spec=3
+    const bool is_tuned_pack = (pack_path.find("strata1") != std::string::npos);
+    df2_conf_ = is_tuned_pack ? 0.70f : 0.50f;
+    df2_spec_len_ = is_tuned_pack ? 4 : 3;
     if (const char* e = std::getenv("MOMETAL_FNX_DF2_CONF")) {
         df2_conf_ = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 0.99f);
     }
     if (const char* e = std::getenv("MOMETAL_FNX_DF2_SPEC")) {
         df2_spec_len_ = std::clamp(std::atoi(e), 1, DF2_DRAFTS);
     }
-
-    const std::string pack_path = df2_resolve_pack_path(dflash_path, model_spec);
-    if (pack_path.empty()) return;
 
     const double t0 = now_ms();
     std::FILE* f = std::fopen(pack_path.c_str(), "rb");

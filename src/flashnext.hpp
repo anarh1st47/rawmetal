@@ -356,7 +356,8 @@ private:
     int pend_fold_n_ = 0;          // pending GDN prefix-fold tokens from previous speculative verify
     int df2_pend_taps_ = 0;        // pending un-fed DFlash2 tap rows in buf_taps_[0..n-1]
     int df2_pend_pos0_ = 0;        // starting position of df2_pend_taps_
-    float df2_conf_ = 0.35f;       // cumulative probability cutoff for DFlash2 draft window (MOMETAL_FNX_DF2_CONF)
+    id residency_set_ = nil;       // optional macOS 15+ id<MTLResidencySet> for zero-copy mmap & runtime buffers
+    float df2_conf_ = 0.50f;       // cumulative probability cutoff for DFlash2 draft window (MOMETAL_FNX_DF2_CONF)
 
     // Parallel NVMe I/O thread pool
     std::vector<std::thread> io_workers_;
@@ -374,7 +375,7 @@ private:
     std::function<bool()> cancel_check_;
     bool prefill_cancelled_ = false;
     bool df2_loaded_ = false;
-    int df2_spec_len_ = 6;
+    int df2_spec_len_ = 4;
     int max_spec_tokens_ = 0;
     std::unique_ptr<DFlash2State> df2_;
 };

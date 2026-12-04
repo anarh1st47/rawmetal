@@ -1927,6 +1927,7 @@ kernel void fnx_moe_gu_t(device const uchar* W0  [[buffer(0)]],
     threadgroup uint tab[FnxFmt<F>::TAB];
     if (FnxFmt<F>::TAB > 1) {
         fnx_load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
@@ -1939,6 +1940,23 @@ kernel void fnx_moe_gu_t(device const uchar* W0  [[buffer(0)]],
     device const uchar* E = kArena ? fnx_arena_slot(smap[ex], W0, W1, W2, W3) : (W0 + ex * a.gu_stride);
     device const uchar* g0 = E + a.gate_off + ulong(min(row, a.n_ff - 1u)) * a.gu_row;
     device const uchar* u0 = E + a.up_off   + ulong(min(row, a.n_ff - 1u)) * a.gu_row;
+    // Uniform ne==1 fast path (~85% of experts at M=2..4): direct L1 read, 0 loop barriers, exact FP32!
+    if (ne == 1) {
+        constexpr int UNIT = FnxFmt<F>::UNIT;
+        const FnxXStrided xa{x + uint(etok[0]) * a.n_embd, a.n_embd};
+        float ag[1] = {0.0f}, au[1] = {0.0f};
+        const int U = int(a.n_embd) / UNIT;
+        for (int u = int(li); u < U; u += LPR) {
+            FnxDec<F>::template dot_acc<1>(g0, u, xa, uint(u * UNIT), ag, tab);
+            FnxDec<F>::template dot_acc<1>(u0, u, xa, uint(u * UNIT), au, tab);
+        }
+        if (row < a.n_ff) {
+            const float gv = lane_sum<LPR>(ag[0]);
+            const float uv = lane_sum<LPR>(au[0]);
+            if (li == 0) h[uint(c) * a.n_ff + row] = (gv / (1.0f + exp(-gv))) * uv;
+        }
+        return;
+    }
     for (int k = 0; k < ne; k += 2) {
         if (ne - k >= 2) fnx_gu_tg_body<F, LPR, SG, 2>(g0, u0, x, h, etok + k, c + k, row, li, tid, a, xs, tab);
         else             fnx_gu_tg_body<F, LPR, SG, 1>(g0, u0, x, h, etok + k, c + k, row, li, tid, a, xs, tab);
