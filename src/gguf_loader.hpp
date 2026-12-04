@@ -87,6 +87,24 @@ GgufModelMeta parse_gguf_model(const std::string& spec);
 // Resolve synthesized metadata file ("config.json", "tokenizer.json", "tokenizer_config.json") for a GGUF spec.
 std::string gguf_resolve_model_file(const std::string& spec, const std::string& filename);
 
+struct GgufQuickInfo {
+    bool valid = false;
+    bool supported = false;
+    bool is_moe = false;
+    std::string arch;
+    std::string display_name;
+    uint64_t total_bytes = 0;
+    int num_layers = 0;
+    int num_experts = 0;
+    int top_k = 0;
+    int nextn_layers = 0;
+    int hidden_size = 0;
+    int moe_intermediate_size = 0;
+};
+
+// Fast metadata-only GGUF header peek (<1 ms, never throws or writes cache).
+GgufQuickInfo peek_gguf_model_info(const std::string& spec);
+
 // Clean display name for cache dirs and HTTP model IDs.
 std::string gguf_spec_display_name(const std::string& spec);
 

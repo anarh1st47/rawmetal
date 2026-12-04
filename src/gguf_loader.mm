@@ -1256,6 +1256,64 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     return meta;
 }
 
+GgufQuickInfo peek_gguf_model_info(const std::string& spec) {
+    GgufQuickInfo info{};
+    try {
+        std::vector<std::string> shards;
+        std::string display;
+        if (!resolve_gguf_shards(spec, shards, display) || shards.empty()) return info;
+        info.display_name = display;
+        for (const auto& sp : shards) {
+            std::error_code ec;
+            auto sz = fs::file_size(sp, ec);
+            if (!ec) info.total_bytes += static_cast<uint64_t>(sz);
+        }
+        BufferedFdReader r(shards[0]);
+        char magic[4] = {};
+        r.read_exact(magic, 4);
+        if (std::memcmp(magic, "GGUF", 4) != 0) return info;
+        const uint32_t ver = r.read_pod<uint32_t>();
+        if (ver < 2 || ver > 3) return info;
+        (void)r.read_pod<uint64_t>(); // n_tensors
+        const uint64_t n_kv = r.read_pod<uint64_t>();
+        std::unordered_map<std::string, int64_t> ivals;
+        for (uint64_t ki = 0; ki < n_kv; ++ki) {
+            std::string k = r.read_string();
+            const uint32_t vt = r.read_pod<uint32_t>();
+            if (k == "general.architecture" && vt == GGUF_TYPE_STRING) {
+                info.arch = r.read_string();
+            } else if (vt != GGUF_TYPE_ARRAY && vt != GGUF_TYPE_STRING &&
+                       (k.find(".block_count") != std::string::npos ||
+                        k.find(".expert_count") != std::string::npos ||
+                        k.find(".expert_used_count") != std::string::npos ||
+                        k.find(".nextn_predict_layers") != std::string::npos ||
+                        k.find(".embedding_length") != std::string::npos ||
+                        k.find(".expert_feed_forward_length") != std::string::npos)) {
+                ivals[k] = read_gguf_int(r, vt);
+            } else {
+                skip_gguf_value(r, vt);
+            }
+        }
+        auto get_i = [&](const std::string& suf) -> int {
+            auto it = ivals.find(info.arch + "." + suf);
+            return (it != ivals.end()) ? static_cast<int>(it->second) : 0;
+        };
+        info.num_layers = get_i("block_count");
+        info.num_experts = get_i("expert_count");
+        info.top_k = get_i("expert_used_count");
+        info.nextn_layers = get_i("nextn_predict_layers");
+        info.hidden_size = get_i("embedding_length");
+        info.moe_intermediate_size = get_i("expert_feed_forward_length");
+        info.is_moe = (info.num_experts > 0 || info.arch.find("moe") != std::string::npos);
+        info.supported = (info.arch == "qwen35" || info.arch == "qwen35moe" ||
+                          info.arch == "qwen3_5" || info.arch == "qwen3_5_moe");
+        info.valid = true;
+    } catch (...) {
+        info.valid = false;
+    }
+    return info;
+}
+
 std::string gguf_resolve_model_file(const std::string& spec, const std::string& filename) {
     if (!is_gguf_model_spec(spec)) return "";
     GgufModelMeta meta = parse_gguf_model(spec);
