@@ -330,7 +330,7 @@ bool test_moe_pipeline_and_arena(MetalContext& ctx) {
         ma.topk      = TOPK;
         ma.n_expert  = TEST_EXP;
         ma.gx_gu     = NFF / 16u;
-        ma.gx_dn     = N / 32u;
+        ma.gx_dn     = N / 64u;
         ma.hc        = HC;
         ma.eps       = 1e-6f;
 
@@ -684,8 +684,8 @@ bool test_mhc_parity(MetalContext& ctx) {
             [enc setBuffer:b_wd offset:0 atIndex:0]; [enc setBuffer:b_wi offset:0 atIndex:1];
             [enc setBuffer:(use_mma ? b_xnh : b_xn) offset:0 atIndex:2]; [enc setBuffer:b_lo offset:0 atIndex:3];
             [enc setBuffer:b_io offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof(ga) atIndex:5];
-            const NSUInteger dn_gx = (NTOK == 1u) ? (LR + HC) : ((LR + HC + 7u) / 8u);
-            const NSUInteger dn_th = (NTOK == 1u || use_mma) ? 256 : 128;
+            const NSUInteger dn_gx = (NTOK == 1u) ? ((LR + HC + 1u) / 2u) : ((LR + HC + 7u) / 8u);
+            const NSUInteger dn_th = (NTOK == 1u) ? 64 : (use_mma ? 256 : 128);
             [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
 
             [enc setComputePipelineState:p_up];
@@ -1718,9 +1718,9 @@ void run_kernel_microbench(MetalContext& ctx) {
         id<MTLBuffer> bx = ctx.alloc_shared(8 * c.nin * 4);
         id<MTLBuffer> by = ctx.alloc_shared(8 * c.nout * 4);
         std::memset([bw contents], 0x3c, std::min<size_t>(wbytes, 16 * 1024 * 1024));
-        for (const uint32_t m : {1u, 7u}) {
+        for (const uint32_t m : {1u, 4u, 7u}) {
             FnxGemvArgs a{c.nin, c.nout, uint32_t(rb), c.nin, c.nout, m, 4u, 1e-6f};
-            const std::string kname = std::string(m == 1 ? "fnx_gemv_" : "fnx_gemv8_") + c.suf;
+            const std::string kname = std::string(m == 1 ? "fnx_gemv_" : (m <= 4 ? "fnx_gemv4_" : "fnx_gemv8_")) + c.suf;
             const uint32_t rpt = test_gemv_batched_rpt(c.type);
             const NSUInteger tg_th = 256;
             id<MTLComputePipelineState> pso = ctx.pipeline("flashnext", kname);
@@ -1802,8 +1802,8 @@ void run_kernel_microbench(MetalContext& ctx) {
 
     struct MoeDnCase { const char* label; const char* suf; GgmlType type; uint32_t rpt; };
     const MoeDnCase mdn[] = {
-        {"moe_down Q2_0  ", "q2_0",   GgmlType::Q2_0,   32},
-        {"moe_down IQ4_NL", "iq4_nl", GgmlType::IQ4_NL, 64},
+        {"moe_down Q2_0  ", "q2_0",   GgmlType::Q2_0,   64},
+        {"moe_down IQ4_NL", "iq4_nl", GgmlType::IQ4_NL, 32},
     };
     for (const auto& c : mdn) {
         const size_t rb = ggml_row_bytes(static_cast<uint32_t>(c.type), NFF);
@@ -1900,7 +1900,7 @@ void run_kernel_microbench(MetalContext& ctx) {
             id<MTLComputePipelineState> p_db = ctx.pipeline("flashnext", std::string("fnx_gr_down") + nt_tag + "bf16");
             id<MTLComputePipelineState> p_uq = ctx.pipeline("flashnext", std::string("fnx_gr_up") + nt_tag + "q8");
             id<MTLComputePipelineState> p_ub = ctx.pipeline("flashnext", std::string("fnx_gr_up") + nt_tag + "bf16");
-            const NSUInteger dn_gx = (m == 1u) ? (HCLR + HC) : ((HCLR + HC + 7u) / 8u);
+            const NSUInteger dn_gx = (m == 1u) ? ((HCLR + HC + 1u) / 2u) : ((HCLR + HC + 7u) / 8u);
 
             double t_gn = time_gpu_ms(15, [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:p_gn];
@@ -1915,14 +1915,14 @@ void run_kernel_microbench(MetalContext& ctx) {
                 [enc setBuffer:b_dnq offset:0 atIndex:0]; [enc setBuffer:b_injb offset:0 atIndex:1];
                 [enc setBuffer:b_xn offset:0 atIndex:2]; [enc setBuffer:b_lo offset:0 atIndex:3];
                 [enc setBuffer:b_inj offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof(ga) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(m == 1u ? 256 : 128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(m == 1u ? 64 : 128, 1, 1)];
             });
             double t_db = time_gpu_ms(15, [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:p_db];
                 [enc setBuffer:b_dnb offset:0 atIndex:0]; [enc setBuffer:b_injb offset:0 atIndex:1];
                 [enc setBuffer:(m == 1u ? b_xn : b_xnh) offset:0 atIndex:2]; [enc setBuffer:b_lo offset:0 atIndex:3];
                 [enc setBuffer:b_inj offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof(ga) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(m == 1u ? 64 : 256, 1, 1)];
             });
             double t_uq = time_gpu_ms(15, [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:p_uq];

@@ -3,6 +3,7 @@
 #include "gguf_loader.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
+#include "suffix_cache.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -31,7 +32,8 @@ public:
                    const std::string& model_spec,
                    int max_seq_len = 16384,
                    const std::string& dflash_path = "",
-                   double expert_cache_gb = -1.0);
+                   double expert_cache_gb = -1.0,
+                   bool enable_pld = true);
     ~FlashNextModel() override;
 
     const ModelInfo& info() const override { return info_; }
@@ -42,15 +44,16 @@ public:
     int forward_greedy(int token, StepStats* stats = nullptr) override;
 
     bool has_dflash() const override { return df2_loaded_; }
-    bool has_mtp() const override { return df2_loaded_; }
-    int mtp_depth() const override { return df2_loaded_ ? df2_spec_len_ : 0; }
+    bool has_mtp() const override { return df2_loaded_ || enable_pld_; }
+    int mtp_depth() const override { return df2_loaded_ ? df2_spec_len_ : (enable_pld_ ? (MAX_WIN - 1) : 0); }
     void set_max_spec_tokens(int max_tokens) override { max_spec_tokens_ = max_tokens; }
     void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
-    bool supports_mtp_sampled() const override { return df2_loaded_; }
+    bool supports_mtp_sampled() const override { return df2_loaded_ || enable_pld_; }
     void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
 
     void set_prefill_cancel_check(std::function<bool()> fn) override { cancel_check_ = std::move(fn); }
     bool was_prefill_cancelled() const override { return prefill_cancelled_; }
+    void add_suffix_corpus(const int* tokens, int n_tokens) override { suffix_cache_.add_repo_doc(tokens, n_tokens); }
 
     // Exposed static helpers for unit tests (exact Qwen4Exp PLE n-gram hash)
     static void compute_ngram_rows(const int32_t* tokens, const int32_t* prev2, int n_tokens,
@@ -182,7 +185,7 @@ private:
     void parallel_for_io(int count, const std::function<void(int)>& fn);
 
     // PLE host helpers
-    void gather_ple_rows(const int* tokens, int ntok, float* out_emb);
+    void gather_ple_rows(const int* tokens, int ntok, float* out_emb, int start_t = 0);
     void commit_ple_history(int n_commit, const int* tokens);
 
     // Streaming arena helpers
@@ -194,13 +197,14 @@ private:
 
     // Native Flash-Next DFlash2 (DF2P) context & draft passes
     void df2_context(id taps_buf, uint64_t taps_off, int n, int pos0);
-    void df2_draft(int n_new, int pos0, int anchor_tok, int* out_drafts, float* out_probs);
+    void df2_draft(int n_new, int pos0, int anchor_tok, int* out_drafts, float* out_probs,
+                   bool overlap_anchor_ple = false);
 
     // Core GPU forward pass for window M = 1..8 tokens
     // commit_n: 0 = verify only (no state commit), M = commit all M tokens
     void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
                     bool head_last_only, int commit_n, bool capture_taps, bool save_gdn_qsa,
-                    StepStats* stats);
+                    StepStats* stats, bool row0_prefetched = false);
     void encode_gr_read(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
                         const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
     void encode_gemv(id enc, const TensorRef& w, id x_buf, uint64_t x_off, id y_buf, uint64_t y_off,
@@ -371,9 +375,14 @@ private:
     int io_finished_ = 0;
     const std::function<void(int)>* io_fn_ = nullptr;
 
-    // Cancellation & DFlash2 speculative state
+    // Cancellation, Prompt-Lookup (SuffixCache), & DFlash2 speculative state
     std::function<bool()> cancel_check_;
     bool prefill_cancelled_ = false;
+    bool enable_pld_ = true;
+    SuffixCache suffix_cache_;
+    std::vector<int> token_history_;
+    int32_t pld_cursor_ = -1;
+    bool pld_cursor_sess_ = true;
     bool df2_loaded_ = false;
     int df2_spec_len_ = 4;
     int max_spec_tokens_ = 0;

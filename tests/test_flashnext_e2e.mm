@@ -671,6 +671,75 @@ int main() {
                             st.mtp_drafted, st.mtp_accepted);
             }
 
+            // ---- 6. SuffixCache (Prompt-Lookup) standalone & combined with DFlash2 == M=1 Resident ----
+            {
+                // Seed corpus with prompt + exact base_tokens so SuffixCache fires multi-token drafts!
+                std::vector<int> corpus = prompt;
+                corpus.insert(corpus.end(), base_tokens.begin(), base_tokens.end());
+
+                // 6a. Standalone PLD (--no-dflash, enable_pld=true)
+                {
+                    FlashNextModel m_pld(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off", /*expert_cache_gb=*/0.0, /*enable_pld=*/true);
+                    if (m_pld.has_dflash() || !m_pld.has_mtp()) {
+                        throw std::runtime_error("Standalone PLD should report has_mtp()==true and has_dflash()==false");
+                    }
+                    m_pld.add_suffix_corpus(corpus.data(), static_cast<int>(corpus.size()));
+                    int tok = 0;
+                    (void)m_pld.forward(prompt.data(), static_cast<int>(prompt.size()), &tok);
+                    std::vector<int> pld_tokens;
+                    pld_tokens.push_back(tok);
+                    StepStats st{};
+                    while (pld_tokens.size() < base_tokens.size()) {
+                        std::vector<int> batch;
+                        m_pld.forward_mtp_greedy(pld_tokens.back(), batch, &st);
+                        for (int t : batch) {
+                            if (pld_tokens.size() < base_tokens.size()) pld_tokens.push_back(t);
+                        }
+                    }
+                    for (size_t i = 0; i < base_tokens.size(); ++i) {
+                        if (pld_tokens[i] != base_tokens[i]) {
+                            std::fprintf(stderr, "FAIL Standalone PLD mismatch at token %zu: got %d expected %d\n",
+                                         i, pld_tokens[i], base_tokens[i]);
+                            return 1;
+                        }
+                    }
+                    if (st.pld_hits <= 0) throw std::runtime_error("Expected standalone PLD hits > 0 on verbatim corpus!");
+                    std::printf("[PASS] Standalone SuffixCache (PLD) == M=1 Resident (20/20 exact, pld_hits=%d/%d)\n",
+                                st.pld_hits, st.mtp_drafted);
+                }
+
+                // 6b. Combined SuffixCache (PLD) + DFlash2 (tests seamless DF2 tap sync across PLD bypass rounds!)
+                {
+                    FlashNextModel m_both(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/df2_path, /*expert_cache_gb=*/0.0, /*enable_pld=*/true);
+                    // Only seed the first 10 tokens so PLD fires first, then hands off smoothly to DFlash2!
+                    std::vector<int> half_corpus = prompt;
+                    half_corpus.insert(half_corpus.end(), base_tokens.begin(), base_tokens.begin() + 10);
+                    m_both.add_suffix_corpus(half_corpus.data(), static_cast<int>(half_corpus.size()));
+                    int tok = 0;
+                    (void)m_both.forward(prompt.data(), static_cast<int>(prompt.size()), &tok);
+                    std::vector<int> both_tokens;
+                    both_tokens.push_back(tok);
+                    StepStats st{};
+                    while (both_tokens.size() < base_tokens.size()) {
+                        std::vector<int> batch;
+                        m_both.forward_mtp_greedy(both_tokens.back(), batch, &st);
+                        for (int t : batch) {
+                            if (both_tokens.size() < base_tokens.size()) both_tokens.push_back(t);
+                        }
+                    }
+                    for (size_t i = 0; i < base_tokens.size(); ++i) {
+                        if (both_tokens[i] != base_tokens[i]) {
+                            std::fprintf(stderr, "FAIL PLD+DFlash2 handoff mismatch at token %zu: got %d expected %d\n",
+                                         i, both_tokens[i], base_tokens[i]);
+                            return 1;
+                        }
+                    }
+                    if (st.pld_hits <= 0) throw std::runtime_error("Expected PLD+DFlash2 pld_hits > 0!");
+                    std::printf("[PASS] Combined SuffixCache + DFlash2 handoff == M=1 Resident (20/20 exact, pld_hits=%d, total_acc=%d)\n",
+                                st.pld_hits, st.mtp_accepted);
+                }
+            }
+
             std::printf("ALL FLASHNEXT E2E TESTS PASSED!\n");
         }
     } catch (const std::exception& e) {
