@@ -1483,10 +1483,10 @@ kernel void fnx_gemv_batched_t(device const uchar* W        [[buffer(0)]],
     constexpr int UNIT = FnxFmt<F>::UNIT;
     constexpr int LPR = 256 / UNIT;   // 8 for UNIT=32 (32 rows/TG!), 16 for UNIT=16 (16 rows/TG!)
     constexpr int RG = 32 / LPR;      // 4 rows/SG for UNIT=32, 2 rows/SG for UNIT=16
-    constexpr uint TILE = (NT <= 4) ? 512u : 256u;
-    constexpr uint H4_TILE = TILE >> 2; // 128 (NT=4) or 64 (NT=8) -> always 4 KB!
-    constexpr uint H4_SHIFT = (NT <= 4) ? 7u : 6u;
-    constexpr uint H4_MASK = H4_TILE - 1u;
+    constexpr uint TILE = 512u;
+    constexpr uint H4_TILE = 128u;      // 128 * 8 B * NT <= 8 KB (+ 2 KB tab <= 10 KB < 16 KB on Apple7!)
+    constexpr uint H4_SHIFT = 7u;
+    constexpr uint H4_MASK = 127u;
     threadgroup half4 xs[NT * H4_TILE];
     threadgroup uint tab[FnxFmt<F>::TAB];
     if (FnxFmt<F>::TAB > 1) {
@@ -1627,9 +1627,10 @@ kernel void fnx_gdn_step(device uchar* state_raw     [[buffer(0)]],
     const uint commit_at = (a.commit == 1u) ? ntok : ((a.commit >> 8) ? (a.commit & 0xFFu) : 0u);
 
     for (uint t = 0; t < ntok; ++t) {
+        const uint src_t = (kNtok > 0u && (a.n_tok & 0x80000000u) != 0u) ? ((a.n_tok >> (4u * t)) & 7u) : t;
         float cv = 0.0f;
         if (ch >= 0) {
-            const float in_v = qkv[t * a.channels + uint(ch)];
+            const float in_v = qkv[src_t * a.channels + uint(ch)];
             float s = fma(hst[0], cw[0], fma(hst[1], cw[1], fma(hst[2], cw[2], in_v * cw[3])));
             cv = s / (1.0f + exp(-s));
             hst[0] = hst[1];
@@ -1639,11 +1640,11 @@ kernel void fnx_gdn_step(device uchar* state_raw     [[buffer(0)]],
         const float ssq = simd_sum(cv * cv);
         if (lane == 0) part[sg] = ssq;
         if (tid == 0) {
-            const float v = alpha[t * uint(hv) + uint(h)] + dt[h];
+            const float v = alpha[src_t * uint(hv) + uint(h)] + dt[h];
             const float e = exp(v), u = 1.0f + e;
             const float sp = (v > 20.0f) ? v : ((u == 1.0f) ? e : (log(u) * e / (u - 1.0f)));
             gb[0] = exp(sp * ssm_a[h]);
-            gb[1] = 1.0f / (1.0f + exp(-beta[t * uint(hv) + uint(h)]));
+            gb[1] = 1.0f / (1.0f + exp(-beta[src_t * uint(hv) + uint(h)]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 256) {
@@ -1682,7 +1683,7 @@ kernel void fnx_gdn_step(device uchar* state_raw     [[buffer(0)]],
         if (ib == 0) {
             const float tot = (part[0] + part[1]) + (part[2] + part[3]);
             const float rs = rsqrt(tot / float(S) + a.eps);
-            const float zz = z[t * uint(hv * S) + uint(h * S + j)];
+            const float zz = z[src_t * uint(hv * S) + uint(h * S + j)];
             y[t * uint(hv * S) + uint(h * S + j)] = ((rs * o) * gamma[j]) * (1.0f / (1.0f + exp(-zz)));
         }
         if (t + 1u == commit_at) {
@@ -3698,4 +3699,567 @@ kernel void fnx_gdn_post_pf(device float* y           [[buffer(0)]],
     const float rs = rsqrt(tot / 128.0f + a.eps);
     const float zz = z[off];
     y[off] = ((rs * o) * gamma[tid]) * (1.0f / (1.0f + exp(-zz)));
+}
+
+// =================================================================================================
+// Tree Speculative Verification Kernels (M <= 8, Multi-Branch PLD & BTV DFlash2 Trees)
+// Zero overhead on linear path; 100% bit-exact state branching for GDN, QSA (dense+sparse), and PLE!
+// =================================================================================================
+struct FnxTreeArgs {
+    uint n_nodes;
+    uint n_base_blks;
+    uint gather_map; // packed 4-bit winning node indices for fnx_qsa_commit_tree
+    uint n_keep;
+    int  parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    int  fork_save[8];
+    int  fork_load[8];
+    int  ple_tap[32];  // [t * 4 + k]: >= 0 node idx in norm_w, < 0 hist offset (9 + tap)
+    uint anc_at_d[64]; // [t * 8 + d]: ancestor node index of t at relative depth d
+};
+
+kernel void fnx_ple_conv_add_tree(device const float* hist   [[buffer(0)]],
+                                  device const float* norm_w [[buffer(1)]],
+                                  device const half* kw      [[buffer(2)]],
+                                  device const float* gated  [[buffer(3)]],
+                                  device float* R            [[buffer(4)]],
+                                  constant FnxPleArgs& a     [[buffer(5)]],
+                                  constant FnxTreeArgs& tr   [[buffer(6)]],
+                                  uint3 tg   [[threadgroup_position_in_grid]],
+                                  ushort tid [[thread_index_in_threadgroup]]) {
+    const uint ch = tg.x * 256u + uint(tid);
+    const uint t = tg.y;
+    const uint hcd = a.hc * a.n_embd;
+    if (ch >= hcd) return;
+    float acc = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+        const int p = tr.ple_tap[t * 4u + uint(k)];
+        const float v = (p >= 0) ? norm_w[uint(p) * hcd + ch] : hist[uint(9 + p) + 9u * ch];
+        acc = fma(float(kw[uint(k) + 4u * ch]), v, acc);
+    }
+    const float conv = acc / (1.0f + exp(-acc));
+    device float* r = R + t * hcd;
+    r[ch] = r[ch] + gated[t * hcd + ch] + conv;
+}
+
+[[max_total_threads_per_threadgroup(512)]]
+kernel void fnx_gdn_step_tree(device uchar* state_raw     [[buffer(0)]],
+                              device const float* hist_in [[buffer(1)]],
+                              device const float* qkv     [[buffer(2)]],
+                              device const float* alpha   [[buffer(3)]],
+                              device const float* beta    [[buffer(4)]],
+                              device const float* z       [[buffer(5)]],
+                              device const float* conv_w  [[buffer(6)]],
+                              device const float* dt      [[buffer(7)]],
+                              device const float* ssm_a   [[buffer(8)]],
+                              device const float* gamma   [[buffer(9)]],
+                              device float* y             [[buffer(10)]],
+                              constant FnxGdnArgs& a      [[buffer(11)]],
+                              device float* hist_out      [[buffer(12)]],
+                              device uchar* fork_st       [[buffer(13)]],
+                              device float* fork_hst      [[buffer(14)]],
+                              constant FnxTreeArgs& tr    [[buffer(15)]],
+                              uint3 tg    [[threadgroup_position_in_grid]],
+                              ushort tid  [[thread_index_in_threadgroup]],
+                              ushort sg   [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    (void)hist_out;
+    constexpr int S = 128, IB = 4, RPT = S / IB;
+    threadgroup float qs[S], ks[S], vs[S];
+    threadgroup float red[IB][S];
+    threadgroup float part[16];
+    threadgroup float gb[2];
+
+    const int h = int(tg.x);
+    const int hk = h % int(a.h_k);
+    const int hv = int(a.h_v);
+    const int cb = int(sg & 3u), ib = int(sg >> 2);
+    const int j = 32 * cb + int(lane), i0 = RPT * ib;
+    const float scale = 1.0f / sqrt(float(S));
+
+    int ch = -1;
+    if (tid < 128)      ch = hk * S + int(tid);
+    else if (tid < 256) ch = int(a.h_k) * S + hk * S + int(tid - 128);
+    else if (tid < 384) ch = 2 * int(a.h_k) * S + h * S + int(tid - 256);
+
+    float hst[3] = {0.0f, 0.0f, 0.0f};
+    float cw[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (ch >= 0) {
+        for (int k = 0; k < 3; ++k) hst[k] = hist_in[ch * 3 + k];
+        for (int k = 0; k < 4; ++k) cw[k]  = conv_w[ch * 4 + k];
+    }
+    float st[RPT];
+    if (kGdnBf16) {
+        device const ushort* st16 = (device const ushort*)state_raw;
+        for (int r = 0; r < RPT; ++r) st[r] = fnx_bf16_to_f32(st16[((i0 + r) * hv + h) * S + j]);
+    } else {
+        device const float* st32 = (device const float*)state_raw;
+        for (int r = 0; r < RPT; ++r) st[r] = st32[((i0 + r) * hv + h) * S + j];
+    }
+
+    const uint ntok = (kNtok > 0u) ? kNtok : tr.n_nodes;
+    const ulong st_slot_elems = ulong(S) * ulong(hv) * ulong(S);
+    const ulong hs_slot_elems = ulong(hv) * 384ul * 3ul;
+
+    for (uint t = 0; t < ntok; ++t) {
+        const int fl = tr.fork_load[t];
+        if (fl >= 0) {
+            const ulong so = ulong(fl) * st_slot_elems;
+            if (kGdnBf16) {
+                device const ushort* f16 = ((device const ushort*)fork_st) + so;
+                for (int r = 0; r < RPT; ++r) st[r] = fnx_bf16_to_f32(f16[((i0 + r) * hv + h) * S + j]);
+            } else {
+                device const float* f32 = ((device const float*)fork_st) + so;
+                for (int r = 0; r < RPT; ++r) st[r] = f32[((i0 + r) * hv + h) * S + j];
+            }
+            if (tid < 384) {
+                device const float* fh = fork_hst + ulong(fl) * hs_slot_elems + (ulong(h) * 384ul + ulong(tid)) * 3ul;
+                hst[0] = fh[0]; hst[1] = fh[1]; hst[2] = fh[2];
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+        }
+
+        float cv = 0.0f;
+        if (ch >= 0) {
+            const float in_v = qkv[t * a.channels + uint(ch)];
+            float s = fma(hst[0], cw[0], fma(hst[1], cw[1], fma(hst[2], cw[2], in_v * cw[3])));
+            cv = s / (1.0f + exp(-s));
+            hst[0] = hst[1];
+            hst[1] = hst[2];
+            hst[2] = in_v;
+        }
+        const float ssq = simd_sum(cv * cv);
+        if (lane == 0) part[sg] = ssq;
+        if (tid == 0) {
+            const float v = alpha[t * uint(hv) + uint(h)] + dt[h];
+            const float e = exp(v), u = 1.0f + e;
+            const float sp = (v > 20.0f) ? v : ((u == 1.0f) ? e : (log(u) * e / (u - 1.0f)));
+            gb[0] = exp(sp * ssm_a[h]);
+            gb[1] = 1.0f / (1.0f + exp(-beta[t * uint(hv) + uint(h)]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 256) {
+            const int base = (tid < 128) ? 0 : 4;
+            const float tot = (part[base] + part[base + 1]) + (part[base + 2] + part[base + 3]);
+            const float rs = rsqrt(tot / float(S) + a.eps / float(S));
+            const float nv = (rs * cv) * scale;
+            if (tid < 128) qs[tid] = nv;
+            else           ks[tid - 128] = nv;
+        } else if (tid < 384) {
+            vs[tid - 256] = cv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float g = gb[0], be = gb[1];
+        float kv = 0.0f;
+        for (int r = 0; r < RPT; ++r) kv = fma(st[r], ks[i0 + r], kv);
+        red[ib][j] = kv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        kv = (red[0][j] + red[1][j]) + (red[2][j] + red[3][j]);
+        const float delta = (vs[j] - g * kv) * be;
+
+        float o = 0.0f;
+        for (int r = 0; r < RPT; ++r) {
+            st[r] = fma(g, st[r], ks[i0 + r] * delta);
+            o = fma(st[r], qs[i0 + r], o);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        red[ib][j] = o;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        o = ((red[0][j] + red[1][j]) + (red[2][j] + red[3][j])) * scale;
+
+        const float osq = (ib == 0) ? simd_sum(o * o) : 0.0f;
+        if (ib == 0 && lane == 0) part[cb] = osq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ib == 0) {
+            const float tot = (part[0] + part[1]) + (part[2] + part[3]);
+            const float rs = rsqrt(tot / float(S) + a.eps);
+            const float zz = z[t * uint(hv * S) + uint(h * S + j)];
+            y[t * uint(hv * S) + uint(h * S + j)] = ((rs * o) * gamma[j]) * (1.0f / (1.0f + exp(-zz)));
+        }
+
+        const int fs = tr.fork_save[t];
+        if (fs >= 0) {
+            const ulong so = ulong(fs) * st_slot_elems;
+            if (kGdnBf16) {
+                device ushort* f16 = ((device ushort*)fork_st) + so;
+                for (int r = 0; r < RPT; ++r) f16[((i0 + r) * hv + h) * S + j] = fnx_f32_to_bf16(st[r]);
+            } else {
+                device float* f32 = ((device float*)fork_st) + so;
+                for (int r = 0; r < RPT; ++r) f32[((i0 + r) * hv + h) * S + j] = st[r];
+            }
+            if (tid < 384) {
+                device float* fh = fork_hst + ulong(fs) * hs_slot_elems + (ulong(h) * 384ul + ulong(tid)) * 3ul;
+                fh[0] = hst[0]; fh[1] = hst[1]; fh[2] = hst[2];
+            }
+            threadgroup_barrier(mem_flags::mem_device);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// QSA Tree Prep: RoPE uses pos0 + tr.depth[t], KV writes to pos0 + t; does NOT mutate tail/dead/pooled!
+// Computes per-node tree_pooled[t][0..1] for any 4-token blocks completed along t's path when sparse (>2051).
+kernel void fnx_qsa_prep_tree(device const float* qfull  [[buffer(0)]],
+                              device const float* kcur   [[buffer(1)]],
+                              device const float* vcur   [[buffer(2)]],
+                              device const float* iqraw  [[buffer(3)]],
+                              device const float* ikraw  [[buffer(4)]],
+                              device const float* qn     [[buffer(5)]],
+                              device const float* kn     [[buffer(6)]],
+                              device const float* iqn    [[buffer(7)]],
+                              device const float* ikn    [[buffer(8)]],
+                              device const float2* cs    [[buffer(9)]],
+                              device float* qcur         [[buffer(10)]],
+                              device float* qidx         [[buffer(11)]],
+                              device char* kq            [[buffer(12)]],
+                              device char* vq            [[buffer(13)]],
+                              device half* ksc           [[buffer(14)]],
+                              device half* vsc           [[buffer(15)]],
+                              device const float* tail   [[buffer(16)]],
+                              device half* tree_pooled   [[buffer(17)]],
+                              constant FnxQsaArgs& a     [[buffer(18)]],
+                              constant FnxTreeArgs& tr   [[buffer(19)]],
+                              uint3 tg    [[threadgroup_position_in_grid]],
+                              ushort tid  [[thread_index_in_threadgroup]],
+                              ushort sg   [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8];
+    threadgroup float row[256];
+    threadgroup float amax[8];
+    const int r = int(tg.x);
+    const uint t = tg.y;
+    const uint rope_pos = a.pos0 + tr.depth[t];
+    const uint cell = a.pos0 + t;
+    if (r == (FNX_QH + 2 * FNX_QKV + FNX_IH)) {
+        const uint n_kv = rope_pos + 1u;
+        if (n_kv <= FNX_BUD) return;
+        const uint n_bid = n_kv >> 2;
+        for (uint bi = 0u; bi < 2u; ++bi) {
+            const uint b = tr.n_base_blks + bi;
+            if (b >= n_bid) break;
+            float m = 0.0f;
+            if (tid < FNX_ID) {
+                for (uint s = 0u; s < 4u; ++s) {
+                    const uint p = 4u * b + s;
+                    if (p < a.pos0) {
+                        m += tail[(p & 3u) * FNX_ID + tid];
+                    } else {
+                        const uint node = tr.anc_at_d[t * 8u + (p - a.pos0)];
+                        m += ikraw[node * FNX_ID + tid];
+                    }
+                }
+                m *= 0.25f;
+            }
+            const float o = qsa_norm_rope(m, ikn, row, part, tid, sg, lane, FNX_ID, a.eps, cs, 4u * b, true);
+            if (tid < FNX_ID) tree_pooled[(t * 2u + bi) * FNX_ID + tid] = half(clamp(o, -65500.0f, 65500.0f));
+        }
+        return;
+    }
+    if (r < FNX_QH) {
+        const float x = qfull[(t * FNX_QH + uint(r)) * 2u * FNX_QD + tid];
+        const float o = qsa_norm_rope(x, qn, row, part, tid, sg, lane, FNX_QD, a.eps, cs, rope_pos, true);
+        qcur[(t * FNX_QH + uint(r)) * FNX_QD + tid] = o;
+    } else if (r < FNX_QH + 2 * FNX_QKV) {
+        const bool isv = (r >= FNX_QH + FNX_QKV);
+        const uint h = uint(r - FNX_QH - (isv ? FNX_QKV : 0));
+        float x = (isv ? vcur : kcur)[(t * FNX_QKV + h) * FNX_QD + tid];
+        if (!isv) x = qsa_norm_rope(x, kn, row, part, tid, sg, lane, FNX_QD, a.eps, cs, rope_pos, true);
+        float m = simd_max(fabs(x));
+        if (lane == 0) amax[sg] = m;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint g = tid >> 6;
+        m = max(amax[2u * g], amax[2u * g + 1u]);
+        const half sh = half(m / 127.0f);
+        const float sf = float(sh);
+        int q = (sf > 0.0f) ? clamp(int(rint(x / sf)), -127, 127) : 0;
+        const uint rowi = cell * FNX_QKV + h;
+        (isv ? vq : kq)[rowi * FNX_QD + tid] = char(q);
+        if ((tid & 63u) == 0u) (isv ? vsc : ksc)[rowi * 4u + g] = sh;
+    } else {
+        const uint h = uint(r - FNX_QH - 2 * FNX_QKV);
+        const float x = (tid < FNX_ID) ? iqraw[(t * FNX_IH + h) * FNX_ID + tid] : 0.0f;
+        const float o = qsa_norm_rope(x, iqn, row, part, tid, sg, lane, FNX_ID, a.eps, cs, rope_pos, true);
+        if (tid < FNX_ID) qidx[(t * FNX_IH + h) * FNX_ID + tid] = o;
+    }
+}
+
+kernel void fnx_qsa_score_tree(device const float* qidx       [[buffer(0)]],
+                               device const half* pooled      [[buffer(1)]],
+                               device const half* dead        [[buffer(2)]],
+                               device float* scores           [[buffer(3)]],
+                               constant FnxQsaArgs& a         [[buffer(4)]],
+                               device const half* tree_pooled [[buffer(5)]],
+                               constant FnxTreeArgs& tr       [[buffer(6)]],
+                               uint3 tg    [[threadgroup_position_in_grid]],
+                               ushort sg   [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    const uint t = tg.y;
+    const uint n_kv = a.pos0 + tr.depth[t] + 1u;
+    const uint n_bid = n_kv >> 2;
+    const uint b = tg.x * 8u + uint(sg);
+    if (b > n_bid) return;
+    device const half* key = (b == n_bid) ? dead :
+        ((b >= tr.n_base_blks) ? (tree_pooled + (t * 2u + (b - tr.n_base_blks)) * FNX_ID) : (pooled + b * FNX_ID));
+    const float4 k4 = float4(*(device const half4*)(key + uint(lane) * 4u));
+    float s = 0.0f;
+    #pragma unroll
+    for (uint h = 0; h < FNX_IH; ++h) {
+        const float4 q4 = *(device const float4*)(qidx + (t * FNX_IH + h) * FNX_ID + uint(lane) * 4u);
+        const float d = simd_sum(dot(q4, k4));
+        s += max(d, 0.0f);
+    }
+    if (b == n_bid && (n_kv & 3u) != 0u) s += 1e9f;
+    if (lane == 0) scores[t * (a.max_cells / 4u + 2u) + b] = s;
+}
+
+kernel void fnx_qsa_topk_tree(device const float* scores [[buffer(0)]],
+                              device int* ids            [[buffer(1)]],
+                              constant FnxQsaArgs& a     [[buffer(2)]],
+                              constant FnxTreeArgs& tr   [[buffer(3)]],
+                              uint3 tg    [[threadgroup_position_in_grid]],
+                              ushort tid  [[thread_index_in_threadgroup]],
+                              ushort sg   [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sel[4];
+    threadgroup uint pref[32];
+    const uint t = tg.x;
+    const uint n_kv = a.pos0 + tr.depth[t] + 1u;
+    const uint n_bid = n_kv >> 2;
+    const uint nb = n_bid + 1u;
+    device int* out = ids + t * FNX_BUD;
+    device const float* sc = scores + t * (a.max_cells / 4u + 2u);
+    if (n_kv <= FNX_BUD) {
+        for (uint c = tid; c < n_kv; c += 1024u) out[c] = int(c);
+        return;
+    }
+    uint prefix = 0u, pmask = 0u, need = FNX_BUD;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = tid; b < nb; b += 1024u) {
+            const uint k = qsa_okey(sc[b]);
+            if ((k & pmask) == prefix) {
+                const uint w = (b < n_bid) ? 4u : (n_kv & 3u);
+                if (w) atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], w, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint acc = 0u, d = 0u;
+            for (int v = 255; v >= 0; --v) {
+                const uint h = atomic_load_explicit(&hist[v], memory_order_relaxed);
+                if (acc + h >= need) { d = uint(v); break; }
+                acc += h;
+            }
+            sel[0] = d;
+            sel[1] = need - acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= sel[0] << shift;
+        pmask  |= 255u << shift;
+        need    = sel[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint T = prefix;
+    uint base = 0u, eq_taken = 0u;
+    for (uint b0 = 0u; b0 < nb; b0 += 1024u) {
+        const uint b = b0 + tid;
+        uint w = 0u, weq = 0u;
+        if (b < nb) {
+            const uint k = qsa_okey(sc[b]);
+            const uint cells = (b < n_bid) ? 4u : (n_kv & 3u);
+            if (k > T)       w = cells;
+            else if (k == T) weq = cells;
+        }
+        const uint eq_before = simd_prefix_exclusive_sum(weq);
+        if (lane == 31) pref[sg] = eq_before + weq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint eq_sg = 0u, eq_tot = 0u;
+        for (int i = 0; i < int(sg); ++i) eq_sg += pref[i];
+        for (int i = 0; i < 32; ++i) eq_tot += pref[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint eq0 = eq_taken + eq_sg + eq_before;
+        const uint take_eq = (weq && eq0 < need) ? min(weq, need - eq0) : 0u;
+        const uint mine = w + take_eq;
+        const uint before = simd_prefix_exclusive_sum(mine);
+        if (lane == 31) pref[sg] = before + mine;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint off = base, tot = 0u;
+        for (int i = 0; i < int(sg); ++i) off += pref[i];
+        for (int i = 0; i < 32; ++i) tot += pref[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        off += before;
+        for (uint c = 0u; c < mine; ++c) out[off + c] = int(4u * b + c);
+        base += tot;
+        eq_taken += eq_tot;
+    }
+}
+
+kernel void fnx_qsa_attn_tree(device const float* qcur [[buffer(0)]],
+                              device const char* kq    [[buffer(1)]],
+                              device const char* vq    [[buffer(2)]],
+                              device const half* ksc   [[buffer(3)]],
+                              device const half* vsc   [[buffer(4)]],
+                              device const int* ids    [[buffer(5)]],
+                              device float* part       [[buffer(6)]],
+                              constant FnxQsaArgs& a   [[buffer(7)]],
+                              constant FnxTreeArgs& tr [[buffer(8)]],
+                              uint3 tg    [[threadgroup_position_in_grid]],
+                              ushort tid  [[thread_index_in_threadgroup]],
+                              ushort sg   [[simdgroup_index_in_threadgroup]],
+                              ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int HPG = FNX_QH / FNX_QKV;
+    threadgroup float qs[HPG][FNX_QD];
+    threadgroup float s[HPG][FNX_QCH];
+    threadgroup int cid[FNX_QCH];
+    const uint chunk = tg.x, g = tg.y, t = tg.z;
+    const uint n_kv = a.pos0 + tr.depth[t] + 1u;
+    const uint width = min(n_kv, uint(FNX_BUD));
+    const uint c0 = chunk * FNX_QCH;
+    device float* pp = part + ((t * FNX_QCHUNKS + chunk) * FNX_QH) * (FNX_QD + 2u);
+    if (c0 >= width) {
+        if (tid == 0) {
+            for (int h = 0; h < HPG; ++h) {
+                pp[(g * HPG + uint(h)) * (FNX_QD + 2u) + FNX_QD]      = -INFINITY;
+                pp[(g * HPG + uint(h)) * (FNX_QD + 2u) + FNX_QD + 1u] = 0.0f;
+            }
+        }
+        return;
+    }
+    const int nc = int(min(uint(FNX_QCH), width - c0));
+    for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * FNX_QH + g * HPG + uint(h)) * FNX_QD + tid];
+    if (tid < FNX_QCH) {
+        int raw_c = (int(tid) < nc) ? ((n_kv <= FNX_BUD) ? int(c0 + tid) : ids[t * FNX_BUD + c0 + tid]) : 0;
+        if (int(tid) < nc && uint(raw_c) >= a.pos0) {
+            raw_c = int(a.pos0 + tr.anc_at_d[t * 8u + (uint(raw_c) - a.pos0)]);
+        }
+        cid[tid] = raw_c;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = int(sg); c < nc; c += 8) {
+        const uint rowi = uint(cid[c]) * FNX_QKV + g;
+        device const char* kr = kq + rowi * FNX_QD;
+        const float scl = float(ksc[rowi * 4u + (lane >> 3)]);
+        float kv[8];
+        for (int i = 0; i < 8; ++i) kv[i] = float(kr[lane * 8u + uint(i)]) * scl;
+        for (int h = 0; h < HPG; ++h) {
+            float d = 0.0f;
+            for (int i = 0; i < 8; ++i) d = fma(qs[h][lane * 8u + uint(i)], kv[i], d);
+            d = simd_sum(d);
+            if (lane == 0) s[h][c] = d * 0.0625f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float mh[HPG], lh[HPG];
+    for (int h = int(sg); h < HPG; h += 8) {
+        float m = -INFINITY;
+        for (int c = int(lane); c < nc; c += 32) m = max(m, s[h][c]);
+        m = simd_max(m);
+        float l = 0.0f;
+        for (int c = int(lane); c < nc; c += 32) {
+            const float p = exp(s[h][c] - m);
+            s[h][c] = p;
+            l += p;
+        }
+        l = simd_sum(l);
+        if (lane == 0) { mh[h] = m; lh[h] = l; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc[HPG];
+    for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
+    for (int c = 0; c < nc; ++c) {
+        const uint rowi = uint(cid[c]) * FNX_QKV + g;
+        const float v = float(vq[rowi * FNX_QD + tid]) * float(vsc[rowi * 4u + (tid >> 6)]);
+        for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
+    }
+    for (int h = 0; h < HPG; ++h) {
+        device float* o = pp + (g * HPG + uint(h)) * (FNX_QD + 2u);
+        o[tid] = acc[h];
+        if (tid == 0) { o[FNX_QD] = mh[h]; o[FNX_QD + 1u] = lh[h]; }
+    }
+}
+
+kernel void fnx_qsa_merge_tree(device const float* part  [[buffer(0)]],
+                               device const float* qfull [[buffer(1)]],
+                               device float* y           [[buffer(2)]],
+                               constant FnxQsaArgs& a    [[buffer(3)]],
+                               constant FnxTreeArgs& tr  [[buffer(4)]],
+                               uint3 tg   [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]]) {
+    const uint h = tg.x, t = tg.y;
+    const uint n_kv = a.pos0 + tr.depth[t] + 1u;
+    const uint width = min(n_kv, uint(FNX_BUD));
+    const uint nc = (width + FNX_QCH - 1u) / FNX_QCH;
+    device const float* pp = part + (t * FNX_QCHUNKS * FNX_QH + h) * (FNX_QD + 2u);
+    float M = -INFINITY;
+    for (uint k = 0; k < nc; ++k) M = max(M, pp[k * FNX_QH * (FNX_QD + 2u) + FNX_QD]);
+    float L = 0.0f, o = 0.0f;
+    for (uint k = 0; k < nc; ++k) {
+        device const float* q = pp + k * FNX_QH * (FNX_QD + 2u);
+        const float e = exp(q[FNX_QD] - M);
+        L = fma(q[FNX_QD + 1u], e, L);
+        o = fma(q[tid], e, o);
+    }
+    o = (L > 0.0f) ? (o / L) : 0.0f;
+    const float gate = qfull[(t * FNX_QH + h) * 2u * FNX_QD + FNX_QD + tid];
+    y[t * (FNX_QH * FNX_QD) + h * FNX_QD + tid] = o * (1.0f / (1.0f + exp(-gate)));
+}
+
+// Compact winning tree path KV rows [pos0 + src_node] -> [pos0 + t] in-place (src_node >= t!)
+// and commit tail/dead/pooled indexer state (grid (1, 1, 1), 256 threads; piggybacked inside encode_pending_fold!).
+kernel void fnx_qsa_commit_tree(device char* kq          [[buffer(0)]],
+                                device char* vq          [[buffer(1)]],
+                                device half* ksc         [[buffer(2)]],
+                                device half* vsc         [[buffer(3)]],
+                                device const float* ikr  [[buffer(4)]],
+                                device const float* ikn  [[buffer(5)]],
+                                device const float2* cs  [[buffer(6)]],
+                                device float* tail       [[buffer(7)]],
+                                device half* dead        [[buffer(8)]],
+                                device half* pooled      [[buffer(9)]],
+                                constant FnxQsaArgs& a   [[buffer(10)]],
+                                constant FnxTreeArgs& tr [[buffer(11)]],
+                                ushort tid  [[thread_index_in_threadgroup]],
+                                ushort sg   [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8];
+    threadgroup float row[256];
+    for (uint t = 0u; t < tr.n_keep; ++t) {
+        const uint src = (tr.gather_map >> (4u * t)) & 7u;
+        const uint cell = a.pos0 + t;
+        if (src != t) {
+            const uint scell = a.pos0 + src;
+            for (uint h = 0u; h < FNX_QKV; ++h) {
+                const uint sr = scell * FNX_QKV + h;
+                const uint dr = cell  * FNX_QKV + h;
+                kq[dr * FNX_QD + tid] = kq[sr * FNX_QD + tid];
+                vq[dr * FNX_QD + tid] = vq[sr * FNX_QD + tid];
+                if ((tid & 63u) == 0u) {
+                    const uint g = tid >> 6;
+                    ksc[dr * 4u + g] = ksc[sr * 4u + g];
+                    vsc[dr * 4u + g] = vsc[sr * 4u + g];
+                }
+            }
+        }
+        const float x = (tid < FNX_ID) ? ikr[src * FNX_ID + tid] : 0.0f;
+        if (tid < FNX_ID) tail[(cell & 3u) * FNX_ID + tid] = x;
+        threadgroup_barrier(mem_flags::mem_device);
+        if (cell == 0u) {
+            const float o = qsa_norm_rope(x, ikn, row, part, tid, sg, lane, FNX_ID, a.eps, cs, 0u, false);
+            if (tid < FNX_ID) dead[tid] = half(clamp(o, -65500.0f, 65500.0f));
+        }
+        if ((cell & 3u) == 3u) {
+            float m = 0.0f;
+            if (tid < FNX_ID)
+                m = (((tail[tid] + tail[FNX_ID + tid]) + tail[2 * FNX_ID + tid]) + tail[3 * FNX_ID + tid]) * 0.25f;
+            const uint b = cell >> 2;
+            const float o = qsa_norm_rope(m, ikn, row, part, tid, sg, lane, FNX_ID, a.eps, cs, 4u * b, true);
+            if (tid < FNX_ID) pooled[b * FNX_ID + tid] = half(clamp(o, -65500.0f, 65500.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
 }

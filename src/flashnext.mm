@@ -132,6 +132,70 @@ struct FnxTapArgs {
     uint32_t n_embd, hc, n_taps, tap_slot;
 };
 
+struct FnxTreeArgs {
+    uint32_t n_nodes = 0;
+    uint32_t n_base_blks = 0;
+    uint32_t gather_map = 0x76543210u;
+    uint32_t n_keep = 0;
+    int32_t  parent[8] = {-1, 0, 1, 2, 3, 4, 5, 6};
+    uint32_t depth[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    uint32_t anc_mask[8] = {};
+    int32_t  fork_save[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int32_t  fork_load[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int32_t  ple_tap[32] = {};
+    uint32_t anc_at_d[64] = {};
+};
+
+static void fnx_build_tree_args(int n_nodes, const int* parent, int pos0, FnxTreeArgs& tr) {
+    tr = FnxTreeArgs{};
+    tr.n_nodes = static_cast<uint32_t>(n_nodes);
+    tr.n_base_blks = static_cast<uint32_t>(pos0 >> 2);
+    for (int i = 0; i < 8; ++i) {
+        tr.parent[i] = (i < n_nodes) ? parent[i] : -1;
+        tr.fork_save[i] = -1;
+        tr.fork_load[i] = -1;
+    }
+    tr.depth[0] = 0;
+    tr.anc_mask[0] = 1u;
+    tr.anc_at_d[0] = 0u;
+    for (int i = 1; i < n_nodes; ++i) {
+        const int p = tr.parent[i];
+        tr.depth[i] = tr.depth[p] + 1u;
+        tr.anc_mask[i] = tr.anc_mask[p] | (1u << i);
+        for (uint32_t d = 0; d < tr.depth[i]; ++d) tr.anc_at_d[i * 8 + d] = tr.anc_at_d[p * 8 + d];
+        tr.anc_at_d[i * 8 + tr.depth[i]] = static_cast<uint32_t>(i);
+    }
+    // Precompute dilated PLE conv1d taps (-9, -6, -3, 0 steps back along tree ancestors)
+    for (int t = 0; t < n_nodes; ++t) {
+        for (int k = 0; k < 4; ++k) {
+            const int back = (3 - k) * 3;
+            int cur = t;
+            int rem = back;
+            while (rem > 0 && cur >= 0) {
+                cur = tr.parent[cur];
+                --rem;
+            }
+            // If we stepped past root (cur < 0), remaining steps index into hist[9 - (rem + 1)] -> negative tap -(rem + 1)
+            tr.ple_tap[t * 4 + k] = (cur >= 0) ? cur : -(rem + 1);
+        }
+    }
+    // Assign GDN fork slots (DFS pre-order guarantees <= 3 branching nodes for any M <= 8 tree!)
+    int next_slot = 0;
+    for (int u = 0; u < n_nodes; ++u) {
+        bool need_fork = false;
+        for (int v = u + 1; v < n_nodes; ++v) {
+            if (tr.parent[v] == u && v != u + 1) { need_fork = true; break; }
+        }
+        if (need_fork) {
+            const int slot = next_slot++;
+            tr.fork_save[u] = slot;
+            for (int v = u + 1; v < n_nodes; ++v) {
+                if (tr.parent[v] == u && v != u + 1) tr.fork_load[v] = slot;
+            }
+        }
+    }
+}
+
 constexpr int P_NG     = 0;
 constexpr int P_IGU    = 4;
 constexpr int P_IDN    = 8;
@@ -1194,7 +1258,7 @@ void FlashNextModel::init_ple_reader(const GgufModelMeta& meta) {
     ple_on_ = true;
 }
 
-void FlashNextModel::gather_ple_rows(const int* tokens, int ntok, float* out_emb, int start_t) {
+void FlashNextModel::gather_ple_rows(const int* tokens, int ntok, float* out_emb, int start_t, const int* tree_parent) {
     if (!ple_on_ || start_t >= ntok) return;
     const int total = ntok * 16;
     std::vector<uint32_t> row_ids_vec;
@@ -1204,7 +1268,23 @@ void FlashNextModel::gather_ple_rows(const int* tokens, int ntok, float* out_emb
         row_ids_vec.resize(static_cast<size_t>(total));
         row_ids = row_ids_vec.data();
     }
-    compute_ngram_rows(tokens, ple_prev_, ntok, ple_mult_, ple_vocab_, ple_offset_, ple_eos_id_, row_ids);
+    if (!tree_parent) {
+        compute_ngram_rows(tokens, ple_prev_, ntok, ple_mult_, ple_vocab_, ple_offset_, ple_eos_id_, row_ids);
+    } else {
+        for (int i = 0; i < ntok; ++i) {
+            const int p = tree_parent[i];
+            int32_t loc_prev[2];
+            if (p < 0) {
+                loc_prev[0] = ple_prev_[0];
+                loc_prev[1] = ple_prev_[1];
+            } else {
+                const int gp = tree_parent[p];
+                loc_prev[1] = tokens[p];
+                loc_prev[0] = (gp >= 0) ? tokens[gp] : ple_prev_[1];
+            }
+            compute_ngram_rows(&tokens[i], loc_prev, 1, ple_mult_, ple_vocab_, ple_offset_, ple_eos_id_, row_ids + i * 16);
+        }
+    }
 
     const uint32_t mask = static_cast<uint32_t>(ple_cache_.size() - 1u);
     const int i0 = start_t * 16;
@@ -1279,13 +1359,13 @@ void FlashNextModel::gather_ple_rows(const int* tokens, int ntok, float* out_emb
     }
 }
 
-void FlashNextModel::commit_ple_history(int n_commit, const int* tokens, id normw_buf) {
+void FlashNextModel::commit_ple_history(int n_commit, const int* tokens, id normw_buf, const int* node_map) {
     if (!ple_on_ || n_commit <= 0) return;
     const int hcd = hc_ * n_embd_;
     float* hist = static_cast<float*>([(id<MTLBuffer>)buf_ple_hist_ contents]);
     id src_buf = (normw_buf != nil) ? normw_buf : buf_ple_normw_;
     const float* normw = static_cast<const float*>([(id<MTLBuffer>)src_buf contents]);
-    if (n_commit >= 9) {
+    if (n_commit >= 9 && !node_map) {
         const int t0 = n_commit - 9;
         for (int ch = 0; ch < hcd; ++ch) {
             float* col = hist + static_cast<size_t>(ch) * 9u;
@@ -1298,7 +1378,8 @@ void FlashNextModel::commit_ple_history(int n_commit, const int* tokens, id norm
         return;
     }
     for (int t = 0; t < n_commit; ++t) {
-        const float* nr = normw + static_cast<size_t>(t) * static_cast<size_t>(hcd);
+        const int src_t = node_map ? node_map[t] : t;
+        const float* nr = normw + static_cast<size_t>(src_t) * static_cast<size_t>(hcd);
         for (int ch = 0; ch < hcd; ++ch) {
             float* col = hist + static_cast<size_t>(ch) * 9u;
             std::memmove(col, col + 1, 8u * sizeof(float));
@@ -1434,6 +1515,12 @@ void FlashNextModel::reset() {
     gdn_hp_ = 0;
     cur_inj_ = 0;
     pend_fold_n_ = 0;
+    pend_fold_map_ = 0x76543210u;
+    pend_qsa_n_ = 0;
+    pend_qsa_old_pos_ = 0;
+    pend_qsa_map_ = 0x76543210u;
+    df2_cal_scale_ = 1.00;
+    last_pred_eacc_ = 0.0;
     df2_pend_taps_ = 0;
     df2_pend_pos0_ = 0;
     token_history_.clear();
@@ -2038,12 +2125,19 @@ void FlashNextModel::init_dflash2(const std::string& dflash_path, const std::str
     const std::string pack_path = df2_resolve_pack_path(dflash_path, model_spec);
     if (pack_path.empty()) return;
 
-    // Calibrated Apple Silicon defaults: tuned strata1 pack wants conf=0.70, spec=4; stock pack wants conf=0.50, spec=3
+    // Adaptive tok/ms + BTV tree drafting up to DF2_DRAFTS (7) by default;
+    // explicit MOMETAL_FNX_DF2_CONF / MOMETAL_FNX_DF2_SPEC / MOMETAL_FNX_NO_TREE overrides are honored!
     const bool is_tuned_pack = (pack_path.find("strata1") != std::string::npos);
     df2_conf_ = is_tuned_pack ? 0.70f : 0.50f;
-    df2_spec_len_ = is_tuned_pack ? 4 : 3;
+    df2_conf_override_ = false;
+    df2_spec_len_ = DF2_DRAFTS;
+    if (const char* e = std::getenv("MOMETAL_FNX_NO_TREE"); e && std::atoi(e) != 0) {
+        tree_enabled_ = false;
+    }
     if (const char* e = std::getenv("MOMETAL_FNX_DF2_CONF")) {
         df2_conf_ = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 0.99f);
+        df2_conf_override_ = true;
+        if (!std::getenv("MOMETAL_FNX_DF2_SPEC")) df2_spec_len_ = is_tuned_pack ? 4 : 3;
     }
     if (const char* e = std::getenv("MOMETAL_FNX_DF2_SPEC")) {
         df2_spec_len_ = std::clamp(std::atoi(e), 1, DF2_DRAFTS);
@@ -2351,7 +2445,7 @@ void FlashNextModel::init_dflash2(const std::string& dflash_path, const std::str
     d->tkv    = A(4u * DF2_DRAFTS * DF2_TOPB * 16u);
     d->tki    = A(4u * DF2_DRAFTS * DF2_TOPB * 16u);
     d->part   = A(4u * DF2_MAXCH * 8u * 32u * 130u);
-    d->outbuf = A(4u * 32u);
+    d->outbuf = A(4u * 64u); // [0..31] int32 tok (primary, alt2, alt3, branch1), [32..63] float prob
     d->ndraft = df2_spec_len_;
 
     for (size_t i = 0; i < d->taps.size(); ++i) {
@@ -2479,8 +2573,9 @@ void FlashNextModel::df2_context(id taps_buf, uint64_t taps_off, int n, int pos0
     }
 }
 
-void FlashNextModel::df2_draft(int n_new, int pos0, int anchor_tok, int* out_drafts, float* out_probs,
+void FlashNextModel::df2_draft(int n_new, int pos0, int anchor_tok, Df2DraftOut& out,
                                bool overlap_anchor_ple) {
+    const double t_dr0 = now_ms();
     DFlash2State& d = *df2_;
     const int s = pos0 + n_new;
     const uint32_t N = static_cast<uint32_t>(n_embd_);
@@ -2678,14 +2773,14 @@ void FlashNextModel::df2_draft(int n_new, int pos0, int anchor_tok, int* out_dra
             [enc setBuffer:(id<MTLBuffer>)d.pack offset:static_cast<NSUInteger>(d.ten.at("candidate_selector.successor_codebook").offset) atIndex:4];
             [enc setBuffer:(id<MTLBuffer>)d.anchor offset:0 atIndex:5];
             [enc setBuffer:(id<MTLBuffer>)d.outbuf offset:0 atIndex:6];
-            [enc setBuffer:(id<MTLBuffer>)d.outbuf offset:(16 * 4) atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)d.outbuf offset:(32 * 4) atIndex:7];
             [enc setBytes:&sa length:sizeof(sa) atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
         [enc endEncoding];
         if (overlap_anchor_ple && ple_on_) {
-            // Overlap anchor PLE NVMe gather on CPU while GPU runs the ~2.8 ms DFlash2 block!
+            // Overlap anchor PLE NVMe gather on CPU while GPU runs the ~4.5 ms DFlash2 block!
             [cb commit];
             gather_ple_rows(&anchor_tok, 1, static_cast<float*>([(id<MTLBuffer>)buf_ple_emb_ contents]), 0);
             [cb waitUntilCompleted];
@@ -2699,58 +2794,110 @@ void FlashNextModel::df2_draft(int n_new, int pos0, int anchor_tok, int* out_dra
         }
     }
 
+    const double dt_dr = now_ms() - t_dr0;
+    if (dt_dr > 0.5 && dt_dr < 40.0) draft_ema_ms_ = 0.85 * draft_ema_ms_ + 0.15 * dt_dr;
+
     const int32_t* ot = static_cast<const int32_t*>([(id<MTLBuffer>)d.outbuf contents]);
-    const float*   op = static_cast<const float*>([(id<MTLBuffer>)d.outbuf contents]) + 16;
+    const float*   op = static_cast<const float*>([(id<MTLBuffer>)d.outbuf contents]) + 32;
+    out = Df2DraftOut{};
     for (int i = 0; i < d.ndraft; ++i) {
-        out_drafts[i] = static_cast<int>(ot[i]);
-        out_probs[i]  = op[i];
+        out.tok[i]  = static_cast<int>(ot[i]);
+        out.prob[i] = op[i];
+        out.alt2[i] = static_cast<int>(ot[8 + i]);
+        out.p2[i]   = op[8 + i];
+        out.alt3[i] = static_cast<int>(ot[16 + i]);
+        out.p3[i]   = op[16 + i];
+        out.b1[i]   = static_cast<int>(ot[24 + i]);
+        out.pb1[i]  = op[24 + i];
     }
 }
 
+void FlashNextModel::alloc_tree_scratch() {
+    if (buf_gdn_fork_st_ != nil) return;
+    const size_t st_elem_b = gdn_bf16_ ? 2u : 4u;
+    buf_gdn_fork_st_     = ctx_.alloc_private(4u * 128u * static_cast<size_t>(ssm_v_heads_) * 128u * st_elem_b);
+    buf_gdn_fork_hst_    = ctx_.alloc_private(4u * static_cast<size_t>(ssm_v_heads_) * 384u * 3u * 4u);
+    buf_qsa_tree_pooled_ = ctx_.alloc_private(static_cast<size_t>(MAX_WIN) * 2u * 128u * 2u);
+}
+
 // =================================================================================================
-// Deferred GDN Prefix-Fold (commits n_keep accepted tokens across all 36 GDN layers with 0 extra CBs)
+// Deferred GDN Prefix-Fold & QSA Tree KV Commit (commits n_keep accepted tokens with 0 extra CBs)
 // =================================================================================================
 void FlashNextModel::encode_pending_fold(id enc_id) {
-    if (pend_fold_n_ <= 0) return;
+    if (pend_fold_n_ <= 0 && pend_qsa_n_ <= 0) return;
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
-    const uint32_t n_keep = static_cast<uint32_t>(pend_fold_n_);
-    const uint32_t conv_ch = static_cast<uint32_t>((2 * ssm_k_heads_ + ssm_v_heads_) * ssm_state_size_);
-    const uint64_t qkv_layer_b = static_cast<uint64_t>(MAX_WIN) * static_cast<uint64_t>(conv_ch) * 4ull;
-    const uint64_t ab_layer_b  = static_cast<uint64_t>(MAX_WIN) * static_cast<uint64_t>(ssm_v_heads_) * 4ull;
-    const uint64_t z_layer_b   = static_cast<uint64_t>(MAX_WIN) * static_cast<uint64_t>(ssm_v_heads_ * ssm_state_size_) * 4ull;
+    if (pend_fold_n_ > 0) {
+        const uint32_t n_keep = static_cast<uint32_t>(pend_fold_n_);
+        const uint32_t conv_ch = static_cast<uint32_t>((2 * ssm_k_heads_ + ssm_v_heads_) * ssm_state_size_);
+        const uint64_t qkv_layer_b = static_cast<uint64_t>(MAX_WIN) * static_cast<uint64_t>(conv_ch) * 4ull;
+        const uint64_t ab_layer_b  = static_cast<uint64_t>(MAX_WIN) * static_cast<uint64_t>(ssm_v_heads_) * 4ull;
+        const uint64_t z_layer_b   = static_cast<uint64_t>(MAX_WIN) * static_cast<uint64_t>(ssm_v_heads_ * ssm_state_size_) * 4ull;
 
-    FnxGdnArgs ga{static_cast<uint32_t>(ssm_k_heads_), static_cast<uint32_t>(ssm_v_heads_), conv_ch, 1u, rms_eps_, 0u};
-    id<MTLComputePipelineState> p_gdn = ctx_.pipeline_u32_constants(
-        "flashnext", "fnx_gdn_step", "gdn#t" + std::to_string(n_keep) + (gdn_bf16_ ? "#b16" : "#f32"),
-        {{0u, n_keep}}, {{2u, gdn_bf16_}});
-    const int hp = gdn_hp_;
-    [enc setComputePipelineState:p_gdn];
-    for (int l = 0; l < n_layers_; ++l) {
-        const LayerWeights& lw = layers_[static_cast<size_t>(l)];
-        if (lw.is_qsa) continue;
-        const int gi = lw.sub_idx;
-        [enc setBuffer:(id<MTLBuffer>)buf_gdn_state_[gi] offset:0 atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)buf_gdn_hist_[hp][gi] offset:0 atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)buf_gdn_qkvL_ offset:static_cast<NSUInteger>(gi * qkv_layer_b) atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)buf_gdn_alL_  offset:static_cast<NSUInteger>(gi * ab_layer_b) atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)buf_gdn_beL_  offset:static_cast<NSUInteger>(gi * ab_layer_b) atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)buf_gdn_zL_   offset:static_cast<NSUInteger>(gi * z_layer_b) atIndex:5];
-        [enc setBuffer:(id<MTLBuffer>)lw.ssm_conv1d.buf offset:static_cast<NSUInteger>(lw.ssm_conv1d.offset) atIndex:6];
-        [enc setBuffer:(id<MTLBuffer>)lw.ssm_dt_bias.buf offset:static_cast<NSUInteger>(lw.ssm_dt_bias.offset) atIndex:7];
-        [enc setBuffer:(id<MTLBuffer>)lw.ssm_a.buf offset:static_cast<NSUInteger>(lw.ssm_a.offset) atIndex:8];
-        [enc setBuffer:(id<MTLBuffer>)lw.ssm_norm.buf offset:static_cast<NSUInteger>(lw.ssm_norm.offset) atIndex:9];
-        [enc setBuffer:(id<MTLBuffer>)buf_gdn_y_ offset:0 atIndex:10];
-        [enc setBytes:&ga length:sizeof(ga) atIndex:11];
-        [enc setBuffer:(id<MTLBuffer>)buf_gdn_hist_[1 - hp][gi] offset:0 atIndex:12];
-        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ssm_v_heads_), 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        const uint32_t gmap = (pend_fold_map_ != 0x76543210u) ? (0x80000000u | pend_fold_map_) : 0u;
+        FnxGdnArgs ga{static_cast<uint32_t>(ssm_k_heads_), static_cast<uint32_t>(ssm_v_heads_), conv_ch, 1u, rms_eps_, gmap};
+        id<MTLComputePipelineState> p_gdn = ctx_.pipeline_u32_constants(
+            "flashnext", "fnx_gdn_step", "gdn#t" + std::to_string(n_keep) + (gdn_bf16_ ? "#b16" : "#f32"),
+            {{0u, n_keep}}, {{2u, gdn_bf16_}});
+        const int hp = gdn_hp_;
+        [enc setComputePipelineState:p_gdn];
+        for (int l = 0; l < n_layers_; ++l) {
+            const LayerWeights& lw = layers_[static_cast<size_t>(l)];
+            if (lw.is_qsa) continue;
+            const int gi = lw.sub_idx;
+            [enc setBuffer:(id<MTLBuffer>)buf_gdn_state_[gi] offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_gdn_hist_[hp][gi] offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_gdn_qkvL_ offset:static_cast<NSUInteger>(gi * qkv_layer_b) atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_gdn_alL_  offset:static_cast<NSUInteger>(gi * ab_layer_b) atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)buf_gdn_beL_  offset:static_cast<NSUInteger>(gi * ab_layer_b) atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)buf_gdn_zL_   offset:static_cast<NSUInteger>(gi * z_layer_b) atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)lw.ssm_conv1d.buf offset:static_cast<NSUInteger>(lw.ssm_conv1d.offset) atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)lw.ssm_dt_bias.buf offset:static_cast<NSUInteger>(lw.ssm_dt_bias.offset) atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)lw.ssm_a.buf offset:static_cast<NSUInteger>(lw.ssm_a.offset) atIndex:8];
+            [enc setBuffer:(id<MTLBuffer>)lw.ssm_norm.buf offset:static_cast<NSUInteger>(lw.ssm_norm.offset) atIndex:9];
+            [enc setBuffer:(id<MTLBuffer>)buf_gdn_y_ offset:0 atIndex:10];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:11];
+            [enc setBuffer:(id<MTLBuffer>)buf_gdn_hist_[1 - hp][gi] offset:0 atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ssm_v_heads_), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        }
+        gdn_hp_ = 1 - gdn_hp_;
+        pend_fold_n_ = 0;
+        pend_fold_map_ = 0x76543210u;
     }
-    gdn_hp_ = 1 - gdn_hp_;
-    pend_fold_n_ = 0;
+    if (pend_qsa_n_ > 0) {
+        const uint64_t ikr_layer_b = static_cast<uint64_t>(MAX_WIN) * 128ull * 4ull;
+        FnxQsaArgs qa{static_cast<uint32_t>(pend_qsa_old_pos_), static_cast<uint32_t>(max_seq_len_),
+                      static_cast<uint32_t>(pend_qsa_n_), rms_eps_};
+        FnxTreeArgs tr{};
+        tr.n_keep = static_cast<uint32_t>(pend_qsa_n_);
+        tr.gather_map = pend_qsa_map_;
+        id<MTLComputePipelineState> p_qc = ctx_.pipeline("flashnext", "fnx_qsa_commit_tree");
+        [enc setComputePipelineState:p_qc];
+        for (int l = 0; l < n_layers_; ++l) {
+            const LayerWeights& lw = layers_[static_cast<size_t>(l)];
+            if (!lw.is_qsa) continue;
+            const int qi = lw.sub_idx;
+            [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)buf_qsa_ikr_save_ offset:static_cast<NSUInteger>(qi * ikr_layer_b) atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)lw.idx_k_norm.buf offset:static_cast<NSUInteger>(lw.idx_k_norm.offset) atIndex:5];
+            [enc setBuffer:(id<MTLBuffer>)buf_rope_cs_ offset:0 atIndex:6];
+            [enc setBuffer:(id<MTLBuffer>)buf_qsa_tail_[qi] offset:0 atIndex:7];
+            [enc setBuffer:(id<MTLBuffer>)buf_qsa_dead_[qi] offset:0 atIndex:8];
+            [enc setBuffer:(id<MTLBuffer>)buf_qsa_pooled_[qi] offset:0 atIndex:9];
+            [enc setBytes:&qa length:sizeof(qa) atIndex:10];
+            [enc setBytes:&tr length:sizeof(tr) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        pend_qsa_n_ = 0;
+        pend_qsa_map_ = 0x76543210u;
+    }
 }
 
 void FlashNextModel::flush_pending_fold() {
-    if (pend_fold_n_ <= 0) return;
+    if (pend_fold_n_ <= 0 && pend_qsa_n_ <= 0) return;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -2765,9 +2912,16 @@ void FlashNextModel::flush_pending_fold() {
 // =================================================================================================
 void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
                                 bool head_last_only, int commit_n, bool capture_taps, bool save_gdn_qsa,
-                                StepStats* stats, bool row0_prefetched, bool commit_df2_ctx) {
+                                StepStats* stats, bool row0_prefetched, bool commit_df2_ctx,
+                                const int* tree_parent) {
     if (ntok < 1 || ntok > MAX_WIN) throw std::runtime_error("FlashNext: invalid window size");
     if (pos_ + ntok > max_seq_len_) throw std::runtime_error("FlashNext: sequence exceeded max_seq_len");
+    const bool is_tree = (tree_parent != nullptr && ntok > 1);
+    FnxTreeArgs tree_args{};
+    if (is_tree) {
+        alloc_tree_scratch();
+        fnx_build_tree_args(ntok, tree_parent, pos_, tree_args);
+    }
     const double t0 = now_ms();
     static const bool kFnxProfile = [] {
         const char* e = std::getenv("MOMETAL_FNX_PROFILE");
@@ -2812,7 +2966,8 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
             }
         }
         if (ple_on_ && !overlap_ple_l0) {
-            gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)buf_ple_emb_ contents]), ple_t_start);
+            gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)buf_ple_emb_ contents]), ple_t_start,
+                            is_tree ? tree_parent : nullptr);
         }
     }
     if (kFnxProfile) t_emb_ple = now_ms() - t0;
@@ -2863,7 +3018,8 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                     // concurrently while GPU computes Layer 0, then continue seamlessly on the serial queue!
                     [enc endEncoding];
                     [cb commit];
-                    gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)buf_ple_emb_ contents]), ple_t_start);
+                    gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)buf_ple_emb_ contents]), ple_t_start,
+                                    is_tree ? tree_parent : nullptr);
                     cb = ctx_.new_command_buffer();
                     enc = [cb computeCommandEncoder];
                     encode_gemv(enc, ple_key_,   buf_ple_emb_, 0, buf_ple_pkey_, 0, ntok);
@@ -2888,7 +3044,7 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                 FnxPleArgs pa{static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_), rms_eps_, 0u};
                 id<MTLComputePipelineState> p_pgn = ctx_.pipeline("flashnext", "fnx_ple_gnorm");
                 id<MTLComputePipelineState> p_pgt = ctx_.pipeline("flashnext", "fnx_ple_gate_norm");
-                id<MTLComputePipelineState> p_pcv = ctx_.pipeline("flashnext", "fnx_ple_conv_add");
+                id<MTLComputePipelineState> p_pcv = ctx_.pipeline("flashnext", is_tree ? "fnx_ple_conv_add_tree" : "fnx_ple_conv_add");
 
                 [enc setComputePipelineState:p_pgn];
                 [enc setBuffer:(id<MTLBuffer>)buf_ple_pkey_ offset:0 atIndex:0];
@@ -2923,6 +3079,7 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                 [enc setBuffer:(id<MTLBuffer>)buf_ple_gated_ offset:0 atIndex:3];
                 [enc setBuffer:(id<MTLBuffer>)buf_R_ offset:0 atIndex:4];
                 [enc setBytes:&pa length:sizeof(pa) atIndex:5];
+                if (is_tree) [enc setBytes:&tree_args length:sizeof(tree_args) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((hc_ * n_embd_) / 256), static_cast<NSUInteger>(ntok), 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
@@ -2955,9 +3112,15 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                     static_cast<uint32_t>(ssm_k_heads_), static_cast<uint32_t>(ssm_v_heads_),
                     conv_ch, gdn_commit_flag, rms_eps_, 0u
                 };
-                id<MTLComputePipelineState> p_gdn = ctx_.pipeline_u32_constants(
-                    "flashnext", "fnx_gdn_step", "gdn#t" + std::to_string(ntok) + (gdn_bf16_ ? "#b16" : "#f32"),
-                    {{0u, static_cast<uint32_t>(ntok)}}, {{2u, gdn_bf16_}});
+                id<MTLComputePipelineState> p_gdn = is_tree
+                    ? ctx_.pipeline_u32_constants(
+                        "flashnext", "fnx_gdn_step_tree",
+                        std::string("gdntr#dyn") + (gdn_bf16_ ? "#b16" : "#f32"),
+                        {{0u, 0u}}, {{2u, gdn_bf16_}})
+                    : ctx_.pipeline_u32_constants(
+                        "flashnext", "fnx_gdn_step",
+                        "gdn#t" + std::to_string(ntok) + (gdn_bf16_ ? "#b16" : "#f32"),
+                        {{0u, static_cast<uint32_t>(ntok)}}, {{2u, gdn_bf16_}});
                 [enc setComputePipelineState:p_gdn];
                 [enc setBuffer:(id<MTLBuffer>)buf_gdn_state_[gi] offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)buf_gdn_hist_[hp][gi] offset:0 atIndex:1];
@@ -2972,6 +3135,11 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                 [enc setBuffer:(id<MTLBuffer>)buf_gdn_y_ offset:0 atIndex:10];
                 [enc setBytes:&ga length:sizeof(ga) atIndex:11];
                 [enc setBuffer:(id<MTLBuffer>)buf_gdn_hist_[1 - hp][gi] offset:0 atIndex:12];
+                if (is_tree) {
+                    [enc setBuffer:(id<MTLBuffer>)buf_gdn_fork_st_ offset:0 atIndex:13];
+                    [enc setBuffer:(id<MTLBuffer>)buf_gdn_fork_hst_ offset:0 atIndex:14];
+                    [enc setBytes:&tree_args length:sizeof(tree_args) atIndex:15];
+                }
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ssm_v_heads_), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                 prof_mark(t_gdn_rec);
@@ -2991,73 +3159,148 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                 prof_mark(t_qsa_gemv);
 
                 FnxQsaArgs qa{static_cast<uint32_t>(pos_), static_cast<uint32_t>(max_seq_len_), static_cast<uint32_t>(ntok), rms_eps_};
-                id<MTLComputePipelineState> p_qp = ctx_.pipeline("flashnext", "fnx_qsa_prep");
-                [enc setComputePipelineState:p_qp];
-                [enc setBuffer:(id<MTLBuffer>)buf_qfull_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_kcur_ offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_vcur_ offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_iqr_ offset:0 atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)ikr_b offset:static_cast<NSUInteger>(ikr_o) atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)lw.attn_q_norm.buf offset:static_cast<NSUInteger>(lw.attn_q_norm.offset) atIndex:5];
-                [enc setBuffer:(id<MTLBuffer>)lw.attn_k_norm.buf offset:static_cast<NSUInteger>(lw.attn_k_norm.offset) atIndex:6];
-                [enc setBuffer:(id<MTLBuffer>)lw.idx_q_norm.buf offset:static_cast<NSUInteger>(lw.idx_q_norm.offset) atIndex:7];
-                [enc setBuffer:(id<MTLBuffer>)lw.idx_k_norm.buf offset:static_cast<NSUInteger>(lw.idx_k_norm.offset) atIndex:8];
-                [enc setBuffer:(id<MTLBuffer>)buf_rope_cs_ offset:0 atIndex:9];
-                [enc setBuffer:(id<MTLBuffer>)buf_qcur_ offset:0 atIndex:10];
-                [enc setBuffer:(id<MTLBuffer>)buf_qidx_ offset:0 atIndex:11];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:12];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:13];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:14];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:15];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_tail_[qi] offset:0 atIndex:16];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_dead_[qi] offset:0 atIndex:17];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_pooled_[qi] offset:0 atIndex:18];
-                [enc setBytes:&qa length:sizeof(qa) atIndex:19];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_ + 2 * n_head_kv_ + 4 + 1), static_cast<NSUInteger>(ntok), 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                if (pos_ + ntok > 2051) {
-                    id<MTLComputePipelineState> p_sc = ctx_.pipeline("flashnext", "fnx_qsa_score");
-                    [enc setComputePipelineState:p_sc];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qidx_ offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_pooled_[qi] offset:0 atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_dead_[qi] offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_scores_ offset:0 atIndex:3];
-                    [enc setBytes:&qa length:sizeof(qa) atIndex:4];
-                    const uint32_t n_blk_tg = static_cast<uint32_t>(((pos_ + ntok) / 4 + 1 + 7) / 8);
-                    [enc dispatchThreadgroups:MTLSizeMake(n_blk_tg, static_cast<NSUInteger>(ntok), 1)
+                if (!is_tree) {
+                    id<MTLComputePipelineState> p_qp = ctx_.pipeline("flashnext", "fnx_qsa_prep");
+                    [enc setComputePipelineState:p_qp];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qfull_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_kcur_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_vcur_ offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_iqr_ offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)ikr_b offset:static_cast<NSUInteger>(ikr_o) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)lw.attn_q_norm.buf offset:static_cast<NSUInteger>(lw.attn_q_norm.offset) atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)lw.attn_k_norm.buf offset:static_cast<NSUInteger>(lw.attn_k_norm.offset) atIndex:6];
+                    [enc setBuffer:(id<MTLBuffer>)lw.idx_q_norm.buf offset:static_cast<NSUInteger>(lw.idx_q_norm.offset) atIndex:7];
+                    [enc setBuffer:(id<MTLBuffer>)lw.idx_k_norm.buf offset:static_cast<NSUInteger>(lw.idx_k_norm.offset) atIndex:8];
+                    [enc setBuffer:(id<MTLBuffer>)buf_rope_cs_ offset:0 atIndex:9];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qcur_ offset:0 atIndex:10];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qidx_ offset:0 atIndex:11];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:12];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:13];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:14];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:15];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_tail_[qi] offset:0 atIndex:16];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_dead_[qi] offset:0 atIndex:17];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_pooled_[qi] offset:0 atIndex:18];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:19];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_ + 2 * n_head_kv_ + 4 + 1), static_cast<NSUInteger>(ntok), 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                    id<MTLComputePipelineState> p_tk = ctx_.pipeline("flashnext", "fnx_qsa_topk");
-                    [enc setComputePipelineState:p_tk];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_scores_ offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ids_ offset:0 atIndex:1];
-                    [enc setBytes:&qa length:sizeof(qa) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ntok), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    if (pos_ + ntok > 2051) {
+                        id<MTLComputePipelineState> p_sc = ctx_.pipeline("flashnext", "fnx_qsa_score");
+                        [enc setComputePipelineState:p_sc];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qidx_ offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_pooled_[qi] offset:0 atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_dead_[qi] offset:0 atIndex:2];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_scores_ offset:0 atIndex:3];
+                        [enc setBytes:&qa length:sizeof(qa) atIndex:4];
+                        const uint32_t n_blk_tg = static_cast<uint32_t>(((pos_ + ntok) / 4 + 1 + 7) / 8);
+                        [enc dispatchThreadgroups:MTLSizeMake(n_blk_tg, static_cast<NSUInteger>(ntok), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        id<MTLComputePipelineState> p_tk = ctx_.pipeline("flashnext", "fnx_qsa_topk");
+                        [enc setComputePipelineState:p_tk];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_scores_ offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_ids_ offset:0 atIndex:1];
+                        [enc setBytes:&qa length:sizeof(qa) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ntok), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    }
+
+                    id<MTLComputePipelineState> p_at = ctx_.pipeline("flashnext", "fnx_qsa_attn");
+                    [enc setComputePipelineState:p_at];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qcur_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ids_ offset:0 atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_part_ offset:0 atIndex:6];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(33, static_cast<NSUInteger>(n_head_kv_), static_cast<NSUInteger>(ntok))
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    id<MTLComputePipelineState> p_mg = ctx_.pipeline("flashnext", "fnx_qsa_merge");
+                    [enc setComputePipelineState:p_mg];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_part_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qfull_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_y_ offset:0 atIndex:2];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_), static_cast<NSUInteger>(ntok), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    id<MTLComputePipelineState> p_qp = ctx_.pipeline("flashnext", "fnx_qsa_prep_tree");
+                    [enc setComputePipelineState:p_qp];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qfull_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_kcur_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_vcur_ offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_iqr_ offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)ikr_b offset:static_cast<NSUInteger>(ikr_o) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)lw.attn_q_norm.buf offset:static_cast<NSUInteger>(lw.attn_q_norm.offset) atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)lw.attn_k_norm.buf offset:static_cast<NSUInteger>(lw.attn_k_norm.offset) atIndex:6];
+                    [enc setBuffer:(id<MTLBuffer>)lw.idx_q_norm.buf offset:static_cast<NSUInteger>(lw.idx_q_norm.offset) atIndex:7];
+                    [enc setBuffer:(id<MTLBuffer>)lw.idx_k_norm.buf offset:static_cast<NSUInteger>(lw.idx_k_norm.offset) atIndex:8];
+                    [enc setBuffer:(id<MTLBuffer>)buf_rope_cs_ offset:0 atIndex:9];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qcur_ offset:0 atIndex:10];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qidx_ offset:0 atIndex:11];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:12];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:13];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:14];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:15];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_tail_[qi] offset:0 atIndex:16];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_tree_pooled_ offset:0 atIndex:17];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:18];
+                    [enc setBytes:&tree_args length:sizeof(tree_args) atIndex:19];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_ + 2 * n_head_kv_ + 4 + 1), static_cast<NSUInteger>(ntok), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    if (pos_ + ntok > 2051) {
+                        id<MTLComputePipelineState> p_sc = ctx_.pipeline("flashnext", "fnx_qsa_score_tree");
+                        [enc setComputePipelineState:p_sc];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qidx_ offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_pooled_[qi] offset:0 atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_dead_[qi] offset:0 atIndex:2];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_scores_ offset:0 atIndex:3];
+                        [enc setBytes:&qa length:sizeof(qa) atIndex:4];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_tree_pooled_ offset:0 atIndex:5];
+                        [enc setBytes:&tree_args length:sizeof(tree_args) atIndex:6];
+                        const uint32_t n_blk_tg = static_cast<uint32_t>(((pos_ + ntok) / 4 + 1 + 7) / 8);
+                        [enc dispatchThreadgroups:MTLSizeMake(n_blk_tg, static_cast<NSUInteger>(ntok), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        id<MTLComputePipelineState> p_tk = ctx_.pipeline("flashnext", "fnx_qsa_topk_tree");
+                        [enc setComputePipelineState:p_tk];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_scores_ offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_ids_ offset:0 atIndex:1];
+                        [enc setBytes:&qa length:sizeof(qa) atIndex:2];
+                        [enc setBytes:&tree_args length:sizeof(tree_args) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ntok), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    }
+
+                    id<MTLComputePipelineState> p_at = ctx_.pipeline("flashnext", "fnx_qsa_attn_tree");
+                    [enc setComputePipelineState:p_at];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qcur_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ids_ offset:0 atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_part_ offset:0 atIndex:6];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:7];
+                    [enc setBytes:&tree_args length:sizeof(tree_args) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(33, static_cast<NSUInteger>(n_head_kv_), static_cast<NSUInteger>(ntok))
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    id<MTLComputePipelineState> p_mg = ctx_.pipeline("flashnext", "fnx_qsa_merge_tree");
+                    [enc setComputePipelineState:p_mg];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_part_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qfull_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_y_ offset:0 atIndex:2];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:3];
+                    [enc setBytes:&tree_args length:sizeof(tree_args) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_), static_cast<NSUInteger>(ntok), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
-
-                id<MTLComputePipelineState> p_at = ctx_.pipeline("flashnext", "fnx_qsa_attn");
-                [enc setComputePipelineState:p_at];
-                [enc setBuffer:(id<MTLBuffer>)buf_qcur_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_ids_ offset:0 atIndex:5];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_part_ offset:0 atIndex:6];
-                [enc setBytes:&qa length:sizeof(qa) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(33, static_cast<NSUInteger>(n_head_kv_), static_cast<NSUInteger>(ntok))
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                id<MTLComputePipelineState> p_mg = ctx_.pipeline("flashnext", "fnx_qsa_merge");
-                [enc setComputePipelineState:p_mg];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_part_ offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)buf_qfull_ offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)buf_qsa_y_ offset:0 atIndex:2];
-                [enc setBytes:&qa length:sizeof(qa) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_), static_cast<NSUInteger>(ntok), 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 prof_mark(t_qsa_attn);
 
                 encode_gemv(enc, lw.attn_output, buf_qsa_y_, 0, buf_bo_, 0, ntok);
@@ -3270,8 +3513,13 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
         pos_ += commit_n;
     }
 
+    const double dt_win = now_ms() - t0;
+    if (!kFnxProfile && !is_tree && ntok >= 1 && ntok <= MAX_WIN && dt_win > 1.0 && dt_win < 1.8 * verify_ema_ms_[ntok]) {
+        verify_ema_ms_[ntok] = 0.85 * verify_ema_ms_[ntok] + 0.15 * dt_win;
+    }
+
     if (stats) {
-        stats->gpu_ms += now_ms() - t0;
+        stats->gpu_ms += dt_win;
         stats->tokens_processed += ntok;
     }
 }
@@ -3795,8 +4043,13 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
     commit_ple_history(ntok, tokens, pf_.ple_normw);
     pos_ += ntok;
 
+    const double dt_win = now_ms() - t0;
+    if (!kFnxProfile && ntok >= 1 && ntok <= MAX_WIN && dt_win > 1.0 && dt_win < 1.8 * verify_ema_ms_[ntok]) {
+        verify_ema_ms_[ntok] = 0.85 * verify_ema_ms_[ntok] + 0.15 * dt_win;
+    }
+
     if (stats) {
-        stats->gpu_ms += now_ms() - t0;
+        stats->gpu_ms += dt_win;
         stats->tokens_processed += ntok;
     }
 }
@@ -3834,7 +4087,7 @@ const float* FlashNextModel::forward(const int* tokens, int n_tokens, int* out_a
             break;
         }
         const int rem = n_tokens - off;
-        const bool use_pf = (rem > MAX_WIN) && (max_pf_chunk > MAX_WIN);
+        const bool use_pf = (rem >= 25) && (max_pf_chunk > MAX_WIN);
         const int chunk = use_pf ? std::min(max_pf_chunk, rem) : std::min(MAX_WIN, rem);
         const bool is_last = (off + chunk >= n_tokens);
         const int chunk_pos0 = pos_;
@@ -3865,6 +4118,265 @@ int FlashNextModel::forward_greedy(int token, StepStats* stats) {
     return next_tok;
 }
 
+// =================================================================================================
+// Adaptive tok/ms + BTV Optimal Tree Builder & Multi-Branch PLD Speculative Planner
+// =================================================================================================
+void FlashNextModel::plan_spec_window(int anchor_token, int cap, int* out_toks, int* out_parent, int& out_M,
+                                      bool& out_is_tree, bool& out_used_pld, bool& out_row0_prefetched,
+                                      SuffixResult& out_sr) {
+    out_toks[0] = anchor_token;
+    out_parent[0] = -1;
+    out_M = 1;
+    out_is_tree = false;
+    out_used_pld = false;
+    out_row0_prefetched = false;
+    out_sr = SuffixResult{};
+    if (cap <= 0) return;
+
+    const bool allow_tree = tree_enabled_ && (pos_ >= 1);
+    const char* force_env = std::getenv("MOMETAL_FNX_TREE_FORCE");
+    const bool force_tree = (force_env != nullptr && std::atoi(force_env) != 0 && allow_tree);
+
+    // 1. Zero-cost SuffixCache (Prompt-Lookup) check (linear or 2-branch tree when runner-up is competitive!)
+    if (enable_pld_ && cap >= 2 && !force_tree) {
+        out_sr = suffix_cache_.lookup(token_history_, anchor_token, -1, cap, pld_cursor_, pld_cursor_sess_);
+        const bool strong_hit = (out_sr.n_branches > 0) &&
+            (df2_loaded_
+                ? ((out_sr.b[0].match_len >= 4 && out_sr.b[0].cont_len >= 3) || (out_sr.b[0].match_len >= 3 && out_sr.b[0].cont_len >= 4))
+                : (out_sr.b[0].match_len >= 3 && out_sr.b[0].cont_len >= 2));
+        if (strong_hit) {
+            // Fork 2-branch PLD tree only on a genuine match-length tie (never cut a strictly longer primary match short!)
+            const bool want_pld_tree = allow_tree && out_sr.n_branches >= 2 && cap >= 4 &&
+                out_sr.b[0].match_len <= 5 &&
+                out_sr.b[1].match_len >= out_sr.b[0].match_len &&
+                out_sr.b[1].cont_len >= 2 &&
+                out_sr.b[1].cont[0] != out_sr.b[0].cont[0];
+            if (want_pld_tree) {
+                const int len0 = std::min(out_sr.b[0].cont_len, std::min(4, cap - 2));
+                const int len1 = std::min(out_sr.b[1].cont_len, cap - len0);
+                int idx = 1;
+                for (int i = 0; i < len0; ++i, ++idx) {
+                    out_toks[idx] = out_sr.b[0].cont[i];
+                    out_parent[idx] = idx - 1;
+                }
+                for (int i = 0; i < len1; ++i, ++idx) {
+                    out_toks[idx] = out_sr.b[1].cont[i];
+                    out_parent[idx] = (i == 0) ? 0 : (idx - 1);
+                }
+                out_M = idx;
+                out_is_tree = true;
+                out_used_pld = true;
+                return;
+            }
+            const int nd = std::min(cap, out_sr.b[0].cont_len);
+            for (int i = 0; i < nd; ++i) {
+                out_toks[1 + i] = out_sr.b[0].cont[i];
+                out_parent[1 + i] = i;
+            }
+            out_M = 1 + nd;
+            out_used_pld = true;
+            return;
+        }
+    }
+
+    // 2. Neural DFlash2 draft pass (overlaps CPU anchor PLE gather behind GPU DFlash2!)
+    if (!df2_loaded_) return;
+    Df2DraftOut dr{};
+    df2_draft(df2_pend_taps_, df2_pend_taps_ > 0 ? df2_pend_pos0_ : pos_, anchor_token, dr,
+              /*overlap_anchor_ple=*/true);
+    df2_pend_taps_ = 0;
+    out_row0_prefetched = true;
+
+    const int df2_cap = std::min(cap, df2_->ndraft);
+    if (df2_cap <= 0) return;
+
+    // Deterministic stress/verification mode: Branch 0 is perturbed, Branch 1 holds real DFlash2 chain!
+    if (force_tree && df2_cap >= 3) {
+        const int len_decoy = 2;
+        const int len_real = std::min(df2_cap, cap - len_decoy);
+        if (len_real >= 1) {
+            int idx = 1;
+            out_toks[idx] = (dr.tok[0] + 1) % vocab_size_;
+            out_parent[idx] = 0;
+            ++idx;
+            out_toks[idx] = (dr.tok[1] + 2) % vocab_size_;
+            out_parent[idx] = 1;
+            ++idx;
+            for (int i = 0; i < len_real; ++i, ++idx) {
+                out_toks[idx] = dr.tok[i];
+                out_parent[idx] = (i == 0) ? 0 : (idx - 1);
+            }
+            out_M = idx;
+            out_is_tree = true;
+            return;
+        }
+    }
+
+    // Legacy explicit MOMETAL_FNX_DF2_CONF cutoff override
+    if (df2_conf_override_) {
+        double prod = 1.0;
+        int T = 1;
+        for (int i = 0; i < df2_cap; ++i) {
+            prod *= static_cast<double>(dr.prob[i]);
+            if (df2_conf_ > 0.0f && prod < static_cast<double>(df2_conf_)) break;
+            out_toks[1 + i] = dr.tok[i];
+            out_parent[1 + i] = i;
+            T = i + 2;
+        }
+        out_M = T;
+        return;
+    }
+
+    // Adaptive tok/ms + Best-First BTV Optimal Tree Builder (compares pure linear vs branched tree!)
+    // Calibrated to Apple7's real verify_ema_ms_[1..8] curve (sweet spot T=4 @ 57ms, knee at T=5 @ 68.5ms)
+    // and DFlash2's top-16 softmax overconfidence: strict entry (>=0.68) avoids wasted drafts on Cyrillic/OOV,
+    // T=3..4 unlocks aggressively at prod>=0.52, while T=5..8 scales cleanly on high-confidence chains!
+    auto cal = [](float p) -> float {
+        return std::pow(std::clamp(p, 0.0f, 1.0f), 1.60f);
+    };
+    const int max_m = std::min(cap + 1, MAX_WIN);
+    last_pred_eacc_ = 0.0;
+
+    // Candidate A: Best pure linear DFlash2 chain (M=1 pays no deferred GDN fold, so M>=2 adds +1.5 ms fold)
+    constexpr double kFoldMs = 1.5;
+    double best_lin_score = 1.0 / (draft_ema_ms_ + verify_ema_ms_[1]);
+    double best_lin_eacc = 0.0;
+    int best_lin_m = 1;
+    if (dr.prob[0] >= 0.68f) {
+        double prod = 1.0;
+        double eacc = 1.0;
+        for (int m = 2; m <= max_m && (m - 2) < df2_cap; ++m) {
+            prod *= static_cast<double>(std::clamp(dr.prob[m - 2], 0.0f, 1.0f));
+            const double min_prod = (m <= 4) ? 0.62 : ((m == 5) ? 0.72 : 0.992);
+            if (prod < min_prod) break;
+            const double reach = std::pow(prod, 1.50);
+            eacc += reach;
+            const double sc = eacc / (draft_ema_ms_ + verify_ema_ms_[m] + kFoldMs);
+            if (sc > best_lin_score) {
+                best_lin_score = sc;
+                best_lin_eacc = eacc - 1.0;
+                best_lin_m = m;
+            }
+        }
+    }
+
+    // Candidate B: Best-First BTV tree (triggers on genuine 2-way root uncertainty where linear stalls,
+    // or strong interior forks; must strictly beat best_lin_score after realistic +2.5 ms tree kernel cost!)
+    struct Cand {
+        int parent;
+        int tok;
+        float reach;
+        int branch; // 0=primary DF2, 1=secondary DF2, 2=leaf alt, 3=weak PLD
+        int step;
+    };
+    int   n_tok[MAX_WIN]  = {};
+    int   n_par[MAX_WIN]  = {};
+    n_tok[0] = anchor_token; n_par[0] = -1;
+
+    const bool root_ambig = (dr.prob[0] >= 0.30f && dr.prob[0] < 0.72f &&
+                             dr.pb1[0] >= 0.18f && (dr.prob[0] + dr.pb1[0]) >= 0.74f);
+    std::vector<Cand> front;
+    front.reserve(24);
+    front.push_back({0, dr.tok[0], cal(dr.prob[0]), 0, 0});
+    if (allow_tree) {
+        if (root_ambig && dr.b1[0] != dr.tok[0]) {
+            front.push_back({0, dr.b1[0], 0.92f * cal(dr.pb1[0]), 1, 0});
+        }
+        if (enable_pld_ && out_sr.n_branches > 0 && out_sr.b[0].match_len >= 2 && out_sr.b[0].cont_len >= 2 &&
+            dr.prob[0] < 0.68f &&
+            out_sr.b[0].cont[0] != dr.tok[0] && out_sr.b[0].cont[0] != dr.b1[0]) {
+            front.push_back({0, out_sr.b[0].cont[0], 0.42f, 3, 0});
+        }
+    }
+
+    constexpr double kTreePenMs = 2.0;
+    double cur_eacc = 1.0;
+    double best_tree_score = best_lin_score;
+    double best_tree_eacc = 0.0;
+    int best_tree_m = 0; // 0 => linear wins!
+    int built_m = 1;
+    bool has_branch = false;
+
+    if (allow_tree && (root_ambig || front.size() > 1)) {
+        const int tree_max_m = std::min(max_m, 6);
+        for (int m = 2; m <= tree_max_m; ++m) {
+            int best_fi = -1;
+            float best_r = (m <= 4) ? 0.22f : 0.45f;
+            for (int fi = 0; fi < static_cast<int>(front.size()); ++fi) {
+                const Cand& c = front[static_cast<size_t>(fi)];
+                if (c.reach <= best_r) continue;
+                bool dup = false;
+                for (int u = 1; u < built_m; ++u) {
+                    if (n_par[u] == c.parent && n_tok[u] == c.tok) { dup = true; break; }
+                }
+                if (dup) continue;
+                best_r = c.reach;
+                best_fi = fi;
+            }
+            if (best_fi < 0) break;
+            const Cand picked = front[static_cast<size_t>(best_fi)];
+            front.erase(front.begin() + best_fi);
+
+            const int u = built_m++;
+            n_tok[u] = picked.tok;
+            n_par[u] = picked.parent;
+            if (picked.branch != 0) has_branch = true;
+            cur_eacc += static_cast<double>(picked.reach);
+
+            if (picked.branch == 0 && picked.step + 1 < std::min(df2_cap, 4)) {
+                const int ns = picked.step + 1;
+                front.push_back({u, dr.tok[ns], picked.reach * cal(dr.prob[ns]), 0, ns});
+            } else if (picked.branch == 1 && picked.step + 1 < std::min(df2_cap, 3)) {
+                const int ns = picked.step + 1;
+                front.push_back({u, dr.b1[ns], picked.reach * cal(dr.pb1[ns]), 1, ns});
+            } else if (picked.branch == 3 && picked.step + 1 < std::min(cap, out_sr.b[0].cont_len)) {
+                const int ns = picked.step + 1;
+                front.push_back({u, out_sr.b[0].cont[ns], picked.reach * 0.80f, 3, ns});
+            }
+
+            if (has_branch) {
+                const double sc = cur_eacc / (draft_ema_ms_ + verify_ema_ms_[m] + kFoldMs + kTreePenMs);
+                if (sc > best_tree_score) {
+                    best_tree_score = sc;
+                    best_tree_eacc = cur_eacc - 1.0;
+                    best_tree_m = m;
+                }
+            }
+        }
+    }
+
+    if (best_tree_m <= 1) {
+        // Pure linear chain wins (zero tree kernel overhead!)
+        out_M = best_lin_m;
+        last_pred_eacc_ = best_lin_eacc;
+        for (int i = 0; i < best_lin_m - 1; ++i) {
+            out_toks[1 + i] = dr.tok[i];
+            out_parent[1 + i] = i;
+        }
+        return;
+    }
+
+    last_pred_eacc_ = best_tree_eacc;
+
+    // Reorder the selected best_tree_m nodes into DFS pre-order so linear edges stay adjacent & fork slots <= 3!
+    const int best_m = best_tree_m;
+    int dfs_cnt = 0;
+    auto dfs = [&](auto& self, int u, int new_par) -> void {
+        const int nid = dfs_cnt++;
+        out_toks[nid] = n_tok[u];
+        out_parent[nid] = new_par;
+        for (int v = 1; v < best_m; ++v) {
+            if (n_par[v] == u) self(self, v, nid);
+        }
+    };
+    dfs(dfs, 0, -1);
+    out_M = dfs_cnt;
+    out_is_tree = false;
+    for (int i = 1; i < out_M; ++i) {
+        if (out_parent[i] != i - 1) { out_is_tree = true; break; }
+    }
+}
+
 void FlashNextModel::forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats) {
     if ((!df2_loaded_ && !enable_pld_) || pos_ + 2 > max_seq_len_) {
         out_tokens.push_back(forward_greedy(anchor_token, stats));
@@ -3875,48 +4387,14 @@ void FlashNextModel::forward_mtp_greedy(int anchor_token, std::vector<int>& out_
     int cap = std::min(MAX_WIN - 1, max_seq_len_ - pos_ - 1);
     if (max_spec_tokens_ > 0) cap = std::min(cap, std::max(0, max_spec_tokens_ - 1));
 
-    int drafts[MAX_WIN] = {};
+    int win_toks[MAX_WIN] = {};
+    int win_par[MAX_WIN] = {};
     int T = 1;
+    bool is_tree = false;
     bool used_pld = false;
     bool row0_prefetched = false;
     SuffixResult sr;
-
-    // 1. Zero-cost SuffixCache (Prompt-Lookup) check before paying ~2.8 ms for neural DFlash2!
-    if (enable_pld_ && cap >= 2) {
-        sr = suffix_cache_.lookup(token_history_, anchor_token, -1, cap, pld_cursor_, pld_cursor_sess_);
-        const bool strong_hit = (sr.n_branches > 0) &&
-            (df2_loaded_
-                ? ((sr.b[0].match_len >= 4 && sr.b[0].cont_len >= 3) || (sr.b[0].match_len >= 3 && sr.b[0].cont_len >= 4))
-                : (sr.b[0].match_len >= 3 && sr.b[0].cont_len >= 2));
-        if (strong_hit) {
-            const int nd = std::min(cap, sr.b[0].cont_len);
-            for (int i = 0; i < nd; ++i) drafts[i] = sr.b[0].cont[i];
-            T = 1 + nd;
-            used_pld = true;
-            // Pending DFlash2 taps are flushed inside run_window's CB before Layer 0 (0 extra waits!)
-        }
-    }
-
-    // 2. Neural DFlash2 draft pass (with CPU anchor-PLE NVMe gather overlapped behind GPU DFlash2!)
-    if (!used_pld && df2_loaded_) {
-        float probs[DF2_DRAFTS] = {};
-        df2_draft(df2_pend_taps_, df2_pend_taps_ > 0 ? df2_pend_pos0_ : pos_, anchor_token, drafts, probs,
-                  /*overlap_anchor_ple=*/true);
-        df2_pend_taps_ = 0;
-        row0_prefetched = true;
-
-        const int df2_cap = std::min(cap, df2_->ndraft);
-        double prod = 1.0;
-        for (int i = 0; i < df2_cap; ++i) {
-            prod *= static_cast<double>(probs[i]);
-            if (df2_conf_ > 0.0f && prod < static_cast<double>(df2_conf_)) break;
-            T = i + 2;
-        }
-    }
-
-    int win_toks[MAX_WIN];
-    win_toks[0] = anchor_token;
-    for (int i = 1; i < T; ++i) win_toks[i] = drafts[i - 1];
+    plan_spec_window(anchor_token, cap, win_toks, win_par, T, is_tree, used_pld, row0_prefetched, sr);
 
     const int old_pos = pos_;
     if (T == 1) {
@@ -3938,47 +4416,103 @@ void FlashNextModel::forward_mtp_greedy(int anchor_token, std::vector<int>& out_
         return;
     }
 
-    // 3. Snapshot tiny QSA tail[12][4][128] (24 KB -> ~1 us) before non-committing verify window
-    for (int qi = 0; qi < n_qsa_; ++qi) {
-        std::memcpy(qsa_tail_snap_.data() + static_cast<size_t>(qi) * 512u,
-                    [(id<MTLBuffer>)buf_qsa_tail_[qi] contents], 512u * sizeof(float));
-    }
-
-    // 4. Target parallel verify pass (M = T tokens, zero state mutation to GDN, saves GDN/QSA for exact fold!)
-    run_window(win_toks, T, false, true, /*head_last_only=*/false, /*commit_n=*/0,
-               /*capture_taps=*/df2_loaded_, /*save_gdn_qsa=*/true, nullptr, row0_prefetched);
-
-    const int32_t* ao = static_cast<const int32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents]);
-    int n_acc = 0;
-    while (n_acc < T - 1 && static_cast<int>(ao[n_acc]) == drafts[n_acc]) {
-        out_tokens.push_back(drafts[n_acc]);
-        ++n_acc;
-    }
-    const int bonus_tok = static_cast<int>(ao[n_acc]);
-    out_tokens.push_back(bonus_tok);
-    const int n_keep = n_acc + 1;
-
-    // 5. Commit exact n_keep prefix across QSA tail, PLE history, deferred GDN fold, SuffixCache, and DFlash2 taps
-    const float* ikr_save = static_cast<const float*>([(id<MTLBuffer>)buf_qsa_ikr_save_ contents]);
-    for (int qi = 0; qi < n_qsa_; ++qi) {
-        float* tail_dst = static_cast<float*>([(id<MTLBuffer>)buf_qsa_tail_[qi] contents]);
-        std::memcpy(tail_dst, qsa_tail_snap_.data() + static_cast<size_t>(qi) * 512u, 512u * sizeof(float));
-        const float* ikr_q = ikr_save + static_cast<size_t>(qi) * MAX_WIN * 128u;
-        for (int t = 0; t < n_keep; ++t) {
-            const uint32_t slot = static_cast<uint32_t>(old_pos + t) & 3u;
-            std::memcpy(tail_dst + slot * 128u, ikr_q + static_cast<size_t>(t) * 128u, 128u * sizeof(float));
+    // 3. Snapshot tiny QSA tail (24 KB -> ~1 us) for linear verify rollback (tree verify leaves tail untouched!)
+    if (!is_tree) {
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            std::memcpy(qsa_tail_snap_.data() + static_cast<size_t>(qi) * 512u,
+                        [(id<MTLBuffer>)buf_qsa_tail_[qi] contents], 512u * sizeof(float));
         }
     }
-    commit_ple_history(n_keep, win_toks);
-    token_history_.insert(token_history_.end(), win_toks, win_toks + n_keep);
-    if (enable_pld_) suffix_cache_.push_session_tokens(win_toks, static_cast<size_t>(n_keep));
-    if (used_pld && n_acc > 0 && sr.b[0].best_pos >= 0) {
-        pld_cursor_ = sr.b[0].best_pos + n_acc;
-        pld_cursor_sess_ = sr.b[0].from_session;
+
+    // 4. Target parallel verify pass (linear or tree, M = T tokens, commit_n = 0)
+    run_window(win_toks, T, false, true, /*head_last_only=*/false, /*commit_n=*/0,
+               /*capture_taps=*/df2_loaded_, /*save_gdn_qsa=*/true, nullptr, row0_prefetched,
+               /*commit_df2_ctx=*/false, is_tree ? win_par : nullptr);
+
+    // 5. Walk winning path from root node 0
+    const int32_t* ao = static_cast<const int32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents]);
+    int win_nodes[MAX_WIN];
+    int kept_toks[MAX_WIN];
+    win_nodes[0] = 0;
+    kept_toks[0] = anchor_token;
+    int n_acc = 0;
+    int cur = 0;
+    while (true) {
+        const int pred = static_cast<int>(ao[cur]);
+        out_tokens.push_back(pred);
+        int matched = -1;
+        for (int v = cur + 1; v < T; ++v) {
+            if (win_par[v] == cur && win_toks[v] == pred) { matched = v; break; }
+        }
+        if (matched < 0) break;
+        ++n_acc;
+        win_nodes[n_acc] = matched;
+        kept_toks[n_acc] = pred;
+        cur = matched;
+    }
+    const int n_keep = n_acc + 1;
+    uint32_t gmap = 0x76543210u;
+    bool non_contig = false;
+    if (is_tree) {
+        gmap = 0u;
+        for (int t = 0; t < n_keep; ++t) {
+            gmap |= (static_cast<uint32_t>(win_nodes[t]) & 7u) << (4u * t);
+            if (win_nodes[t] != t) non_contig = true;
+        }
+    }
+
+    // 6. Commit exact winning path across QSA, PLE, GDN fold, SuffixCache, and DFlash2 taps
+    if (!is_tree) {
+        const float* ikr_save = static_cast<const float*>([(id<MTLBuffer>)buf_qsa_ikr_save_ contents]);
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            float* tail_dst = static_cast<float*>([(id<MTLBuffer>)buf_qsa_tail_[qi] contents]);
+            std::memcpy(tail_dst, qsa_tail_snap_.data() + static_cast<size_t>(qi) * 512u, 512u * sizeof(float));
+            const float* ikr_q = ikr_save + static_cast<size_t>(qi) * MAX_WIN * 128u;
+            for (int t = 0; t < n_keep; ++t) {
+                const uint32_t slot = static_cast<uint32_t>(old_pos + t) & 3u;
+                std::memcpy(tail_dst + slot * 128u, ikr_q + static_cast<size_t>(t) * 128u, 128u * sizeof(float));
+            }
+        }
+        pend_qsa_n_ = 0;
+        pend_fold_map_ = 0x76543210u;
+    } else {
+        pend_qsa_n_ = n_keep;
+        pend_qsa_old_pos_ = old_pos;
+        pend_qsa_map_ = gmap;
+        pend_fold_map_ = non_contig ? gmap : 0x76543210u;
+        // Compact DFlash2 taps in-place (win_nodes[t] >= t ALWAYS holds in topological order!)
+        if (df2_loaded_ && non_contig) {
+            const size_t row_b = df2_->taps.size() * static_cast<size_t>(n_embd_) * sizeof(float);
+            uint8_t* tp = static_cast<uint8_t*>([(id<MTLBuffer>)buf_taps_ contents]);
+            for (int t = 0; t < n_keep; ++t) {
+                if (win_nodes[t] != t) {
+                    std::memcpy(tp + static_cast<size_t>(t) * row_b,
+                                tp + static_cast<size_t>(win_nodes[t]) * row_b, row_b);
+                }
+            }
+        }
+    }
+
+    commit_ple_history(n_keep, kept_toks, nil, (is_tree && non_contig) ? win_nodes : nullptr);
+    token_history_.insert(token_history_.end(), kept_toks, kept_toks + n_keep);
+    if (enable_pld_) suffix_cache_.push_session_tokens(kept_toks, static_cast<size_t>(n_keep));
+    if (used_pld && n_acc > 0) {
+        const int won_br = (is_tree && non_contig && sr.n_branches >= 2) ? 1 : 0;
+        if (sr.b[won_br].best_pos >= 0) {
+            pld_cursor_ = sr.b[won_br].best_pos + n_acc;
+            pld_cursor_sess_ = sr.b[won_br].from_session;
+        } else {
+            pld_cursor_ = -1;
+        }
     } else {
         pld_cursor_ = -1;
     }
     pend_fold_n_ = n_keep;
+    if (!used_pld && last_pred_eacc_ > 0.25) {
+        // Gentle online empirical calibration: keep df2_cal_scale_ in [0.72, 1.05] around positional curve!
+        const double ratio = std::clamp(static_cast<double>(n_acc) / last_pred_eacc_, 0.50, 1.25);
+        df2_cal_scale_ = std::clamp(0.90 * df2_cal_scale_ + 0.10 * (df2_cal_scale_ * ratio), 0.72, 1.05);
+    }
     if (df2_loaded_) {
         df2_pend_taps_ = n_keep;
         df2_pend_pos0_ = old_pos;
@@ -4005,45 +4539,14 @@ void FlashNextModel::forward_mtp_sampled(int anchor_token, Sampler& sampler, std
     int cap = std::min(MAX_WIN - 1, max_seq_len_ - pos_ - 1);
     if (max_spec_tokens_ > 0) cap = std::min(cap, std::max(0, max_spec_tokens_ - 1));
 
-    int drafts[MAX_WIN] = {};
+    int win_toks[MAX_WIN] = {};
+    int win_par[MAX_WIN] = {};
     int T = 1;
+    bool is_tree = false;
     bool used_pld = false;
     bool row0_prefetched = false;
     SuffixResult sr;
-
-    if (enable_pld_ && cap >= 2) {
-        sr = suffix_cache_.lookup(token_history_, anchor_token, -1, cap, pld_cursor_, pld_cursor_sess_);
-        const bool strong_hit = (sr.n_branches > 0) &&
-            (df2_loaded_
-                ? ((sr.b[0].match_len >= 4 && sr.b[0].cont_len >= 3) || (sr.b[0].match_len >= 3 && sr.b[0].cont_len >= 4))
-                : (sr.b[0].match_len >= 3 && sr.b[0].cont_len >= 2));
-        if (strong_hit) {
-            const int nd = std::min(cap, sr.b[0].cont_len);
-            for (int i = 0; i < nd; ++i) drafts[i] = sr.b[0].cont[i];
-            T = 1 + nd;
-            used_pld = true;
-        }
-    }
-
-    if (!used_pld && df2_loaded_) {
-        float probs[DF2_DRAFTS] = {};
-        df2_draft(df2_pend_taps_, df2_pend_taps_ > 0 ? df2_pend_pos0_ : pos_, anchor_token, drafts, probs,
-                  /*overlap_anchor_ple=*/true);
-        df2_pend_taps_ = 0;
-        row0_prefetched = true;
-
-        const int df2_cap = std::min(cap, df2_->ndraft);
-        double prod = 1.0;
-        for (int i = 0; i < df2_cap; ++i) {
-            prod *= static_cast<double>(probs[i]);
-            if (df2_conf_ > 0.0f && prod < static_cast<double>(df2_conf_)) break;
-            T = i + 2;
-        }
-    }
-
-    int win_toks[MAX_WIN];
-    win_toks[0] = anchor_token;
-    for (int i = 1; i < T; ++i) win_toks[i] = drafts[i - 1];
+    plan_spec_window(anchor_token, cap, win_toks, win_par, T, is_tree, used_pld, row0_prefetched, sr);
 
     const int old_pos = pos_;
     if (T == 1) {
@@ -4065,55 +4568,123 @@ void FlashNextModel::forward_mtp_sampled(int anchor_token, Sampler& sampler, std
         return;
     }
 
-    for (int qi = 0; qi < n_qsa_; ++qi) {
-        std::memcpy(qsa_tail_snap_.data() + static_cast<size_t>(qi) * 512u,
-                    [(id<MTLBuffer>)buf_qsa_tail_[qi] contents], 512u * sizeof(float));
+    if (!is_tree) {
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            std::memcpy(qsa_tail_snap_.data() + static_cast<size_t>(qi) * 512u,
+                        [(id<MTLBuffer>)buf_qsa_tail_[qi] contents], 512u * sizeof(float));
+        }
     }
 
     run_window(win_toks, T, true, false, /*head_last_only=*/false, /*commit_n=*/0,
-               /*capture_taps=*/df2_loaded_, /*save_gdn_qsa=*/true, nullptr, row0_prefetched);
+               /*capture_taps=*/df2_loaded_, /*save_gdn_qsa=*/true, nullptr, row0_prefetched,
+               /*commit_df2_ctx=*/false, is_tree ? win_par : nullptr);
 
     const float* lg_base = static_cast<const float*>([(id<MTLBuffer>)buf_logits_ contents]);
+    int win_nodes[MAX_WIN];
+    int kept_toks[MAX_WIN];
+    win_nodes[0] = 0;
+    kept_toks[0] = anchor_token;
     int n_acc = 0;
-    bool all_accepted = true;
-    for (int i = 0; i < T - 1; ++i) {
-        bool accepted = false;
-        const float* lg = lg_base + static_cast<size_t>(i) * static_cast<size_t>(vocab_size_);
-        const int chosen = sampler.sample_or_accept_draft_dist(nullptr, 0, 0, lg, vocab_size_, drafts[i], nullptr, accepted);
-        out_tokens.push_back(chosen);
-        if (!accepted) {
-            all_accepted = false;
-            break;
+    int cur = 0;
+    if (!is_tree) {
+        bool all_accepted = true;
+        for (int i = 0; i < T - 1; ++i) {
+            bool accepted = false;
+            const float* lg = lg_base + static_cast<size_t>(i) * static_cast<size_t>(vocab_size_);
+            const int chosen = sampler.sample_or_accept_draft_dist(nullptr, 0, 0, lg, vocab_size_, win_toks[i + 1], nullptr, accepted);
+            out_tokens.push_back(chosen);
+            if (!accepted) {
+                all_accepted = false;
+                break;
+            }
+            sampler.observe(chosen);
+            ++n_acc;
+            win_nodes[n_acc] = i + 1;
+            kept_toks[n_acc] = chosen;
         }
-        sampler.observe(chosen);
-        ++n_acc;
-    }
-    if (all_accepted) {
-        const float* lg_last = lg_base + static_cast<size_t>(T - 1) * static_cast<size_t>(vocab_size_);
-        out_tokens.push_back(sampler.sample(lg_last, vocab_size_));
+        if (all_accepted) {
+            const float* lg_last = lg_base + static_cast<size_t>(T - 1) * static_cast<size_t>(vocab_size_);
+            out_tokens.push_back(sampler.sample(lg_last, vocab_size_));
+        }
+    } else {
+        // Exact lossless tree sampling: sample directly from target p(. | cur), accept iff a child matches!
+        while (true) {
+            const float* lg = lg_base + static_cast<size_t>(cur) * static_cast<size_t>(vocab_size_);
+            const int chosen = sampler.sample(lg, vocab_size_);
+            out_tokens.push_back(chosen);
+            int matched = -1;
+            for (int v = cur + 1; v < T; ++v) {
+                if (win_par[v] == cur && win_toks[v] == chosen) { matched = v; break; }
+            }
+            if (matched < 0) break;
+            sampler.observe(chosen);
+            ++n_acc;
+            win_nodes[n_acc] = matched;
+            kept_toks[n_acc] = chosen;
+            cur = matched;
+        }
     }
     const int n_keep = n_acc + 1;
-
-    const float* ikr_save = static_cast<const float*>([(id<MTLBuffer>)buf_qsa_ikr_save_ contents]);
-    for (int qi = 0; qi < n_qsa_; ++qi) {
-        float* tail_dst = static_cast<float*>([(id<MTLBuffer>)buf_qsa_tail_[qi] contents]);
-        std::memcpy(tail_dst, qsa_tail_snap_.data() + static_cast<size_t>(qi) * 512u, 512u * sizeof(float));
-        const float* ikr_q = ikr_save + static_cast<size_t>(qi) * MAX_WIN * 128u;
+    uint32_t gmap = 0x76543210u;
+    bool non_contig = false;
+    if (is_tree) {
+        gmap = 0u;
         for (int t = 0; t < n_keep; ++t) {
-            const uint32_t slot = static_cast<uint32_t>(old_pos + t) & 3u;
-            std::memcpy(tail_dst + slot * 128u, ikr_q + static_cast<size_t>(t) * 128u, 128u * sizeof(float));
+            gmap |= (static_cast<uint32_t>(win_nodes[t]) & 7u) << (4u * t);
+            if (win_nodes[t] != t) non_contig = true;
         }
     }
-    commit_ple_history(n_keep, win_toks);
-    token_history_.insert(token_history_.end(), win_toks, win_toks + n_keep);
-    if (enable_pld_) suffix_cache_.push_session_tokens(win_toks, static_cast<size_t>(n_keep));
-    if (used_pld && n_acc > 0 && sr.b[0].best_pos >= 0) {
-        pld_cursor_ = sr.b[0].best_pos + n_acc;
-        pld_cursor_sess_ = sr.b[0].from_session;
+
+    if (!is_tree) {
+        const float* ikr_save = static_cast<const float*>([(id<MTLBuffer>)buf_qsa_ikr_save_ contents]);
+        for (int qi = 0; qi < n_qsa_; ++qi) {
+            float* tail_dst = static_cast<float*>([(id<MTLBuffer>)buf_qsa_tail_[qi] contents]);
+            std::memcpy(tail_dst, qsa_tail_snap_.data() + static_cast<size_t>(qi) * 512u, 512u * sizeof(float));
+            const float* ikr_q = ikr_save + static_cast<size_t>(qi) * MAX_WIN * 128u;
+            for (int t = 0; t < n_keep; ++t) {
+                const uint32_t slot = static_cast<uint32_t>(old_pos + t) & 3u;
+                std::memcpy(tail_dst + slot * 128u, ikr_q + static_cast<size_t>(t) * 128u, 128u * sizeof(float));
+            }
+        }
+        pend_qsa_n_ = 0;
+        pend_fold_map_ = 0x76543210u;
+    } else {
+        pend_qsa_n_ = n_keep;
+        pend_qsa_old_pos_ = old_pos;
+        pend_qsa_map_ = gmap;
+        pend_fold_map_ = non_contig ? gmap : 0x76543210u;
+        if (df2_loaded_ && non_contig) {
+            const size_t row_b = df2_->taps.size() * static_cast<size_t>(n_embd_) * sizeof(float);
+            uint8_t* tp = static_cast<uint8_t*>([(id<MTLBuffer>)buf_taps_ contents]);
+            for (int t = 0; t < n_keep; ++t) {
+                if (win_nodes[t] != t) {
+                    std::memcpy(tp + static_cast<size_t>(t) * row_b,
+                                tp + static_cast<size_t>(win_nodes[t]) * row_b, row_b);
+                }
+            }
+        }
+    }
+
+    commit_ple_history(n_keep, kept_toks, nil, (is_tree && non_contig) ? win_nodes : nullptr);
+    token_history_.insert(token_history_.end(), kept_toks, kept_toks + n_keep);
+    if (enable_pld_) suffix_cache_.push_session_tokens(kept_toks, static_cast<size_t>(n_keep));
+    if (used_pld && n_acc > 0) {
+        const int won_br = (is_tree && non_contig && sr.n_branches >= 2) ? 1 : 0;
+        if (sr.b[won_br].best_pos >= 0) {
+            pld_cursor_ = sr.b[won_br].best_pos + n_acc;
+            pld_cursor_sess_ = sr.b[won_br].from_session;
+        } else {
+            pld_cursor_ = -1;
+        }
     } else {
         pld_cursor_ = -1;
     }
     pend_fold_n_ = n_keep;
+    if (!used_pld && last_pred_eacc_ > 0.25) {
+        // Gentle online empirical calibration: keep df2_cal_scale_ in [0.72, 1.05] around positional curve!
+        const double ratio = std::clamp(static_cast<double>(n_acc) / last_pred_eacc_, 0.50, 1.25);
+        df2_cal_scale_ = std::clamp(0.90 * df2_cal_scale_ + 0.10 * (df2_cal_scale_ * ratio), 0.72, 1.05);
+    }
     if (df2_loaded_) {
         df2_pend_taps_ = n_keep;
         df2_pend_pos0_ = old_pos;
@@ -4249,6 +4820,12 @@ void FlashNextModel::finalize_restored_host_state(const std::vector<int>& restor
     gdn_hp_ = 0;
     cur_inj_ = 0;
     pend_fold_n_ = 0;
+    pend_fold_map_ = 0x76543210u;
+    pend_qsa_n_ = 0;
+    pend_qsa_old_pos_ = 0;
+    pend_qsa_map_ = 0x76543210u;
+    df2_cal_scale_ = 1.00;
+    last_pred_eacc_ = 0.0;
     df2_pend_taps_ = 0;
     df2_pend_pos0_ = 0;
     ple_prev_[0] = ple0;

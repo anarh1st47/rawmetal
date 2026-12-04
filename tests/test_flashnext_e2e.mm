@@ -920,6 +920,152 @@ int main() {
                             ram_diff, disk_diff);
             }
 
+            // ---- 9. Tree Verification (Forced Non-Contiguous Branch 1 + Lossless Tree Sampling + Multi-Branch PLD + Adaptive BTV) ----
+            {
+                // 9a. Forced Non-Contiguous DFlash2 Tree (Branch 0 = 2 decoys, Branch 1 = real DFlash2 chain) == M=1 Resident
+                ::setenv("MOMETAL_FNX_TREE_FORCE", "1", 1);
+                {
+                    FlashNextModel m_tree(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/df2_path, /*expert_cache_gb=*/0.0);
+                    int tok = 0;
+                    (void)m_tree.forward(prompt.data(), static_cast<int>(prompt.size()), &tok);
+                    std::vector<int> tree_tokens = {tok};
+                    StepStats st{};
+                    while (tree_tokens.size() < base_tokens.size()) {
+                        std::vector<int> batch;
+                        m_tree.forward_mtp_greedy(tree_tokens.back(), batch, &st);
+                        if (batch.empty()) throw std::runtime_error("Tree forward_mtp_greedy returned 0 tokens!");
+                        for (int t : batch) tree_tokens.push_back(t);
+                    }
+                    for (size_t i = 0; i < base_tokens.size(); ++i) {
+                        if (tree_tokens[i] != base_tokens[i]) {
+                            std::fprintf(stderr, "FAIL Tree Verify (non-contig Branch 1) mismatch at token %zu: got %d expected %d\n",
+                                         i, tree_tokens[i], base_tokens[i]);
+                            return 1;
+                        }
+                    }
+                    // Also check exact final logits after non-contiguous tree compaction at the EXACT matching pos!
+                    const float* lgn = m_tree.forward(&tree_tokens.back(), 1, nullptr);
+                    std::vector<float> tree_final_logits(lgn, lgn + 512);
+                    FlashNextModel m_ref_pos(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off", /*expert_cache_gb=*/0.0);
+                    int rtok = 0;
+                    (void)m_ref_pos.forward(prompt.data(), static_cast<int>(prompt.size()), &rtok);
+                    for (size_t s = 1; s < tree_tokens.size(); ++s) {
+                        rtok = m_ref_pos.forward_greedy(rtok);
+                        if (rtok != tree_tokens[s]) {
+                            throw std::runtime_error("Tree extra token mismatch at step " + std::to_string(s));
+                        }
+                    }
+                    const float* ref_lgn = m_ref_pos.forward(&rtok, 1, nullptr);
+                    float max_diff = 0.0f, max_mag = 1e-5f;
+                    for (int i = 0; i < 512; ++i) {
+                        max_diff = std::max(max_diff, std::fabs(tree_final_logits[static_cast<size_t>(i)] - ref_lgn[i]));
+                        max_mag  = std::max(max_mag, std::fabs(ref_lgn[i]));
+                    }
+                    const float rel_diff = max_diff / max_mag;
+                    if (!std::isfinite(max_diff) || rel_diff > 5e-3f || st.mtp_accepted <= 0) {
+                        throw std::runtime_error("Tree verify parity failed: max_diff=" + std::to_string(max_diff) +
+                                                 " max_mag=" + std::to_string(max_mag) +
+                                                 " rel=" + std::to_string(rel_diff) +
+                                                 " acc=" + std::to_string(st.mtp_accepted));
+                    }
+                    std::printf("[PASS] Tree Verify (GDN fork/gather + QSA tree/compact + PLE tree + taps) == M=1 (%zu/%zu exact, acc=%d, max_diff=%.3f, max_mag=%.1f, rel=%.2e)\n",
+                                tree_tokens.size(), tree_tokens.size(), st.mtp_accepted, max_diff, max_mag, rel_diff);
+
+                    // 9b. Lossless Tree Sampling under forced branching
+                    m_tree.reset();
+                    SamplerConfig sc;
+                    sc.temperature = 0.7f; sc.top_p = 0.95f; sc.top_k = 40; sc.seed = 123;
+                    Sampler sampler(sc);
+                    const float* plg = m_tree.forward(prompt.data(), static_cast<int>(prompt.size()), nullptr);
+                    int cur = sampler.sample(plg, 512);
+                    sampler.observe(cur);
+                    int n_samp = 1;
+                    for (int r = 0; r < 6; ++r) {
+                        std::vector<int> batch;
+                        m_tree.forward_mtp_sampled(cur, sampler, batch);
+                        if (batch.empty()) throw std::runtime_error("Tree forward_mtp_sampled returned 0 tokens!");
+                        for (int t : batch) {
+                            if (t < 0 || t >= 512) throw std::runtime_error("Tree forward_mtp_sampled out-of-range token!");
+                        }
+                        cur = batch.back();
+                        n_samp += static_cast<int>(batch.size());
+                    }
+                    std::printf("[PASS] Tree forward_mtp_sampled lossless branching (%d valid tokens)\n", n_samp);
+                }
+                ::unsetenv("MOMETAL_FNX_TREE_FORCE");
+
+                // 9c. Multi-Branch SuffixCache (PLD) 2-Branch Tree == M=1 Resident
+                {
+                    // Build corpus with TWO competing continuations for the 4-token suffix of prompt:
+                    // First (older): true base_tokens; Second (newer -> Branch 0!): decoy continuation!
+                    // Thus Multi-Branch PLD forks Branch 0 (decoy) + Branch 1 (true) and wins on non-contiguous Branch 1!
+                    std::vector<int> mb_corpus;
+                    // True continuation after prompt tail
+                    mb_corpus.insert(mb_corpus.end(), prompt.end() - 4, prompt.end());
+                    mb_corpus.insert(mb_corpus.end(), base_tokens.begin(), base_tokens.end());
+                    // Separator
+                    mb_corpus.push_back(499); mb_corpus.push_back(498); mb_corpus.push_back(497);
+                    // Decoy continuation after exact same 4-token suffix + base_tokens[0]
+                    mb_corpus.insert(mb_corpus.end(), prompt.end() - 4, prompt.end());
+                    mb_corpus.push_back(base_tokens[0]);
+                    mb_corpus.push_back((base_tokens[1] + 7) % 512);
+                    mb_corpus.push_back((base_tokens[2] + 13) % 512);
+                    mb_corpus.push_back((base_tokens[3] + 19) % 512);
+                    mb_corpus.push_back((base_tokens[4] + 23) % 512);
+
+                    FlashNextModel m_mbpld(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off", /*expert_cache_gb=*/0.0, /*enable_pld=*/true);
+                    m_mbpld.add_suffix_corpus(mb_corpus.data(), static_cast<int>(mb_corpus.size()));
+                    int tok = 0;
+                    (void)m_mbpld.forward(prompt.data(), static_cast<int>(prompt.size()), &tok);
+                    std::vector<int> mb_tokens = {tok};
+                    StepStats st{};
+                    while (mb_tokens.size() < base_tokens.size()) {
+                        std::vector<int> batch;
+                        m_mbpld.forward_mtp_greedy(mb_tokens.back(), batch, &st);
+                        for (int t : batch) {
+                            if (mb_tokens.size() < base_tokens.size()) mb_tokens.push_back(t);
+                        }
+                    }
+                    for (size_t i = 0; i < base_tokens.size(); ++i) {
+                        if (mb_tokens[i] != base_tokens[i]) {
+                            std::fprintf(stderr, "FAIL Multi-Branch PLD mismatch at token %zu: got %d expected %d\n",
+                                         i, mb_tokens[i], base_tokens[i]);
+                            return 1;
+                        }
+                    }
+                    if (st.pld_hits <= 0) throw std::runtime_error("Expected Multi-Branch PLD hits > 0!");
+                    std::printf("[PASS] Multi-Branch PLD 2-branch tree == M=1 Resident (20/20 exact, pld_hits=%d/%d)\n",
+                                st.pld_hits, st.mtp_drafted);
+                }
+
+                // 9d. Default Adaptive tok/ms + BTV Optimal Tree Planner (no legacy DF2_CONF override) == M=1 Resident
+                ::unsetenv("MOMETAL_FNX_DF2_CONF");
+                ::unsetenv("MOMETAL_FNX_DF2_SPEC");
+                {
+                    FlashNextModel m_adp(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/df2_path, /*expert_cache_gb=*/0.0);
+                    int tok = 0;
+                    (void)m_adp.forward(prompt.data(), static_cast<int>(prompt.size()), &tok);
+                    std::vector<int> adp_tokens = {tok};
+                    StepStats st{};
+                    while (adp_tokens.size() < base_tokens.size()) {
+                        std::vector<int> batch;
+                        m_adp.forward_mtp_greedy(adp_tokens.back(), batch, &st);
+                        for (int t : batch) {
+                            if (adp_tokens.size() < base_tokens.size()) adp_tokens.push_back(t);
+                        }
+                    }
+                    for (size_t i = 0; i < base_tokens.size(); ++i) {
+                        if (adp_tokens[i] != base_tokens[i]) {
+                            std::fprintf(stderr, "FAIL Adaptive BTV planner mismatch at token %zu: got %d expected %d\n",
+                                         i, adp_tokens[i], base_tokens[i]);
+                            return 1;
+                        }
+                    }
+                    std::printf("[PASS] Adaptive tok/ms + BTV Optimal Tree Planner == M=1 Resident (20/20 exact, drafted=%d acc=%d)\n",
+                                st.mtp_drafted, st.mtp_accepted);
+                }
+            }
+
             std::printf("ALL FLASHNEXT E2E TESTS PASSED!\n");
         }
     } catch (const std::exception& e) {

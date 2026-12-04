@@ -611,8 +611,11 @@ kernel void fnx_df2_select_bf16(device const float* hp      [[buffer(0)]],
     threadgroup float vp[256];
     threadgroup float sc[DF2_TOPK];
     threadgroup int prev;
-    if (tid == 0) prev = anchor[0];
+    threadgroup int alt_prev;
+    threadgroup int do_alt;
+    if (tid == 0) { prev = anchor[0]; alt_prev = anchor[0]; do_alt = 0; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Pass 1: primary greedy walk + top-2/top-3 runner-up candidates & probs at every step
     for (uint i = 0; i < a.rows; ++i) {
         vp[tid] = df2_bf16f(pred[uint(prev) * a.rank + tid]) * hp[i * a.rank + tid];
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -630,16 +633,66 @@ kernel void fnx_df2_select_bf16(device const float* hp      [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
-            int bj = 0;
-            float bv = sc[0];
-            for (int j = 1; j < DF2_TOPK; ++j) if (sc[j] > bv) { bv = sc[j]; bj = j; }
+            int b0 = 0, b1 = 1, b2 = 2;
+            float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY;
+            for (int j = 0; j < DF2_TOPK; ++j) {
+                const float v = sc[j];
+                if (v > v0)      { v2 = v1; b2 = b1; v1 = v0; b1 = b0; v0 = v; b0 = j; }
+                else if (v > v1) { v2 = v1; b2 = b1; v1 = v; b1 = j; }
+                else if (v > v2) { v2 = v; b2 = j; }
+            }
             float z = 0.0f;
-            for (int j = 0; j < DF2_TOPK; ++j) z += exp(sc[j] - bv);
-            out_tok[i] = tok[i * DF2_TOPK + uint(bj)];
-            out_prob[i] = 1.0f / z;
+            for (int j = 0; j < DF2_TOPK; ++j) z += exp(sc[j] - v0);
+            const float inv_z = 1.0f / z;
+            out_tok[i]       = tok[i * DF2_TOPK + uint(b0)];
+            out_prob[i]      = inv_z;
+            out_tok[8u + i]  = tok[i * DF2_TOPK + uint(b1)];
+            out_prob[8u + i] = exp(v1 - v0) * inv_z;
+            out_tok[16u + i] = tok[i * DF2_TOPK + uint(b2)];
+            out_prob[16u + i]= exp(v2 - v0) * inv_z;
             prev = out_tok[i];
+            if (i == 0u) {
+                alt_prev = out_tok[8u];
+                out_tok[24u] = alt_prev;
+                out_prob[24u] = out_prob[8u];
+                do_alt = (out_prob[8u] >= 0.04f && a.rows > 1u) ? 1 : 0;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Pass 2: conditioned secondary branch starting from alt2[0] (up to 3 extra tokens)
+    if (do_alt != 0) {
+        if (tid == 0) prev = alt_prev;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint lim = min(a.rows, 4u);
+        for (uint i = 1u; i < lim; ++i) {
+            vp[tid] = df2_bf16f(pred[uint(prev) * a.rank + tid]) * hp[i * a.rank + tid];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(w) * 2; j < int(w) * 2 + 2; ++j) {
+                const int t = tok[i * DF2_TOPK + uint(j)];
+                const uint4 raw = *(device const uint4*)(succ + uint(t) * a.rank + uint(lane) * 8u);
+                const uint u[4] = {raw.x, raw.y, raw.z, raw.w};
+                float acc = 0.0f;
+                for (int e = 0; e < 4; ++e) {
+                    acc = fma(as_type<float>(u[e] << 16), vp[lane * 8u + uint(e * 2)], acc);
+                    acc = fma(as_type<float>(u[e] & 0xffff0000u), vp[lane * 8u + uint(e * 2 + 1)], acc);
+                }
+                acc = simd_sum(acc);
+                if (lane == 0) sc[j] = unary[i * DF2_TOPK + uint(j)] + acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                int bj = 0;
+                float bv = sc[0];
+                for (int j = 1; j < DF2_TOPK; ++j) if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                float z = 0.0f;
+                for (int j = 0; j < DF2_TOPK; ++j) z += exp(sc[j] - bv);
+                out_tok[24u + i]  = tok[i * DF2_TOPK + uint(bj)];
+                out_prob[24u + i] = 1.0f / z;
+                prev = out_tok[24u + i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
 
@@ -666,8 +719,10 @@ kernel void fnx_df2_select_q4(device const float* hp    [[buffer(0)]],
     threadgroup float vp[256];
     threadgroup float sc[DF2_TOPK];
     threadgroup int prev;
+    threadgroup int alt_prev;
+    threadgroup int do_alt;
     const uint rowb = (a.rank / 32u) * 18u;
-    if (tid == 0) prev = anchor[0];
+    if (tid == 0) { prev = anchor[0]; alt_prev = anchor[0]; do_alt = 0; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < a.rows; ++i) {
         vp[tid] = df2_q4_0_val(pred + uint(prev) * rowb, tid) * hp[i * a.rank + tid];
@@ -682,15 +737,60 @@ kernel void fnx_df2_select_q4(device const float* hp    [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
-            int bj = 0;
-            float bv = sc[0];
-            for (int j = 1; j < DF2_TOPK; ++j) if (sc[j] > bv) { bv = sc[j]; bj = j; }
+            int b0 = 0, b1 = 1, b2 = 2;
+            float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY;
+            for (int j = 0; j < DF2_TOPK; ++j) {
+                const float v = sc[j];
+                if (v > v0)      { v2 = v1; b2 = b1; v1 = v0; b1 = b0; v0 = v; b0 = j; }
+                else if (v > v1) { v2 = v1; b2 = b1; v1 = v; b1 = j; }
+                else if (v > v2) { v2 = v; b2 = j; }
+            }
             float z = 0.0f;
-            for (int j = 0; j < DF2_TOPK; ++j) z += exp(sc[j] - bv);
-            out_tok[i] = tok[i * DF2_TOPK + uint(bj)];
-            out_prob[i] = 1.0f / z;
+            for (int j = 0; j < DF2_TOPK; ++j) z += exp(sc[j] - v0);
+            const float inv_z = 1.0f / z;
+            out_tok[i]        = tok[i * DF2_TOPK + uint(b0)];
+            out_prob[i]       = inv_z;
+            out_tok[8u + i]   = tok[i * DF2_TOPK + uint(b1)];
+            out_prob[8u + i]  = exp(v1 - v0) * inv_z;
+            out_tok[16u + i]  = tok[i * DF2_TOPK + uint(b2)];
+            out_prob[16u + i] = exp(v2 - v0) * inv_z;
             prev = out_tok[i];
+            if (i == 0u) {
+                alt_prev = out_tok[8u];
+                out_tok[24u] = alt_prev;
+                out_prob[24u] = out_prob[8u];
+                do_alt = (out_prob[8u] >= 0.04f && a.rows > 1u) ? 1 : 0;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (do_alt != 0) {
+        if (tid == 0) prev = alt_prev;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint lim = min(a.rows, 4u);
+        for (uint i = 1u; i < lim; ++i) {
+            vp[tid] = df2_q4_0_val(pred + uint(prev) * rowb, tid) * hp[i * a.rank + tid];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int j = int(w) * 2; j < int(w) * 2 + 2; ++j) {
+                const int t = tok[i * DF2_TOPK + uint(j)];
+                device const uchar* row = succ + uint(t) * rowb;
+                float acc = 0.0f;
+                for (int e = 0; e < 8; ++e) acc = fma(df2_q4_0_val(row, lane * 8u + uint(e)), vp[lane * 8u + uint(e)], acc);
+                acc = simd_sum(acc);
+                if (lane == 0) sc[j] = unary[i * DF2_TOPK + uint(j)] + acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                int bj = 0;
+                float bv = sc[0];
+                for (int j = 1; j < DF2_TOPK; ++j) if (sc[j] > bv) { bv = sc[j]; bj = j; }
+                float z = 0.0f;
+                for (int j = 0; j < DF2_TOPK; ++j) z += exp(sc[j] - bv);
+                out_tok[24u + i]  = tok[i * DF2_TOPK + uint(bj)];
+                out_prob[24u + i] = 1.0f / z;
+                prev = out_tok[24u + i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }

@@ -208,8 +208,8 @@ private:
     void parallel_for_io(int count, const std::function<void(int)>& fn);
 
     // PLE host helpers
-    void gather_ple_rows(const int* tokens, int ntok, float* out_emb, int start_t = 0);
-    void commit_ple_history(int n_commit, const int* tokens, id normw_buf = nil);
+    void gather_ple_rows(const int* tokens, int ntok, float* out_emb, int start_t = 0, const int* tree_parent = nullptr);
+    void commit_ple_history(int n_commit, const int* tokens, id normw_buf = nil, const int* node_map = nullptr);
 
     // Streaming arena helpers
     std::vector<ReadTask> plan_layer_experts_resident(int layer, const int* plan_host);
@@ -247,15 +247,29 @@ private:
                                       int32_t ple0, int32_t ple1, bool restored_df2, int df2_floor);
 
     // Native Flash-Next DFlash2 (DF2P) context & draft passes
+    struct Df2DraftOut {
+        int   tok[8]  = {}; // Primary chain
+        float prob[8] = {};
+        int   alt2[8] = {}; // Runner-up at each primary step
+        float p2[8]   = {};
+        int   alt3[8] = {}; // 3rd-best at each primary step
+        float p3[8]   = {};
+        int   b1[8]   = {}; // Conditioned secondary chain starting from alt2[0]
+        float pb1[8]  = {};
+    };
     void df2_context(id taps_buf, uint64_t taps_off, int n, int pos0);
-    void df2_draft(int n_new, int pos0, int anchor_tok, int* out_drafts, float* out_probs,
+    void df2_draft(int n_new, int pos0, int anchor_tok, Df2DraftOut& out,
                    bool overlap_anchor_ple = false);
+    void alloc_tree_scratch();
+    void plan_spec_window(int anchor_token, int cap, int* out_toks, int* out_parent, int& out_M,
+                          bool& out_is_tree, bool& out_used_pld, bool& out_row0_prefetched, SuffixResult& out_sr);
 
-    // Core GPU forward pass for window M = 1..8 tokens
+    // Core GPU forward pass for window M = 1..8 tokens (linear or multi-branch tree when tree_parent != nullptr)
     // commit_n: 0 = verify only (no state commit), M = commit all M tokens
     void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
                     bool head_last_only, int commit_n, bool capture_taps, bool save_gdn_qsa,
-                    StepStats* stats, bool row0_prefetched = false, bool commit_df2_ctx = false);
+                    StepStats* stats, bool row0_prefetched = false, bool commit_df2_ctx = false,
+                    const int* tree_parent = nullptr);
     // Fast chunked prefill pass for PF = 9..512 tokens (Metal 4 MPP GEMM + grouped MoE prefill)
     void alloc_prefill_scratch(int need_ntok);
     void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax,
@@ -438,10 +452,23 @@ private:
     id buf_taps_ = nil;            // shared float[MAX_WIN * 5 * 2560]
     int tap_slot_[64] = {};        // layer -> tap index 0..4, or -1
     int pend_fold_n_ = 0;          // pending GDN prefix-fold tokens from previous speculative verify
+    uint32_t pend_fold_map_ = 0x76543210u; // packed 4-bit winning node indices for tree GDN fold
+    int pend_qsa_n_ = 0;           // pending QSA tree KV compact + indexer commit count
+    int pend_qsa_old_pos_ = 0;     // old_pos of pending QSA tree commit
+    uint32_t pend_qsa_map_ = 0x76543210u;  // packed 4-bit winning node indices for QSA tree commit
+    id buf_gdn_fork_st_ = nil;     // lazy 4-slot single-layer GDN fork state (~6.0 MiB BF16)
+    id buf_gdn_fork_hst_ = nil;    // lazy 4-slot per-TG GDN conv history (~0.88 MiB)
+    id buf_qsa_tree_pooled_ = nil; // lazy 4 KB per-node sparse QSA tree pooled keys
     int df2_pend_taps_ = 0;        // pending un-fed DFlash2 tap rows in buf_taps_[0..n-1]
     int df2_pend_pos0_ = 0;        // starting position of df2_pend_taps_
     id residency_set_ = nil;       // optional macOS 15+ id<MTLResidencySet> for zero-copy mmap & runtime buffers
-    float df2_conf_ = 0.50f;       // cumulative probability cutoff for DFlash2 draft window (MOMETAL_FNX_DF2_CONF)
+    float df2_conf_ = 0.50f;       // cumulative probability cutoff when MOMETAL_FNX_DF2_CONF is explicitly set
+    bool df2_conf_override_ = false;
+    bool tree_enabled_ = true;     // BTV tree DFlash2 & multi-branch PLD verify (opt-out MOMETAL_FNX_NO_TREE=1)
+    double verify_ema_ms_[9] = {0.0, 29.0, 40.6, 50.3, 57.0, 68.5, 76.5, 82.0, 88.0};
+    double draft_ema_ms_ = 4.5;
+    double df2_cal_scale_ = 1.00;  // online empirical acceptance/predicted calibration around positional curve
+    double last_pred_eacc_ = 0.0;  // predicted E[acc] of last DFlash2 round for online calibration update
 
     // Parallel NVMe I/O thread pool
     std::vector<std::thread> io_workers_;
