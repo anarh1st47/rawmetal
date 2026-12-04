@@ -457,20 +457,27 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     ctx_.load_shader_file("unified_attn", shader_dir + "/unified_attn.metal");
     ctx_.load_shader_file("qwen38", shader_dir + "/qwen38.metal");
 
+    is_apple7_ = (ctx_.gpu_tier() == GpuTier::APPLE7);
+    const bool is_apple7 = is_apple7_;
+
     auto pso_q4_a16 = [&](const std::string& fn, bool is_swiglu = false) -> id {
         PipelineHints h = is_swiglu ? PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true)
                                     : PipelineHints::q4_weights(/*tg_mult32=*/true);
-        return ctx_.pipeline_u32_constants("common", fn, fn + "_a16", {}, {{30u, true}}, h);
+        std::vector<std::pair<uint32_t, bool>> bc = {{30u, true}};
+        if (is_apple7) bc.push_back({8u, true});
+        return ctx_.pipeline_u32_constants("common", fn, fn + "_a16", {}, bc, h);
     };
     auto make_mma_q4 = [&](uint32_t nb, bool f16x, bool sk, bool a16) -> id {
         std::vector<std::pair<uint32_t, bool>> bc = {{0u, f16x}, {1u, sk}};
         if (a16) bc.push_back({30u, true});
+        if (is_apple7 && nb == 1u) bc.push_back({8u, true});
         PipelineHints h = PipelineHints::q4_weights(/*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", "mma_qmm_q4_g64_unified", "", {{2u, nb}}, bc, h);
     };
     auto make_mma_swiglu = [&](uint32_t nb, bool a16) -> id {
         std::vector<std::pair<uint32_t, bool>> bc;
         if (a16) bc.push_back({30u, true});
+        if (is_apple7 && nb == 1u) bc.push_back({8u, true});
         PipelineHints h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", "mma_qmm_q4_g64_swiglu_f16_unified", "", {{2u, nb}}, bc, h);
     };
@@ -479,16 +486,21 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         std::vector<std::pair<uint32_t, uint32_t>> uc;
         if (mr > 1u) uc.push_back({7u, mr});
         if (a16) bc.push_back({30u, true});
+        if (is_apple7 && a16) bc.push_back({8u, true});
         PipelineHints h = PipelineHints::q4_weights(/*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_f16x_unified", "", uc, bc, h);
     };
-    auto make_qmv_swiglu_mr = [&](uint32_t mr) -> id {
+    auto make_qmv_swiglu_mr = [&](uint32_t mr, bool a16 = false) -> id {
+        std::vector<std::pair<uint32_t, bool>> bc;
+        if (a16) bc.push_back({30u, true});
+        if (is_apple7 && a16) bc.push_back({8u, true});
         PipelineHints h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true);
-        return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_swiglu_f16x", "", {{7u, mr}}, {}, h);
+        return ctx_.pipeline_u32_constants("common", "qmv_q4_g64_swiglu_f16x", "", {{7u, mr}}, bc, h);
     };
     auto make_lmh_max = [&](const std::string& fn, bool indexed, bool a16) -> id {
         std::vector<std::pair<uint32_t, bool>> bc = {{5u, indexed}};
         if (a16) bc.push_back({30u, true});
+        if (is_apple7 && (a16 || fn == "mma_qmm8_lmhead_max_f16x_unified")) bc.push_back({8u, true});
         PipelineHints h = PipelineHints::q4_weights(/*tg_mult32=*/true);
         return ctx_.pipeline_u32_constants("common", fn, "", {}, bc, h);
     };
@@ -1167,8 +1179,12 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_df_conv_fin_norm_f16_         = ctx_.pipeline("dflash", "dflash_conv_finish_add_rmsnorm_f16");
             pso_df_sk_reduce_conv_fin_norm_f16_ = ctx_.pipeline("dflash", "dflash_sk_reduce_conv_fin_norm_f16");
             pso_df_kp_conv_prep_              = ctx_.pipeline("dflash", "dflash_kernel_proj_conv_prep_f16");
-            pso_df_qkv_fused_                 = ctx_.pipeline("dflash", "dflash_qkv_fused_q4_f16x");
-            pso_df_oproj_conv_fin_add_        = ctx_.pipeline("dflash", "dflash_o_proj_conv_fin_add_f16x");
+            auto make_df_mma8 = [&](const std::string& fn) -> id {
+                if (!is_apple7) return ctx_.pipeline("dflash", fn);
+                return ctx_.pipeline_u32_constants("dflash", fn, "", {}, {{8u, true}});
+            };
+            pso_df_qkv_fused_                 = make_df_mma8("dflash_qkv_fused_q4_f16x");
+            pso_df_oproj_conv_fin_add_        = make_df_mma8("dflash_o_proj_conv_fin_add_f16x");
             pso_df_sk_conv_fin_add_p1_        = ctx_.pipeline("dflash", "dflash_sk_reduce_conv_fin_add_p1");
             pso_df_sk_reduce_sq_p1_           = ctx_.pipeline("dflash", "dflash_sk_reduce_sq_p1");
             pso_df_rmsnorm_apply_f16_         = ctx_.pipeline("dflash", "dflash_rmsnorm_apply_f16");
@@ -1186,7 +1202,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             }
             pso_df_topk16_p2_          = ctx_.pipeline("dflash", "dflash_lmhead_topk16_p2");
             pso_df_lmhead_q4_          = ctx_.pipeline("dflash", "dflash_lmhead_q4_f16x");
-            pso_df_lmhead_q4_topk16_p1_ = ctx_.pipeline("dflash", "dflash_lmhead_q4_topk16_p1");
+            pso_df_lmhead_q4_topk16_p1_ = make_df_mma8("dflash_lmhead_q4_topk16_p1");
             pso_df_topk16_p1_idx_      = ctx_.pipeline("dflash", "dflash_lmhead_topk16_p1_indexed");
             pso_df_cand_select_        = ctx_.pipeline("dflash", "dflash_candidate_select");
             pso_df_capture_hidden_     = ctx_.pipeline("dflash", "dflash_capture_hidden");
@@ -1494,8 +1510,16 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_qmv_q4_f16x_a16_      = make_qmv_f16x(false, true);
             pso_qmv_q4_f16x_sk_a16_   = make_qmv_f16x(true,  true);
         }
-        // Multi-row QMV uses alignment-agnostic q4_load_u32x4 / q4_load_u16 (works at any safetensors byte offset!)
-        if (need_q4_base || need_q4_a16) {
+        // Multi-row QMV:
+        //   - Apple8+: alignment-agnostic MR=2,3 linear & MR=2,3,4 SwiGLU.
+        //   - Apple7 (M1): MR=2 lean TN=2 aligned-uint4 QMV (267 GB/s SwiGLU, 209 GB/s down_proj!),
+        //     while MR=3,4 stay disabled so M=3..8 use zero-spill KS=8 streaming-t AMX (1.6x-2.4x faster!).
+        if (is_apple7) {
+            if (need_q4_a16) {
+                pso_qmv_q4_f16x_mr_[0]    = make_qmv_f16x(false, true, 2u);
+                pso_qmv_q4_f16x_sk_mr_[0] = make_qmv_f16x(true,  true, 2u);
+            }
+        } else if (need_q4_base || need_q4_a16) {
             pso_qmv_q4_f16x_mr_[0]    = make_qmv_f16x(false, false, 2u);
             pso_qmv_q4_f16x_mr_[1]    = make_qmv_f16x(false, false, 3u);
             pso_qmv_q4_f16x_sk_mr_[0] = make_qmv_f16x(true,  false, 2u);
@@ -1507,7 +1531,11 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         if (need_sw8_a16) {
             pso_mma_qmm8_swiglu_f16_a16_ = make_mma_swiglu(1u, true);
         }
-        if (need_sw8_base || need_sw8_a16) {
+        if (is_apple7) {
+            if (need_sw8_a16) {
+                pso_qmv_q4_swiglu_f16x_mr_[0] = make_qmv_swiglu_mr(2u, true);
+            }
+        } else if (need_sw8_base || need_sw8_a16) {
             pso_qmv_q4_swiglu_f16x_mr_[0] = make_qmv_swiglu_mr(2u);
             pso_qmv_q4_swiglu_f16x_mr_[1] = make_qmv_swiglu_mr(3u);
             pso_qmv_q4_swiglu_f16x_mr_[2] = make_qmv_swiglu_mr(4u);
@@ -3078,7 +3106,9 @@ void Qwen38Model::encode_qmm_q4_f16x(
     if (M <= 8u) {
         const bool use_qmv_mr = (M == 2u || M == 3u) &&
                                 ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
+                                (!is_apple7_ || a16) &&
                                 (pso_qmv_q4_f16x_mr_[M - 2u] != nil);
+        const uint32_t mr_rows_per_tg = (is_apple7_ && M == 2u) ? 8u : 16u;
         if (w.out_dim == static_cast<uint32_t>(hidden_size_) && w.in_dim >= 6144u) {
             if (use_qmv_mr && pso_qmv_q4_f16x_sk_mr_[M - 2u] != nil) {
                 uint32_t sk = (w.in_dim >= 12288u) ? 4u : 2u;
@@ -3090,7 +3120,7 @@ void Qwen38Model::encode_qmm_q4_f16x(
                 [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
                 [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
                 [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), 1, sk)
+                [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, mr_rows_per_tg), 1, sk)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -3133,7 +3163,7 @@ void Qwen38Model::encode_qmm_q4_f16x(
             [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
             [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:4];
             [enc setBytes:&p length:sizeof(p) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, mr_rows_per_tg), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
@@ -3294,7 +3324,9 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
     const bool a16 = q4_is_aligned16(w);
     const bool use_qmv_mr = (M == 2u || M == 3u) &&
                             ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
+                            (!is_apple7_ || a16) &&
                             (pso_qmv_q4_f16x_sk_mr_[M - 2u] != nil);
+    const uint32_t mr_rows_per_tg = (is_apple7_ && M == 2u) ? 8u : 16u;
     uint32_t sk = (M == 1u) ? 2u : ((w.in_dim >= 12288u) ? 4u : 2u);
     QmmSkParams sp{M, w.out_dim, w.in_dim, 1u, sk};
     if (M == 1u) {
@@ -3315,7 +3347,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_norm(
         [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
         [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), 1, sk)
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, mr_rows_per_tg), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_mma_qmm8_f16x_sk_a16_ : pso_mma_qmm8_f16x_sk_)];
@@ -3340,7 +3372,9 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
     const bool a16 = q4_is_aligned16(w);
     const bool use_qmv_mr = (M == 2u || M == 3u) &&
                             ((w.in_dim & 63u) == 0u) && ((x_off & 15u) == 0u) &&
+                            (!is_apple7_ || a16) &&
                             (pso_qmv_q4_f16x_sk_mr_[M - 2u] != nil);
+    const uint32_t mr_rows_per_tg = (is_apple7_ && M == 2u) ? 8u : 16u;
     uint32_t sk = (M == 1u) ? 2u : ((w.in_dim >= 12288u) ? 4u : 2u);
     QmmSkParams sp{M, w.out_dim, w.in_dim, 1u, sk};
     if (M == 1u) {
@@ -3361,7 +3395,7 @@ void Qwen38Model::encode_qmm_q4_f16x_and_dual_norm(
         [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_sk_part_ offset:0 atIndex:4];
         [enc setBytes:&sp length:sizeof(QmmSkParams) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, 16u), 1, sk)
+        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(w.out_dim, mr_rows_per_tg), 1, sk)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         [enc setComputePipelineState:(id<MTLComputePipelineState>)(a16 ? pso_mma_qmm8_f16x_sk_a16_ : pso_mma_qmm8_f16x_sk_)];
@@ -3686,9 +3720,10 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
         QmmParams qp{M, lw.gate_proj.out_dim, lw.gate_proj.in_dim, 0u};
         const bool use_sw_mr = (M >= 2u && M <= 4u) &&
                                ((lw.gate_proj.in_dim & 63u) == 0u) &&
+                               (!is_apple7_ || sw_a16) &&
                                (pso_qmv_q4_swiglu_f16x_mr_[M - 2u] != nil);
         if (use_sw_mr) {
-            const uint32_t rows_per_tg = (M == 4u) ? 8u : 4u;
+            const uint32_t rows_per_tg = (M == 4u || (is_apple7_ && M == 2u)) ? 8u : 4u;
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_swiglu_f16x_mr_[M - 2u]];
             [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.w.buffer offset:lw.gate_proj.w.offset atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.s.buffer offset:lw.gate_proj.s.offset atIndex:1];

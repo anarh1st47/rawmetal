@@ -526,6 +526,7 @@ private:
     id buf_argmax_out_ = nil;
 
     // Cached pipelines
+    bool is_apple7_ = false;
     id pso_embed_ = nil;
     id pso_qmm_q4_ = nil;
     id pso_mma_qmm8_ = nil;
