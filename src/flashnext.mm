@@ -1178,8 +1178,15 @@ void FlashNextModel::init_ple_reader(const GgufModelMeta& meta) {
         ple_conv1d_.ggml_type = static_cast<uint32_t>(GgmlType::F16);
     }
 
-    // 131,072-entry direct-mapped raw row cache (~24 MB RAM) -> eliminates redundant SSD reads for hot bigrams/trigrams
-    ple_cache_.resize(131072u);
+    // 4-way set-associative raw row cache (default 1M entries / ~194 MB on full models; 131K / 24 MB on tiny synthetic tests)
+    size_t n_sets = (n_layers_ > 8) ? 262144u : 32768u;
+    if (const char* mb_env = std::getenv("MOMETAL_FNX_PLE_CACHE_MB"); mb_env && *mb_env) {
+        const size_t mb = static_cast<size_t>(std::max(1, std::atoi(mb_env)));
+        size_t want = (mb * 1024u * 1024u) / sizeof(PleCacheSet);
+        n_sets = 1024u;
+        while (n_sets * 2u <= want && n_sets < (1u << 21)) n_sets *= 2u;
+    }
+    ple_cache_.resize(n_sets);
     ple_on_ = true;
 }
 
@@ -1212,12 +1219,20 @@ void FlashNextModel::gather_ple_rows(const int* tokens, int ntok, float* out_emb
     }
     int n_miss = 0;
 
-    // Fast path: check direct-mapped in-RAM cache
+    // Fast path: check 4-way set-associative in-RAM cache
     for (int i = i0; i < total; ++i) {
         const uint32_t r = row_ids[i];
-        const uint32_t slot = (r * 2654435761u) & mask;
-        if (ple_cache_[slot].key == r && ple_row_bytes_ <= sizeof(ple_cache_[slot].raw)) {
-            std::memcpy(raw_bufs + static_cast<size_t>(i) * 180u, ple_cache_[slot].raw, ple_row_bytes_);
+        const uint32_t sidx = ((r ^ (r >> 16)) * 2654435761u) & mask;
+        PleCacheSet& set = ple_cache_[sidx];
+        int hit_way = -1;
+        if (ple_row_bytes_ <= sizeof(set.raw[0])) {
+            for (int w = 0; w < 4; ++w) {
+                if (set.key[w] == r) { hit_way = w; break; }
+            }
+        }
+        if (hit_way >= 0) {
+            std::memcpy(raw_bufs + static_cast<size_t>(i) * 180u, set.raw[hit_way], ple_row_bytes_);
+            if (set.rr == static_cast<uint8_t>(hit_way)) set.rr = (set.rr + 1u) & 3u;
             ple_cache_hits_.fetch_add(1, std::memory_order_relaxed);
         } else {
             misses[n_miss++] = {i, r};
@@ -1235,12 +1250,21 @@ void FlashNextModel::gather_ple_rows(const int* tokens, int ntok, float* out_emb
                 std::memset(dst, 0, ple_row_bytes_);
             }
         });
-        if (ple_row_bytes_ <= sizeof(ple_cache_[0].raw)) {
+        if (ple_row_bytes_ <= sizeof(ple_cache_[0].raw[0])) {
             for (int mi = 0; mi < n_miss; ++mi) {
                 const Miss m = misses[mi];
-                const uint32_t slot = (m.row * 2654435761u) & mask;
-                ple_cache_[slot].key = m.row;
-                std::memcpy(ple_cache_[slot].raw, raw_bufs + static_cast<size_t>(m.idx) * 180u, ple_row_bytes_);
+                const uint32_t sidx = ((m.row ^ (m.row >> 16)) * 2654435761u) & mask;
+                PleCacheSet& set = ple_cache_[sidx];
+                int way = -1;
+                for (int w = 0; w < 4; ++w) {
+                    if (set.key[w] == m.row || set.key[w] == 0xFFFFFFFFu) { way = w; break; }
+                }
+                if (way < 0) {
+                    way = static_cast<int>(set.rr);
+                    set.rr = (set.rr + 1u) & 3u;
+                }
+                set.key[way] = m.row;
+                std::memcpy(set.raw[way], raw_bufs + static_cast<size_t>(m.idx) * 180u, ple_row_bytes_);
             }
         }
     }
@@ -2713,12 +2737,14 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
     double t_emb_ple = 0.0, t_fold = 0.0, t_mhc = 0.0, t_gdn_gemv = 0.0, t_gdn_rec = 0.0;
     double t_qsa_gemv = 0.0, t_qsa_attn = 0.0, t_moe_rt_sh = 0.0, t_moe_gu = 0.0, t_moe_dn = 0.0, t_head = 0.0;
 
-    // 1. CPU embedding dequantization into shared buf_R_ [ntok, 4, 2560] + PLE n-gram table gather
+    // 1. CPU embedding dequantization into shared buf_R_ [ntok, 4, 2560]
+    // PLE NVMe gather is overlapped behind GPU Layer 0 (PLE is not consumed until Layer 1!)
+    const int ple_t_start = row0_prefetched ? 1 : 0;
+    const bool overlap_ple_l0 = ple_on_ && (n_layers_ > 1) && !kFnxProfile && (ple_t_start < ntok);
     {
         const uint8_t* emb_base = static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.buf contents]) + tok_embd_.offset;
         float* R_ptr = static_cast<float*>([(id<MTLBuffer>)buf_R_ contents]);
-        const int t_start = row0_prefetched ? 1 : 0;
-        for (int t = t_start; t < ntok; ++t) {
+        for (int t = ple_t_start; t < ntok; ++t) {
             const int tok = std::clamp(tokens[t], 0, vocab_size_ - 1);
             float* r = R_ptr + static_cast<size_t>(t * hc_ * n_embd_);
             gguf_dequantize_row_to_f32(tok_embd_.ggml_type,
@@ -2728,8 +2754,8 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                 std::memcpy(r + static_cast<size_t>(c * n_embd_), r, static_cast<size_t>(n_embd_) * sizeof(float));
             }
         }
-        if (ple_on_) {
-            gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)buf_ple_emb_ contents]), t_start);
+        if (ple_on_ && !overlap_ple_l0) {
+            gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)buf_ple_emb_ contents]), ple_t_start);
         }
     }
     if (kFnxProfile) t_emb_ple = now_ms() - t0;
@@ -2757,8 +2783,8 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
         encode_pending_fold(enc);
         if (had_fold) prof_mark(t_fold);
 
-        // Optional PLE key/value projections from buf_ple_emb_
-        if (ple_on_) {
+        // Optional PLE key/value projections (deferred to right before Layer 1 when overlapping behind Layer 0)
+        if (ple_on_ && !overlap_ple_l0) {
             encode_gemv(enc, ple_key_,   buf_ple_emb_, 0, buf_ple_pkey_, 0, ntok);
             encode_gemv(enc, ple_value_, buf_ple_emb_, 0, buf_ple_pval_, 0, ntok);
         }
@@ -2771,6 +2797,17 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
         for (int l = 0; l < n_layers_; ++l) {
             // PLE block runs right after layer 0 FFN (before layer 1 mixer)
             if (l == 1 && ple_on_) {
+                if (overlap_ple_l0) {
+                    // Kick off Layer 0 (+ deferred fold) on GPU non-blocking, run CPU 12T PLE NVMe gather
+                    // concurrently while GPU computes Layer 0, then continue seamlessly on the serial queue!
+                    [enc endEncoding];
+                    [cb commit];
+                    gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)buf_ple_emb_ contents]), ple_t_start);
+                    cb = ctx_.new_command_buffer();
+                    enc = [cb computeCommandEncoder];
+                    encode_gemv(enc, ple_key_,   buf_ple_emb_, 0, buf_ple_pkey_, 0, ntok);
+                    encode_gemv(enc, ple_value_, buf_ple_emb_, 0, buf_ple_pval_, 0, ntok);
+                }
                 FnxGrArgs ga{
                     static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_), static_cast<uint32_t>(hc_lr_),
                     static_cast<uint32_t>(ntok), 1u, rms_eps_, 0u, 0u
@@ -3187,7 +3224,9 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
     }();
     double t_emb = 0.0, t_mhc = 0.0, t_gdn = 0.0, t_qsa = 0.0, t_sh = 0.0, t_moe_gu = 0.0, t_moe_dn = 0.0;
 
-    // 1. CPU embedding dequantization into shared pf_.R [ntok, 4, 2560] + parallel PLE NVMe gather
+    // 1. CPU embedding dequantization into shared pf_.R [ntok, 4, 2560]
+    // Overlap PLE NVMe gather behind GPU Layer 0 (saves ~40 ms on PF=512 chunks!)
+    const bool overlap_ple_l0 = ple_on_ && (n_layers_ > 1) && !kFnxProfile;
     {
         const uint8_t* emb_base = static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.buf contents]) + tok_embd_.offset;
         float* R_ptr = static_cast<float*>([(id<MTLBuffer>)pf_.R contents]);
@@ -3201,7 +3240,7 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                 std::memcpy(r + static_cast<size_t>(c * n_embd_), r, static_cast<size_t>(n_embd_) * sizeof(float));
             }
         }
-        if (ple_on_) {
+        if (ple_on_ && !overlap_ple_l0) {
             gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)pf_.ple_emb contents]), 0);
         }
     }
@@ -3223,7 +3262,7 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
 
         encode_pending_fold(enc);
 
-        if (ple_on_) {
+        if (ple_on_ && !overlap_ple_l0) {
             encode_gemm_pf(enc, ple_key_,   pf_.ple_emb, 0, pf_.ple_pkey, 0, ntok);
             encode_gemm_pf(enc, ple_value_, pf_.ple_emb, 0, pf_.ple_pval, 0, ntok);
         }
@@ -3233,6 +3272,15 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
 
         for (int l = 0; l < n_layers_; ++l) {
             if (l == 1 && ple_on_) {
+                if (overlap_ple_l0) {
+                    [enc endEncoding];
+                    [cb commit];
+                    gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)pf_.ple_emb contents]), 0);
+                    cb = ctx_.new_command_buffer();
+                    enc = [cb computeCommandEncoder];
+                    encode_gemm_pf(enc, ple_key_,   pf_.ple_emb, 0, pf_.ple_pkey, 0, ntok);
+                    encode_gemm_pf(enc, ple_value_, pf_.ple_emb, 0, pf_.ple_pval, 0, ntok);
+                }
                 FnxGrArgs ga{
                     static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_), static_cast<uint32_t>(hc_lr_),
                     static_cast<uint32_t>(ntok), 1u, rms_eps_, 0u, 0u

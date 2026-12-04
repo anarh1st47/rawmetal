@@ -183,10 +183,11 @@ private:
         size_t len = 0;
     };
 
-    // PLE table (shard 2) with F_NOCACHE direct pread + direct-mapped in-RAM cache
-    struct PleCacheEntry {
-        uint32_t key = 0xFFFFFFFFu;
-        uint8_t raw[180]; // up to Q8_0 (170B) / IQ4_NL (90B)
+    // PLE table (shard 2) with F_NOCACHE direct pread + 4-way set-associative in-RAM cache
+    struct PleCacheSet {
+        uint32_t key[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        uint8_t  raw[4][180]; // up to Q8_0 (170B) / IQ4_NL (90B)
+        uint8_t  rr = 0;
     };
 
     void load_weights_resident(const GgufModelMeta& meta);
@@ -339,7 +340,7 @@ private:
     int32_t ple_prev_[2] = {-1, -1}; // oldest first
     TensorRef ple_key_, ple_value_, ple_norm_key_, ple_norm_query_, ple_norm_conv_, ple_conv1d_;
     id ple_conv1d_f16_buf_ = nil; // if converted from F32/BF16
-    std::vector<PleCacheEntry> ple_cache_;
+    std::vector<PleCacheSet> ple_cache_;
     std::atomic<uint64_t> ple_cache_hits_{0};
     std::atomic<uint64_t> ple_cache_misses_{0};
 
