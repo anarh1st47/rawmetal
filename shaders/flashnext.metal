@@ -307,10 +307,12 @@ template <> struct FnxDec<FNX_Q8_0> {
         #pragma unroll
         for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
-            const float4 q = float4(as_type<char4>(w32));
-            xa.acc4(q, k0 + uint(4 * j), ua);
+        for (int j = 0; j < 4; ++j) {
+            const ushort4 v = ushort4(*(device const packed_ushort4*)(p + 4 * j));
+            const uint w0 = uint(v.x) | (uint(v.y) << 16);
+            const uint w1 = uint(v.z) | (uint(v.w) << 16);
+            xa.acc4(float4(as_type<char4>(w0)), k0 + uint(8 * j),      ua);
+            xa.acc4(float4(as_type<char4>(w1)), k0 + uint(8 * j + 4),  ua);
         }
         #pragma unroll
         for (int t = 0; t < NT; ++t) acc[t] = fma(d, ua[t], acc[t]);
@@ -1397,22 +1399,120 @@ kernel void fnx_gr_down_mma_bf16(device const uchar* w_down   [[buffer(0)]],
     }
 }
 
+// gr_down Q8_0 batched (M=2..8) using ZERO-BARRIER Apple7 hardware simdgroup_half8x8 -> float8x8 MMA!
+// Each loop iteration b=0..nin/32-1 aligns 1:1 to one 32-element Q8_0 block (1.88x less weight DRAM than BF16!).
+// w_down is Q8_0; w_inject (only 4 rows = 80 KB) stays native BF16.
+template <int NT>
+kernel void fnx_gr_down_mma_q8(device const uchar* w_down   [[buffer(0)]],
+                               device const uchar* w_inject [[buffer(1)]],
+                               device const half* xnh       [[buffer(2)]],
+                               device float* lo             [[buffer(3)]],
+                               device float* inject         [[buffer(4)]],
+                               constant FnxGrArgs& a        [[buffer(5)]],
+                               uint3 tg    [[threadgroup_position_in_grid]],
+                               ushort sgi  [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int SG = 8;
+    threadgroup float part[SG][2][32];
+    const uint nrows = a.hc_lr + (a.has_inj ? a.hc : 0u);
+    const uint row0 = tg.x * 8u;
+    if (row0 >= nrows) return;
+    const uint nin = a.hc * a.n_embd;
+    const uint nb = nin / 32u;
+    const uint b0 = nb * uint(sgi) / uint(SG);
+    const uint b1 = nb * (uint(sgi) + 1u) / uint(SG);
+
+    const uint qid = uint(lane) >> 2;
+    const uint fm = (qid & 4u) + ((uint(lane) >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (uint(lane) & 1u) * 2u;
+
+    const uint row = row0 + fm;
+    const bool valid = (row < nrows);
+    const bool is_dn = (row < a.hc_lr);
+    const ulong rb_dn = ulong(nb) * 34ul;
+    device const uchar* dn_row = (valid && is_dn) ? (w_down + ulong(row) * rb_dn) : w_down;
+    device const ushort* inj_wp = (valid && !is_dn)
+        ? ((device const ushort*)(w_inject + ulong(row - a.hc_lr) * ulong(nin) * 2ul) + fn)
+        : (device const ushort*)w_inject;
+
+    simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint b = b0; b < b1; ++b) {
+        const uint k0 = b * 32u;
+        simdgroup_half8x8 B0, B1, B2, B3;
+        simdgroup_load(B0, xnh + k0 + 0u,  nin, ulong2(0, 0), true);
+        simdgroup_load(B1, xnh + k0 + 8u,  nin, ulong2(0, 0), true);
+        simdgroup_load(B2, xnh + k0 + 16u, nin, ulong2(0, 0), true);
+        simdgroup_load(B3, xnh + k0 + 24u, nin, ulong2(0, 0), true);
+
+        simdgroup_half8x8 A0, A1, A2, A3;
+        if (is_dn) {
+            device const uchar* blk = dn_row + ulong(b) * 34ul;
+            const half d = *(device const half*)blk;
+            device const uchar* qs = blk + 2u + fn;
+            const ushort p0 = *(device const ushort*)(qs + 0u);
+            const ushort p1 = *(device const ushort*)(qs + 8u);
+            const ushort p2 = *(device const ushort*)(qs + 16u);
+            const ushort p3 = *(device const ushort*)(qs + 24u);
+            A0.thread_elements()[0] = half(char(p0 & 0xFFu)) * d; A0.thread_elements()[1] = half(char(p0 >> 8)) * d;
+            A1.thread_elements()[0] = half(char(p1 & 0xFFu)) * d; A1.thread_elements()[1] = half(char(p1 >> 8)) * d;
+            A2.thread_elements()[0] = half(char(p2 & 0xFFu)) * d; A2.thread_elements()[1] = half(char(p2 >> 8)) * d;
+            A3.thread_elements()[0] = half(char(p3 & 0xFFu)) * d; A3.thread_elements()[1] = half(char(p3 >> 8)) * d;
+        } else {
+            const uint u0 = *(device const uint*)(inj_wp + k0 + 0u);
+            const uint u1 = *(device const uint*)(inj_wp + k0 + 8u);
+            const uint u2 = *(device const uint*)(inj_wp + k0 + 16u);
+            const uint u3 = *(device const uint*)(inj_wp + k0 + 24u);
+            A0.thread_elements()[0] = half(as_type<float>(u0 << 16)); A0.thread_elements()[1] = half(as_type<float>(u0 & 0xffff0000u));
+            A1.thread_elements()[0] = half(as_type<float>(u1 << 16)); A1.thread_elements()[1] = half(as_type<float>(u1 & 0xffff0000u));
+            A2.thread_elements()[0] = half(as_type<float>(u2 << 16)); A2.thread_elements()[1] = half(as_type<float>(u2 & 0xffff0000u));
+            A3.thread_elements()[0] = half(as_type<float>(u3 << 16)); A3.thread_elements()[1] = half(as_type<float>(u3 & 0xffff0000u));
+        }
+
+        simdgroup_multiply_accumulate(C, A0, B0, C);
+        simdgroup_multiply_accumulate(C, A1, B1, C);
+        simdgroup_multiply_accumulate(C, A2, B2, C);
+        simdgroup_multiply_accumulate(C, A3, B3, C);
+    }
+
+    part[sgi][0][lane] = C.thread_elements()[0];
+    part[sgi][1][lane] = C.thread_elements()[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgi == 0 && valid) {
+        float t0 = 0.0f, t1 = 0.0f;
+        for (int g = 0; g < SG; ++g) { t0 += part[g][0][lane]; t1 += part[g][1][lane]; }
+        if (fn < a.n_tok) {
+            if (is_dn) { const float z = t0 / float(a.hc); lo[ulong(fn) * a.hc_lr + row] = z / (1.0f + exp(-z)); }
+            else       { inject[ulong(fn) * a.hc + (row - a.hc_lr)] = t0; }
+        }
+        if (fn + 1u < a.n_tok) {
+            if (is_dn) { const float z = t1 / float(a.hc); lo[ulong(fn + 1u) * a.hc_lr + row] = z / (1.0f + exp(-z)); }
+            else       { inject[ulong(fn + 1u) * a.hc + (row - a.hc_lr)] = t1; }
+        }
+    }
+}
+
 template [[host_name("fnx_gr_down1_bf16")]] kernel decltype(fnx_gr_down1_t<FNX_BF16, FNX_BF16>)        fnx_gr_down1_t<FNX_BF16, FNX_BF16>;
 template [[host_name("fnx_gr_down1_q8")]]   kernel decltype(fnx_gr_down1_t<FNX_Q8_0, FNX_BF16>)        fnx_gr_down1_t<FNX_Q8_0, FNX_BF16>;
 template [[host_name("fnx_gr_down1_q8q8")]] kernel decltype(fnx_gr_down1_t<FNX_Q8_0, FNX_Q8_0>)        fnx_gr_down1_t<FNX_Q8_0, FNX_Q8_0>;
 template [[host_name("fnx_gr_down4_bf16")]] kernel decltype(fnx_gr_down_mma_bf16<4>)                   fnx_gr_down_mma_bf16<4>;
-template [[host_name("fnx_gr_down4_q8")]]   kernel decltype(fnx_gr_down_batched_t<FNX_Q8_0, FNX_BF16, 4>) fnx_gr_down_batched_t<FNX_Q8_0, FNX_BF16, 4>;
+template [[host_name("fnx_gr_down4_q8")]]   kernel decltype(fnx_gr_down_mma_q8<4>)                     fnx_gr_down_mma_q8<4>;
 template [[host_name("fnx_gr_down4_q8q8")]] kernel decltype(fnx_gr_down_batched_t<FNX_Q8_0, FNX_Q8_0, 4>) fnx_gr_down_batched_t<FNX_Q8_0, FNX_Q8_0, 4>;
 template [[host_name("fnx_gr_down8_bf16")]] kernel decltype(fnx_gr_down_mma_bf16<8>)                   fnx_gr_down_mma_bf16<8>;
-template [[host_name("fnx_gr_down8_q8")]]   kernel decltype(fnx_gr_down_batched_t<FNX_Q8_0, FNX_BF16, 8>) fnx_gr_down_batched_t<FNX_Q8_0, FNX_BF16, 8>;
+template [[host_name("fnx_gr_down8_q8")]]   kernel decltype(fnx_gr_down_mma_q8<8>)                     fnx_gr_down_mma_q8<8>;
 template [[host_name("fnx_gr_down8_q8q8")]] kernel decltype(fnx_gr_down_batched_t<FNX_Q8_0, FNX_Q8_0, 8>) fnx_gr_down_batched_t<FNX_Q8_0, FNX_Q8_0, 8>;
 
-template [[host_name("fnx_gr_up1_bf16")]]   kernel decltype(fnx_gr_up_nt_t<FNX_BF16, 1>) fnx_gr_up_nt_t<FNX_BF16, 1>;
-template [[host_name("fnx_gr_up1_q8")]]     kernel decltype(fnx_gr_up_nt_t<FNX_Q8_0, 1>) fnx_gr_up_nt_t<FNX_Q8_0, 1>;
-template [[host_name("fnx_gr_up4_bf16")]]   kernel decltype(fnx_gr_up_nt_t<FNX_BF16, 4>) fnx_gr_up_nt_t<FNX_BF16, 4>;
-template [[host_name("fnx_gr_up4_q8")]]     kernel decltype(fnx_gr_up_nt_t<FNX_Q8_0, 4>) fnx_gr_up_nt_t<FNX_Q8_0, 4>;
-template [[host_name("fnx_gr_up8_bf16")]]   kernel decltype(fnx_gr_up_nt_t<FNX_BF16, 8>) fnx_gr_up_nt_t<FNX_BF16, 8>;
-template [[host_name("fnx_gr_up8_q8")]]     kernel decltype(fnx_gr_up_nt_t<FNX_Q8_0, 8>) fnx_gr_up_nt_t<FNX_Q8_0, 8>;
+#define FNX_GR_UP_INST(NT) \
+    template [[host_name("fnx_gr_up" #NT "_bf16")]] kernel decltype(fnx_gr_up_nt_t<FNX_BF16, NT>) fnx_gr_up_nt_t<FNX_BF16, NT>; \
+    template [[host_name("fnx_gr_up" #NT "_q8")]]   kernel decltype(fnx_gr_up_nt_t<FNX_Q8_0, NT>) fnx_gr_up_nt_t<FNX_Q8_0, NT>;
+FNX_GR_UP_INST(1)
+FNX_GR_UP_INST(2)
+FNX_GR_UP_INST(3)
+FNX_GR_UP_INST(4)
+FNX_GR_UP_INST(5)
+FNX_GR_UP_INST(6)
+FNX_GR_UP_INST(7)
+FNX_GR_UP_INST(8)
 
 // =================================================================================================
 // Unified Streaming Quantized GEMV (Apple7 M1 Max Tuned: separate M=1 vs TG-staged M=2..4 & M=5..8!)
@@ -3023,6 +3123,21 @@ kernel void fnx_dq_f16_bf16_flat(device const uint4* W [[buffer(0)]],
     const uint4 v = W[gid];
     Wh[gid * 2u + 0u] = half4(as_type<float4>(uint4(v.x << 16, v.x & 0xFFFF0000u, v.y << 16, v.y & 0xFFFF0000u)));
     Wh[gid * 2u + 1u] = half4(as_type<float4>(uint4(v.z << 16, v.z & 0xFFFF0000u, v.w << 16, v.w & 0xFFFF0000u)));
+}
+
+// Fast coalesced flat 1D Q8_0 -> FP16 dequant (8 threads per 32-elem Q8_0 block -> 100% coalesced half4 stores!)
+kernel void fnx_dq_f16_q8_0_flat(device const uchar* W [[buffer(0)]],
+                                 device half4* Wh      [[buffer(1)]],
+                                 constant uint& n4     [[buffer(2)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    if (gid >= n4) return;
+    const uint blk_id = gid >> 3;
+    const uint sub    = gid & 7u;
+    device const uchar* blk = W + ulong(blk_id) * 34ul;
+    const half d = *(device const half*)blk;
+    device const ushort* qs = (device const ushort*)(blk + 2u + sub * 4u);
+    const uint w = uint(qs[0]) | (uint(qs[1]) << 16);
+    Wh[gid] = half4(as_type<char4>(w)) * d;
 }
 
 // Fast quant -> FP16 row dequantization for Metal 4 MPP matmul2d (reuses all 17 FnxDec::dequant_to_tg!)

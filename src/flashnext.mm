@@ -20,6 +20,9 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace mi {
 
@@ -320,6 +323,51 @@ bool pread_all(int fd, void* dst, size_t len, uint64_t off) {
 
 void quantize_bf16_row_to_q8_0(const uint16_t* bf16_src, uint8_t* q8_dst, uint32_t n_cols) {
     const uint32_t nb = n_cols / 32u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const int32x4_t vmin = vdupq_n_s32(-127);
+    const int32x4_t vmax = vdupq_n_s32(127);
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint16_t* sp = bf16_src + b * 32u;
+        const uint16x8_t u0 = vld1q_u16(sp + 0);
+        const uint16x8_t u1 = vld1q_u16(sp + 8);
+        const uint16x8_t u2 = vld1q_u16(sp + 16);
+        const uint16x8_t u3 = vld1q_u16(sp + 24);
+        const float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u0), 16));
+        const float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u0), 16));
+        const float32x4_t f2 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u1), 16));
+        const float32x4_t f3 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u1), 16));
+        const float32x4_t f4 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u2), 16));
+        const float32x4_t f5 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u2), 16));
+        const float32x4_t f6 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u3), 16));
+        const float32x4_t f7 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u3), 16));
+
+        const float32x4_t m0 = vmaxq_f32(vabsq_f32(f0), vabsq_f32(f1));
+        const float32x4_t m1 = vmaxq_f32(vabsq_f32(f2), vabsq_f32(f3));
+        const float32x4_t m2 = vmaxq_f32(vabsq_f32(f4), vabsq_f32(f5));
+        const float32x4_t m3 = vmaxq_f32(vabsq_f32(f6), vabsq_f32(f7));
+        const float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+
+        const __fp16 dh = static_cast<__fp16>(amax / 127.0f);
+        const float df = static_cast<float>(dh);
+        const float inv = (df > 0.0f) ? (1.0f / df) : 0.0f;
+        uint8_t* out = q8_dst + b * 34u;
+        uint16_t dbits = 0;
+        std::memcpy(&dbits, &dh, 2);
+        std::memcpy(out, &dbits, 2);
+
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        auto q4 = [&](float32x4_t f) -> int16x4_t {
+            const int32x4_t q = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(f, vinv)), vmin), vmax);
+            return vmovn_s32(q);
+        };
+        const int8x16_t lo16 = vcombine_s8(vqmovn_s16(vcombine_s16(q4(f0), q4(f1))),
+                                           vqmovn_s16(vcombine_s16(q4(f2), q4(f3))));
+        const int8x16_t hi16 = vcombine_s8(vqmovn_s16(vcombine_s16(q4(f4), q4(f5))),
+                                           vqmovn_s16(vcombine_s16(q4(f6), q4(f7))));
+        vst1q_s8(reinterpret_cast<int8_t*>(out + 2), lo16);
+        vst1q_s8(reinterpret_cast<int8_t*>(out + 18), hi16);
+    }
+#else
     for (uint32_t b = 0; b < nb; ++b) {
         float vals[32];
         float amax = 0.0f;
@@ -344,6 +392,7 @@ void quantize_bf16_row_to_q8_0(const uint16_t* bf16_src, uint8_t* q8_dst, uint32
             qs[j] = static_cast<int8_t>(std::clamp(q, -127, 127));
         }
     }
+#endif
 }
 
 uint64_t query_phys_mem_bytes() {
@@ -446,8 +495,10 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
     ssm_k_heads_   = meta.lin_num_k_heads > 0 ? meta.lin_num_k_heads : 16;
     ssm_v_heads_   = meta.lin_num_v_heads > 0 ? meta.lin_num_v_heads : 48;
 
-    if (const char* e = std::getenv("MOMETAL_FNX_HC_Q8"); e && std::string(e) == "1") {
-        hc_q8_ = true;
+    // Default-ON NEON BF16 -> Q8_0 mHC compression (~600 MB/token saved, -596 MB physical RSS; opt-out MOMETAL_FNX_HC_Q8=0)
+    hc_q8_ = true;
+    if (const char* e = std::getenv("MOMETAL_FNX_HC_Q8"); e && std::atoi(e) == 0) {
+        hc_q8_ = false;
     }
 
     // 2. Load Metal shader library (cached in persistent MTLBinaryArchive) + optional Metal 4 MPP matmul2d
@@ -1245,6 +1296,12 @@ void FlashNextModel::build_q8_hc_and_routers(const GgufModelMeta& /*meta*/) {
             const uint16_t* srow = reinterpret_cast<const uint16_t*>(src_base + static_cast<uint64_t>(r) * tr->row_bytes);
             quantize_bf16_row_to_q8_0(srow, dst_base + static_cast<uint64_t>(r) * qrb, tr->cols);
         }
+        // Release source BF16 mmap pages immediately so physical RSS drops by ~596 MB!
+        if (!streaming_) {
+            const uintptr_t p0 = align_up(reinterpret_cast<uintptr_t>(src_base), kPage16K);
+            const uintptr_t p1 = reinterpret_cast<uintptr_t>(src_base + tr->bytes) & ~(kPage16K - 1ull);
+            if (p1 > p0) (void)::madvise(reinterpret_cast<void*>(p0), p1 - p0, MADV_DONTNEED);
+        }
         tr->buf       = q8_buf_;
         tr->offset    = jb.dst_off;
         tr->bytes     = jb.dst_bytes;
@@ -1830,6 +1887,16 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
             [enc setBytes:&n8 length:sizeof(n8) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake((n8 + 255u) / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+                   (w.cols & 31u) == 0u && w.row_bytes == (w.cols / 32u) * 34u && (w.offset & 1ull) == 0ull) {
+            const uint32_t n4 = (w.rows * w.cols) / 4u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_q8_0_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             const std::string dq_fn = std::string("fnx_dq_f16_") + gemv_kernel_suffix(w.ggml_type);
             id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", dq_fn);
@@ -2076,7 +2143,7 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc_), static_cast<NSUInteger>(ntok), 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    // 2. gr_down (w_down + optional w_inject) — M=1 dedicated vs zero-barrier Apple7 MMA (BF16) / TG-staged (Q8)
+    // 2. gr_down (w_down + optional w_inject) — M=1 dedicated vs zero-barrier Apple7 MMA (BF16 & Q8_0!)
     const bool dn_q8 = (down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
     const bool inj_q8 = (inj_w != nullptr && inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
     const char* dn_suf = dn_q8 ? (inj_q8 ? "q8q8" : "q8") : "bf16";
@@ -2085,7 +2152,7 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
     id<MTLComputePipelineState> p_dn = ctx_.pipeline("flashnext", dn_fn);
     const TensorRef& iw = (has_inj && inj_w) ? *inj_w : down;
     const uint32_t n_rows = static_cast<uint32_t>(hc_lr_ + (has_inj ? hc_ : 0));
-    const bool use_mma = (!dn_q8 && ntok > 1);
+    const bool use_mma = (ntok > 1) && (!inj_q8);
     const NSUInteger dn_gx = (ntok == 1) ? static_cast<NSUInteger>((n_rows + 1u) / 2u) : static_cast<NSUInteger>((n_rows + 7u) / 8u);
     const NSUInteger dn_th = (ntok == 1) ? 64 : (use_mma ? 256 : 128);
     [enc setComputePipelineState:p_dn];
@@ -2097,9 +2164,9 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
     [enc setBytes:&a length:sizeof(a) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
 
-    // 3. gr_up -> flat mixed[ntok, n_embd] (dedicated M=1 vs TG-staged lo[] batched M=2..8!)
+    // 3. gr_up -> flat mixed[ntok, n_embd] (exact NT=1..8 instantiations eliminate M=4->5 register cliff!)
     const bool up_q8 = (up.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
-    const std::string up_fn = std::string("fnx_gr_up") + nt_tag + (up_q8 ? "q8" : "bf16");
+    const std::string up_fn = "fnx_gr_up" + std::to_string(ntok) + "_" + (up_q8 ? "q8" : "bf16");
     id<MTLComputePipelineState> p_up = ctx_.pipeline("flashnext", up_fn);
     [enc setComputePipelineState:p_up];
     [enc setBuffer:(id<MTLBuffer>)up.buf offset:static_cast<NSUInteger>(up.offset) atIndex:0];
