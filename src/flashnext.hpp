@@ -296,6 +296,7 @@ private:
     int max_seq_len_ = 16384;
     int pos_ = 0;
     int gdn_hp_ = 0; // GDN conv history ping-pong parity (0 or 1)
+    bool gdn_bf16_ = true; // Store 36-layer GDN state as BF16 (56.6 MB vs 113.2 MB, FP32 inner math; opt-out MOMETAL_FNX_GDN_FP32=1)
     bool hc_q8_ = false; // Native BF16 mHC + simdgroup MMA is faster than Q8_0, saves 740 MB RAM, and is bit-exact!
 
     // Shard 0 raw file + mmap

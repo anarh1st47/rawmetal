@@ -37,11 +37,24 @@ using namespace metal;
 #define FNX_Q2_0    42
 
 // Function constants
-constant uint FNX_NTOK_C  [[function_constant(0)]];
-constant bool FNX_ARENA_C [[function_constant(1)]];
+constant uint FNX_NTOK_C     [[function_constant(0)]];
+constant bool FNX_ARENA_C    [[function_constant(1)]];
+constant bool FNX_GDN_BF16_C [[function_constant(2)]];
 
-constant uint kNtok  = is_function_constant_defined(FNX_NTOK_C)  ? FNX_NTOK_C  : 1u;
-constant bool kArena = is_function_constant_defined(FNX_ARENA_C) && FNX_ARENA_C;
+constant uint kNtok    = is_function_constant_defined(FNX_NTOK_C)     ? FNX_NTOK_C  : 1u;
+constant bool kArena   = is_function_constant_defined(FNX_ARENA_C)    && FNX_ARENA_C;
+constant bool kGdnBf16 = is_function_constant_defined(FNX_GDN_BF16_C) && FNX_GDN_BF16_C;
+
+static inline float fnx_bf16_to_f32(ushort h) {
+    return as_type<float>(uint(h) << 16);
+}
+
+static inline ushort fnx_f32_to_bf16(float x) {
+    uint u = as_type<uint>(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return ushort(u >> 16);
+}
 
 // =================================================================================================
 // Low-level unaligned readers & SIMD reductions
@@ -1549,7 +1562,7 @@ struct FnxGdnArgs {
 };
 
 [[max_total_threads_per_threadgroup(512)]]
-kernel void fnx_gdn_step(device float* state         [[buffer(0)]],
+kernel void fnx_gdn_step(device uchar* state_raw     [[buffer(0)]],
                          device const float* hist_in [[buffer(1)]],
                          device const float* qkv     [[buffer(2)]],
                          device const float* alpha   [[buffer(3)]],
@@ -1591,7 +1604,13 @@ kernel void fnx_gdn_step(device float* state         [[buffer(0)]],
         for (int k = 0; k < 4; ++k) cw[k]  = conv_w[ch * 4 + k];
     }
     float st[RPT];
-    for (int r = 0; r < RPT; ++r) st[r] = state[((i0 + r) * hv + h) * S + j];
+    if (kGdnBf16) {
+        device const ushort* st16 = (device const ushort*)state_raw;
+        for (int r = 0; r < RPT; ++r) st[r] = fnx_bf16_to_f32(st16[((i0 + r) * hv + h) * S + j]);
+    } else {
+        device const float* st32 = (device const float*)state_raw;
+        for (int r = 0; r < RPT; ++r) st[r] = st32[((i0 + r) * hv + h) * S + j];
+    }
 
     const uint ntok = (kNtok > 0u) ? kNtok : a.n_tok;
     const uint commit_at = (a.commit == 1u) ? ntok : ((a.commit >> 8) ? (a.commit & 0xFFu) : 0u);
@@ -1656,7 +1675,13 @@ kernel void fnx_gdn_step(device float* state         [[buffer(0)]],
             y[t * uint(hv * S) + uint(h * S + j)] = ((rs * o) * gamma[j]) * (1.0f / (1.0f + exp(-zz)));
         }
         if (t + 1u == commit_at) {
-            for (int r = 0; r < RPT; ++r) state[((i0 + r) * hv + h) * S + j] = st[r];
+            if (kGdnBf16) {
+                device ushort* st16 = (device ushort*)state_raw;
+                for (int r = 0; r < RPT; ++r) st16[((i0 + r) * hv + h) * S + j] = fnx_f32_to_bf16(st[r]);
+            } else {
+                device float* st32 = (device float*)state_raw;
+                for (int r = 0; r < RPT; ++r) st32[((i0 + r) * hv + h) * S + j] = st[r];
+            }
             if (ch >= 0 && (tid >= 256 || h < int(a.h_k))) {
                 for (int k = 0; k < 3; ++k) hist_out[ch * 3 + k] = hst[k];
             }
@@ -1732,8 +1757,8 @@ kernel void fnx_qsa_prep(device const float* qfull  [[buffer(0)]],
                          device half* ksc           [[buffer(14)]],
                          device half* vsc           [[buffer(15)]],
                          device float* tail         [[buffer(16)]],
-                         device float* dead         [[buffer(17)]],
-                         device float* pooled       [[buffer(18)]],
+                         device half* dead          [[buffer(17)]],
+                         device half* pooled        [[buffer(18)]],
                          constant FnxQsaArgs& a     [[buffer(19)]],
                          uint3 tg    [[threadgroup_position_in_grid]],
                          ushort tid  [[thread_index_in_threadgroup]],
@@ -1752,7 +1777,7 @@ kernel void fnx_qsa_prep(device const float* qfull  [[buffer(0)]],
             threadgroup_barrier(mem_flags::mem_device);
             if (cell == 0u) {
                 const float o = qsa_norm_rope(x, ikn, row, part, tid, sg, lane, FNX_ID, a.eps, cs, 0u, false);
-                if (tid < FNX_ID) dead[tid] = o;
+                if (tid < FNX_ID) dead[tid] = half(clamp(o, -65500.0f, 65500.0f));
             }
             if ((cell & 3u) == 3u) {
                 float m = 0.0f;
@@ -1760,7 +1785,7 @@ kernel void fnx_qsa_prep(device const float* qfull  [[buffer(0)]],
                     m = (((tail[tid] + tail[FNX_ID + tid]) + tail[2 * FNX_ID + tid]) + tail[3 * FNX_ID + tid]) * 0.25f;
                 const uint b = cell >> 2;
                 const float o = qsa_norm_rope(m, ikn, row, part, tid, sg, lane, FNX_ID, a.eps, cs, 4u * b, true);
-                if (tid < FNX_ID) pooled[b * FNX_ID + tid] = o;
+                if (tid < FNX_ID) pooled[b * FNX_ID + tid] = half(clamp(o, -65500.0f, 65500.0f));
             }
             threadgroup_barrier(mem_flags::mem_device);
         }
@@ -1796,12 +1821,12 @@ kernel void fnx_qsa_prep(device const float* qfull  [[buffer(0)]],
     }
 }
 
-// grid (ceil((n_bid+1)/8), n_tok), 256 threads
-kernel void fnx_qsa_score(device const float* qidx   [[buffer(0)]],
-                          device const float* pooled [[buffer(1)]],
-                          device const float* dead   [[buffer(2)]],
-                          device float* scores       [[buffer(3)]],
-                          constant FnxQsaArgs& a     [[buffer(4)]],
+// grid (ceil((n_bid+1)/8), n_tok), 256 threads (FP16 pooled/dead keys + vectorized half4/float4 dot!)
+kernel void fnx_qsa_score(device const float* qidx  [[buffer(0)]],
+                          device const half* pooled [[buffer(1)]],
+                          device const half* dead   [[buffer(2)]],
+                          device float* scores      [[buffer(3)]],
+                          constant FnxQsaArgs& a    [[buffer(4)]],
                           uint3 tg    [[threadgroup_position_in_grid]],
                           ushort sg   [[simdgroup_index_in_threadgroup]],
                           ushort lane [[thread_index_in_simdgroup]]) {
@@ -1810,14 +1835,13 @@ kernel void fnx_qsa_score(device const float* qidx   [[buffer(0)]],
     const uint n_bid = n_kv >> 2;
     const uint b = tg.x * 8u + uint(sg);
     if (b > n_bid) return;
-    device const float* key = (b == n_bid) ? dead : (pooled + b * FNX_ID);
-    float k[4];
-    for (int i = 0; i < 4; ++i) k[i] = key[lane + 32u * uint(i)];
+    device const half* key = (b == n_bid) ? dead : (pooled + b * FNX_ID);
+    const float4 k4 = float4(*(device const half4*)(key + uint(lane) * 4u));
     float s = 0.0f;
+    #pragma unroll
     for (uint h = 0; h < FNX_IH; ++h) {
-        float d = 0.0f;
-        for (int i = 0; i < 4; ++i) d = fma(qidx[(t * FNX_IH + h) * FNX_ID + lane + 32u * uint(i)], k[i], d);
-        d = simd_sum(d);
+        const float4 q4 = *(device const float4*)(qidx + (t * FNX_IH + h) * FNX_ID + uint(lane) * 4u);
+        const float d = simd_sum(dot(q4, k4));
         s += max(d, 0.0f);
     }
     if (b == n_bid && (n_kv & 3u) != 0u) s += 1e9f;
@@ -3446,7 +3470,7 @@ kernel void fnx_gdn_norm_pf(device float* qkv         [[buffer(0)]],
 
 // 1 SIMD group = 1 column j of S[128,128], 8 SGs/TG (256 th) -> 48*16 = 768 TGs!
 // Each lane holds float4 st (ONLY 4 registers!), ZERO per-token TG barriers (1 barrier per 8 tokens)!
-kernel void fnx_gdn_rec_pf(device float* state       [[buffer(0)]],
+kernel void fnx_gdn_rec_pf(device uchar* state_raw   [[buffer(0)]],
                            device const float* qkv   [[buffer(1)]],
                            device const float* alpha [[buffer(2)]],
                            device const float* beta  [[buffer(3)]],
@@ -3471,12 +3495,24 @@ kernel void fnx_gdn_rec_pf(device float* state       [[buffer(0)]],
     const uint i0 = uint(lane) * 4u;
     const float scale = 1.0f / sqrt(128.0f);
 
-    float4 st(
-        state[((i0 + 0u) * hv + h) * 128u + j],
-        state[((i0 + 1u) * hv + h) * 128u + j],
-        state[((i0 + 2u) * hv + h) * 128u + j],
-        state[((i0 + 3u) * hv + h) * 128u + j]
-    );
+    float4 st;
+    if (kGdnBf16) {
+        device const ushort* st16 = (device const ushort*)state_raw;
+        st = float4(
+            fnx_bf16_to_f32(st16[((i0 + 0u) * hv + h) * 128u + j]),
+            fnx_bf16_to_f32(st16[((i0 + 1u) * hv + h) * 128u + j]),
+            fnx_bf16_to_f32(st16[((i0 + 2u) * hv + h) * 128u + j]),
+            fnx_bf16_to_f32(st16[((i0 + 3u) * hv + h) * 128u + j])
+        );
+    } else {
+        device const float* st32 = (device const float*)state_raw;
+        st = float4(
+            st32[((i0 + 0u) * hv + h) * 128u + j],
+            st32[((i0 + 1u) * hv + h) * 128u + j],
+            st32[((i0 + 2u) * hv + h) * 128u + j],
+            st32[((i0 + 3u) * hv + h) * 128u + j]
+        );
+    }
 
     const uint dt_ld = uint(tid) >> 5;
     const uint l_ld  = uint(tid) & 31u;
@@ -3517,10 +3553,19 @@ kernel void fnx_gdn_rec_pf(device float* state       [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    state[((i0 + 0u) * hv + h) * 128u + j] = st.x;
-    state[((i0 + 1u) * hv + h) * 128u + j] = st.y;
-    state[((i0 + 2u) * hv + h) * 128u + j] = st.z;
-    state[((i0 + 3u) * hv + h) * 128u + j] = st.w;
+    if (kGdnBf16) {
+        device ushort* st16 = (device ushort*)state_raw;
+        st16[((i0 + 0u) * hv + h) * 128u + j] = fnx_f32_to_bf16(st.x);
+        st16[((i0 + 1u) * hv + h) * 128u + j] = fnx_f32_to_bf16(st.y);
+        st16[((i0 + 2u) * hv + h) * 128u + j] = fnx_f32_to_bf16(st.z);
+        st16[((i0 + 3u) * hv + h) * 128u + j] = fnx_f32_to_bf16(st.w);
+    } else {
+        device float* st32 = (device float*)state_raw;
+        st32[((i0 + 0u) * hv + h) * 128u + j] = st.x;
+        st32[((i0 + 1u) * hv + h) * 128u + j] = st.y;
+        st32[((i0 + 2u) * hv + h) * 128u + j] = st.z;
+        st32[((i0 + 3u) * hv + h) * 128u + j] = st.w;
+    }
 }
 
 kernel void fnx_gdn_post_pf(device float* y           [[buffer(0)]],

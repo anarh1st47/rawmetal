@@ -363,6 +363,10 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
         streaming_ = !fits_resident;
     }
 
+    if (const char* g32 = std::getenv("MOMETAL_FNX_GDN_FP32"); g32 && std::atoi(g32) != 0) {
+        gdn_bf16_ = false;
+    }
+
     // Start 12-thread parallel NVMe I/O pool (used for both PLE reads and streaming expert misses)
     init_io_pool(12);
 
@@ -393,7 +397,7 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
     // KV + GDN + PLE state bytes
     const size_t qsa_kv = static_cast<size_t>(n_qsa_) * static_cast<size_t>(max_seq_len_) *
                           static_cast<size_t>(n_head_kv_) * static_cast<size_t>(head_dim_) * 2u;
-    const size_t gdn_st = static_cast<size_t>(n_gdn_) * 128u * static_cast<size_t>(ssm_v_heads_) * 128u * 4u;
+    const size_t gdn_st = static_cast<size_t>(n_gdn_) * 128u * static_cast<size_t>(ssm_v_heads_) * 128u * (gdn_bf16_ ? 2u : 4u);
     info_.kv_cache_bytes = qsa_kv + gdn_st;
     info_.load_time_ms = now_ms() - t0;
 
@@ -1320,8 +1324,9 @@ void FlashNextModel::alloc_runtime_buffers() {
     buf_gdn_state_.resize(static_cast<size_t>(n_gdn_));
     buf_gdn_hist_[0].resize(static_cast<size_t>(n_gdn_));
     buf_gdn_hist_[1].resize(static_cast<size_t>(n_gdn_));
+    const size_t gdn_elem_b = gdn_bf16_ ? 2u : 4u;
     for (int i = 0; i < n_gdn_; ++i) {
-        buf_gdn_state_[i]   = ctx_.alloc_private(128u * static_cast<size_t>(ssm_v_heads_) * 128u * 4u);
+        buf_gdn_state_[i]   = ctx_.alloc_private(128u * static_cast<size_t>(ssm_v_heads_) * 128u * gdn_elem_b);
         buf_gdn_hist_[0][i] = ctx_.alloc_private(CONV * 3u * 4u);
         buf_gdn_hist_[1][i] = ctx_.alloc_private(CONV * 3u * 4u);
     }
@@ -1340,8 +1345,8 @@ void FlashNextModel::alloc_runtime_buffers() {
         buf_qsa_ksc_[i]    = ctx_.alloc_private(static_cast<size_t>(max_seq_len_) * static_cast<size_t>(n_head_kv_) * 4u * 2u);
         buf_qsa_vsc_[i]    = ctx_.alloc_private(static_cast<size_t>(max_seq_len_) * static_cast<size_t>(n_head_kv_) * 4u * 2u);
         buf_qsa_tail_[i]   = ctx_.alloc_shared(4u * 128u * 4u);
-        buf_qsa_dead_[i]   = ctx_.alloc_private(128u * 4u);
-        buf_qsa_pooled_[i] = ctx_.alloc_private(max_blocks * 128u * 4u);
+        buf_qsa_dead_[i]   = ctx_.alloc_private(128u * 2u);
+        buf_qsa_pooled_[i] = ctx_.alloc_private(max_blocks * 128u * 2u);
     }
 
     buf_ple_hist_ = ctx_.alloc_shared(9u * HCD * 4u);
@@ -2683,7 +2688,8 @@ void FlashNextModel::encode_pending_fold(id enc_id) {
 
     FnxGdnArgs ga{static_cast<uint32_t>(ssm_k_heads_), static_cast<uint32_t>(ssm_v_heads_), conv_ch, 1u, rms_eps_, 0u};
     id<MTLComputePipelineState> p_gdn = ctx_.pipeline_u32_constants(
-        "flashnext", "fnx_gdn_step", "gdn#t" + std::to_string(n_keep), {{0u, n_keep}});
+        "flashnext", "fnx_gdn_step", "gdn#t" + std::to_string(n_keep) + (gdn_bf16_ ? "#b16" : "#f32"),
+        {{0u, n_keep}}, {{2u, gdn_bf16_}});
     const int hp = gdn_hp_;
     [enc setComputePipelineState:p_gdn];
     for (int l = 0; l < n_layers_; ++l) {
@@ -2895,7 +2901,8 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                     conv_ch, gdn_commit_flag, rms_eps_, 0u
                 };
                 id<MTLComputePipelineState> p_gdn = ctx_.pipeline_u32_constants(
-                    "flashnext", "fnx_gdn_step", "gdn#t" + std::to_string(ntok), {{0u, static_cast<uint32_t>(ntok)}});
+                    "flashnext", "fnx_gdn_step", "gdn#t" + std::to_string(ntok) + (gdn_bf16_ ? "#b16" : "#f32"),
+                    {{0u, static_cast<uint32_t>(ntok)}}, {{2u, gdn_bf16_}});
                 [enc setComputePipelineState:p_gdn];
                 [enc setBuffer:(id<MTLBuffer>)buf_gdn_state_[gi] offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)buf_gdn_hist_[hp][gi] offset:0 atIndex:1];
@@ -3361,7 +3368,9 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                 };
                 id<MTLComputePipelineState> p_gc = ctx_.pipeline("flashnext", "fnx_gdn_conv_pf");
                 id<MTLComputePipelineState> p_gn = ctx_.pipeline("flashnext", "fnx_gdn_norm_pf");
-                id<MTLComputePipelineState> p_gr = ctx_.pipeline("flashnext", "fnx_gdn_rec_pf");
+                id<MTLComputePipelineState> p_gr = ctx_.pipeline_u32_constants(
+                    "flashnext", "fnx_gdn_rec_pf", gdn_bf16_ ? "fnx_gdn_rec_pf#b16" : "fnx_gdn_rec_pf#f32",
+                    {}, {{2u, gdn_bf16_}});
                 id<MTLComputePipelineState> p_gp = ctx_.pipeline("flashnext", "fnx_gdn_post_pf");
 
                 [enc setComputePipelineState:p_gc];
@@ -4073,7 +4082,7 @@ size_t FlashNextModel::compute_state_blob_bytes(int snap_pos, bool include_ple, 
                                                 int df2_layers, int df2_rows) const {
     const size_t pos_u = static_cast<size_t>(std::max(0, snap_pos));
     const size_t conv_ch = static_cast<size_t>((2 * ssm_k_heads_ + ssm_v_heads_) * ssm_state_size_);
-    const size_t gdn_st_b = 128u * static_cast<size_t>(ssm_v_heads_) * 128u * 4u;
+    const size_t gdn_st_b = 128u * static_cast<size_t>(ssm_v_heads_) * 128u * (gdn_bf16_ ? 2u : 4u);
     const size_t gdn_hs_b = conv_ch * 3u * 4u;
     const size_t kv_row_b = static_cast<size_t>(n_head_kv_ * head_dim_);
     const size_t sc_row_b = static_cast<size_t>(n_head_kv_) * 4u * 2u;
@@ -4082,7 +4091,7 @@ size_t FlashNextModel::compute_state_blob_bytes(int snap_pos, bool include_ple, 
     size_t total = 0;
     total += static_cast<size_t>(n_gdn_) * (gdn_st_b + gdn_hs_b);
     total += static_cast<size_t>(n_qsa_) * (2u * pos_u * kv_row_b + 2u * pos_u * sc_row_b +
-                                            4u * 128u * 4u + 128u * 4u + pooled_blks * 128u * 4u);
+                                            4u * 128u * 4u + 128u * 2u + pooled_blks * 128u * 2u);
     if (include_ple) {
         total += 9u * static_cast<size_t>(hc_ * n_embd_) * 4u;
     }
@@ -4112,13 +4121,13 @@ size_t FlashNextModel::encode_state_blit(id blit_id, id flat_buf_id, size_t base
 
     const size_t pos_u = static_cast<size_t>(std::max(0, snap_pos));
     const size_t conv_ch = static_cast<size_t>((2 * ssm_k_heads_ + ssm_v_heads_) * ssm_state_size_);
-    const size_t gdn_st_b = 128u * static_cast<size_t>(ssm_v_heads_) * 128u * 4u;
+    const size_t gdn_st_b = 128u * static_cast<size_t>(ssm_v_heads_) * 128u * (gdn_bf16_ ? 2u : 4u);
     const size_t gdn_hs_b = conv_ch * 3u * 4u;
     const size_t kv_b     = pos_u * static_cast<size_t>(n_head_kv_ * head_dim_);
     const size_t sc_b     = pos_u * static_cast<size_t>(n_head_kv_) * 4u * 2u;
     const size_t tail_b   = 4u * 128u * 4u;
-    const size_t dead_b   = 128u * 4u;
-    const size_t pool_b   = (pos_u / 4u) * 128u * 4u;
+    const size_t dead_b   = 128u * 2u;
+    const size_t pool_b   = (pos_u / 4u) * 128u * 2u;
     const int hist_slot   = to_flat ? gdn_hp_ : 0;
 
     for (int i = 0; i < n_gdn_; ++i) {
@@ -4351,7 +4360,7 @@ bool FlashNextModel::save_state_to_file(const std::string& path, const std::vect
     uint8_t* staging_ptr = static_cast<uint8_t*>([(id<MTLBuffer>)staging_id contents]);
 
     FnxStateHeader sh{};
-    std::memcpy(sh.magic, "FNXST01\0", 8);
+    std::memcpy(sh.magic, "FNXST02\0", 8);
     sh.n_layers = static_cast<uint32_t>(n_layers_);
     sh.n_gdn    = static_cast<uint32_t>(n_gdn_);
     sh.n_qsa    = static_cast<uint32_t>(n_qsa_);
@@ -4367,6 +4376,7 @@ bool FlashNextModel::save_state_to_file(const std::string& path, const std::vect
     sh.df2_floor  = static_cast<uint32_t>(df2_fl);
     sh.df2_rows   = static_cast<uint32_t>(df2_r);
     sh.qsa_pooled_blks = static_cast<uint32_t>(pos_ / 4);
+    sh.pad[0]   = gdn_bf16_ ? 1u : 0u;
     std::memcpy(staging_ptr, &sh, sizeof(sh));
 
     @autoreleasepool {
@@ -4480,14 +4490,15 @@ bool FlashNextModel::load_state_from_file(const std::string& path, std::vector<i
 
     FnxStateHeader sh{};
     std::memcpy(&sh, staging_ptr, sizeof(sh));
-    if (std::memcmp(sh.magic, "FNXST01\0", 8) != 0 ||
+    if (std::memcmp(sh.magic, "FNXST02\0", 8) != 0 ||
         static_cast<int>(sh.n_layers) != n_layers_ ||
         static_cast<int>(sh.n_gdn) != n_gdn_ ||
         static_cast<int>(sh.n_qsa) != n_qsa_ ||
         static_cast<int>(sh.n_embd) != n_embd_ ||
         static_cast<int>(sh.hc) != hc_ ||
         sh.pos != hdr.pos ||
-        sh.ple_on != (ple_on_ ? 1u : 0u)) {
+        sh.ple_on != (ple_on_ ? 1u : 0u) ||
+        sh.pad[0] != (gdn_bf16_ ? 1u : 0u)) {
         return false;
     }
 
