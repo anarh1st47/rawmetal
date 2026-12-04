@@ -1,0 +1,356 @@
+#pragma once
+
+#include "gguf_loader.hpp"
+#include "metal_ctx.hpp"
+#include "model.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace mi {
+
+// Native Apple Silicon engine for Qwen3.8-Flash-Next (general.architecture = "qwen4exp"):
+//   - Direct zero-copy GGUF execution (no dense.bin or 40 GB .experts duplicate needed)
+//   - Supports all 17 GGML quant formats (GSQ-RCO IQ3_XXS/Q2_0/IQ2_XS/IQ3_S & Unsloth UD packs)
+//   - Automatic resident zero-copy mmap mode (when shard 1 fits Metal working set, e.g. IQ3_XXS on 64 GB Mac)
+//     with automatic fallback to wired Clock-LFU streaming arena + 12-thread concurrent NVMe pread
+//   - Load-time Q8_0 compression of BF16 mHC hyper-connections & routers (~650 MB/tok saved)
+//   - Direct F_NOCACHE shard-2 PLE n-gram reader with 131K-entry in-RAM row cache + parallel pread
+//   - Native batched window M = 1..8 (decode, batched prefill, and DFlash2 speculative verify)
+class FlashNextModel : public Model {
+public:
+    FlashNextModel(MetalContext& ctx,
+                   const std::string& model_spec,
+                   int max_seq_len = 16384,
+                   const std::string& dflash_path = "",
+                   double expert_cache_gb = -1.0);
+    ~FlashNextModel() override;
+
+    const ModelInfo& info() const override { return info_; }
+    void reset() override;
+    int position() const override { return pos_; }
+
+    const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
+    int forward_greedy(int token, StepStats* stats = nullptr) override;
+
+    bool has_dflash() const override { return df2_loaded_; }
+    bool has_mtp() const override { return df2_loaded_; }
+    int mtp_depth() const override { return df2_loaded_ ? df2_spec_len_ : 0; }
+    void set_max_spec_tokens(int max_tokens) override { max_spec_tokens_ = max_tokens; }
+    void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
+    bool supports_mtp_sampled() const override { return df2_loaded_; }
+    void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
+
+    void set_prefill_cancel_check(std::function<bool()> fn) override { cancel_check_ = std::move(fn); }
+    bool was_prefill_cancelled() const override { return prefill_cancelled_; }
+
+    // Exposed static helpers for unit tests (exact Qwen4Exp PLE n-gram hash)
+    static void compute_ngram_rows(const int32_t* tokens, const int32_t* prev2, int n_tokens,
+                                   const uint64_t mult[3], const uint64_t vocab[16],
+                                   const uint64_t offset[16], int32_t eos_id, uint32_t* out_rows16);
+
+private:
+    struct MmapChunk {
+        uint64_t base = 0;
+        uint64_t len = 0;
+        id buf = nil; // id<MTLBuffer>
+    };
+
+    struct TensorRef {
+        id buf = nil;         // id<MTLBuffer> (non-owning pointer into mmap_chunks_, dense_buf_, or q8_buf_)
+        uint64_t offset = 0;  // byte offset inside buf
+        uint64_t bytes = 0;
+        uint32_t ggml_type = 0;
+        uint32_t rows = 0;
+        uint32_t cols = 0;
+        uint32_t row_bytes = 0;
+        uint64_t file_offset = 0; // original byte offset in shard 0 (for CPU embed or streaming pread)
+    };
+
+    struct LayerWeights {
+        bool is_qsa = false;
+        int sub_idx = 0; // 0..35 for GDN, 0..11 for QSA
+
+        // mHC attention read
+        TensorRef hc_attn_norm;
+        TensorRef hc_attn_down;
+        TensorRef hc_attn_up;
+        TensorRef hc_attn_inject;
+
+        // GDN weights
+        TensorRef attn_qkv;
+        TensorRef attn_gate;
+        TensorRef ssm_alpha;
+        TensorRef ssm_beta;
+        TensorRef ssm_conv1d;
+        TensorRef ssm_dt_bias;
+        TensorRef ssm_a;
+        TensorRef ssm_norm;
+        TensorRef ssm_out;
+
+        // QSA weights
+        TensorRef attn_q;
+        TensorRef attn_k;
+        TensorRef attn_v;
+        TensorRef idx_q_proj;
+        TensorRef idx_k_proj;
+        TensorRef attn_q_norm;
+        TensorRef attn_k_norm;
+        TensorRef idx_q_norm;
+        TensorRef idx_k_norm;
+        TensorRef attn_output;
+
+        // mHC FFN read
+        TensorRef hc_ffn_norm;
+        TensorRef hc_ffn_down;
+        TensorRef hc_ffn_up;
+        TensorRef hc_ffn_inject;
+
+        // MoE router + shared expert
+        TensorRef router_w;
+        TensorRef shexp_gate_inp;
+        TensorRef shexp_gate;
+        TensorRef shexp_up;
+        TensorRef shexp_down;
+
+        // Routed experts (512 experts)
+        uint32_t exp_gu_type = 0;
+        uint32_t exp_dn_type = 0;
+        uint32_t exp_gu_row_bytes = 0;
+        uint32_t exp_dn_row_bytes = 0;
+        uint64_t exp_gu_stride = 0;
+        uint64_t exp_dn_stride = 0;
+        // Direct mmap binding (resident mode): all 3 expert tensors rebased into one overlapping MmapChunk
+        id exp_chunk_buf = nil;
+        uint64_t exp_chunk_base_off = 0;
+        uint64_t exp_gate_rel = 0;
+        uint64_t exp_up_rel = 0;
+        uint64_t exp_down_rel = 0;
+        // Raw file offsets in shard 0 (streaming mode)
+        uint64_t exp_gate_file_off = 0;
+        uint64_t exp_up_file_off = 0;
+        uint64_t exp_down_file_off = 0;
+        int arena_cls = -1;
+    };
+
+    // Streaming arena (used only when streaming_ == true)
+    struct ArenaSlot {
+        int layer = -1;
+        int expert = -1;
+        uint64_t last_use = 0;
+        uint32_t freq = 0;
+        uint32_t smap_val = 0; // (chunk << 28) | page16k
+        uint8_t* ptr = nullptr;
+    };
+
+    struct ArenaClass {
+        uint64_t slot_bytes = 0;
+        std::vector<ArenaSlot> slots;
+        uint32_t clock_hand = 0;
+    };
+
+    // PLE table (shard 2) with F_NOCACHE direct pread + direct-mapped in-RAM cache
+    struct PleCacheEntry {
+        uint32_t key = 0xFFFFFFFFu;
+        uint8_t raw[180]; // up to Q8_0 (170B) / IQ4_NL (90B)
+    };
+
+    struct DFlash2State; // opaque Flash-Next DF2P drafter state (wired in Commit 4)
+
+    void load_weights_resident(const GgufModelMeta& meta);
+    void load_weights_streaming(const GgufModelMeta& meta, double cache_gb);
+    void build_q8_hc_and_routers(const GgufModelMeta& meta);
+    void init_ple_reader(const GgufModelMeta& meta);
+    void alloc_runtime_buffers();
+    void build_rope_table();
+
+    std::pair<id, uint64_t> bind_mmap_range(uint64_t file_off, uint64_t span) const;
+    TensorRef make_tensor_ref(const GgufTensorEntry& e, bool from_dense_buf = false) const;
+
+    // Parallel NVMe I/O worker pool (shared by PLE reads & streaming expert misses)
+    void init_io_pool(int n_threads);
+    void stop_io_pool();
+    void parallel_for_io(int count, const std::function<void(int)>& fn);
+
+    // PLE host helpers
+    void gather_ple_rows(const int* tokens, int ntok, float* out_emb);
+    void commit_ple_history(int n_commit, const int* tokens);
+
+    // Streaming arena helpers
+    void ensure_layer_experts_resident(int layer, const int* plan_host);
+
+    // Core GPU forward pass for window M = 1..8 tokens
+    // commit_n: 0 = verify only (no state commit), M = commit all M tokens, 1..M-1 = prefix commit
+    void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax, int commit_n, StepStats* stats);
+    void encode_gr_read(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
+                        const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
+    void encode_gemv(id enc, const TensorRef& w, id x_buf, uint64_t x_off, id y_buf, uint64_t y_off,
+                     int ntok, bool use_nr1 = false);
+
+    MetalContext& ctx_;
+    ModelInfo info_;
+
+    // Architecture geometry (Flash-Next defaults, loaded from GGUF metadata)
+    int n_embd_ = 2560;
+    int n_layers_ = 48;
+    int qsa_interval_ = 4;
+    int n_qsa_ = 12;
+    int n_gdn_ = 36;
+    int vocab_size_ = 248320;
+    int hc_ = 4;
+    int hc_lr_ = 320;
+    int n_ff_ = 640;
+    int n_expert_ = 512;
+    int topk_ = 10;
+    int n_head_ = 24;
+    int n_head_kv_ = 2;
+    int head_dim_ = 256;
+    int rope_dim_ = 64;
+    double rope_freq_base_ = 10000000.0;
+    float rms_eps_ = 1e-6f;
+    int ssm_state_size_ = 128;
+    int ssm_k_heads_ = 16;
+    int ssm_v_heads_ = 48;
+    int max_seq_len_ = 16384;
+    int pos_ = 0;
+    int gdn_hp_ = 0; // GDN conv history ping-pong parity (0 or 1)
+    bool hc_q8_ = true;
+
+    // Shard 0 raw file + mmap
+    int shard0_fd_ = -1;
+    void* shard0_mmap_ = nullptr;
+    size_t shard0_mmap_len_ = 0;
+    std::vector<MmapChunk> mmap_chunks_;
+
+    // Streaming mode state
+    bool streaming_ = false;
+    id dense_buf_ = nil;
+    std::unordered_map<std::string, uint64_t> dense_offs_;
+    std::vector<id> arena_chunks_;
+    std::vector<void*> arena_ptrs_;
+    std::vector<size_t> arena_sizes_;
+    std::vector<ArenaClass> arena_classes_;
+    std::vector<int32_t> expert_slot_; // [n_layers * 512], -1 if not resident
+    id buf_smap_ = nil;                // shared uint32[n_layers * 512]
+    uint64_t arena_tick_ = 0;
+    uint64_t stream_hits_ = 0;
+    uint64_t stream_misses_ = 0;
+
+    // Load-time Q8_0 compressed buffer for BF16 hyper-connections & routers
+    id q8_buf_ = nil;
+
+    // Global & per-layer weights
+    TensorRef tok_embd_;
+    TensorRef out_hc_norm_, out_hc_down_, out_hc_up_;
+    TensorRef lm_head_;
+    std::vector<LayerWeights> layers_;
+
+    // PLE state (shard 2)
+    bool ple_on_ = false;
+    int ple_fd_ = -1;
+    uint64_t ple_data_off_ = 0;
+    uint32_t ple_type_ = 0;
+    uint32_t ple_row_bytes_ = 90;
+    uint64_t ple_mult_[3] = {23703573157769ull, 20109073645365ull, 8052911324071ull};
+    uint64_t ple_vocab_[16] = {};
+    uint64_t ple_offset_[16] = {};
+    int32_t ple_eos_id_ = 248044;
+    int32_t ple_prev_[2] = {-1, -1}; // oldest first
+    TensorRef ple_key_, ple_value_, ple_norm_key_, ple_norm_query_, ple_norm_conv_, ple_conv1d_;
+    id ple_conv1d_f16_buf_ = nil; // if converted from F32/BF16
+    std::vector<PleCacheEntry> ple_cache_;
+    std::atomic<uint64_t> ple_cache_hits_{0};
+    std::atomic<uint64_t> ple_cache_misses_{0};
+
+    // Persistent KV / GDN / PLE / RoPE state buffers
+    id buf_rope_cs_ = nil;            // float2[max_seq_len * 32]
+    std::vector<id> buf_gdn_state_;   // [36] float[128 * 48 * 128]
+    std::vector<id> buf_gdn_hist_[2]; // [2][36] float[10240 * 3]
+    std::vector<id> buf_qsa_kq_;      // [12] int8[max_seq_len * 2 * 256]
+    std::vector<id> buf_qsa_vq_;      // [12] int8[max_seq_len * 2 * 256]
+    std::vector<id> buf_qsa_ksc_;     // [12] half[max_seq_len * 2 * 4]
+    std::vector<id> buf_qsa_vsc_;     // [12] half[max_seq_len * 2 * 4]
+    std::vector<id> buf_qsa_tail_;    // [12] float[4 * 128]
+    std::vector<id> buf_qsa_dead_;    // [12] float[128]
+    std::vector<id> buf_qsa_pooled_;  // [12] float[(max_seq_len / 4 + 2) * 128]
+    id buf_ple_hist_ = nil;           // shared float[9 * 10240]
+
+    // Per-window scratch buffers (MAX_WIN = 8)
+    static constexpr int MAX_WIN = 8;
+    id buf_R_ = nil;          // shared float[MAX_WIN * 4 * 2560]
+    id buf_xn_ = nil;         // private float[MAX_WIN * 4 * 2560]
+    id buf_lo_ = nil;         // private float[MAX_WIN * 320]
+    id buf_inj_[2] = {nil, nil}; // private float[MAX_WIN * 4]
+    int cur_inj_ = 0;
+    id buf_x_attn_ = nil;     // private float[MAX_WIN * 2560]
+    id buf_x_ffn_ = nil;      // private float[MAX_WIN * 2560]
+    id buf_bo_ = nil;         // private float[MAX_WIN * 2560]
+    id buf_qkv_ = nil;        // private float[MAX_WIN * 10240]
+    id buf_z_ = nil;          // private float[MAX_WIN * 6144]
+    id buf_alpha_ = nil;      // private float[MAX_WIN * 48]
+    id buf_beta_ = nil;       // private float[MAX_WIN * 48]
+    id buf_gdn_y_ = nil;      // private float[MAX_WIN * 6144]
+    id buf_qfull_ = nil;      // private float[MAX_WIN * 12288]
+    id buf_kcur_ = nil;       // private float[MAX_WIN * 512]
+    id buf_vcur_ = nil;       // private float[MAX_WIN * 512]
+    id buf_iqr_ = nil;        // private float[MAX_WIN * 512]
+    id buf_ikr_ = nil;        // private float[MAX_WIN * 128]
+    id buf_qcur_ = nil;       // private float[MAX_WIN * 24 * 256]
+    id buf_qidx_ = nil;       // private float[MAX_WIN * 4 * 128]
+    id buf_qsa_scores_ = nil; // private float[MAX_WIN * (max_seq_len / 4 + 2)]
+    id buf_qsa_ids_ = nil;    // private int32[MAX_WIN * 2051]
+    id buf_qsa_part_ = nil;   // private float[MAX_WIN * 33 * 24 * 258]
+    id buf_qsa_y_ = nil;      // private float[MAX_WIN * 6144]
+    id buf_rt_logits_ = nil;  // private float[MAX_WIN * 512]
+    id buf_rt_ids_ = nil;     // shared int32[MAX_WIN * 10]
+    id buf_rt_wts_ = nil;     // private float[MAX_WIN * 10]
+    id buf_moe_plan_ = nil;   // shared int32[768]
+    id buf_moe_h_ = nil;      // private float[MAX_WIN * 10 * 640]
+    id buf_moe_ye_ = nil;     // private float[MAX_WIN * 10 * 2560]
+    id buf_sh_gate_ = nil;    // private float[MAX_WIN * 640]
+    id buf_sh_up_ = nil;      // private float[MAX_WIN * 640]
+    id buf_sh_h_ = nil;       // private float[MAX_WIN * 640]
+    id buf_sh_y_ = nil;       // private float[MAX_WIN * 2560]
+    id buf_sh_sg_ = nil;      // private float[MAX_WIN]
+    id buf_ple_emb_ = nil;    // shared float[MAX_WIN * 2560]
+    id buf_ple_pkey_ = nil;   // private float[MAX_WIN * 10240]
+    id buf_ple_pval_ = nil;   // private float[MAX_WIN * 2560]
+    id buf_ple_kn_ = nil;     // private float[MAX_WIN * 10240]
+    id buf_ple_qn_ = nil;     // private float[MAX_WIN * 10240]
+    id buf_ple_gated_ = nil;  // private float[MAX_WIN * 10240]
+    id buf_ple_normw_ = nil;  // shared float[MAX_WIN * 10240]
+    id buf_logits_ = nil;     // shared float[MAX_WIN * vocab_size]
+    id buf_argmax_v_ = nil;   // private float[MAX_WIN * 128]
+    id buf_argmax_i_ = nil;   // private uint32[MAX_WIN * 128]
+    id buf_argmax_out_ = nil; // shared int32[MAX_WIN]
+
+    // Parallel NVMe I/O thread pool
+    std::vector<std::thread> io_workers_;
+    std::mutex io_mtx_;
+    std::condition_variable io_cv_;
+    std::condition_variable io_done_cv_;
+    bool io_stop_ = false;
+    uint64_t io_gen_ = 0;
+    int io_total_ = 0;
+    std::atomic<int> io_next_{0};
+    int io_finished_ = 0;
+    const std::function<void(int)>* io_fn_ = nullptr;
+
+    // Cancellation & DFlash2 speculative state
+    std::function<bool()> cancel_check_;
+    bool prefill_cancelled_ = false;
+    bool df2_loaded_ = false;
+    int df2_spec_len_ = 6;
+    int max_spec_tokens_ = 0;
+    std::unique_ptr<DFlash2State> df2_;
+};
+
+} // namespace mi

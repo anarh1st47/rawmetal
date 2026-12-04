@@ -2,6 +2,7 @@
 
 #include "ane_builder.hpp"
 #include "gguf_loader.hpp"
+#include "flashnext.hpp"
 #include "inkling2.hpp"
 #include "json.hpp"
 #include "metal_ctx.hpp"
@@ -109,6 +110,9 @@ static std::unique_ptr<Model> load_model(
         return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag,
                                              kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir, ane_rows,
                                              ane_conv4d, ane_share_explicit);
+    }
+    if (mtype == "qwen4exp") {
+        return std::make_unique<FlashNextModel>(ctx, dir, max_seq, dflash_dir);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -826,7 +830,8 @@ int main(int argc, char** argv) {
                     Json cfg = parse_json(read_file_to_string(cfg_path));
                     std::string mtype = cfg["model_type"].as_string();
                     if (mtype == "qwen3_5" || mtype == "qwen3_5_text" ||
-                        mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text") pre_arch = "qwen38";
+                        mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text" ||
+                        mtype == "qwen4exp") pre_arch = "qwen38";
                     else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
                 }
             } catch (...) {}

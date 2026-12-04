@@ -32,6 +32,7 @@ add_library(mometal_core STATIC
     src/tokenizer.mm
     src/sampler.cpp
     src/qwen38.mm
+    src/flashnext.mm
     src/inkling2.mm
     src/server.cpp
 )
