@@ -79,8 +79,8 @@ template <> struct FnxFmt<FNX_Q5_1>    { enum { QK = 32,  BB = 24,  UNIT = 32, T
 template <> struct FnxFmt<FNX_Q2_0>    { enum { QK = 64,  BB = 18,  UNIT = 16, TAB = 1 }; };
 template <> struct FnxFmt<FNX_IQ4_NL>  { enum { QK = 32,  BB = 18,  UNIT = 32, TAB = 256 }; };
 template <> struct FnxFmt<FNX_IQ4_XS>  { enum { QK = 256, BB = 136, UNIT = 32, TAB = 256 }; };
-template <> struct FnxFmt<FNX_Q4_K>    { enum { QK = 256, BB = 144, UNIT = 64, TAB = 1 }; };
-template <> struct FnxFmt<FNX_Q5_K>    { enum { QK = 256, BB = 176, UNIT = 64, TAB = 1 }; };
+template <> struct FnxFmt<FNX_Q4_K>    { enum { QK = 256, BB = 144, UNIT = 32, TAB = 1 }; };
+template <> struct FnxFmt<FNX_Q5_K>    { enum { QK = 256, BB = 176, UNIT = 32, TAB = 1 }; };
 template <> struct FnxFmt<FNX_Q6_K>    { enum { QK = 256, BB = 210, UNIT = 32, TAB = 1 }; };
 template <> struct FnxFmt<FNX_IQ2_XXS> { enum { QK = 256, BB = 66,  UNIT = 16, TAB = 512 + 32 }; };
 template <> struct FnxFmt<FNX_IQ2_XS>  { enum { QK = 256, BB = 74,  UNIT = 16, TAB = 1024 + 32 }; };
@@ -136,177 +136,291 @@ template <> inline void fnx_load_tab<FNX_IQ2_S>(threadgroup uint* tab, ushort ti
 }
 
 // =================================================================================================
-// Unit Decoders -> q[UNIT] floats + scale/min (exact GGML math, vectorized float4)
-// Decoded weights are cached in registers and applied across all M = 1..8 tokens in the batch!
+// Streaming Unit Dot-Accumulate Decoders (ZERO float4 w[16] register arrays -> zero Apple7 spill!)
+// Each format streams 4 elements at a time directly into acc[0..NT-1] using aligned loads.
 // =================================================================================================
-static inline void put_signed4_f4(thread float4& out, uint g, uint s) {
+static inline float4 make_signed4_f4(uint g, uint s) {
     const uchar4 v = as_type<uchar4>(g);
     const float4 fv = float4(v);
     const bool4 neg = bool4((s & 1u) != 0u, (s & 2u) != 0u, (s & 4u) != 0u, (s & 8u) != 0u);
-    out = select(fv, -fv, neg);
+    return select(fv, -fv, neg);
 }
 
-// Each unit decodes into `float4 w[UNIT/4]` already scaled (or scale applied via dot),
-// so multi-token dot is pure float4 FMA with zero redundant work!
+template <int NT>
+static inline void acc_f4_strided(float4 w, device const float* xbase, uint x_stride, uint k, thread float (&acc)[NT]) {
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] += dot(w, *(device const float4*)(xbase + uint(t) * x_stride + k));
+    }
+}
+
+template <int NT>
+static inline void acc_f4_indexed(float4 w, device const float* xbase, thread const uint (&xoff)[NT], uint k, thread float (&acc)[NT]) {
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] += dot(w, *(device const float4*)(xbase + xoff[t] + k));
+    }
+}
+
+// Unified strided/TG x accessors (compile-time constant NT -> 100% SSA register promotion, ZERO stack spill!)
+struct FnxXStrided {
+    device const float* base;
+    uint stride;
+    template <int NT>
+    inline void acc4(float4 w, uint k, thread float (&acc)[NT]) const {
+        acc_f4_strided<NT>(w, base, stride, k, acc);
+    }
+};
+
+struct FnxXTG32 {
+    threadgroup const float4* xs; // [t * 64 + (k_in_tile >> 2)] (overflow-proof FP32 for SwiGLU h!)
+    template <int NT>
+    inline void acc4(float4 w, uint k_in_tile, thread float (&acc)[NT]) const {
+        const uint j = k_in_tile >> 2;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc[t] += dot(w, xs[uint(t) * 64u + j]);
+        }
+    }
+};
+
+struct FnxXTG {
+    threadgroup const half4* xs; // [t * 64 + (k_in_tile >> 2)] (half the TGSRAM traffic -> 2x bandwidth on Apple7!)
+    template <int NT>
+    inline void acc4(float4 w, uint k_in_tile, thread float (&acc)[NT]) const {
+        const uint j = k_in_tile >> 2;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc[t] += dot(w, float4(xs[uint(t) * 64u + j]));
+        }
+    }
+};
+
+template <int NT>
+struct FnxXIndexed {
+    device const float* base;
+    uint off[NT];
+    inline void acc4(float4 w, uint k, thread float (&acc)[NT]) const {
+        acc_f4_indexed<NT>(w, base, off, k, acc);
+    }
+};
+
 template <int F> struct FnxDec;
 
 template <> struct FnxDec<FNX_F32> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
         device const float4* p = (device const float4*)(row + ulong(u) * 64ul);
-        w[0] = p[0]; w[1] = p[1]; w[2] = p[2]; w[3] = p[3];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) xa.acc4(p[j], k0 + uint(4 * j), acc);
     }
 };
 
 template <> struct FnxDec<FNX_BF16> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
         device const ushort4* p = (device const ushort4*)(row + ulong(u) * 32ul);
+        #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            uint4 u32 = uint4(p[j]) << 16;
-            w[j] = as_type<float4>(u32);
+            const float4 w = as_type<float4>(uint4(p[j]) << 16);
+            xa.acc4(w, k0 + uint(4 * j), acc);
         }
     }
 };
 
 template <> struct FnxDec<FNX_Q8_0> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
         device const uchar* b = row + ulong(u) * 34ul;
         const float d = rd_f16(b);
         device const ushort* p = (device const ushort*)(b + 2);
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const ushort v0 = p[2 * j], v1 = p[2 * j + 1];
-            const float4 q = float4(
-                float(as_type<char>(uchar(v0 & 255u))),
-                float(as_type<char>(uchar(v0 >> 8))),
-                float(as_type<char>(uchar(v1 & 255u))),
-                float(as_type<char>(uchar(v1 >> 8)))
-            );
-            w[j] = q * d;
+            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
+            const float4 q = float4(as_type<char4>(w32));
+            xa.acc4(q, k0 + uint(4 * j), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(d, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_Q4_0> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
         device const uchar* b = row + ulong(u) * 18ul;
         const float d = rd_f16(b);
         device const ushort* p = (device const ushort*)(b + 2);
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const ushort a = p[2 * j], c = p[2 * j + 1];
-            const float4 lo = float4(float(a & 15u), float((a >> 8) & 15u), float(c & 15u), float((c >> 8) & 15u)) - 8.0f;
-            const float4 hi = float4(float((a >> 4) & 15u), float(a >> 12), float((c >> 4) & 15u), float(c >> 12)) - 8.0f;
-            w[j]     = lo * d;
-            w[j + 4] = hi * d;
+            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
+            const float4 lo = float4(as_type<uchar4>(w32 & 0x0F0F0F0Fu)) - 8.0f;
+            const float4 hi = float4(as_type<uchar4>((w32 >> 4) & 0x0F0F0F0Fu)) - 8.0f;
+            xa.acc4(lo, k0 + uint(4 * j), ua);
+            xa.acc4(hi, k0 + 16u + uint(4 * j), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(d, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_Q5_0> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
         device const uchar* b = row + ulong(u) * 22ul;
         const float d = rd_f16(b);
         const uint hb = rd_u32_u16(b + 2);
         device const ushort* p = (device const ushort*)(b + 6);
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const ushort a = p[2 * j], c = p[2 * j + 1];
+            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
             const int j0 = 4 * j;
+            const uchar4 lo4 = as_type<uchar4>(w32 & 0x0F0F0F0Fu);
+            const uchar4 hi4 = as_type<uchar4>((w32 >> 4) & 0x0F0F0F0Fu);
             const float4 lo = float4(
-                float(int(a & 15u)        | int(((hb >> (j0 + 0)) & 1u) << 4)),
-                float(int((a >> 8) & 15u) | int(((hb >> (j0 + 1)) & 1u) << 4)),
-                float(int(c & 15u)        | int(((hb >> (j0 + 2)) & 1u) << 4)),
-                float(int((c >> 8) & 15u) | int(((hb >> (j0 + 3)) & 1u) << 4))
+                float(int(lo4.x) | int(((hb >> (j0 + 0)) & 1u) << 4)),
+                float(int(lo4.y) | int(((hb >> (j0 + 1)) & 1u) << 4)),
+                float(int(lo4.z) | int(((hb >> (j0 + 2)) & 1u) << 4)),
+                float(int(lo4.w) | int(((hb >> (j0 + 3)) & 1u) << 4))
             ) - 16.0f;
             const float4 hi = float4(
-                float(int((a >> 4) & 15u) | int(((hb >> (j0 + 16)) & 1u) << 4)),
-                float(int(a >> 12)        | int(((hb >> (j0 + 17)) & 1u) << 4)),
-                float(int((c >> 4) & 15u) | int(((hb >> (j0 + 18)) & 1u) << 4)),
-                float(int(c >> 12)        | int(((hb >> (j0 + 19)) & 1u) << 4))
+                float(int(hi4.x) | int(((hb >> (j0 + 16)) & 1u) << 4)),
+                float(int(hi4.y) | int(((hb >> (j0 + 17)) & 1u) << 4)),
+                float(int(hi4.z) | int(((hb >> (j0 + 18)) & 1u) << 4)),
+                float(int(hi4.w) | int(((hb >> (j0 + 19)) & 1u) << 4))
             ) - 16.0f;
-            w[j]     = lo * d;
-            w[j + 4] = hi * d;
+            xa.acc4(lo, k0 + uint(4 * j), ua);
+            xa.acc4(hi, k0 + 16u + uint(4 * j), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(d, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_Q5_1> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
         device const uchar* b = row + ulong(u) * 24ul;
         const float d = rd_f16(b);
         const float m = rd_f16(b + 2);
         const uint hb = rd_u32_u16(b + 4);
         device const ushort* p = (device const ushort*)(b + 8);
+        #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const ushort a = p[2 * j], c = p[2 * j + 1];
+            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
             const int j0 = 4 * j;
-            const float4 lo = float4(
-                float(int(a & 15u)        | int(((hb >> (j0 + 0)) & 1u) << 4)),
-                float(int((a >> 8) & 15u) | int(((hb >> (j0 + 1)) & 1u) << 4)),
-                float(int(c & 15u)        | int(((hb >> (j0 + 2)) & 1u) << 4)),
-                float(int((c >> 8) & 15u) | int(((hb >> (j0 + 3)) & 1u) << 4))
-            );
-            const float4 hi = float4(
-                float(int((a >> 4) & 15u) | int(((hb >> (j0 + 16)) & 1u) << 4)),
-                float(int(a >> 12)        | int(((hb >> (j0 + 17)) & 1u) << 4)),
-                float(int((c >> 4) & 15u) | int(((hb >> (j0 + 18)) & 1u) << 4)),
-                float(int(c >> 12)        | int(((hb >> (j0 + 19)) & 1u) << 4))
-            );
-            w[j]     = fma(lo, d, m);
-            w[j + 4] = fma(hi, d, m);
+            const uchar4 lo4 = as_type<uchar4>(w32 & 0x0F0F0F0Fu);
+            const uchar4 hi4 = as_type<uchar4>((w32 >> 4) & 0x0F0F0F0Fu);
+            const float4 lo = fma(float4(
+                float(int(lo4.x) | int(((hb >> (j0 + 0)) & 1u) << 4)),
+                float(int(lo4.y) | int(((hb >> (j0 + 1)) & 1u) << 4)),
+                float(int(lo4.z) | int(((hb >> (j0 + 2)) & 1u) << 4)),
+                float(int(lo4.w) | int(((hb >> (j0 + 3)) & 1u) << 4))
+            ), d, m);
+            const float4 hi = fma(float4(
+                float(int(hi4.x) | int(((hb >> (j0 + 16)) & 1u) << 4)),
+                float(int(hi4.y) | int(((hb >> (j0 + 17)) & 1u) << 4)),
+                float(int(hi4.z) | int(((hb >> (j0 + 18)) & 1u) << 4)),
+                float(int(hi4.w) | int(((hb >> (j0 + 19)) & 1u) << 4))
+            ), d, m);
+            xa.acc4(lo, k0 + uint(4 * j), acc);
+            xa.acc4(hi, k0 + 16u + uint(4 * j), acc);
         }
     }
 };
 
 template <> struct FnxDec<FNX_Q2_0> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
         device const uchar* b = row + ulong(u >> 2) * 18ul;
         const float d = rd_f16(b);
         device const ushort* p = (device const ushort*)(b + 2 + 4 * (u & 3));
         const ushort a = p[0], c = p[1];
-        w[0] = (float4(float(a & 3u), float((a >> 2) & 3u), float((a >> 4) & 3u), float((a >> 6) & 3u)) - 1.0f) * d;
-        w[1] = (float4(float((a >> 8) & 3u), float((a >> 10) & 3u), float((a >> 12) & 3u), float(a >> 14)) - 1.0f) * d;
-        w[2] = (float4(float(c & 3u), float((c >> 2) & 3u), float((c >> 4) & 3u), float((c >> 6) & 3u)) - 1.0f) * d;
-        w[3] = (float4(float((c >> 8) & 3u), float((c >> 10) & 3u), float((c >> 12) & 3u), float(c >> 14)) - 1.0f) * d;
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        xa.acc4(float4(float(a & 3u), float((a >> 2) & 3u), float((a >> 4) & 3u), float((a >> 6) & 3u)) - 1.0f, k0,      ua);
+        xa.acc4(float4(float((a >> 8) & 3u), float((a >> 10) & 3u), float((a >> 12) & 3u), float(a >> 14)) - 1.0f, k0 + 4u,  ua);
+        xa.acc4(float4(float(c & 3u), float((c >> 2) & 3u), float((c >> 4) & 3u), float((c >> 6) & 3u)) - 1.0f, k0 + 8u,  ua);
+        xa.acc4(float4(float((c >> 8) & 3u), float((c >> 10) & 3u), float((c >> 12) & 3u), float(c >> 14)) - 1.0f, k0 + 12u, ua);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(d, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_IQ4_NL> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint* tab) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint* tab) {
         device const uchar* b = row + ulong(u) * 18ul;
         const float d = rd_f16(b);
         device const ushort* p = (device const ushort*)(b + 2);
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const ushort v0 = p[2 * j], v1 = p[2 * j + 1];
             const half2 a0 = as_type<half2>(tab[v0 & 255u]);
             const half2 a1 = as_type<half2>(tab[v0 >> 8]);
             const half2 a2 = as_type<half2>(tab[v1 & 255u]);
             const half2 a3 = as_type<half2>(tab[v1 >> 8]);
-            w[j]     = float4(a0.x, a1.x, a2.x, a3.x) * d;
-            w[j + 4] = float4(a0.y, a1.y, a2.y, a3.y) * d;
+            xa.acc4(float4(a0.x, a1.x, a2.x, a3.x), k0 + uint(4 * j), ua);
+            xa.acc4(float4(a0.y, a1.y, a2.y, a3.y), k0 + 16u + uint(4 * j), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(d, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_IQ4_XS> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint* tab) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint* tab) {
         device const uchar* b = row + ulong(u >> 3) * 136ul;
         const int ui = u & 7;
         const uint sh = *(device const ushort*)(b + 2);
         const int ls = int((b[4 + (ui >> 1)] >> (4 * (ui & 1))) & 15u) | int(((sh >> (2 * ui)) & 3u) << 4);
         const float dl = rd_f16(b) * float(ls - 32);
         device const ushort* p = (device const ushort*)(b + 8 + 16 * ui);
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const ushort v0 = p[2 * j], v1 = p[2 * j + 1];
             const half2 a0 = as_type<half2>(tab[v0 & 255u]);
             const half2 a1 = as_type<half2>(tab[v0 >> 8]);
             const half2 a2 = as_type<half2>(tab[v1 & 255u]);
             const half2 a3 = as_type<half2>(tab[v1 >> 8]);
-            w[j]     = float4(a0.x, a1.x, a2.x, a3.x) * dl;
-            w[j + 4] = float4(a0.y, a1.y, a2.y, a3.y) * dl;
+            xa.acc4(float4(a0.x, a1.x, a2.x, a3.x), k0 + uint(4 * j), ua);
+            xa.acc4(float4(a0.y, a1.y, a2.y, a3.y), k0 + 16u + uint(4 * j), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(dl, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_IQ2_XXS> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint* tab) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint* tab) {
         device const uchar* b = row + ulong(u >> 4) * 66ul;
         const int ui = u & 15;
         const int ib = ui >> 1, h = ui & 1;
@@ -314,20 +428,26 @@ template <> struct FnxDec<FNX_IQ2_XXS> {
         const uint a1 = rd_u32_u16(b + 2 + 8 * ib + 4);
         const float db = rd_f16(b) * (0.5f + float(a1 >> 28)) * 0.25f;
         threadgroup const uchar* signs = (threadgroup const uchar*)(tab + 512);
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int l2 = 0; l2 < 2; ++l2) {
             const int l = 2 * h + l2;
             const uint idx = (a0 >> (8 * l)) & 255u;
             const uint s = uint(signs[(a1 >> (7 * l)) & 127u]);
-            put_signed4_f4(w[2 * l2],     tab[2 * idx],     s);
-            put_signed4_f4(w[2 * l2 + 1], tab[2 * idx + 1], s >> 4);
-            w[2 * l2]     *= db;
-            w[2 * l2 + 1] *= db;
+            xa.acc4(make_signed4_f4(tab[2 * idx],     s),      k0 + uint(8 * l2),     ua);
+            xa.acc4(make_signed4_f4(tab[2 * idx + 1], s >> 4), k0 + uint(8 * l2 + 4), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(db, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_IQ2_XS> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint* tab) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint* tab) {
         device const uchar* b = row + ulong(u >> 4) * 74ul;
         const int ui = u & 15;
         const int ib = ui >> 1, h = ui & 1;
@@ -335,76 +455,102 @@ template <> struct FnxDec<FNX_IQ2_XS> {
         const float db = rd_f16(b) * (0.5f + float((sc >> (4 * h)) & 15u)) * 0.25f;
         device const ushort* qs = (device const ushort*)(b + 2);
         threadgroup const uchar* signs = (threadgroup const uchar*)(tab + 1024);
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int l2 = 0; l2 < 2; ++l2) {
             const uint v = uint(qs[4 * ib + 2 * h + l2]);
             const uint idx = v & 511u;
             const uint s = uint(signs[v >> 9]);
-            put_signed4_f4(w[2 * l2],     tab[2 * idx],     s);
-            put_signed4_f4(w[2 * l2 + 1], tab[2 * idx + 1], s >> 4);
-            w[2 * l2]     *= db;
-            w[2 * l2 + 1] *= db;
+            xa.acc4(make_signed4_f4(tab[2 * idx],     s),      k0 + uint(8 * l2),     ua);
+            xa.acc4(make_signed4_f4(tab[2 * idx + 1], s >> 4), k0 + uint(8 * l2 + 4), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(db, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_IQ2_S> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint* tab) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint* tab) {
         device const uchar* b = row + ulong(u >> 4) * 82ul;
         const int ui = u & 15;
         const int ib = ui >> 1, h = ui & 1;
         const uint qh = uint(b[66 + ib]);
         const uint sc = uint(b[74 + ib]);
         const float db = rd_f16(b) * (0.5f + float((sc >> (4 * h)) & 15u)) * 0.25f;
+        const uint q2 = uint(*(device const ushort*)(b + 2 + 4 * ib + 2 * h));
+        const uint s2 = uint(*(device const ushort*)(b + 34 + 4 * ib + 2 * h));
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int l2 = 0; l2 < 2; ++l2) {
             const int l = 2 * h + l2;
-            const uint idx = uint(b[2 + 4 * ib + l]) | ((qh << (8 - 2 * l)) & 0x300u);
-            const uint s = uint(b[2 + 32 + 4 * ib + l]);
-            put_signed4_f4(w[2 * l2],     tab[2 * idx],     s);
-            put_signed4_f4(w[2 * l2 + 1], tab[2 * idx + 1], s >> 4);
-            w[2 * l2]     *= db;
-            w[2 * l2 + 1] *= db;
+            const uint idx = ((q2 >> (8 * l2)) & 255u) | ((qh << (8 - 2 * l)) & 0x300u);
+            const uint s = (s2 >> (8 * l2)) & 255u;
+            xa.acc4(make_signed4_f4(tab[2 * idx],     s),      k0 + uint(8 * l2),     ua);
+            xa.acc4(make_signed4_f4(tab[2 * idx + 1], s >> 4), k0 + uint(8 * l2 + 4), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(db, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_IQ3_XXS> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint* tab) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint* tab) {
         device const uchar* b = row + ulong(u >> 4) * 98ul;
         const int ui = u & 15;
         const int ib = ui >> 1, h = ui & 1;
         const uint aux = rd_u32_u16(b + 2 + 64 + 4 * ib);
         const float db = rd_f16(b) * (0.5f + float(aux >> 28)) * 0.5f;
-        device const uchar* qs = b + 2 + 8 * ib + 4 * h;
+        const uint q4 = rd_u32_u16(b + 2 + 8 * ib + 4 * h);
         threadgroup const uchar* signs = (threadgroup const uchar*)(tab + 256);
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int l2 = 0; l2 < 2; ++l2) {
             const int l = 2 * h + l2;
             const uint s = uint(signs[(aux >> (7 * l)) & 127u]);
-            put_signed4_f4(w[2 * l2],     tab[qs[2 * l2]],     s);
-            put_signed4_f4(w[2 * l2 + 1], tab[qs[2 * l2 + 1]], s >> 4);
-            w[2 * l2]     *= db;
-            w[2 * l2 + 1] *= db;
+            xa.acc4(make_signed4_f4(tab[(q4 >> (16 * l2)) & 255u],     s),      k0 + uint(8 * l2),     ua);
+            xa.acc4(make_signed4_f4(tab[(q4 >> (16 * l2 + 8)) & 255u], s >> 4), k0 + uint(8 * l2 + 4), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(db, ua[t], acc[t]);
     }
 };
 
 template <> struct FnxDec<FNX_IQ3_S> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint* tab) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint* tab) {
         device const uchar* b = row + ulong(u >> 4) * 110ul;
         const int ui = u & 15;
         const int ib = ui >> 1, h = ui & 1;
         const uint qh = uint(b[66 + ib]);
         const uint sc = uint(b[106 + (ib >> 1)]);
         const float db = rd_f16(b) * float(1u + 2u * ((sc >> (4 * (ib & 1))) & 15u));
+        const uint q4 = rd_u32_u16(b + 2 + 8 * ib + 4 * h);
+        const uint s2 = uint(*(device const ushort*)(b + 74 + 4 * ib + 2 * h));
+        float ua[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+        #pragma unroll
         for (int l2 = 0; l2 < 2; ++l2) {
             const int l = 2 * h + l2;
-            const uint i1 = uint(b[2 + 8 * ib + 2 * l])     | ((qh << (8 - 2 * l)) & 256u);
-            const uint i2 = uint(b[2 + 8 * ib + 2 * l + 1]) | ((qh << (7 - 2 * l)) & 256u);
-            const uint s = uint(b[74 + 4 * ib + l]);
-            put_signed4_f4(w[2 * l2],     tab[i1], s);
-            put_signed4_f4(w[2 * l2 + 1], tab[i2], s >> 4);
-            w[2 * l2]     *= db;
-            w[2 * l2 + 1] *= db;
+            const uint i1 = ((q4 >> (16 * l2)) & 255u)     | ((qh << (8 - 2 * l)) & 256u);
+            const uint i2 = ((q4 >> (16 * l2 + 8)) & 255u) | ((qh << (7 - 2 * l)) & 256u);
+            const uint s = (s2 >> (8 * l2)) & 255u;
+            xa.acc4(make_signed4_f4(tab[i1], s),      k0 + uint(8 * l2),     ua);
+            xa.acc4(make_signed4_f4(tab[i2], s >> 4), k0 + uint(8 * l2 + 4), ua);
         }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(db, ua[t], acc[t]);
     }
 };
 
@@ -419,98 +565,88 @@ static inline void fnx_scale_min_k4(int j, device const uchar* sc, thread uint& 
 }
 
 template <> struct FnxDec<FNX_Q4_K> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
-        device const uchar* b = row + ulong(u >> 2) * 144ul;
-        const int c = u & 3; // chunk 0..3 -> 64 elements
-        const float d = rd_f16(b), mn = rd_f16(b + 2);
-        uint s1, m1u, s2, m2u;
-        fnx_scale_min_k4(2 * c,     b + 4, s1, m1u);
-        fnx_scale_min_k4(2 * c + 1, b + 4, s2, m2u);
-        const float d1 = d * float(s1), m1 = -mn * float(m1u);
-        const float d2 = d * float(s2), m2 = -mn * float(m2u);
-        device const ushort* q = (device const ushort*)(b + 16 + 32 * c);
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
+        device const uchar* b = row + ulong(u >> 3) * 144ul;
+        const int ui = u & 7;
+        const int c = ui >> 1, hi = ui & 1;
+        uint su, mu;
+        fnx_scale_min_k4(ui, b + 4, su, mu);
+        const float ds = rd_f16(b) * float(su);
+        const float ms = -rd_f16(b + 2) * float(mu);
+        device const uint* ql = (device const uint*)(b + 16 + 32 * c);
+        #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const ushort a = q[2 * j], e = q[2 * j + 1];
-            const float4 lo = float4(float(a & 15u), float((a >> 8) & 15u), float(e & 15u), float((e >> 8) & 15u));
-            const float4 hi = float4(float((a >> 4) & 15u), float(a >> 12), float((e >> 4) & 15u), float(e >> 12));
-            w[j]     = fma(lo, d1, m1);
-            w[j + 8] = fma(hi, d2, m2);
+            const uint ql4 = ql[j];
+            const uchar4 qb = as_type<uchar4>(hi ? ((ql4 >> 4) & 0x0F0F0F0Fu) : (ql4 & 0x0F0F0F0Fu));
+            xa.acc4(fma(float4(qb), ds, ms), k0 + uint(4 * j), acc);
         }
     }
 };
 
 template <> struct FnxDec<FNX_Q5_K> {
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
-        device const uchar* b = row + ulong(u >> 2) * 176ul;
-        const int c = u & 3;
-        const float d = rd_f16(b), mn = rd_f16(b + 2);
-        uint s1, m1u, s2, m2u;
-        fnx_scale_min_k4(2 * c,     b + 4, s1, m1u);
-        fnx_scale_min_k4(2 * c + 1, b + 4, s2, m2u);
-        const float d1 = d * float(s1), m1 = -mn * float(m1u);
-        const float d2 = d * float(s2), m2 = -mn * float(m2u);
-        device const uchar* qh = b + 16;
-        device const uchar* ql = b + 48 + 32 * c;
-        const uchar u1 = uchar(1u << (2 * c));
-        const uchar u2 = uchar(2u << (2 * c));
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
+        device const uchar* b = row + ulong(u >> 3) * 176ul;
+        const int ui = u & 7;
+        const int c = ui >> 1, hi = ui & 1;
+        uint su, mu;
+        fnx_scale_min_k4(ui, b + 4, su, mu);
+        const float ds = rd_f16(b) * float(su);
+        const float ms = -rd_f16(b + 2) * float(mu);
+        device const uint* qh = (device const uint*)(b + 16);
+        device const uint* ql = (device const uint*)(b + 48 + 32 * c);
+        #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int l = 4 * j;
-            const float4 lo = float4(
-                float((ql[l + 0] & 15u) + ((qh[l + 0] & u1) ? 16u : 0u)),
-                float((ql[l + 1] & 15u) + ((qh[l + 1] & u1) ? 16u : 0u)),
-                float((ql[l + 2] & 15u) + ((qh[l + 2] & u1) ? 16u : 0u)),
-                float((ql[l + 3] & 15u) + ((qh[l + 3] & u1) ? 16u : 0u))
-            );
-            const float4 hi = float4(
-                float((ql[l + 0] >> 4) + ((qh[l + 0] & u2) ? 16u : 0u)),
-                float((ql[l + 1] >> 4) + ((qh[l + 1] & u2) ? 16u : 0u)),
-                float((ql[l + 2] >> 4) + ((qh[l + 2] & u2) ? 16u : 0u)),
-                float((ql[l + 3] >> 4) + ((qh[l + 3] & u2) ? 16u : 0u))
-            );
-            w[j]     = fma(lo, d1, m1);
-            w[j + 8] = fma(hi, d2, m2);
+            const uint ql4 = ql[j];
+            const uint qh4 = qh[j];
+            const uint qlo = hi ? ((ql4 >> 4) & 0x0F0F0F0Fu) : (ql4 & 0x0F0F0F0Fu);
+            const uint qhi = ((qh4 >> uint(ui)) & 0x01010101u) << 4;
+            const uchar4 qb = as_type<uchar4>(qlo | qhi);
+            xa.acc4(fma(float4(qb), ds, ms), k0 + uint(4 * j), acc);
         }
     }
 };
 
 template <> struct FnxDec<FNX_Q6_K> {
-    // 256 elements = 8 contiguous units of 32: u_in_blk = 0..7
-    // Half h = u_in_blk >> 2 (0 or 1, 128 elems), sub = u_in_blk & 3 (quarter 0..3 -> offsets 0, 32, 64, 96)
-    static inline void decode(device const uchar* row, int u, thread float4* w, threadgroup const uint*) {
+    template <int NT, typename XAcc>
+    static inline void dot_acc(device const uchar* row, int u, thread const XAcc& xa,
+                               uint k0, thread float (&acc)[NT], threadgroup const uint*) {
         device const uchar* b = row + ulong(u >> 3) * 210ul;
         const int ui = u & 7;
-        const int h = ui >> 2;    // 0 or 1
-        const int qid = ui & 3;   // 0..3 (y[0..31], y[32..63], y[64..95], y[96..127])
-        device const uchar* ql = b + 64 * h;
-        device const uchar* qh = b + 128 + 32 * h;
-        device const char*  sc = (device const char*)(b + 192 + 8 * h);
+        const int h = ui >> 2;
+        const int qid = ui & 3;
+        device const ushort* ql = (device const ushort*)(b + 64 * h + ((qid & 1) ? 32 : 0));
+        device const ushort* qh = (device const ushort*)(b + 128 + 32 * h);
+        device const char*   sc = (device const char*)(b + 192 + 8 * h);
         const float d = rd_f16(b + 208);
         const float ds0 = d * float(sc[2 * qid]);
         const float ds1 = d * float(sc[2 * qid + 1]);
-        const int ql_off = (qid & 1) ? 32 : 0;
-        const int ql_shr = (qid >= 2) ? 4 : 0;
-        const int qh_shr = 2 * qid;
-        for (int j = 0; j < 8; ++j) {
-            const int l = 4 * j;
-            const float ds = (j < 4) ? ds0 : ds1;
-            const float4 qv = float4(
-                float(int(((ql[ql_off + l + 0] >> ql_shr) & 15u) | (((qh[l + 0] >> qh_shr) & 3u) << 4)) - 32),
-                float(int(((ql[ql_off + l + 1] >> ql_shr) & 15u) | (((qh[l + 1] >> qh_shr) & 3u) << 4)) - 32),
-                float(int(((ql[ql_off + l + 2] >> ql_shr) & 15u) | (((qh[l + 2] >> qh_shr) & 3u) << 4)) - 32),
-                float(int(((ql[ql_off + l + 3] >> ql_shr) & 15u) | (((qh[l + 3] >> qh_shr) & 3u) << 4)) - 32)
-            );
-            w[j] = qv * ds;
+        const uint ql_shr = (qid >= 2) ? 4u : 0u;
+        const uint qh_shr = uint(2 * qid);
+        #pragma unroll
+        for (int half16 = 0; half16 < 2; ++half16) {
+            const float ds = (half16 == 0) ? ds0 : ds1;
+            float ua[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int jj = 4 * half16 + j;
+                const uint ql4 = uint(ql[2 * jj]) | (uint(ql[2 * jj + 1]) << 16);
+                const uint qh4 = uint(qh[2 * jj]) | (uint(qh[2 * jj + 1]) << 16);
+                const uint qlo = (ql4 >> ql_shr) & 0x0F0F0F0Fu;
+                const uint qhi = ((qh4 >> qh_shr) & 0x03030303u) << 4;
+                const float4 qv = float4(as_type<uchar4>(qlo | qhi)) - 32.0f;
+                xa.acc4(qv, k0 + uint(4 * jj), ua);
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) acc[t] = fma(ds, ua[t], acc[t]);
         }
     }
 };
-
-template <int UNIT>
-static inline float dot_w_x(thread const float4* w, device const float* x) {
-    device const float4* xp = (device const float4*)x;
-    float4 acc = float4(0.0f);
-    for (int j = 0; j < UNIT / 4; ++j) acc = fma(w[j], xp[j], acc);
-    return (acc.x + acc.y) + (acc.z + acc.w);
-}
 
 // =================================================================================================
 // Hyper-Connection (mHC) Helpers & Kernels
@@ -574,25 +710,17 @@ kernel void fnx_gr_norm(device float* R          [[buffer(0)]],
 
 // gr_down: fused w_down (320 rows) + w_inject (4 rows), input xn [ntok, 10240]
 // 8 simdgroups = 256 threads per row (KS = 8 K-split for high occupancy across 324 rows)
-template <int F, int FI>
-kernel void fnx_gr_down_t(device const uchar* w_down   [[buffer(0)]],
-                          device const uchar* w_inject [[buffer(1)]],
-                          device const float* xn       [[buffer(2)]],
-                          device float* lo             [[buffer(3)]],
-                          device float* inject         [[buffer(4)]],
-                          constant FnxGrArgs& a        [[buffer(5)]],
-                          uint3 tg   [[threadgroup_position_in_grid]],
-                          ushort sg  [[simdgroup_index_in_threadgroup]],
-                          ushort lane [[thread_index_in_simdgroup]]) {
+template <int F, int FI, int NT>
+static inline void fnx_gr_down_body(device const uchar* w_down, device const uchar* w_inject,
+                                    device const float* xn, device float* lo, device float* inject,
+                                    constant FnxGrArgs& a, uint row, ushort sg, ushort lane,
+                                    threadgroup float* red, threadgroup uint* notab) {
     constexpr int KS = 8;
-    threadgroup float red[KS * 8];
-    threadgroup uint notab[1];
-    const uint row = tg.x;
-    const uint nrows = a.hc_lr + (a.has_inj ? a.hc : 0u);
-    if (row >= nrows) return;
     const int nin = int(a.hc * a.n_embd);
-    float acc[8];
-    for (uint t = 0; t < kNtok; ++t) acc[t] = 0.0f;
+    const FnxXStrided xa{xn, uint(nin)};
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
     if (row < a.hc_lr) {
         constexpr int UNIT = FnxFmt<F>::UNIT;
         const ulong rb = ulong(nin / FnxFmt<F>::QK) * ulong(FnxFmt<F>::BB);
@@ -600,11 +728,7 @@ kernel void fnx_gr_down_t(device const uchar* w_down   [[buffer(0)]],
         const int U = nin / UNIT;
         const int u0 = int(sg) * U / KS, u1 = int(sg + 1) * U / KS;
         for (int u = u0 + int(lane); u < u1; u += 32) {
-            float4 wv[UNIT / 4];
-            FnxDec<F>::decode(rp, u, wv, notab);
-            for (uint t = 0; t < kNtok; ++t) {
-                acc[t] += dot_w_x<UNIT>(wv, xn + t * uint(nin) + uint(u * UNIT));
-            }
+            FnxDec<F>::template dot_acc<NT>(rp, u, xa, uint(u * UNIT), acc, notab);
         }
     } else {
         constexpr int UNIT = FnxFmt<FI>::UNIT;
@@ -613,19 +737,16 @@ kernel void fnx_gr_down_t(device const uchar* w_down   [[buffer(0)]],
         const int U = nin / UNIT;
         const int u0 = int(sg) * U / KS, u1 = int(sg + 1) * U / KS;
         for (int u = u0 + int(lane); u < u1; u += 32) {
-            float4 wv[UNIT / 4];
-            FnxDec<FI>::decode(rp, u, wv, notab);
-            for (uint t = 0; t < kNtok; ++t) {
-                acc[t] += dot_w_x<UNIT>(wv, xn + t * uint(nin) + uint(u * UNIT));
-            }
+            FnxDec<FI>::template dot_acc<NT>(rp, u, xa, uint(u * UNIT), acc, notab);
         }
     }
-    for (uint t = 0; t < kNtok; ++t) {
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
         const float v = simd_sum(acc[t]);
-        if (lane == 0) red[sg * 8u + t] = v;
+        if (lane == 0) red[sg * 8u + uint(t)] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0 && lane < kNtok) {
+    if (sg == 0 && int(lane) < NT) {
         const uint t = lane;
         float v = 0.0f;
         for (uint k = 0; k < KS; ++k) v += red[k * 8u + t];
@@ -638,8 +759,68 @@ kernel void fnx_gr_down_t(device const uchar* w_down   [[buffer(0)]],
     }
 }
 
+template <int F, int FI>
+kernel void fnx_gr_down_t(device const uchar* w_down   [[buffer(0)]],
+                          device const uchar* w_inject [[buffer(1)]],
+                          device const float* xn       [[buffer(2)]],
+                          device float* lo             [[buffer(3)]],
+                          device float* inject         [[buffer(4)]],
+                          constant FnxGrArgs& a        [[buffer(5)]],
+                          uint3 tg   [[threadgroup_position_in_grid]],
+                          ushort sg  [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8 * 8];
+    threadgroup uint notab[1];
+    const uint row = tg.x;
+    const uint nrows = a.hc_lr + (a.has_inj ? a.hc : 0u);
+    if (row >= nrows) return;
+    if (kNtok == 1u)      fnx_gr_down_body<F, FI, 1>(w_down, w_inject, xn, lo, inject, a, row, sg, lane, red, notab);
+    else if (kNtok == 2u) fnx_gr_down_body<F, FI, 2>(w_down, w_inject, xn, lo, inject, a, row, sg, lane, red, notab);
+    else if (kNtok == 3u) fnx_gr_down_body<F, FI, 3>(w_down, w_inject, xn, lo, inject, a, row, sg, lane, red, notab);
+    else if (kNtok == 4u) fnx_gr_down_body<F, FI, 4>(w_down, w_inject, xn, lo, inject, a, row, sg, lane, red, notab);
+    else if (kNtok == 5u) fnx_gr_down_body<F, FI, 5>(w_down, w_inject, xn, lo, inject, a, row, sg, lane, red, notab);
+    else if (kNtok == 6u) fnx_gr_down_body<F, FI, 6>(w_down, w_inject, xn, lo, inject, a, row, sg, lane, red, notab);
+    else if (kNtok == 7u) fnx_gr_down_body<F, FI, 7>(w_down, w_inject, xn, lo, inject, a, row, sg, lane, red, notab);
+    else                  fnx_gr_down_body<F, FI, 8>(w_down, w_inject, xn, lo, inject, a, row, sg, lane, red, notab);
+}
+
 // gr_up: 16 consecutive d per TG across all 4 streams (256 threads = 8 simdgroups, LPR=4)
-// Writes directly to flat mixed[ntok, n_embd] (no 4-plane xprep overhead!)
+template <int F, int NT>
+static inline void fnx_gr_up_body(device const uchar* w_up, device const float* lo, device const float* xn,
+                                  device float* mixed, constant FnxGrArgs& a, uint3 tg, ushort sg,
+                                  ushort lane, ushort tid, threadgroup float (&gate)[8][4][16], threadgroup uint* notab) {
+    constexpr int UNIT = FnxFmt<F>::UNIT;
+    const uint n = a.n_embd;
+    const uint c = sg >> 1;
+    const uint dl = 8u * (sg & 1u) + (lane >> 2);
+    const uint li = lane & 3u;
+    const uint d = tg.x * 16u + dl;
+    const ulong rb = ulong(a.hc_lr / FnxFmt<F>::QK) * ulong(FnxFmt<F>::BB);
+    device const uchar* wp = w_up + ulong(c * n + d) * rb;
+    const int U = int(a.hc_lr) / UNIT;
+    const FnxXStrided xa{lo, a.hc_lr};
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    for (int u = int(li); u < U; u += 4) {
+        FnxDec<F>::template dot_acc<NT>(wp, u, xa, uint(u * UNIT), acc, notab);
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v = lane_sum<4>(acc[t]);
+        if (li == 0) gate[t][c][dl] = 1.0f / (1.0f + exp(-v));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint t = tid >> 4;
+    const uint j = tid & 15u;
+    if (int(t) < NT) {
+        const uint dd = tg.x * 16u + j;
+        float m = 0.0f;
+        for (uint cc = 0; cc < a.hc; ++cc) m = fma(xn[(t * a.hc + cc) * n + dd], gate[t][cc][j], m);
+        mixed[t * n + dd] = m / float(a.hc);
+    }
+}
+
 template <int F>
 kernel void fnx_gr_up_t(device const uchar* w_up [[buffer(0)]],
                         device const float* lo   [[buffer(1)]],
@@ -652,37 +833,14 @@ kernel void fnx_gr_up_t(device const uchar* w_up [[buffer(0)]],
                         ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup float gate[8][4][16];
     threadgroup uint notab[1];
-    constexpr int UNIT = FnxFmt<F>::UNIT;
-    const uint n = a.n_embd;
-    const uint c = sg >> 1;
-    const uint dl = 8u * (sg & 1u) + (lane >> 2);
-    const uint li = lane & 3u;
-    const uint d = tg.x * 16u + dl;
-    const ulong rb = ulong(a.hc_lr / FnxFmt<F>::QK) * ulong(FnxFmt<F>::BB);
-    device const uchar* wp = w_up + ulong(c * n + d) * rb;
-    const int U = int(a.hc_lr) / UNIT;
-    float acc[8];
-    for (uint t = 0; t < kNtok; ++t) acc[t] = 0.0f;
-    for (int u = int(li); u < U; u += 4) {
-        float4 wv[UNIT / 4];
-        FnxDec<F>::decode(wp, u, wv, notab);
-        for (uint t = 0; t < kNtok; ++t) {
-            acc[t] += dot_w_x<UNIT>(wv, lo + t * a.hc_lr + uint(u * UNIT));
-        }
-    }
-    for (uint t = 0; t < kNtok; ++t) {
-        const float v = lane_sum<4>(acc[t]);
-        if (li == 0) gate[t][c][dl] = 1.0f / (1.0f + exp(-v));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint t = tid >> 4;
-    const uint j = tid & 15u;
-    if (t < kNtok) {
-        const uint dd = tg.x * 16u + j;
-        float m = 0.0f;
-        for (uint cc = 0; cc < a.hc; ++cc) m = fma(xn[(t * a.hc + cc) * n + dd], gate[t][cc][j], m);
-        mixed[t * n + dd] = m / float(a.hc);
-    }
+    if (kNtok == 1u)      fnx_gr_up_body<F, 1>(w_up, lo, xn, mixed, a, tg, sg, lane, tid, gate, notab);
+    else if (kNtok == 2u) fnx_gr_up_body<F, 2>(w_up, lo, xn, mixed, a, tg, sg, lane, tid, gate, notab);
+    else if (kNtok == 3u) fnx_gr_up_body<F, 3>(w_up, lo, xn, mixed, a, tg, sg, lane, tid, gate, notab);
+    else if (kNtok == 4u) fnx_gr_up_body<F, 4>(w_up, lo, xn, mixed, a, tg, sg, lane, tid, gate, notab);
+    else if (kNtok == 5u) fnx_gr_up_body<F, 5>(w_up, lo, xn, mixed, a, tg, sg, lane, tid, gate, notab);
+    else if (kNtok == 6u) fnx_gr_up_body<F, 6>(w_up, lo, xn, mixed, a, tg, sg, lane, tid, gate, notab);
+    else if (kNtok == 7u) fnx_gr_up_body<F, 7>(w_up, lo, xn, mixed, a, tg, sg, lane, tid, gate, notab);
+    else                  fnx_gr_up_body<F, 8>(w_up, lo, xn, mixed, a, tg, sg, lane, tid, gate, notab);
 }
 
 template [[host_name("fnx_gr_down_bf16")]] kernel decltype(fnx_gr_down_t<FNX_BF16, FNX_BF16>) fnx_gr_down_t<FNX_BF16, FNX_BF16>;
@@ -692,9 +850,12 @@ template [[host_name("fnx_gr_up_bf16")]]   kernel decltype(fnx_gr_up_t<FNX_BF16>
 template [[host_name("fnx_gr_up_q8")]]     kernel decltype(fnx_gr_up_t<FNX_Q8_0>) fnx_gr_up_t<FNX_Q8_0>;
 
 // =================================================================================================
-// Unified Quantized GEMV (with optional fused HCF residual apply + next gr_norm via FNX_HCF)
-// Tile: SG=4 (128 threads), LPR=32 (1 simdgroup/row), NR=2 rows per simdgroup -> 8 rows/TG!
-// Reuses x loads across 2 rows AND across all M=1..8 tokens!
+// Unified Streaming Quantized GEMV (Apple7 M1 Max Tuned: separate M=1 vs TG-staged M=2..4 & M=5..8!)
+// - fnx_gemv_<T>:  M=1 dedicated (LPR=32, NR=2, SG=4 -> 8 rows/TG, 128 threads, ZERO spill, 200-300 GB/s!)
+// - fnx_gemv1_<T>: M=1 skinny    (LPR=32, NR=1, SG=4 -> 4 rows/TG, 128 threads, max K-parallelism!)
+// - fnx_gemv4_<T>: M=2..4 batched (TG-staged 256-elem xs[4][64], SG=8 -> 32 rows/TG [UNIT=32] or 16 [UNIT=16])
+// - fnx_gemv8_<T>: M=5..8 batched (TG-staged 256-elem xs[8][64], SG=8 -> 32 rows/TG [UNIT=32] or 16 [UNIT=16])
+// Staging x once per 256-elem superblock cuts L2 x-traffic by 16x-32x (lm_head M=7: 53.5ms -> ~2.5ms!)
 // =================================================================================================
 struct FnxGemvArgs {
     uint n_in;
@@ -707,53 +868,96 @@ struct FnxGemvArgs {
     float eps;
 };
 
+// Dedicated M=1 kernel (zero NT=2..8 bloat, LPR=16 for K=2560 exact divisor & 0% tail waste!)
 template <int F, int NR>
-kernel void fnx_gemv_t(device const uchar* W        [[buffer(0)]],
-                       device const float* x        [[buffer(1)]],
-                       device float* y              [[buffer(2)]],
-                       constant FnxGemvArgs& a      [[buffer(3)]],
-                       uint3 tg    [[threadgroup_position_in_grid]],
-                       ushort sg   [[simdgroup_index_in_threadgroup]],
-                       ushort lane [[thread_index_in_simdgroup]],
-                       ushort tid  [[thread_index_in_threadgroup]]) {
+kernel void fnx_gemv_m1_t(device const uchar* W        [[buffer(0)]],
+                          device const float* x        [[buffer(1)]],
+                          device float* y              [[buffer(2)]],
+                          constant FnxGemvArgs& a      [[buffer(3)]],
+                          uint3 tg    [[threadgroup_position_in_grid]],
+                          ushort sg   [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]],
+                          ushort tid  [[thread_index_in_threadgroup]]) {
     constexpr int SG = 4;
+    constexpr int LPR = (NR == 2) ? 16 : 32; // NR==2: 8 rows/TG (LPR=16 exact divisor of K=2560/6144!); NR==1: 4 rows/TG (LPR=32)
+    constexpr int RG = 32 / LPR;
     constexpr int UNIT = FnxFmt<F>::UNIT;
     threadgroup uint tab[FnxFmt<F>::TAB];
     if (FnxFmt<F>::TAB > 1) {
         fnx_load_tab<F>(tab, tid, SG * 32);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    const uint row0 = (tg.x * SG + uint(sg)) * uint(NR);
+    const uint row = (tg.x * uint(SG) + uint(sg)) * uint(RG) + (uint(lane) / uint(LPR));
+    const uint li  = uint(lane) % uint(LPR);
     const int U = int(a.n_in) / UNIT;
-    float acc[NR][8];
-    for (int r = 0; r < NR; ++r)
-        for (uint t = 0; t < kNtok; ++t) acc[r][t] = 0.0f;
-    device const uchar* rp[NR];
-    for (int r = 0; r < NR; ++r)
-        rp[r] = W + ulong(min(row0 + uint(r), a.n_out - 1u)) * ulong(a.row_bytes);
+    const FnxXStrided xa{x, a.x_stride};
+    float acc[1] = {0.0f};
+    device const uchar* rp = W + ulong(min(row, a.n_out - 1u)) * ulong(a.row_bytes);
+    for (int u = int(li); u < U; u += LPR) {
+        FnxDec<F>::template dot_acc<1>(rp, u, xa, uint(u * UNIT), acc, tab);
+    }
+    const float v = lane_sum<LPR>(acc[0]);
+    if (li == 0 && row < a.n_out) y[row] = v;
+}
 
-    for (int u = int(lane); u < U; u += 32) {
-        float4 wv[NR][UNIT / 4];
-        for (int r = 0; r < NR; ++r) FnxDec<F>::decode(rp[r], u, wv[r], tab);
-        for (uint t = 0; t < kNtok; ++t) {
-            device const float* xt = x + t * a.x_stride + uint(u * UNIT);
-            for (int r = 0; r < NR; ++r) acc[r][t] += dot_w_x<UNIT>(wv[r], xt);
+// Batched TG-staged GEMV for M=2..4 (NT=4) and M=5..8 (NT=8):
+// Stages 256-elem tile of x[0..NT-1] as half4 xs[NT * 64] (4KB for NT=8 -> 2x Apple7 TGSRAM bandwidth!), shared across 16/32 rows!
+template <int F, int NT>
+kernel void fnx_gemv_batched_t(device const uchar* W        [[buffer(0)]],
+                               device const float* x        [[buffer(1)]],
+                               device float* y              [[buffer(2)]],
+                               constant FnxGemvArgs& a      [[buffer(3)]],
+                               uint3 tg    [[threadgroup_position_in_grid]],
+                               ushort sg   [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]],
+                               ushort tid  [[thread_index_in_threadgroup]]) {
+    constexpr int SG = 8;
+    constexpr int UNIT = FnxFmt<F>::UNIT;
+    constexpr int LPR = 256 / UNIT;   // 8 for UNIT=32 (32 rows/TG!), 16 for UNIT=16 (16 rows/TG!)
+    constexpr int RG = 32 / LPR;      // 4 rows/SG for UNIT=32, 2 rows/SG for UNIT=16
+    threadgroup half4 xs[NT * 64];
+    threadgroup uint tab[FnxFmt<F>::TAB];
+    if (FnxFmt<F>::TAB > 1) {
+        fnx_load_tab<F>(tab, tid, SG * 32);
+    }
+    const uint row = (tg.x * uint(SG) + uint(sg)) * uint(RG) + (uint(lane) / uint(LPR));
+    const uint li  = uint(lane) % uint(LPR);
+    device const uchar* rp = W + ulong(min(row, a.n_out - 1u)) * ulong(a.row_bytes);
+    const FnxXTG xtg{xs};
+    float acc[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    const uint n_f4 = a.n_in >> 2;
+    for (uint k0 = 0u; k0 < a.n_in; k0 += 256u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < uint(NT) * 64u; i += SG * 32u) {
+            const uint c = i >> 6;
+            const uint j = i & 63u;
+            const uint cc = min(c, a.n_tok - 1u);
+            const uint kf4 = (k0 >> 2) + j;
+            xs[i] = (kf4 < n_f4) ? half4(clamp(*(device const float4*)(x + cc * a.x_stride + kf4 * 4u), -65500.0f, 65500.0f)) : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint k_off = k0 + li * uint(UNIT);
+        if (k_off < a.n_in) {
+            FnxDec<F>::template dot_acc<NT>(rp, int(k_off / uint(UNIT)), xtg, li * uint(UNIT), acc, tab);
         }
     }
-    for (int r = 0; r < NR; ++r) {
-        const uint rr = row0 + uint(r);
-        for (uint t = 0; t < kNtok; ++t) {
-            const float v = simd_sum(acc[r][t]);
-            if (lane == 0 && rr < a.n_out) {
-                y[t * a.y_stride + rr] = v;
-            }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float v = lane_sum<LPR>(acc[t]);
+        if (li == 0 && uint(t) < a.n_tok && row < a.n_out) {
+            y[uint(t) * a.y_stride + row] = v;
         }
     }
 }
 
 #define FNX_GEMV_INST(NAME, F) \
-    template [[host_name("fnx_gemv_" #NAME)]] kernel decltype(fnx_gemv_t<F, 2>) fnx_gemv_t<F, 2>; \
-    template [[host_name("fnx_gemv1_" #NAME)]] kernel decltype(fnx_gemv_t<F, 1>) fnx_gemv_t<F, 1>;
+    template [[host_name("fnx_gemv_" #NAME)]]  kernel decltype(fnx_gemv_m1_t<F, 2>)      fnx_gemv_m1_t<F, 2>; \
+    template [[host_name("fnx_gemv1_" #NAME)]] kernel decltype(fnx_gemv_m1_t<F, 1>)      fnx_gemv_m1_t<F, 1>; \
+    template [[host_name("fnx_gemv4_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 4>) fnx_gemv_batched_t<F, 4>; \
+    template [[host_name("fnx_gemv8_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 8>) fnx_gemv_batched_t<F, 8>;
 
 FNX_GEMV_INST(f32,     FNX_F32)
 FNX_GEMV_INST(bf16,    FNX_BF16)
@@ -1416,44 +1620,109 @@ kernel void fnx_swiglu(device const float* gate [[buffer(0)]],
     out[idx] = (g / (1.0f + exp(-g))) * up[idx];
 }
 
-// Fused MoE gate + up + SwiGLU:
-// Tile: LPR=16, NR=2, SG=4 (128 threads -> 4 * 2 * 2 = 16 rows/TG -> 640/16 = 40 TGs per active expert!)
-// Loads x[tok] ONCE for 4 weight rows (2 gate + 2 up) AND across all tokens hitting that expert!
-template <int F, int LPR, int NR, int NE>
-static inline void fnx_gu_body(device const uchar* g0, device const uchar* u0,
-                               device const float* x, device float* h,
-                               device const int* etok, int c, uint row0, uint li,
-                               constant FnxMoeArgs& a, threadgroup const uint* tab) {
+// Fused MoE gate + up + SwiGLU (Apple7 tuned: TG-staged xs[256] shared across 16 rows -> zero L1/L2 x-thrash!):
+// - fnx_moe_gu1_<T>: dedicated M=1 (NE=1 only, zero switch(ne) register inflation!)
+// - fnx_moe_gu_<T>:  batched M>1 (TG-staged xs[NE][64] for NE=1..4 -> 16x L2 x-reuse!)
+template <int F, int LPR, int SG, int NE>
+static inline void fnx_gu_tg_body(device const uchar* g0, device const uchar* u0,
+                                  device const float* x, device float* h,
+                                  device const int* etok, int c, uint row, uint li, ushort tid,
+                                  constant FnxMoeArgs& a, threadgroup half4* xs, threadgroup const uint* tab) {
     constexpr int UNIT = FnxFmt<F>::UNIT;
-    float ag[NR][NE], au[NR][NE];
-    for (int r = 0; r < NR; ++r)
-        for (int t = 0; t < NE; ++t) { ag[r][t] = 0.0f; au[r][t] = 0.0f; }
-    const int U = int(a.n_embd) / UNIT;
-    for (int u = int(li); u < U; u += LPR) {
-        float4 wg[NR][UNIT / 4], wu[NR][UNIT / 4];
-        for (int r = 0; r < NR; ++r) {
-            FnxDec<F>::decode(g0 + ulong(r) * a.gu_row, u, wg[r], tab);
-            FnxDec<F>::decode(u0 + ulong(r) * a.gu_row, u, wu[r], tab);
+    constexpr int U_TILE = 256 / UNIT;
+    uint xtok[NE];
+    #pragma unroll
+    for (int t = 0; t < NE; ++t) xtok[t] = uint(etok[t]) * a.n_embd;
+    float ag[NE], au[NE];
+    #pragma unroll
+    for (int t = 0; t < NE; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+    const FnxXTG xtg{xs};
+    for (uint k0 = 0u; k0 < a.n_embd; k0 += 256u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < uint(NE) * 64u; i += SG * 32u) {
+            const uint t = i >> 6;
+            const uint j = i & 63u;
+            xs[i] = half4(*(device const float4*)(x + xtok[t] + k0 + j * 4u));
         }
-        for (int t = 0; t < NE; ++t) {
-            device const float* xt = x + uint(etok[t]) * a.n_embd + uint(u * UNIT);
-            for (int r = 0; r < NR; ++r) {
-                ag[r][t] += dot_w_x<UNIT>(wg[r], xt);
-                au[r][t] += dot_w_x<UNIT>(wu[r], xt);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (LPR == U_TILE) {
+            const int u = int(k0 / uint(UNIT)) + int(li);
+            FnxDec<F>::template dot_acc<NE>(g0, u, xtg, li * uint(UNIT), ag, tab);
+            FnxDec<F>::template dot_acc<NE>(u0, u, xtg, li * uint(UNIT), au, tab);
+        } else {
+            for (int ul = int(li); ul < U_TILE; ul += LPR) {
+                const int u = int(k0 / uint(UNIT)) + ul;
+                FnxDec<F>::template dot_acc<NE>(g0, u, xtg, uint(ul * UNIT), ag, tab);
+                FnxDec<F>::template dot_acc<NE>(u0, u, xtg, uint(ul * UNIT), au, tab);
             }
         }
     }
-    for (int r = 0; r < NR; ++r) {
-        if (row0 + uint(r) >= a.n_ff) continue;
-        for (int t = 0; t < NE; ++t) {
-            const float gv = lane_sum<LPR>(ag[r][t]);
-            const float uv = lane_sum<LPR>(au[r][t]);
-            if (li == 0) h[uint(c + t) * a.n_ff + row0 + uint(r)] = (gv / (1.0f + exp(-gv))) * uv;
-        }
+    if (row >= a.n_ff) return;
+    #pragma unroll
+    for (int t = 0; t < NE; ++t) {
+        const float gv = lane_sum<LPR>(ag[t]);
+        const float uv = lane_sum<LPR>(au[t]);
+        if (li == 0) h[uint(c + t) * a.n_ff + row] = (gv / (1.0f + exp(-gv))) * uv;
     }
 }
 
-template <int F, int LPR, int NR, int SG>
+template <int F, int LPR, int SG>
+kernel void fnx_moe_gu1_t(device const uchar* W0  [[buffer(0)]],
+                          device const float* x   [[buffer(1)]],
+                          device float* h         [[buffer(2)]],
+                          device const int* plan  [[buffer(3)]],
+                          constant FnxMoeArgs& a  [[buffer(4)]],
+                          device const uint* smap [[buffer(5), function_constant(kArena)]],
+                          device const uchar* W1  [[buffer(6), function_constant(kArena)]],
+                          device const uchar* W2  [[buffer(7), function_constant(kArena)]],
+                          device const uchar* W3  [[buffer(8), function_constant(kArena)]],
+                          uint3 tg    [[threadgroup_position_in_grid]],
+                          ushort sg   [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]],
+                          ushort tid  [[thread_index_in_threadgroup]]) {
+    constexpr int RG = 32 / LPR;
+    constexpr int UNIT = FnxFmt<F>::UNIT;
+    constexpr int U_TILE = 256 / UNIT;
+    threadgroup float4 xs[64];
+    threadgroup uint tab[FnxFmt<F>::TAB];
+    if (FnxFmt<F>::TAB > 1) {
+        fnx_load_tab<F>(tab, tid, SG * 32);
+    }
+    const int g = int(tg.y);
+    if (g >= plan[P_NG]) return;
+    const uint li = lane % uint(LPR);
+    const uint row = (tg.x * uint(SG) + uint(sg)) * uint(RG) + (lane / uint(LPR));
+    const ulong ex = ulong(plan[P_GEXP + g]);
+    const int c = plan[P_GSTART + g];
+    const uint xtok = uint(plan[P_ETOK + c]) * a.n_embd;
+    device const uchar* E = kArena ? fnx_arena_slot(smap[ex], W0, W1, W2, W3) : (W0 + ex * a.gu_stride);
+    device const uchar* g0 = E + a.gate_off + ulong(min(row, a.n_ff - 1u)) * a.gu_row;
+    device const uchar* u0 = E + a.up_off   + ulong(min(row, a.n_ff - 1u)) * a.gu_row;
+    float ag[1] = {0.0f}, au[1] = {0.0f};
+    const FnxXTG32 xtg{xs};
+    for (uint k0 = 0u; k0 < a.n_embd; k0 += 256u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64u) xs[tid] = *(device const float4*)(x + xtok + k0 + tid * 4u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (LPR == U_TILE) {
+            const int u = int(k0 / uint(UNIT)) + int(li);
+            FnxDec<F>::template dot_acc<1>(g0, u, xtg, li * uint(UNIT), ag, tab);
+            FnxDec<F>::template dot_acc<1>(u0, u, xtg, li * uint(UNIT), au, tab);
+        } else {
+            for (int ul = int(li); ul < U_TILE; ul += LPR) {
+                const int u = int(k0 / uint(UNIT)) + ul;
+                FnxDec<F>::template dot_acc<1>(g0, u, xtg, uint(ul * UNIT), ag, tab);
+                FnxDec<F>::template dot_acc<1>(u0, u, xtg, uint(ul * UNIT), au, tab);
+            }
+        }
+    }
+    if (row >= a.n_ff) return;
+    const float gv = lane_sum<LPR>(ag[0]);
+    const float uv = lane_sum<LPR>(au[0]);
+    if (li == 0) h[uint(c) * a.n_ff + row] = (gv / (1.0f + exp(-gv))) * uv;
+}
+
+template <int F, int LPR, int SG>
 kernel void fnx_moe_gu_t(device const uchar* W0  [[buffer(0)]],
                          device const float* x   [[buffer(1)]],
                          device float* h         [[buffer(2)]],
@@ -1468,6 +1737,101 @@ kernel void fnx_moe_gu_t(device const uchar* W0  [[buffer(0)]],
                          ushort lane [[thread_index_in_simdgroup]],
                          ushort tid  [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
+    threadgroup half4 xs[2 * 64]; // 1 KB -> max occupancy, 95% of experts have ne <= 2!
+    threadgroup uint tab[FnxFmt<F>::TAB];
+    if (FnxFmt<F>::TAB > 1) {
+        fnx_load_tab<F>(tab, tid, SG * 32);
+    }
+    const int g = int(tg.y);
+    if (g >= plan[P_NG]) return;
+    const uint li = lane % uint(LPR);
+    const uint row = (tg.x * uint(SG) + uint(sg)) * uint(RG) + (lane / uint(LPR));
+    const ulong ex = ulong(plan[P_GEXP + g]);
+    const int c = plan[P_GSTART + g];
+    const int ne = plan[P_GSTART + g + 1] - c;
+    device const int* etok = plan + P_ETOK + c;
+    device const uchar* E = kArena ? fnx_arena_slot(smap[ex], W0, W1, W2, W3) : (W0 + ex * a.gu_stride);
+    device const uchar* g0 = E + a.gate_off + ulong(min(row, a.n_ff - 1u)) * a.gu_row;
+    device const uchar* u0 = E + a.up_off   + ulong(min(row, a.n_ff - 1u)) * a.gu_row;
+    for (int k = 0; k < ne; k += 2) {
+        if (ne - k >= 2) fnx_gu_tg_body<F, LPR, SG, 2>(g0, u0, x, h, etok + k, c + k, row, li, tid, a, xs, tab);
+        else             fnx_gu_tg_body<F, LPR, SG, 1>(g0, u0, x, h, etok + k, c + k, row, li, tid, a, xs, tab);
+    }
+}
+
+// MoE down projection (FP32 TG-staged hs[2][64] = 2 KB -> overflow-proof for SwiGLU outliers!)
+template <int F, int LPR, int SG, int NE>
+static inline void fnx_dn_tg_body(device const uchar* d0, device const float* h, device float* ye,
+                                  device const int* plan, int c, uint row, uint li, ushort tid,
+                                  constant FnxMoeArgs& a, threadgroup float4* xs, threadgroup const uint* tab) {
+    constexpr int UNIT = FnxFmt<F>::UNIT;
+    constexpr int U_TILE = 256 / UNIT;
+    float ac[NE];
+    #pragma unroll
+    for (int t = 0; t < NE; ++t) ac[t] = 0.0f;
+    const FnxXTG32 xtg{xs};
+    const uint n_f4 = a.n_ff >> 2;
+    for (uint k0 = 0u; k0 < a.n_ff; k0 += 256u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < uint(NE) * 64u; i += SG * 32u) {
+            const uint t = i >> 6;
+            const uint j = i & 63u;
+            const uint kf4 = (k0 >> 2) + j;
+            xs[i] = (kf4 < n_f4) ? *(device const float4*)(h + uint(c + int(t)) * a.n_ff + kf4 * 4u) : float4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int ul = int(li); ul < U_TILE; ul += LPR) {
+            const uint k_off = k0 + uint(ul * UNIT);
+            if (k_off < a.n_ff) {
+                FnxDec<F>::template dot_acc<NE>(d0, int(k_off / uint(UNIT)), xtg, uint(ul * UNIT), ac, tab);
+            }
+        }
+    }
+    if (row >= a.n_embd) return;
+    #pragma unroll
+    for (int t = 0; t < NE; ++t) {
+        const float v = lane_sum<LPR>(ac[t]);
+        if (li == 0) ye[uint(c + t) * a.n_embd + row] = as_type<float>(plan[P_EW + c + t]) * v;
+    }
+}
+
+// Direct L1 MoE down body (zero barriers for tiny n_ff=640=2.5KB: 3x faster for M=1 and Q2_0!)
+template <int F, int LPR, int NE>
+static inline void fnx_dn_l1_body(device const uchar* d0, device const float* h, device float* ye,
+                                  device const int* plan, int c, uint row, uint li,
+                                  constant FnxMoeArgs& a, threadgroup const uint* tab) {
+    constexpr int UNIT = FnxFmt<F>::UNIT;
+    const FnxXStrided xa{h + uint(c) * a.n_ff, a.n_ff};
+    float ac[NE];
+    #pragma unroll
+    for (int t = 0; t < NE; ++t) ac[t] = 0.0f;
+    const int U = int(a.n_ff) / UNIT;
+    for (int u = int(li); u < U; u += LPR) {
+        FnxDec<F>::template dot_acc<NE>(d0, u, xa, uint(u * UNIT), ac, tab);
+    }
+    if (row >= a.n_embd) return;
+    #pragma unroll
+    for (int t = 0; t < NE; ++t) {
+        const float v = lane_sum<LPR>(ac[t]);
+        if (li == 0) ye[uint(c + t) * a.n_embd + row] = as_type<float>(plan[P_EW + c + t]) * v;
+    }
+}
+
+template <int F, int LPR, int SG>
+kernel void fnx_moe_down1_t(device const uchar* W0  [[buffer(0)]],
+                            device const float* h   [[buffer(1)]],
+                            device float* ye        [[buffer(2)]],
+                            device const int* plan  [[buffer(3)]],
+                            constant FnxMoeArgs& a  [[buffer(4)]],
+                            device const uint* smap [[buffer(5), function_constant(kArena)]],
+                            device const uchar* W1  [[buffer(6), function_constant(kArena)]],
+                            device const uchar* W2  [[buffer(7), function_constant(kArena)]],
+                            device const uchar* W3  [[buffer(8), function_constant(kArena)]],
+                            uint3 tg    [[threadgroup_position_in_grid]],
+                            ushort sg   [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]],
+                            ushort tid  [[thread_index_in_threadgroup]]) {
+    constexpr int RG = 32 / LPR;
     threadgroup uint tab[FnxFmt<F>::TAB];
     if (FnxFmt<F>::TAB > 1) {
         fnx_load_tab<F>(tab, tid, SG * 32);
@@ -1476,58 +1840,15 @@ kernel void fnx_moe_gu_t(device const uchar* W0  [[buffer(0)]],
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const uint li = lane % uint(LPR);
-    const uint row0 = ((tg.x * uint(SG) + uint(sg)) * uint(RG) + (lane / uint(LPR))) * uint(NR);
+    const uint row = (tg.x * uint(SG) + uint(sg)) * uint(RG) + (lane / uint(LPR));
     const ulong ex = ulong(plan[P_GEXP + g]);
     const int c = plan[P_GSTART + g];
-    const int ne = plan[P_GSTART + g + 1] - c;
-    device const int* etok = plan + P_ETOK + c;
-    device const uchar* E = kArena ? fnx_arena_slot(smap[ex], W0, W1, W2, W3) : (W0 + ex * a.gu_stride);
-    device const uchar* g0 = E + a.gate_off + ulong(row0) * a.gu_row;
-    device const uchar* u0 = E + a.up_off   + ulong(row0) * a.gu_row;
-    switch (ne) {
-        case 1: fnx_gu_body<F, LPR, NR, 1>(g0, u0, x, h, etok, c, row0, li, a, tab); break;
-        case 2: fnx_gu_body<F, LPR, NR, 2>(g0, u0, x, h, etok, c, row0, li, a, tab); break;
-        case 3: fnx_gu_body<F, LPR, NR, 3>(g0, u0, x, h, etok, c, row0, li, a, tab); break;
-        case 4: fnx_gu_body<F, LPR, NR, 4>(g0, u0, x, h, etok, c, row0, li, a, tab); break;
-        default:
-            for (int k = 0; k < ne; k += 4) {
-                const int m = min(4, ne - k);
-                if (m == 4)      fnx_gu_body<F, LPR, NR, 4>(g0, u0, x, h, etok + k, c + k, row0, li, a, tab);
-                else if (m == 3) fnx_gu_body<F, LPR, NR, 3>(g0, u0, x, h, etok + k, c + k, row0, li, a, tab);
-                else if (m == 2) fnx_gu_body<F, LPR, NR, 2>(g0, u0, x, h, etok + k, c + k, row0, li, a, tab);
-                else             fnx_gu_body<F, LPR, NR, 1>(g0, u0, x, h, etok + k, c + k, row0, li, a, tab);
-            }
-    }
+    device const uchar* E = kArena ? fnx_arena_slot(smap[ex], W0, W1, W2, W3) : (W0 + ex * a.d_stride);
+    device const uchar* d0 = E + a.down_off + ulong(min(row, a.n_embd - 1u)) * a.d_row;
+    fnx_dn_l1_body<F, LPR, 1>(d0, h, ye, plan, c, row, li, a, tab);
 }
 
-// MoE down projection (weighted by routing weight)
-template <int F, int LPR, int NR, int NE>
-static inline void fnx_dn_body(device const uchar* d0, device const float* h, device float* ye,
-                               device const int* plan, int c, uint row0, uint li,
-                               constant FnxMoeArgs& a, threadgroup const uint* tab) {
-    constexpr int UNIT = FnxFmt<F>::UNIT;
-    float ac[NR][NE];
-    for (int r = 0; r < NR; ++r)
-        for (int t = 0; t < NE; ++t) ac[r][t] = 0.0f;
-    const int U = int(a.n_ff) / UNIT;
-    for (int u = int(li); u < U; u += LPR) {
-        float4 wd[NR][UNIT / 4];
-        for (int r = 0; r < NR; ++r) FnxDec<F>::decode(d0 + ulong(r) * a.d_row, u, wd[r], tab);
-        for (int t = 0; t < NE; ++t) {
-            device const float* ht = h + uint(c + t) * a.n_ff + uint(u * UNIT);
-            for (int r = 0; r < NR; ++r) ac[r][t] += dot_w_x<UNIT>(wd[r], ht);
-        }
-    }
-    for (int r = 0; r < NR; ++r) {
-        if (row0 + uint(r) >= a.n_embd) continue;
-        for (int t = 0; t < NE; ++t) {
-            const float v = lane_sum<LPR>(ac[r][t]);
-            if (li == 0) ye[uint(c + t) * a.n_embd + row0 + uint(r)] = as_type<float>(plan[P_EW + c + t]) * v;
-        }
-    }
-}
-
-template <int F, int LPR, int NR, int SG>
+template <int F, int LPR, int SG>
 kernel void fnx_moe_down_t(device const uchar* W0  [[buffer(0)]],
                            device const float* h   [[buffer(1)]],
                            device float* ye        [[buffer(2)]],
@@ -1542,38 +1863,38 @@ kernel void fnx_moe_down_t(device const uchar* W0  [[buffer(0)]],
                            ushort lane [[thread_index_in_simdgroup]],
                            ushort tid  [[thread_index_in_threadgroup]]) {
     constexpr int RG = 32 / LPR;
+    threadgroup float4 xs[LPR == 4 ? 2 * 64 : 1]; // TG-stage FP32 h for 64-row/TG IQ4_NL (2x faster M=7!); direct L1 for 32-row/TG Q2_0
     threadgroup uint tab[FnxFmt<F>::TAB];
     if (FnxFmt<F>::TAB > 1) {
         fnx_load_tab<F>(tab, tid, SG * 32);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (LPR != 4) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const int g = int(tg.y);
     if (g >= plan[P_NG]) return;
     const uint li = lane % uint(LPR);
-    const uint row0 = ((tg.x * uint(SG) + uint(sg)) * uint(RG) + (lane / uint(LPR))) * uint(NR);
+    const uint row = (tg.x * uint(SG) + uint(sg)) * uint(RG) + (lane / uint(LPR));
     const ulong ex = ulong(plan[P_GEXP + g]);
     const int c = plan[P_GSTART + g];
     const int ne = plan[P_GSTART + g + 1] - c;
     device const uchar* E = kArena ? fnx_arena_slot(smap[ex], W0, W1, W2, W3) : (W0 + ex * a.d_stride);
-    device const uchar* d0 = E + a.down_off + ulong(row0) * a.d_row;
-    switch (ne) {
-        case 1: fnx_dn_body<F, LPR, NR, 1>(d0, h, ye, plan, c, row0, li, a, tab); break;
-        case 2: fnx_dn_body<F, LPR, NR, 2>(d0, h, ye, plan, c, row0, li, a, tab); break;
-        case 3: fnx_dn_body<F, LPR, NR, 3>(d0, h, ye, plan, c, row0, li, a, tab); break;
-        case 4: fnx_dn_body<F, LPR, NR, 4>(d0, h, ye, plan, c, row0, li, a, tab); break;
-        default:
-            for (int k = 0; k < ne; k += 4) {
-                const int m = min(4, ne - k);
-                if (m == 4)      fnx_dn_body<F, LPR, NR, 4>(d0, h, ye, plan, c + k, row0, li, a, tab);
-                else if (m == 3) fnx_dn_body<F, LPR, NR, 3>(d0, h, ye, plan, c + k, row0, li, a, tab);
-                else if (m == 2) fnx_dn_body<F, LPR, NR, 2>(d0, h, ye, plan, c + k, row0, li, a, tab);
-                else             fnx_dn_body<F, LPR, NR, 1>(d0, h, ye, plan, c + k, row0, li, a, tab);
-            }
+    device const uchar* d0 = E + a.down_off + ulong(min(row, a.n_embd - 1u)) * a.d_row;
+    if (LPR == 4) {
+        for (int k = 0; k < ne; k += 2) {
+            if (ne - k >= 2) fnx_dn_tg_body<F, LPR, SG, 2>(d0, h, ye, plan, c + k, row, li, tid, a, xs, tab);
+            else             fnx_dn_tg_body<F, LPR, SG, 1>(d0, h, ye, plan, c + k, row, li, tid, a, xs, tab);
+        }
+    } else {
+        for (int k = 0; k < ne; k += 2) {
+            if (ne - k >= 2) fnx_dn_l1_body<F, LPR, 2>(d0, h, ye, plan, c + k, row, li, a, tab);
+            else             fnx_dn_l1_body<F, LPR, 1>(d0, h, ye, plan, c + k, row, li, a, tab);
+        }
     }
 }
 
-// MoE gate/up instantiations (16 rows/TG: LPR=16, NR=2, SG=4 -> 40 TGs per expert)
-#define FNX_GU_INST(NAME, F) template [[host_name("fnx_moe_gu_" #NAME)]] kernel decltype(fnx_moe_gu_t<F, 16, 2, 4>) fnx_moe_gu_t<F, 16, 2, 4>;
+// MoE gate/up instantiations (16 rows/TG: LPR=16, SG=8 = 256 threads/TG -> 40 TGs per expert)
+#define FNX_GU_INST(NAME, F) \
+    template [[host_name("fnx_moe_gu1_" #NAME)]] kernel decltype(fnx_moe_gu1_t<F, 16, 8>) fnx_moe_gu1_t<F, 16, 8>; \
+    template [[host_name("fnx_moe_gu_" #NAME)]]  kernel decltype(fnx_moe_gu_t<F, 16, 8>)  fnx_moe_gu_t<F, 16, 8>;
 FNX_GU_INST(iq2_xxs, FNX_IQ2_XXS)
 FNX_GU_INST(iq2_xs,  FNX_IQ2_XS)
 FNX_GU_INST(iq2_s,   FNX_IQ2_S)
@@ -1587,14 +1908,16 @@ FNX_GU_INST(q5_k,    FNX_Q5_K)
 FNX_GU_INST(q6_k,    FNX_Q6_K)
 FNX_GU_INST(q8_0,    FNX_Q8_0)
 
-// MoE down instantiations: Q2_0 -> LPR=8, NR=2, SG=4 (32 rows/TG); IQ4_NL/Q8_0/Q4_0/Q5_0/Q5_1 -> LPR=4, NR=2, SG=4 (64 rows/TG)
-#define FNX_DN_INST(NAME, F, L, R, S) template [[host_name("fnx_moe_down_" #NAME)]] kernel decltype(fnx_moe_down_t<F, L, R, S>) fnx_moe_down_t<F, L, R, S>;
-FNX_DN_INST(q2_0,   FNX_Q2_0,   8, 2, 4)
-FNX_DN_INST(iq4_nl, FNX_IQ4_NL, 4, 2, 4)
-FNX_DN_INST(q8_0,   FNX_Q8_0,   4, 2, 4)
-FNX_DN_INST(q4_0,   FNX_Q4_0,   4, 2, 4)
-FNX_DN_INST(q5_0,   FNX_Q5_0,   4, 2, 4)
-FNX_DN_INST(q5_1,   FNX_Q5_1,   4, 2, 4)
+// MoE down instantiations (256 threads/TG: Q2_0 -> LPR=8, SG=8 = 32 rows/TG; IQ4_NL/etc -> LPR=4, SG=8 = 64 rows/TG)
+#define FNX_DN_INST(NAME, F, L, S) \
+    template [[host_name("fnx_moe_down1_" #NAME)]] kernel decltype(fnx_moe_down1_t<F, L, S>) fnx_moe_down1_t<F, L, S>; \
+    template [[host_name("fnx_moe_down_" #NAME)]]  kernel decltype(fnx_moe_down_t<F, L, S>)  fnx_moe_down_t<F, L, S>;
+FNX_DN_INST(q2_0,   FNX_Q2_0,   8, 8)
+FNX_DN_INST(iq4_nl, FNX_IQ4_NL, 4, 8)
+FNX_DN_INST(q8_0,   FNX_Q8_0,   4, 8)
+FNX_DN_INST(q4_0,   FNX_Q4_0,   4, 8)
+FNX_DN_INST(q5_0,   FNX_Q5_0,   4, 8)
+FNX_DN_INST(q5_1,   FNX_Q5_1,   4, 8)
 
 // MoE combine + shared expert (batched loads for low latency, 256 threads/TG)
 kernel void fnx_moe_combine(device const float* ye         [[buffer(0)]],

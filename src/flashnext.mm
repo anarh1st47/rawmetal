@@ -1243,27 +1243,56 @@ void FlashNextModel::ensure_layer_experts_resident(int layer, const int* plan_ho
 // =================================================================================================
 // GPU Encoding Helpers
 // =================================================================================================
+static uint32_t gemv_batched_rows_per_tg(uint32_t ggml_type) {
+    switch (static_cast<GgmlType>(ggml_type)) {
+        case GgmlType::F32:
+        case GgmlType::BF16:
+        case GgmlType::Q2_0:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ2_S:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+            return 16u; // UNIT=16 -> LPR=16, RG=2, SG=8 -> 16 rows/TG
+        default:
+            return 32u; // UNIT=32 -> LPR=8, RG=4, SG=8 -> 32 rows/TG
+    }
+}
+
 void FlashNextModel::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64_t x_off,
                                  id y_buf, uint64_t y_off, int ntok, bool use_nr1) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     const char* suf = gemv_kernel_suffix(w.ggml_type);
-    const std::string fn = std::string(use_nr1 ? "fnx_gemv1_" : "fnx_gemv_") + suf;
-    id<MTLComputePipelineState> pso = ctx_.pipeline_u32_constants(
-        "flashnext", fn, fn + "#t" + std::to_string(ntok), {{0u, static_cast<uint32_t>(ntok)}});
+    std::string fn;
+    uint32_t rows_per_tg = 8u;
+    NSUInteger tg_threads = 128;
+    if (ntok == 1) {
+        fn = std::string(use_nr1 ? "fnx_gemv1_" : "fnx_gemv_") + suf;
+        rows_per_tg = use_nr1 ? 4u : 8u;
+        tg_threads = 128;
+    } else if (ntok <= 4) {
+        fn = std::string("fnx_gemv4_") + suf;
+        rows_per_tg = gemv_batched_rows_per_tg(w.ggml_type);
+        tg_threads = 256;
+    } else {
+        fn = std::string("fnx_gemv8_") + suf;
+        rows_per_tg = gemv_batched_rows_per_tg(w.ggml_type);
+        tg_threads = 256;
+    }
+    id<MTLComputePipelineState> pso = ctx_.pipeline("flashnext", fn);
 
     FnxGemvArgs a{
         w.cols, w.rows, w.row_bytes,
         w.cols, w.rows, static_cast<uint32_t>(ntok),
         static_cast<uint32_t>(hc_), rms_eps_
     };
-    const uint32_t rows_per_tg = use_nr1 ? 4u : 8u;
     [enc setComputePipelineState:pso];
     [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)x_buf offset:static_cast<NSUInteger>(x_off) atIndex:1];
     [enc setBuffer:(id<MTLBuffer>)y_buf offset:static_cast<NSUInteger>(y_off) atIndex:2];
     [enc setBytes:&a length:sizeof(a) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake((w.rows + rows_per_tg - 1u) / rows_per_tg, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
 }
 
 void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const TensorRef& down,
@@ -1605,13 +1634,14 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                 enc = [cb computeCommandEncoder];
             }
 
-            // Routed experts gate+up+SwiGLU & down (indirect)
-            const std::string gu_fn = std::string("fnx_moe_gu_") + gemv_kernel_suffix(lw.exp_gu_type);
-            const std::string dn_fn = std::string("fnx_moe_down_") + gemv_kernel_suffix(lw.exp_dn_type);
+            // Routed experts gate+up+SwiGLU & down (indirect, 256 threads/TG, dedicated M=1 vs TG-staged M>1)
+            const std::string gu_fn = std::string(ntok == 1 ? "fnx_moe_gu1_" : "fnx_moe_gu_") + gemv_kernel_suffix(lw.exp_gu_type);
+            const std::string dn_fn = std::string(ntok == 1 ? "fnx_moe_down1_" : "fnx_moe_down_") + gemv_kernel_suffix(lw.exp_dn_type);
+            const std::string moe_tag = streaming_ ? "#a1" : "#a0";
             id<MTLComputePipelineState> p_gu = ctx_.pipeline_u32_constants(
-                "flashnext", gu_fn, gu_fn + (streaming_ ? "#a1" : "#a0"), {}, {{1u, streaming_}});
+                "flashnext", gu_fn, gu_fn + moe_tag, {}, {{1u, streaming_}});
             id<MTLComputePipelineState> p_dn = ctx_.pipeline_u32_constants(
-                "flashnext", dn_fn, dn_fn + (streaming_ ? "#a1" : "#a0"), {}, {{1u, streaming_}});
+                "flashnext", dn_fn, dn_fn + moe_tag, {}, {{1u, streaming_}});
 
             id<MTLBuffer> w0_buf = streaming_ ? (id<MTLBuffer>)arena_chunks_[0] : (id<MTLBuffer>)lw.exp_chunk_buf;
             const NSUInteger w0_off = streaming_ ? 0 : static_cast<NSUInteger>(lw.exp_chunk_base_off);
@@ -1633,7 +1663,7 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
             bind_arena_extras();
             [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_
                                    indirectBufferOffset:(P_IGU * 4)
-                                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc setComputePipelineState:p_dn];
             [enc setBuffer:w0_buf offset:w0_off atIndex:0];
@@ -1644,7 +1674,7 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
             bind_arena_extras();
             [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_
                                    indirectBufferOffset:(P_IDN * 4)
-                                  threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             id<MTLComputePipelineState> p_cb = ctx_.pipeline("flashnext", "fnx_moe_combine");
             [enc setComputePipelineState:p_cb];
