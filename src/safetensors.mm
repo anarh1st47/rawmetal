@@ -846,7 +846,20 @@ void SafetensorsStore::load_file(id device_id, const std::string& path, const st
 void SafetensorsStore::load_dir(id device_id, const std::string& dir, const std::vector<std::string>& skip_prefixes,
                                 bool prefetch_now, bool allow_unaligned_q4, bool allow_unaligned_bf16) {
     if (is_ollama_model_spec(dir)) {
-        load_ollama(device_id, dir, skip_prefixes, {});
+        bool skips_mtp = false;
+        for (const auto& p : skip_prefixes) {
+            if (p == "mtp.") { skips_mtp = true; break; }
+        }
+        if (!skips_mtp) {
+            // Keep the ~13.4 GiB main weights cache key identical across MTP, DFlash2, and GPU-only
+            // modes, loading the ~220 MiB bundled mtp.* tensors in a tiny second pass (0 GB duplication).
+            std::vector<std::string> base_skips = skip_prefixes;
+            base_skips.push_back("mtp.");
+            load_ollama(device_id, dir, base_skips, {});
+            load_ollama(device_id, dir, {}, {"mtp."});
+        } else {
+            load_ollama(device_id, dir, skip_prefixes, {});
+        }
         return;
     }
     std::string index_path = dir + "/model.safetensors.index.json";
