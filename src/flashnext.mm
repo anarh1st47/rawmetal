@@ -825,13 +825,14 @@ void FlashNextModel::load_weights_streaming(const GgufModelMeta& meta, double ca
     uint64_t budget_bytes = 0;
     if (cache_gb > 0.0) {
         budget_bytes = static_cast<uint64_t>(cache_gb * double(1ull << 30));
+        budget_bytes = std::max<uint64_t>(budget_bytes, 64ull << 20);
     } else {
         const uint64_t cap_phys = static_cast<uint64_t>(0.58 * static_cast<double>(phys));
         const uint64_t cap_ws = (ws > dense_tot + (4ull << 30)) ? (ws - dense_tot - (4ull << 30)) : (2ull << 30);
         const uint64_t cap_avail = (avail > (8ull << 30)) ? (avail - (8ull << 30)) : (2ull << 30);
         budget_bytes = std::min({cap_phys, cap_ws, cap_avail});
+        budget_bytes = std::max<uint64_t>(budget_bytes, 2ull << 30);
     }
-    budget_bytes = std::max<uint64_t>(budget_bytes, 2ull << 30);
 
     // Allocate up to 4 page-aligned wired chunks (each <= 16 GiB & <= maxBufferLength)
     id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();

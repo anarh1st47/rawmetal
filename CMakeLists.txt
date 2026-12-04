@@ -263,4 +263,24 @@ if(BUILD_TESTING)
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         )
     endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_flashnext_e2e.mm")
+        add_executable(test_flashnext_e2e tests/test_flashnext_e2e.mm)
+        target_link_libraries(test_flashnext_e2e PRIVATE mometal_core)
+        target_compile_options(test_flashnext_e2e PRIVATE
+            $<$<CONFIG:Release>:-O2>
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -Wno-unused-function
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+        )
+        if(TARGET mometal_shaders)
+            add_dependencies(test_flashnext_e2e mometal_shaders)
+        endif()
+        add_test(
+            NAME flashnext_e2e
+            COMMAND $<TARGET_FILE:test_flashnext_e2e>
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
 endif()
