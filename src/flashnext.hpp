@@ -55,6 +55,18 @@ public:
     bool was_prefill_cancelled() const override { return prefill_cancelled_; }
     void add_suffix_corpus(const int* tokens, int n_tokens) override { suffix_cache_.add_repo_doc(tokens, n_tokens); }
 
+    // Prefix & multi-turn state caching (MICACHE3 disk cache + sub-ms GPU blit RAM snapshot ring)
+    bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) override;
+    bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) override;
+    bool save_ram_snapshot(const std::vector<int>& tokens,
+                           const std::vector<uint64_t>& image_hashes = {},
+                           int pin_priority = 0) override;
+    int restore_best_ram_snapshot(const std::vector<int>& target_tokens,
+                                  std::vector<int>& out_tokens,
+                                  const std::vector<uint64_t>& target_image_hashes = {},
+                                  std::vector<uint64_t>* out_image_hashes = nullptr) override;
+    void clear_ram_snapshots() override;
+
     // Exposed static helpers for unit tests (exact Qwen4Exp PLE n-gram hash)
     static void compute_ngram_rows(const int32_t* tokens, const int32_t* prev2, int n_tokens,
                                    const uint64_t mult[3], const uint64_t vocab[16],
@@ -206,6 +218,32 @@ private:
     // Deferred GDN prefix fold (commits previous speculative round's n_keep tokens with 0 extra CBs!)
     void encode_pending_fold(id enc);
     void flush_pending_fold();
+
+    // State snapshot & MICACHE3 helpers
+    struct RamSnapshot {
+        std::vector<int> tokens;
+        int position = 0;
+        int32_t ple_prev[2] = {-1, -1};
+        bool has_ple = false;
+        bool has_df2 = false;
+        int df2_layers = 0;
+        int df2_rows = 0;
+        int df2_floor = 0;
+        int pin_priority = 0;
+        uint64_t last_used_seq = 0;
+        id state_buf = nil; // private GPU buffer holding compact GDN + QSA + PLE + DF2 state
+        id save_cb = nil;   // async commit CB so restore checks completion & error
+        bool valid = false;
+    };
+    static constexpr size_t MAX_RAM_SNAPSHOTS = 4;
+
+    void flush_state_for_snapshot();
+    size_t compute_state_blob_bytes(int snap_pos, bool include_ple, bool include_df2,
+                                    int df2_layers, int df2_rows) const;
+    size_t encode_state_blit(id blit, id flat_buf, size_t base_off, int snap_pos,
+                             bool include_ple, bool include_df2, int df2_layers, int df2_rows, bool to_flat);
+    void finalize_restored_host_state(const std::vector<int>& restored_tokens,
+                                      int32_t ple0, int32_t ple1, bool restored_df2, int df2_floor);
 
     // Native Flash-Next DFlash2 (DF2P) context & draft passes
     void df2_context(id taps_buf, uint64_t taps_off, int n, int pos0);
@@ -427,6 +465,10 @@ private:
     int df2_spec_len_ = 4;
     int max_spec_tokens_ = 0;
     std::unique_ptr<DFlash2State> df2_;
+
+    // In-RAM GPU blit snapshot ring (for instant multi-turn chat/serve prefix reuse)
+    std::vector<RamSnapshot> ram_snapshots_;
+    uint64_t ram_snap_seq_ = 0;
 };
 
 } // namespace mi

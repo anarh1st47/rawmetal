@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "flashnext.hpp"
+#include "prefix_cache.hpp"
 #include "sampler.hpp"
 
 #include <algorithm>
@@ -411,6 +412,7 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
 }
 
 FlashNextModel::~FlashNextModel() {
+    clear_ram_snapshots();
     if (streaming_ && (stream_hits_ + stream_misses_ > 0)) {
         const uint64_t tot = stream_hits_ + stream_misses_;
         std::fprintf(stderr, "[flashnext] Streaming arena stats: hits=%llu misses=%llu (hit_rate=%.1f%%)\n",
@@ -3983,6 +3985,486 @@ void FlashNextModel::forward_mtp_sampled(int anchor_token, Sampler& sampler, std
         stats->mtp_accepted += n_acc;
         if (used_pld) stats->pld_hits += n_acc;
     }
+}
+
+// =================================================================================================
+// Prefix & Multi-Turn State Caching (Sub-ms GPU Blit RAM Snapshot Ring + MICACHE3 Disk Serialization)
+// =================================================================================================
+namespace {
+struct alignas(16) FnxStateHeader {
+    char     magic[8];        // "FNXST01\0"
+    uint32_t n_layers;
+    uint32_t n_gdn;
+    uint32_t n_qsa;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t pos;
+    uint32_t gdn_hp;          // normalized to 0 on save
+    uint32_t ple_on;
+    int32_t  ple_prev0;
+    int32_t  ple_prev1;
+    uint32_t df2_saved;       // 1 if DFlash2 ring included
+    uint32_t df2_layers;
+    uint32_t df2_floor;
+    uint32_t df2_rows;        // min(pos, DF2_RING)
+    uint32_t qsa_pooled_blks; // pos / 4
+    uint32_t pad[3];          // explicit zero-init padding to 80 bytes (16B aligned)
+};
+static_assert(sizeof(FnxStateHeader) == 80, "FnxStateHeader must be 80 bytes (16B aligned)");
+} // namespace
+
+void FlashNextModel::flush_state_for_snapshot() {
+    flush_pending_fold();
+    if (df2_loaded_ && df2_pend_taps_ > 0) {
+        df2_context(buf_taps_, 0, df2_pend_taps_, df2_pend_pos0_);
+        df2_pend_taps_ = 0;
+    }
+}
+
+size_t FlashNextModel::compute_state_blob_bytes(int snap_pos, bool include_ple, bool include_df2,
+                                                int df2_layers, int df2_rows) const {
+    const size_t pos_u = static_cast<size_t>(std::max(0, snap_pos));
+    const size_t conv_ch = static_cast<size_t>((2 * ssm_k_heads_ + ssm_v_heads_) * ssm_state_size_);
+    const size_t gdn_st_b = 128u * static_cast<size_t>(ssm_v_heads_) * 128u * 4u;
+    const size_t gdn_hs_b = conv_ch * 3u * 4u;
+    const size_t kv_row_b = static_cast<size_t>(n_head_kv_ * head_dim_);
+    const size_t sc_row_b = static_cast<size_t>(n_head_kv_) * 4u * 2u;
+    const size_t pooled_blks = pos_u / 4u;
+
+    size_t total = 0;
+    total += static_cast<size_t>(n_gdn_) * (gdn_st_b + gdn_hs_b);
+    total += static_cast<size_t>(n_qsa_) * (2u * pos_u * kv_row_b + 2u * pos_u * sc_row_b +
+                                            4u * 128u * 4u + 128u * 4u + pooled_blks * 128u * 4u);
+    if (include_ple) {
+        total += 9u * static_cast<size_t>(hc_ * n_embd_) * 4u;
+    }
+    if (include_df2 && df2_layers > 0 && df2_rows > 0) {
+        total += static_cast<size_t>(df2_layers) * 2u * static_cast<size_t>(df2_rows) * 8u * 128u * 4u;
+    }
+    return total;
+}
+
+size_t FlashNextModel::encode_state_blit(id blit_id, id flat_buf_id, size_t base_off, int snap_pos,
+                                         bool include_ple, bool include_df2, int df2_layers, int df2_rows,
+                                         bool to_flat) {
+    id<MTLBlitCommandEncoder> blit = (id<MTLBlitCommandEncoder>)blit_id;
+    id<MTLBuffer> flat = (id<MTLBuffer>)flat_buf_id;
+    size_t off = base_off;
+
+    auto xfer = [&](id live_id, size_t bytes) {
+        if (bytes == 0) return;
+        id<MTLBuffer> live = (id<MTLBuffer>)live_id;
+        if (to_flat) {
+            [blit copyFromBuffer:live sourceOffset:0 toBuffer:flat destinationOffset:off size:bytes];
+        } else {
+            [blit copyFromBuffer:flat sourceOffset:off toBuffer:live destinationOffset:0 size:bytes];
+        }
+        off += bytes;
+    };
+
+    const size_t pos_u = static_cast<size_t>(std::max(0, snap_pos));
+    const size_t conv_ch = static_cast<size_t>((2 * ssm_k_heads_ + ssm_v_heads_) * ssm_state_size_);
+    const size_t gdn_st_b = 128u * static_cast<size_t>(ssm_v_heads_) * 128u * 4u;
+    const size_t gdn_hs_b = conv_ch * 3u * 4u;
+    const size_t kv_b     = pos_u * static_cast<size_t>(n_head_kv_ * head_dim_);
+    const size_t sc_b     = pos_u * static_cast<size_t>(n_head_kv_) * 4u * 2u;
+    const size_t tail_b   = 4u * 128u * 4u;
+    const size_t dead_b   = 128u * 4u;
+    const size_t pool_b   = (pos_u / 4u) * 128u * 4u;
+    const int hist_slot   = to_flat ? gdn_hp_ : 0;
+
+    for (int i = 0; i < n_gdn_; ++i) {
+        xfer(buf_gdn_state_[static_cast<size_t>(i)], gdn_st_b);
+        xfer(buf_gdn_hist_[hist_slot][static_cast<size_t>(i)], gdn_hs_b);
+    }
+    for (int i = 0; i < n_qsa_; ++i) {
+        const size_t ui = static_cast<size_t>(i);
+        xfer(buf_qsa_kq_[ui], kv_b);
+        xfer(buf_qsa_vq_[ui], kv_b);
+        xfer(buf_qsa_ksc_[ui], sc_b);
+        xfer(buf_qsa_vsc_[ui], sc_b);
+        xfer(buf_qsa_tail_[ui], tail_b);
+        xfer(buf_qsa_dead_[ui], dead_b);
+        xfer(buf_qsa_pooled_[ui], pool_b);
+    }
+    if (include_ple) {
+        xfer(buf_ple_hist_, 9u * static_cast<size_t>(hc_ * n_embd_) * 4u);
+    }
+    if (include_df2 && df2_loaded_ && df2_ && df2_layers == df2_->L && df2_rows > 0) {
+        const size_t ring_b = static_cast<size_t>(df2_rows) * 8u * 128u * 4u;
+        for (int l = 0; l < df2_->L; ++l) {
+            xfer(df2_->kring[l], ring_b);
+            xfer(df2_->vring[l], ring_b);
+        }
+    }
+    return off - base_off;
+}
+
+void FlashNextModel::finalize_restored_host_state(const std::vector<int>& restored_tokens,
+                                                  int32_t ple0, int32_t ple1,
+                                                  bool restored_df2, int df2_floor) {
+    pos_ = static_cast<int>(restored_tokens.size());
+    gdn_hp_ = 0;
+    cur_inj_ = 0;
+    pend_fold_n_ = 0;
+    df2_pend_taps_ = 0;
+    df2_pend_pos0_ = 0;
+    ple_prev_[0] = ple0;
+    ple_prev_[1] = ple1;
+    if (df2_loaded_ && df2_) {
+        df2_->floor = restored_df2 ? df2_floor : pos_;
+    }
+    token_history_ = restored_tokens;
+    pld_cursor_ = -1;
+    pld_cursor_sess_ = true;
+    suffix_cache_.begin_turn();
+    if (enable_pld_ && !token_history_.empty()) {
+        suffix_cache_.push_session_tokens(token_history_.data(), token_history_.size());
+    }
+}
+
+void FlashNextModel::clear_ram_snapshots() {
+    for (auto& s : ram_snapshots_) {
+        s.save_cb = nil;
+        s.state_buf = nil;
+        s.tokens.clear();
+        s.valid = false;
+    }
+    ram_snapshots_.clear();
+}
+
+bool FlashNextModel::save_ram_snapshot(const std::vector<int>& tokens,
+                                       const std::vector<uint64_t>& image_hashes,
+                                       int pin_priority) {
+    if (!image_hashes.empty()) return false;
+    flush_state_for_snapshot();
+    if (pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
+
+    // Exact-match deduplication in O(1) without GPU blit
+    for (auto& s : ram_snapshots_) {
+        if (!s.valid) continue;
+        if (s.save_cb != nil) {
+            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
+            if (scb.status >= MTLCommandBufferStatusCompleted) {
+                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+                s.save_cb = nil;
+                if (!ok) {
+                    s.valid = false;
+                    continue;
+                }
+            }
+        }
+        if (s.position == pos_ && s.tokens == tokens) {
+            s.pin_priority = std::max(s.pin_priority, pin_priority);
+            s.last_used_seq = ++ram_snap_seq_;
+            return true;
+        }
+    }
+
+    const bool inc_df2 = df2_loaded_ && df2_;
+    const int df2_l = inc_df2 ? df2_->L : 0;
+    const int df2_r = inc_df2 ? std::min(pos_, DF2_RING) : 0;
+    const size_t blob_bytes = compute_state_blob_bytes(pos_, ple_on_, inc_df2, df2_l, df2_r);
+    if (blob_bytes == 0) return false;
+
+    // Choose slot: invalid slot -> grow up to MAX_RAM_SNAPSHOTS -> evict lowest pin_priority LRU
+    size_t target_idx = ram_snapshots_.size();
+    for (size_t i = 0; i < ram_snapshots_.size(); ++i) {
+        if (!ram_snapshots_[i].valid) {
+            if (target_idx == ram_snapshots_.size() ||
+                ram_snapshots_[i].last_used_seq < ram_snapshots_[target_idx].last_used_seq) {
+                target_idx = i;
+            }
+        }
+    }
+    if (target_idx == ram_snapshots_.size()) {
+        if (ram_snapshots_.size() < MAX_RAM_SNAPSHOTS) {
+            ram_snapshots_.emplace_back();
+            target_idx = ram_snapshots_.size() - 1;
+        } else {
+            target_idx = 0;
+            for (size_t i = 1; i < ram_snapshots_.size(); ++i) {
+                const auto& cur = ram_snapshots_[i];
+                const auto& best = ram_snapshots_[target_idx];
+                if (cur.pin_priority < best.pin_priority ||
+                    (cur.pin_priority == best.pin_priority && cur.last_used_seq < best.last_used_seq)) {
+                    target_idx = i;
+                }
+            }
+        }
+    }
+
+    RamSnapshot& slot = ram_snapshots_[target_idx];
+    slot.save_cb = nil;
+    if (slot.state_buf == nil || [(id<MTLBuffer>)slot.state_buf length] < blob_bytes) {
+        slot.state_buf = ctx_.alloc_private(blob_bytes);
+    }
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        encode_state_blit(blit, slot.state_buf, 0, pos_, ple_on_, inc_df2, df2_l, df2_r, /*to_flat=*/true);
+        [blit endEncoding];
+        slot.save_cb = cb;
+        [cb commit]; // non-blocking on serial Metal queue!
+    }
+
+    slot.tokens = tokens;
+    slot.position = pos_;
+    slot.ple_prev[0] = ple_prev_[0];
+    slot.ple_prev[1] = ple_prev_[1];
+    slot.has_ple = ple_on_;
+    slot.has_df2 = inc_df2;
+    slot.df2_layers = df2_l;
+    slot.df2_rows = df2_r;
+    slot.df2_floor = inc_df2 ? df2_->floor : 0;
+    slot.pin_priority = pin_priority;
+    slot.last_used_seq = ++ram_snap_seq_;
+    slot.valid = true;
+    return true;
+}
+
+int FlashNextModel::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
+                                              std::vector<int>& out_tokens,
+                                              const std::vector<uint64_t>& target_image_hashes,
+                                              std::vector<uint64_t>* out_image_hashes) {
+    if (!target_image_hashes.empty()) return 0;
+    if (target_tokens.size() <= 1 || ram_snapshots_.empty()) return 0;
+
+    int best_idx = -1;
+    for (size_t i = 0; i < ram_snapshots_.size(); ++i) {
+        RamSnapshot& s = ram_snapshots_[i];
+        if (!s.valid) continue;
+        if (s.save_cb != nil) {
+            id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)s.save_cb;
+            if (scb.status >= MTLCommandBufferStatusCompleted) {
+                const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+                s.save_cb = nil;
+                if (!ok) {
+                    s.valid = false;
+                    continue;
+                }
+            }
+        }
+        if (s.position <= 0 || s.position >= static_cast<int>(target_tokens.size())) continue;
+        if (s.position > max_seq_len_) continue;
+        if (s.tokens.size() != static_cast<size_t>(s.position)) continue;
+        if (!std::equal(s.tokens.begin(), s.tokens.end(), target_tokens.begin())) continue;
+        if (best_idx < 0 ||
+            s.position > ram_snapshots_[static_cast<size_t>(best_idx)].position ||
+            (s.position == ram_snapshots_[static_cast<size_t>(best_idx)].position &&
+             s.last_used_seq > ram_snapshots_[static_cast<size_t>(best_idx)].last_used_seq)) {
+            best_idx = static_cast<int>(i);
+        }
+    }
+    if (best_idx < 0) return 0;
+
+    RamSnapshot& best = ram_snapshots_[static_cast<size_t>(best_idx)];
+    if (best.save_cb != nil) {
+        id<MTLCommandBuffer> scb = (id<MTLCommandBuffer>)best.save_cb;
+        [scb waitUntilCompleted];
+        const bool ok = (scb.error == nil && scb.status == MTLCommandBufferStatusCompleted);
+        best.save_cb = nil;
+        if (!ok) {
+            best.valid = false;
+            return 0;
+        }
+    }
+
+    const bool restore_df2 = best.has_df2 && df2_loaded_ && df2_ && best.df2_layers == df2_->L;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        encode_state_blit(blit, best.state_buf, 0, best.position, best.has_ple && ple_on_,
+                          restore_df2, best.df2_layers, best.df2_rows, /*to_flat=*/false);
+        [blit endEncoding];
+        ctx_.commit_and_wait(cb, "fnx_ram_restore");
+    }
+
+    finalize_restored_host_state(best.tokens, best.ple_prev[0], best.ple_prev[1], restore_df2, best.df2_floor);
+    best.last_used_seq = ++ram_snap_seq_;
+    out_tokens = best.tokens;
+    if (out_image_hashes) out_image_hashes->clear();
+    return best.position;
+}
+
+bool FlashNextModel::save_state_to_file(const std::string& path, const std::vector<int>& tokens) {
+    flush_state_for_snapshot();
+    if (pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
+
+    const bool inc_df2 = df2_loaded_ && df2_;
+    const int df2_l = inc_df2 ? df2_->L : 0;
+    const int df2_r = inc_df2 ? std::min(pos_, DF2_RING) : 0;
+    const int df2_fl = inc_df2 ? df2_->floor : 0;
+    const size_t blob_bytes = compute_state_blob_bytes(pos_, ple_on_, inc_df2, df2_l, df2_r);
+    const size_t payload_bytes = sizeof(FnxStateHeader) + blob_bytes;
+
+    id staging_id = ctx_.alloc_shared_uninit(payload_bytes);
+    uint8_t* staging_ptr = static_cast<uint8_t*>([(id<MTLBuffer>)staging_id contents]);
+
+    FnxStateHeader sh{};
+    std::memcpy(sh.magic, "FNXST01\0", 8);
+    sh.n_layers = static_cast<uint32_t>(n_layers_);
+    sh.n_gdn    = static_cast<uint32_t>(n_gdn_);
+    sh.n_qsa    = static_cast<uint32_t>(n_qsa_);
+    sh.n_embd   = static_cast<uint32_t>(n_embd_);
+    sh.hc       = static_cast<uint32_t>(hc_);
+    sh.pos      = static_cast<uint32_t>(pos_);
+    sh.gdn_hp   = 0u;
+    sh.ple_on   = ple_on_ ? 1u : 0u;
+    sh.ple_prev0 = ple_prev_[0];
+    sh.ple_prev1 = ple_prev_[1];
+    sh.df2_saved  = inc_df2 ? 1u : 0u;
+    sh.df2_layers = static_cast<uint32_t>(df2_l);
+    sh.df2_floor  = static_cast<uint32_t>(df2_fl);
+    sh.df2_rows   = static_cast<uint32_t>(df2_r);
+    sh.qsa_pooled_blks = static_cast<uint32_t>(pos_ / 4);
+    std::memcpy(staging_ptr, &sh, sizeof(sh));
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        encode_state_blit(blit, staging_id, sizeof(FnxStateHeader), pos_, ple_on_, inc_df2, df2_l, df2_r, /*to_flat=*/true);
+        [blit endEncoding];
+        ctx_.commit_and_wait(cb, "fnx_disk_save");
+    }
+
+    PrefixCacheHeader hdr{};
+    std::memcpy(hdr.magic, "MICACHE3", 8);
+    hdr.model_hash = compute_model_hash(info_);
+    hdr.pos = static_cast<uint32_t>(pos_);
+    hdr.reserved = MICACHE_FLAG_ALIGNED16 | (inc_df2 ? 0x80000000u : 0u) |
+                   (static_cast<uint32_t>(pos_) & 0x0FFFFFFFu);
+    hdr.state_bytes = static_cast<uint64_t>(payload_bytes);
+
+    MultimodalCacheMeta meta{0, 0u};
+    MicacheV3Ext v3_ext{};
+    v3_ext.df_ring_valid_from = static_cast<uint32_t>(df2_fl);
+    v3_ext.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
+    const size_t tok_bytes = tokens.size() * sizeof(int);
+    v3_ext.payload_hash = compute_micache_v3_hash(
+        hdr, v3_ext, tokens.data(), tok_bytes, meta, nullptr, 0, staging_ptr, payload_bytes);
+
+    const uint64_t pre_pad = sizeof(hdr) + tok_bytes + sizeof(meta) + sizeof(v3_ext);
+    const uint64_t pad_bytes = micache_align16(pre_pad) - pre_pad;
+    static const uint8_t zeros[16] = {};
+
+    const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    std::FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = (std::fwrite(&hdr, 1, sizeof(hdr), f) == sizeof(hdr)) &&
+              (std::fwrite(tokens.data(), 1, tok_bytes, f) == tok_bytes) &&
+              (std::fwrite(&meta, 1, sizeof(meta), f) == sizeof(meta)) &&
+              (std::fwrite(&v3_ext, 1, sizeof(v3_ext), f) == sizeof(v3_ext)) &&
+              (pad_bytes == 0 || std::fwrite(zeros, 1, static_cast<size_t>(pad_bytes), f) == pad_bytes) &&
+              (std::fwrite(staging_ptr, 1, payload_bytes, f) == payload_bytes) &&
+              (std::fflush(f) == 0);
+    std::fclose(f);
+    if (!ok) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool FlashNextModel::load_state_from_file(const std::string& path, std::vector<int>& out_tokens) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    struct stat st{};
+    if (::fstat(::fileno(f), &st) != 0 || st.st_size < static_cast<off_t>(sizeof(PrefixCacheHeader))) {
+        std::fclose(f);
+        return false;
+    }
+    const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+
+    PrefixCacheHeader hdr{};
+    if (std::fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) { std::fclose(f); return false; }
+    if (!is_micache_v3(hdr)) { std::fclose(f); return false; }
+    if (hdr.model_hash != compute_model_hash(info_)) { std::fclose(f); return false; }
+    if (hdr.pos == 0 || static_cast<int>(hdr.pos) > max_seq_len_) { std::fclose(f); return false; }
+
+    const uint64_t tok_bytes = static_cast<uint64_t>(hdr.pos) * sizeof(int);
+    uint64_t cursor = sizeof(hdr) + tok_bytes + sizeof(MultimodalCacheMeta) + sizeof(MicacheV3Ext);
+    if (cursor > fsz) { std::fclose(f); return false; }
+
+    std::vector<int> tokens(hdr.pos);
+    MultimodalCacheMeta meta{};
+    MicacheV3Ext v3_ext{};
+    if (std::fread(tokens.data(), 1, static_cast<size_t>(tok_bytes), f) != tok_bytes ||
+        std::fread(&meta, 1, sizeof(meta), f) != sizeof(meta) ||
+        std::fread(&v3_ext, 1, sizeof(v3_ext), f) != sizeof(v3_ext)) {
+        std::fclose(f);
+        return false;
+    }
+    if (meta.num_images != 0u || (v3_ext.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) {
+        std::fclose(f);
+        return false;
+    }
+    const uint64_t aligned_off = micache_align16(cursor);
+    if (aligned_off > fsz || hdr.state_bytes != fsz - aligned_off || hdr.state_bytes < sizeof(FnxStateHeader)) {
+        std::fclose(f);
+        return false;
+    }
+    if (aligned_off > cursor && std::fseek(f, static_cast<long>(aligned_off), SEEK_SET) != 0) {
+        std::fclose(f);
+        return false;
+    }
+
+    const size_t payload_bytes = static_cast<size_t>(hdr.state_bytes);
+    id staging_id = ctx_.alloc_shared_uninit(payload_bytes);
+    uint8_t* staging_ptr = static_cast<uint8_t*>([(id<MTLBuffer>)staging_id contents]);
+    if (std::fread(staging_ptr, 1, payload_bytes, f) != payload_bytes) {
+        std::fclose(f);
+        return false;
+    }
+    std::fclose(f);
+
+    const uint64_t check_hash = compute_micache_v3_hash(
+        hdr, v3_ext, tokens.data(), static_cast<size_t>(tok_bytes), meta, nullptr, 0, staging_ptr, payload_bytes);
+    if (check_hash != v3_ext.payload_hash) {
+        std::fprintf(stderr, "[flashnext] Warning: corrupt MICACHE3 checksum in %s; ignoring\n", path.c_str());
+        return false;
+    }
+
+    FnxStateHeader sh{};
+    std::memcpy(&sh, staging_ptr, sizeof(sh));
+    if (std::memcmp(sh.magic, "FNXST01\0", 8) != 0 ||
+        static_cast<int>(sh.n_layers) != n_layers_ ||
+        static_cast<int>(sh.n_gdn) != n_gdn_ ||
+        static_cast<int>(sh.n_qsa) != n_qsa_ ||
+        static_cast<int>(sh.n_embd) != n_embd_ ||
+        static_cast<int>(sh.hc) != hc_ ||
+        sh.pos != hdr.pos ||
+        sh.ple_on != (ple_on_ ? 1u : 0u)) {
+        return false;
+    }
+
+    const bool has_df2_in_file = (sh.df2_saved != 0u);
+    const size_t expect_blob = compute_state_blob_bytes(
+        static_cast<int>(sh.pos), sh.ple_on != 0u, has_df2_in_file,
+        static_cast<int>(sh.df2_layers), static_cast<int>(sh.df2_rows));
+    if (sizeof(FnxStateHeader) + expect_blob != payload_bytes) return false;
+
+    const bool restore_df2 = has_df2_in_file && df2_loaded_ && df2_ &&
+                             static_cast<int>(sh.df2_layers) == df2_->L &&
+                             static_cast<int>(sh.df2_rows) <= DF2_RING;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        encode_state_blit(blit, staging_id, sizeof(FnxStateHeader), static_cast<int>(sh.pos),
+                          sh.ple_on != 0u, restore_df2, static_cast<int>(sh.df2_layers),
+                          static_cast<int>(sh.df2_rows), /*to_flat=*/false);
+        [blit endEncoding];
+        ctx_.commit_and_wait(cb, "fnx_disk_load");
+    }
+
+    finalize_restored_host_state(tokens, sh.ple_prev0, sh.ple_prev1, restore_df2, static_cast<int>(sh.df2_floor));
+    out_tokens = std::move(tokens);
+    return true;
 }
 
 } // namespace mi

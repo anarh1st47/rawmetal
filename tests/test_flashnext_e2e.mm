@@ -18,6 +18,7 @@
 #include "flashnext.hpp"
 #include "gguf_loader.hpp"
 #include "metal_ctx.hpp"
+#include "prefix_cache.hpp"
 #include "sampler.hpp"
 
 #include <algorithm>
@@ -825,6 +826,98 @@ int main() {
                 }
                 std::printf("[PASS] Fast Chunked Prefill (PF=64 MMA GEMM + Grouped MoE) == M=1 sequential (75p + 11/11 exact, rel_diff=%.2e)\n",
                             max_diff / max_mag);
+            }
+
+            // ---- 8. Prefix & Multi-Turn State Caching (RAM Snapshot Ring + MICACHE3 Disk + PrefixCacheManager + DFlash2) ----
+            {
+                std::vector<int> prefA(21), suffB(13); // 21 % 4 == 1 exercises QSA tail + pooled + dead + PLE + DF2 ring!
+                for (int i = 0; i < 21; ++i) prefA[static_cast<size_t>(i)] = 5 + ((i * 29 + 7) % 480);
+                for (int i = 0; i < 13; ++i) suffB[static_cast<size_t>(i)] = 9 + ((i * 41 + 19) % 480);
+                std::vector<int> fullAB = prefA;
+                fullAB.insert(fullAB.end(), suffB.begin(), suffB.end());
+
+                FlashNextModel m_cache(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/df2_path, /*expert_cache_gb=*/0.0);
+
+                // 8a. Fresh reference on A + B (matching split chunking A then B so chunk-FP16 order is identical)
+                int ref_tok = 0;
+                (void)m_cache.forward(prefA.data(), static_cast<int>(prefA.size()), nullptr);
+                const float* ref_lg_ptr = m_cache.forward(suffB.data(), static_cast<int>(suffB.size()), &ref_tok);
+                std::vector<float> ref_lg(ref_lg_ptr, ref_lg_ptr + 512);
+                std::vector<int> ref_gen = {ref_tok};
+                for (int s = 0; s < 15; ++s) ref_gen.push_back(m_cache.forward_greedy(ref_gen.back()));
+
+                // 8b. Prefill A -> save RAM snapshot + save disk MICACHE3 via PrefixCacheManager -> dirty state
+                m_cache.reset();
+                (void)m_cache.forward(prefA.data(), static_cast<int>(prefA.size()), nullptr);
+                if (!m_cache.save_ram_snapshot(prefA, {}, /*pin_priority=*/1)) {
+                    throw std::runtime_error("save_ram_snapshot failed");
+                }
+                const std::string cdir = tmp_dir + "/micache_dir";
+                PrefixCacheManager pcm(cdir);
+                if (!pcm.save(m_cache, prefA)) {
+                    throw std::runtime_error("PrefixCacheManager::save failed");
+                }
+                // Dirty live GPU state with unrelated tokens + speculative verify!
+                int junk[5] = {42, 43, 44, 45, 46};
+                int jtok = 0;
+                (void)m_cache.forward(junk, 5, &jtok);
+                std::vector<int> jbatch;
+                m_cache.forward_mtp_greedy(jtok, jbatch);
+
+                // 8c. Restore from RAM snapshot -> prefill B -> verify bit-exact logits & 16/16 DFlash2 tokens!
+                std::vector<int> restored;
+                int n_ram = m_cache.restore_best_ram_snapshot(fullAB, restored);
+                if (n_ram != static_cast<int>(prefA.size()) || restored != prefA) {
+                    throw std::runtime_error("restore_best_ram_snapshot returned " + std::to_string(n_ram));
+                }
+                int ram_tok = 0;
+                const float* ram_lg = m_cache.forward(suffB.data(), static_cast<int>(suffB.size()), &ram_tok);
+                float ram_diff = 0.0f;
+                for (int i = 0; i < 512; ++i) ram_diff = std::max(ram_diff, std::fabs(ram_lg[i] - ref_lg[static_cast<size_t>(i)]));
+                std::vector<int> ram_gen = {ram_tok};
+                StepStats ram_st{};
+                while (ram_gen.size() < ref_gen.size()) {
+                    std::vector<int> b;
+                    m_cache.forward_mtp_greedy(ram_gen.back(), b, &ram_st);
+                    for (int t : b) if (ram_gen.size() < ref_gen.size()) ram_gen.push_back(t);
+                }
+                if (!std::isfinite(ram_diff) || ram_diff > 1e-5f || ram_gen != ref_gen) {
+                    throw std::runtime_error("RAM snapshot restore mismatch: diff=" + std::to_string(ram_diff));
+                }
+
+                // 8d. Clear RAM snapshots, reset, restore from Disk MICACHE3 via PrefixCacheManager -> verify bit-exact!
+                m_cache.clear_ram_snapshots();
+                m_cache.reset();
+                restored.clear();
+                int n_disk = pcm.try_restore(m_cache, fullAB, restored);
+                if (n_disk != static_cast<int>(prefA.size()) || restored != prefA) {
+                    throw std::runtime_error("PrefixCacheManager::try_restore returned " + std::to_string(n_disk));
+                }
+                int disk_tok = 0;
+                const float* disk_lg = m_cache.forward(suffB.data(), static_cast<int>(suffB.size()), &disk_tok);
+                float disk_diff = 0.0f;
+                for (int i = 0; i < 512; ++i) disk_diff = std::max(disk_diff, std::fabs(disk_lg[i] - ref_lg[static_cast<size_t>(i)]));
+                std::vector<int> disk_gen = {disk_tok};
+                StepStats disk_st{};
+                while (disk_gen.size() < ref_gen.size()) {
+                    std::vector<int> b;
+                    m_cache.forward_mtp_greedy(disk_gen.back(), b, &disk_st);
+                    for (int t : b) if (disk_gen.size() < ref_gen.size()) disk_gen.push_back(t);
+                }
+                if (!std::isfinite(disk_diff) || disk_diff > 1e-5f || disk_gen != ref_gen) {
+                    throw std::runtime_error("Disk MICACHE3 restore mismatch: diff=" + std::to_string(disk_diff));
+                }
+
+                // 8e. Save snapshot AFTER speculative decode (tests flush_state_for_snapshot with deferred GDN fold + pending DF2 taps!)
+                std::vector<int> post_toks = fullAB;
+                post_toks.insert(post_toks.end(), disk_gen.begin(), disk_gen.end());
+                // Model is currently at pos_ == fullAB.size() + disk_gen.size() - 1 (last generated token not yet fed)
+                post_toks.resize(static_cast<size_t>(m_cache.position()));
+                if (!m_cache.save_ram_snapshot(post_toks, {}, /*pin_priority=*/1)) {
+                    throw std::runtime_error("Post-DFlash2 save_ram_snapshot failed");
+                }
+                std::printf("[PASS] Prefix & Multi-Turn Cache (RAM blit + MICACHE3 disk + DFlash2) == Fresh (16/16 exact, ram_diff=%.2e, disk_diff=%.2e)\n",
+                            ram_diff, disk_diff);
             }
 
             std::printf("ALL FLASHNEXT E2E TESTS PASSED!\n");
