@@ -1,4 +1,5 @@
 #include "gguf_loader.hpp"
+#include "ggml_grids.hpp"
 #include "json.hpp"
 #include "ollama_loader.hpp"
 
@@ -452,6 +453,13 @@ inline uint16_t rd_u16_le(const uint8_t* p) {
     return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
 }
 
+inline uint32_t rd_u32_le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     if (j < 4) {
         d = q[j] & 63u;
@@ -478,22 +486,28 @@ constexpr const char* kRegexCl100k =
 
 const char* ggml_type_name(uint32_t t) {
     switch (static_cast<GgmlType>(t)) {
-        case GgmlType::F32:    return "F32";
-        case GgmlType::F16:    return "F16";
-        case GgmlType::BF16:   return "BF16";
-        case GgmlType::Q4_0:   return "Q4_0";
-        case GgmlType::Q4_1:   return "Q4_1";
-        case GgmlType::Q5_0:   return "Q5_0";
-        case GgmlType::Q5_1:   return "Q5_1";
-        case GgmlType::Q8_0:   return "Q8_0";
-        case GgmlType::Q2_K:   return "Q2_K";
-        case GgmlType::Q3_K:   return "Q3_K";
-        case GgmlType::Q4_K:   return "Q4_K";
-        case GgmlType::Q5_K:   return "Q5_K";
-        case GgmlType::Q6_K:   return "Q6_K";
-        case GgmlType::IQ4_NL: return "IQ4_NL";
-        case GgmlType::IQ4_XS: return "IQ4_XS";
-        default:               return "UNKNOWN";
+        case GgmlType::F32:     return "F32";
+        case GgmlType::F16:     return "F16";
+        case GgmlType::BF16:    return "BF16";
+        case GgmlType::Q4_0:    return "Q4_0";
+        case GgmlType::Q4_1:    return "Q4_1";
+        case GgmlType::Q5_0:    return "Q5_0";
+        case GgmlType::Q5_1:    return "Q5_1";
+        case GgmlType::Q8_0:    return "Q8_0";
+        case GgmlType::Q2_K:    return "Q2_K";
+        case GgmlType::Q3_K:    return "Q3_K";
+        case GgmlType::Q4_K:    return "Q4_K";
+        case GgmlType::Q5_K:    return "Q5_K";
+        case GgmlType::Q6_K:    return "Q6_K";
+        case GgmlType::IQ2_XXS: return "IQ2_XXS";
+        case GgmlType::IQ2_XS:  return "IQ2_XS";
+        case GgmlType::IQ3_XXS: return "IQ3_XXS";
+        case GgmlType::IQ4_NL:  return "IQ4_NL";
+        case GgmlType::IQ3_S:   return "IQ3_S";
+        case GgmlType::IQ2_S:   return "IQ2_S";
+        case GgmlType::IQ4_XS:  return "IQ4_XS";
+        case GgmlType::Q2_0:    return "Q2_0";
+        default:                return "UNKNOWN";
     }
 }
 
@@ -512,8 +526,14 @@ bool ggml_type_supported(uint32_t t) {
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
         case GgmlType::Q6_K:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ3_XXS:
         case GgmlType::IQ4_NL:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ2_S:
         case GgmlType::IQ4_XS:
+        case GgmlType::Q2_0:
             return true;
         default:
             return false;
@@ -522,21 +542,27 @@ bool ggml_type_supported(uint32_t t) {
 
 size_t ggml_row_bytes(uint32_t t, size_t n_elems) {
     switch (static_cast<GgmlType>(t)) {
-        case GgmlType::F32:    return n_elems * 4u;
+        case GgmlType::F32:     return n_elems * 4u;
         case GgmlType::F16:
-        case GgmlType::BF16:   return n_elems * 2u;
-        case GgmlType::Q4_0:   return (n_elems / 32u) * 18u;
-        case GgmlType::Q4_1:   return (n_elems / 32u) * 20u;
-        case GgmlType::Q5_0:   return (n_elems / 32u) * 22u;
-        case GgmlType::Q5_1:   return (n_elems / 32u) * 24u;
-        case GgmlType::Q8_0:   return (n_elems / 32u) * 34u;
-        case GgmlType::IQ4_NL: return (n_elems / 32u) * 18u;
-        case GgmlType::Q2_K:   return (n_elems / 256u) * 84u;
-        case GgmlType::Q3_K:   return (n_elems / 256u) * 110u;
-        case GgmlType::Q4_K:   return (n_elems / 256u) * 144u;
-        case GgmlType::Q5_K:   return (n_elems / 256u) * 176u;
-        case GgmlType::Q6_K:   return (n_elems / 256u) * 210u;
-        case GgmlType::IQ4_XS: return (n_elems / 256u) * 136u;
+        case GgmlType::BF16:    return n_elems * 2u;
+        case GgmlType::Q4_0:    return (n_elems / 32u) * 18u;
+        case GgmlType::Q4_1:    return (n_elems / 32u) * 20u;
+        case GgmlType::Q5_0:    return (n_elems / 32u) * 22u;
+        case GgmlType::Q5_1:    return (n_elems / 32u) * 24u;
+        case GgmlType::Q8_0:    return (n_elems / 32u) * 34u;
+        case GgmlType::IQ4_NL:  return (n_elems / 32u) * 18u;
+        case GgmlType::Q2_0:    return (n_elems / 64u) * 18u;
+        case GgmlType::Q2_K:    return (n_elems / 256u) * 84u;
+        case GgmlType::Q3_K:    return (n_elems / 256u) * 110u;
+        case GgmlType::Q4_K:    return (n_elems / 256u) * 144u;
+        case GgmlType::Q5_K:    return (n_elems / 256u) * 176u;
+        case GgmlType::Q6_K:    return (n_elems / 256u) * 210u;
+        case GgmlType::IQ2_XXS: return (n_elems / 256u) * 66u;
+        case GgmlType::IQ2_XS:  return (n_elems / 256u) * 74u;
+        case GgmlType::IQ2_S:   return (n_elems / 256u) * 82u;
+        case GgmlType::IQ3_XXS: return (n_elems / 256u) * 98u;
+        case GgmlType::IQ3_S:   return (n_elems / 256u) * 110u;
+        case GgmlType::IQ4_XS:  return (n_elems / 256u) * 136u;
         default:
             throw std::runtime_error("Unsupported GGML tensor type: " + std::to_string(t));
     }
@@ -822,6 +848,151 @@ void gguf_dequantize_row_to_f32(uint32_t t, const uint8_t* src, float* dst, size
             }
             return;
         }
+        case GgmlType::Q2_0: {
+            const size_t nb = n_elems / 64u;
+            for (size_t i = 0; i < nb; ++i) {
+                const uint8_t* b = src + i * 18u;
+                const float d = fp16_bits_to_f32(rd_u16_le(b));
+                float* y = dst + i * 64u;
+                for (int ui = 0; ui < 4; ++ui) {
+                    const uint16_t a = rd_u16_le(b + 2 + 4 * ui);
+                    const uint16_t c = rd_u16_le(b + 4 + 4 * ui);
+                    for (int j = 0; j < 8; ++j) {
+                        y[16 * ui + j]     = d * (static_cast<float>((a >> (2 * j)) & 3u) - 1.0f);
+                        y[16 * ui + 8 + j] = d * (static_cast<float>((c >> (2 * j)) & 3u) - 1.0f);
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_XXS: {
+            const size_t nb = n_elems / 256u;
+            for (size_t i = 0; i < nb; ++i) {
+                const uint8_t* b = src + i * 66u;
+                const float d = fp16_bits_to_f32(rd_u16_le(b));
+                float* y = dst + i * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint32_t a0 = rd_u32_le(b + 2 + 8 * ib);
+                    const uint32_t a1 = rd_u32_le(b + 2 + 8 * ib + 4);
+                    const float db = d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t idx = (a0 >> (8 * l)) & 255u;
+                        const uint8_t s = ggml_grids::ksigns_iq2xs[(a1 >> (7 * l)) & 127u];
+                        const uint64_t g = ggml_grids::iq2xxs_grid[idx];
+                        for (int j = 0; j < 8; ++j) {
+                            const float v = static_cast<float>((g >> (8 * j)) & 0xFFu);
+                            y[32 * ib + 8 * l + j] = db * ((s & (1u << j)) ? -v : v);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_XS: {
+            const size_t nb = n_elems / 256u;
+            for (size_t i = 0; i < nb; ++i) {
+                const uint8_t* b = src + i * 74u;
+                const float d = fp16_bits_to_f32(rd_u16_le(b));
+                float* y = dst + i * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint8_t sc = b[66 + ib];
+                    for (int h = 0; h < 2; ++h) {
+                        const float db = d * (0.5f + static_cast<float>((sc >> (4 * h)) & 15u)) * 0.25f;
+                        for (int l2 = 0; l2 < 2; ++l2) {
+                            const uint16_t v = rd_u16_le(b + 2 + 2 * (4 * ib + 2 * h + l2));
+                            const uint32_t idx = v & 511u;
+                            const uint8_t s = ggml_grids::ksigns_iq2xs[v >> 9];
+                            const uint64_t g = ggml_grids::iq2xs_grid[idx];
+                            for (int j = 0; j < 8; ++j) {
+                                const float gv = static_cast<float>((g >> (8 * j)) & 0xFFu);
+                                y[32 * ib + 16 * h + 8 * l2 + j] = db * ((s & (1u << j)) ? -gv : gv);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ2_S: {
+            const size_t nb = n_elems / 256u;
+            for (size_t i = 0; i < nb; ++i) {
+                const uint8_t* b = src + i * 82u;
+                const float d = fp16_bits_to_f32(rd_u16_le(b));
+                float* y = dst + i * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint8_t qh = b[66 + ib];
+                    const uint8_t sc = b[74 + ib];
+                    for (int h = 0; h < 2; ++h) {
+                        const float db = d * (0.5f + static_cast<float>((sc >> (4 * h)) & 15u)) * 0.25f;
+                        for (int l2 = 0; l2 < 2; ++l2) {
+                            const int l = 2 * h + l2;
+                            const uint32_t idx = static_cast<uint32_t>(b[2 + 4 * ib + l]) |
+                                                 ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 0x300u);
+                            const uint8_t s = b[2 + 32 + 4 * ib + l];
+                            const uint64_t g = ggml_grids::iq2s_grid[idx];
+                            for (int j = 0; j < 8; ++j) {
+                                const float gv = static_cast<float>((g >> (8 * j)) & 0xFFu);
+                                y[32 * ib + 8 * l + j] = db * ((s & (1u << j)) ? -gv : gv);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ3_XXS: {
+            const size_t nb = n_elems / 256u;
+            for (size_t i = 0; i < nb; ++i) {
+                const uint8_t* b = src + i * 98u;
+                const float d = fp16_bits_to_f32(rd_u16_le(b));
+                float* y = dst + i * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint32_t aux = rd_u32_le(b + 2 + 64 + 4 * ib);
+                    const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t s = ggml_grids::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                        const uint32_t g0 = ggml_grids::iq3xxs_grid[b[2 + 8 * ib + 2 * l]];
+                        const uint32_t g1 = ggml_grids::iq3xxs_grid[b[2 + 8 * ib + 2 * l + 1]];
+                        for (int j = 0; j < 4; ++j) {
+                            const float v0 = static_cast<float>((g0 >> (8 * j)) & 0xFFu);
+                            const float v1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                            y[32 * ib + 8 * l + j]     = db * ((s & (1u << j)) ? -v0 : v0);
+                            y[32 * ib + 8 * l + 4 + j] = db * ((s & (1u << (j + 4))) ? -v1 : v1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ3_S: {
+            const size_t nb = n_elems / 256u;
+            for (size_t i = 0; i < nb; ++i) {
+                const uint8_t* b = src + i * 110u;
+                const float d = fp16_bits_to_f32(rd_u16_le(b));
+                float* y = dst + i * 256u;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint8_t qh = b[66 + ib];
+                    const uint8_t sc = b[106 + (ib >> 1)];
+                    const float db = d * static_cast<float>(1 + 2 * ((sc >> (4 * (ib & 1))) & 15u));
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t i1 = static_cast<uint32_t>(b[2 + 8 * ib + 2 * l]) |
+                                            ((static_cast<uint32_t>(qh) << (8 - 2 * l)) & 256u);
+                        const uint32_t i2 = static_cast<uint32_t>(b[2 + 8 * ib + 2 * l + 1]) |
+                                            ((static_cast<uint32_t>(qh) << (7 - 2 * l)) & 256u);
+                        const uint8_t s = b[74 + 4 * ib + l];
+                        const uint32_t g0 = ggml_grids::iq3s_grid[i1];
+                        const uint32_t g1 = ggml_grids::iq3s_grid[i2];
+                        for (int j = 0; j < 4; ++j) {
+                            const float v0 = static_cast<float>((g0 >> (8 * j)) & 0xFFu);
+                            const float v1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                            y[32 * ib + 8 * l + j]     = db * ((s & (1u << j)) ? -v0 : v0);
+                            y[32 * ib + 8 * l + 4 + j] = db * ((s & (1u << (j + 4))) ? -v1 : v1);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         default:
             throw std::runtime_error("Unsupported GGML dequantize type: " + std::to_string(t));
     }
@@ -886,6 +1057,20 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     int64_t ssm_inner_size = 4096;
     int64_t ssm_state_size = 128;
     int64_t ssm_time_step_rank = 32;
+    // Qwen4Exp (Qwen3.8-Flash-Next) extensions
+    int64_t hc_count = 0;
+    int64_t hc_low_rank = 0;
+    int64_t idx_head_count = 0;
+    int64_t idx_key_dim = 128;
+    int64_t idx_top_k = 2048;
+    int64_t ple_ngram_size = 3;
+    int64_t ple_heads_per_ngram = 8;
+    int64_t ple_conv_kernel = 4;
+    int64_t ple_head_dim = 160;
+    int64_t ple_eos_token_id = 248044;
+    std::vector<uint64_t> ple_multipliers;
+    std::vector<uint64_t> ple_head_vocab_sizes;
+    std::vector<uint64_t> ple_head_offsets;
 
     std::vector<std::string> vocab_tokens;
     std::vector<int32_t>     token_types;
@@ -999,6 +1184,33 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
                 else if (ends_with(".ssm.inner_size"))                     ssm_inner_size = read_gguf_int(r, vt);
                 else if (ends_with(".ssm.state_size"))                     ssm_state_size = read_gguf_int(r, vt);
                 else if (ends_with(".ssm.time_step_rank"))                 ssm_time_step_rank = read_gguf_int(r, vt);
+                else if (ends_with(".hyper_connection.count"))             hc_count = read_gguf_int(r, vt);
+                else if (ends_with(".hyper_connection.low_rank"))          hc_low_rank = read_gguf_int(r, vt);
+                else if (ends_with(".attention.indexer.head_count"))       idx_head_count = read_gguf_int(r, vt);
+                else if (ends_with(".attention.indexer.key_length"))       idx_key_dim = read_gguf_int(r, vt);
+                else if (ends_with(".attention.indexer.top_k"))            idx_top_k = read_gguf_int(r, vt);
+                else if (ends_with(".embedding_length_per_layer_input"))   ple_head_dim = read_gguf_int(r, vt);
+                else if (ends_with(".ple.ngram_size"))                     ple_ngram_size = read_gguf_int(r, vt);
+                else if (ends_with(".ple.heads_per_ngram"))                ple_heads_per_ngram = read_gguf_int(r, vt);
+                else if (ends_with(".ple.conv_kernel"))                    ple_conv_kernel = read_gguf_int(r, vt);
+                else if (ends_with(".ple.eos_token_id"))                   ple_eos_token_id = read_gguf_int(r, vt);
+                else if (vt == GGUF_TYPE_ARRAY &&
+                         (ends_with(".ple.layer_multipliers") ||
+                          ends_with(".ple.head_vocab_sizes") ||
+                          ends_with(".ple.head_offsets"))) {
+                    uint32_t et = r.read_pod<uint32_t>();
+                    uint64_t cnt = r.read_pod<uint64_t>();
+                    std::vector<uint64_t>* dst_arr =
+                        ends_with(".ple.layer_multipliers") ? &ple_multipliers :
+                        (ends_with(".ple.head_vocab_sizes") ? &ple_head_vocab_sizes : &ple_head_offsets);
+                    dst_arr->reserve(static_cast<size_t>(cnt));
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        uint64_t val = 0;
+                        if (et == GGUF_TYPE_UINT64) val = r.read_pod<uint64_t>();
+                        else val = static_cast<uint64_t>(read_gguf_int(r, et));
+                        dst_arr->push_back(val);
+                    }
+                }
                 else skip_gguf_value(r, vt);
             }
         }
@@ -1029,11 +1241,12 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
         }
     }
 
-    if (arch != "qwen35" && arch != "qwen35moe") {
-        throw std::runtime_error("Unsupported GGUF architecture '" + arch + "' (supported: qwen35, qwen35moe)");
+    const bool is_qwen4exp = (arch == "qwen4exp");
+    if (arch != "qwen35" && arch != "qwen35moe" && !is_qwen4exp) {
+        throw std::runtime_error("Unsupported GGUF architecture '" + arch + "' (supported: qwen35, qwen35moe, qwen4exp)");
     }
 
-    const bool is_moe = (arch == "qwen35moe" || exp_count > 0);
+    const bool is_moe = (arch == "qwen35moe" || is_qwen4exp || exp_count > 0);
     // Check if blk.<block_count - 1>.nextn.* exists to determine actual main layer count vs MTP block
     int actual_nextn = static_cast<int>(nextn_layers);
     int actual_layers = static_cast<int>(block_count);
@@ -1065,6 +1278,28 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     meta.lin_head_k_dim = static_cast<int>(ssm_state_size);
     meta.lin_head_v_dim = static_cast<int>((ssm_time_step_rank > 0) ? (ssm_inner_size / ssm_time_step_rank) : 128);
     meta.vocab_size = static_cast<int>(vocab_tokens.size());
+    meta.hc_count = static_cast<int>(hc_count);
+    meta.hc_low_rank = static_cast<int>(hc_low_rank);
+    meta.full_attn_interval = static_cast<int>(full_attn_interval);
+    meta.num_attn_heads = static_cast<int>(head_count);
+    meta.num_kv_heads = static_cast<int>(head_count_kv);
+    meta.head_dim = static_cast<int>(key_len);
+    meta.rope_dim = static_cast<int>(rope_dim);
+    meta.rope_freq_base = rope_freq_base;
+    meta.rms_eps = rms_eps;
+    meta.idx_head_count = static_cast<int>(idx_head_count);
+    meta.idx_key_dim = static_cast<int>(idx_key_dim);
+    meta.idx_top_k = static_cast<int>(idx_top_k);
+    meta.ple_ngram_size = static_cast<int>(ple_ngram_size);
+    meta.ple_heads_per_ngram = static_cast<int>(ple_heads_per_ngram);
+    meta.ple_conv_kernel = static_cast<int>(ple_conv_kernel);
+    meta.ple_head_dim = static_cast<int>(ple_head_dim);
+    meta.ple_eos_token_id = static_cast<int32_t>(ple_eos_token_id);
+    meta.ple_multipliers = std::move(ple_multipliers);
+    meta.ple_head_vocab_sizes = std::move(ple_head_vocab_sizes);
+    meta.ple_head_offsets = std::move(ple_head_offsets);
+    if (eos_id >= 0) meta.eos_token_ids.push_back(static_cast<int>(eos_id));
+    if (pad_id >= 0 && pad_id != eos_id) meta.eos_token_ids.push_back(static_cast<int>(pad_id));
 
     bool has_output_weight = false;
     for (const auto& rt : raw_tensors) {
@@ -1080,8 +1315,12 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
         std::string canon;
         bool q4 = false, moe3d = false, router = false, ssm_a = false;
         GgufVHeadPerm vperm = GgufVHeadPerm::NONE;
-        if (!map_qwen35_gguf_tensor(rt.name, meta.num_layers, meta.nextn_layers, is_moe,
-                                    canon, q4, moe3d, router, ssm_a, vperm)) {
+        if (is_qwen4exp) {
+            canon = rt.name;
+            moe3d = (rt.name.find("_exps.weight") != std::string::npos);
+            router = (rt.name.find("ffn_gate_inp") != std::string::npos);
+        } else if (!map_qwen35_gguf_tensor(rt.name, meta.num_layers, meta.nextn_layers, is_moe,
+                                           canon, q4, moe3d, router, ssm_a, vperm)) {
             continue;
         }
         if (!ggml_type_supported(rt.ggml_type)) {
@@ -1133,7 +1372,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
             const std::string tmp = mdir + "/config.json.tmp." + std::to_string(::getpid());
             std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
             os << "{\n";
-            os << "  \"model_type\": \"" << (is_moe ? "qwen3_5_moe" : "qwen3_5") << "\",\n";
+            os << "  \"model_type\": \"" << (is_qwen4exp ? "qwen4exp" : (is_moe ? "qwen3_5_moe" : "qwen3_5")) << "\",\n";
             os << "  \"hidden_size\": " << meta.hidden_size << ",\n";
             os << "  \"intermediate_size\": " << meta.intermediate_size << ",\n";
             os << "  \"num_hidden_layers\": " << meta.num_layers << ",\n";
@@ -1306,7 +1545,8 @@ GgufQuickInfo peek_gguf_model_info(const std::string& spec) {
         info.moe_intermediate_size = get_i("expert_feed_forward_length");
         info.is_moe = (info.num_experts > 0 || info.arch.find("moe") != std::string::npos);
         info.supported = (info.arch == "qwen35" || info.arch == "qwen35moe" ||
-                          info.arch == "qwen3_5" || info.arch == "qwen3_5_moe");
+                          info.arch == "qwen3_5" || info.arch == "qwen3_5_moe" ||
+                          info.arch == "qwen4exp");
         info.valid = true;
     } catch (...) {
         info.valid = false;

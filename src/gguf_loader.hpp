@@ -21,9 +21,17 @@ enum class GgmlType : uint32_t {
     Q4_K    = 12,
     Q5_K    = 13,
     Q6_K    = 14,
-    IQ4_NL  = 22,
+    IQ2_XXS = 16,
+    IQ2_XS  = 17,
+    IQ3_XXS = 18,
+    IQ1_S   = 19,
+    IQ4_NL  = 20,
+    IQ3_S   = 21,
+    IQ2_S   = 22,
     IQ4_XS  = 23,
+    IQ1_M   = 29,
     BF16    = 30,
+    Q2_0    = 42,
 };
 
 enum class GgufVHeadPerm : uint8_t {
@@ -73,6 +81,29 @@ struct GgufModelMeta {
     int vocab_size = 0;
     bool is_moe = false;
     bool tie_word_embeddings = false;
+
+    // Qwen4Exp (Qwen3.8-Flash-Next) extensions: mHC hyper-connections, QSA indexer, PLE n-gram table
+    int hc_count = 0;
+    int hc_low_rank = 0;
+    int full_attn_interval = 4;
+    int num_attn_heads = 0;
+    int num_kv_heads = 0;
+    int head_dim = 256;
+    int rope_dim = 64;
+    double rope_freq_base = 10000000.0;
+    double rms_eps = 1e-6;
+    int idx_head_count = 0;
+    int idx_key_dim = 128;
+    int idx_top_k = 2048;
+    int ple_ngram_size = 3;
+    int ple_heads_per_ngram = 8;
+    int ple_conv_kernel = 4;
+    int ple_head_dim = 160;
+    int32_t ple_eos_token_id = 248044;
+    std::vector<uint64_t> ple_multipliers;
+    std::vector<uint64_t> ple_head_vocab_sizes;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<int> eos_token_ids;
 
     std::vector<GgufTensorEntry> tensors;
     std::unordered_map<std::string, size_t> by_canonical; // canonical_name -> index in tensors
