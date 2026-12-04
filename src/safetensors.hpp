@@ -100,6 +100,12 @@ public:
                        bool prefetch_now = true, bool allow_unaligned_q4 = false,
                        bool allow_unaligned_bf16 = false);
 
+    // Load an Ollama MLX/NVFP4 manifest directly into 64B-aligned Q4_AFFINE_G64 Metal buffers via
+    // parallel ARM64 NEON in-RAM repacking (0 bytes extra disk duplication).
+    void load_ollama(id device, const std::string& model_spec,
+                     const std::vector<std::string>& skip_prefixes = {},
+                     const std::vector<std::string>& include_prefixes = {});
+
     // Load a single .safetensors file (e.g., mtp.safetensors)
     void load_file(id device, const std::string& path, const std::string& key_prefix = "",
                    bool prefetch_now = true, const std::vector<std::string>& skip_prefixes = {},

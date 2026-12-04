@@ -3,6 +3,7 @@
 
 #include "tokenizer.hpp"
 #include "json.hpp"
+#include "ollama_loader.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
@@ -2308,7 +2309,8 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     added_ids_.clear();
     init_byte_level_tables();
 
-    std::string tok_path = model_dir + "/tokenizer.json";
+    std::string tok_path = resolve_model_file(model_dir, "tokenizer.json");
+    if (tok_path.empty()) throw std::runtime_error("tokenizer.json not found for model: " + model_dir);
     TokMmapFile mm(tok_path);
     std::string_view src = mm.view();
 
@@ -2675,22 +2677,26 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     // Detect Qwen3.5 vs Qwen3.8 chat template capabilities from chat_template.jinja or tokenizer_config.json
     if (arch_ != "inkling2") {
         std::string tpl;
-        {
-            std::ifstream f(model_dir + "/chat_template.jinja", std::ios::binary);
+        std::string jinja_path = resolve_model_file(model_dir, "chat_template.jinja");
+        if (!jinja_path.empty()) {
+            std::ifstream f(jinja_path, std::ios::binary);
             if (f) {
                 tpl.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             }
         }
         if (tpl.empty()) {
-            std::ifstream f(model_dir + "/tokenizer_config.json", std::ios::binary);
-            if (f) {
-                std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                try {
-                    Json tc = parse_json(raw);
-                    if (tc.is_object() && tc.contains("chat_template") && tc["chat_template"].is_string()) {
-                        tpl = tc["chat_template"].as_string();
-                    }
-                } catch (...) {}
+            std::string tok_cfg_path = resolve_model_file(model_dir, "tokenizer_config.json");
+            if (!tok_cfg_path.empty()) {
+                std::ifstream f(tok_cfg_path, std::ios::binary);
+                if (f) {
+                    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    try {
+                        Json tc = parse_json(raw);
+                        if (tc.is_object() && tc.contains("chat_template") && tc["chat_template"].is_string()) {
+                            tpl = tc["chat_template"].as_string();
+                        }
+                    } catch (...) {}
+                }
             }
         }
         if (!tpl.empty()) {

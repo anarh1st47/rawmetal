@@ -43,6 +43,10 @@ std::string default_ane_cache_dir(const std::string& model_dir, const std::strin
 // Resolve "auto" format -> "nf4" on M1/M2/M3 (h13-h15), "hf4" on M4/M5+ (h16+); passes through "hf4"/"lut4"/"nf4".
 std::string resolve_ane_build_format(const std::string& format);
 
+// Default ANE batch rows per chip generation: 256 on M1-M3 (h13-h15, where r256 beats r64 by ~3x),
+// 64 on M4/M5+ (h16+, where unified r64-c4d wins).
+int default_ane_build_rows();
+
 // Verify an existing ANE pack directory matches `model_dir`'s config + safetensors fingerprint
 // (via `.ane_build_meta_<tag>`) and has all layer bundles intact.
 // When `require_meta == true` (auto-managed cache dirs), missing `.ane_build_meta_<tag>` is rejected.

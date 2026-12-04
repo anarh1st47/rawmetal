@@ -5,6 +5,7 @@
 #include "mometal_abi.h"
 #include "ane_builder.hpp"
 #include "json.hpp"
+#include "ollama_loader.hpp"
 #include "prefix_cache.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
@@ -64,6 +65,13 @@ static inline uint64_t query_physical_ram_bytes() {
 
 static inline uint64_t estimate_model_safetensors_bytes(const std::string& model_dir) {
     if (model_dir.empty()) return 0;
+    if (is_ollama_model_spec(model_dir)) {
+        try {
+            return parse_ollama_manifest(model_dir).total_tensor_bytes;
+        } catch (...) {
+            return 0;
+        }
+    }
     std::error_code ec;
     uint64_t total = 0;
     for (const auto& entry : std::filesystem::directory_iterator(model_dir, ec)) {
@@ -571,7 +579,9 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     // Note: Q4_a16/base, GDN-WY, Wide-DAG, ANE, MTP, flat-KV, ane_hf4/lut4_*, and BitScreen PSOs are
     // compiled lazily below ONLY for features & weight alignments actually present in the loaded model.
 
-    Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
+    std::string cfg_path = resolve_model_file(model_dir, "config.json");
+    if (cfg_path.empty()) throw std::runtime_error("config.json not found for model: " + model_dir);
+    Json cfg = parse_json(read_file_to_string(cfg_path));
     const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
 
     hidden_size_        = static_cast<int>(tc["hidden_size"].as_int(5120));
@@ -1893,8 +1903,8 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         if (cfg.contains(k) && cfg[k].is_int()) add_special_id(cfg[k].as_int());
         if (tc.contains(k) && tc[k].is_int()) add_special_id(tc[k].as_int());
     }
-    std::string tok_cfg_path = model_dir + "/tokenizer_config.json";
-    if (std::filesystem::is_regular_file(tok_cfg_path)) {
+    std::string tok_cfg_path = resolve_model_file(model_dir, "tokenizer_config.json");
+    if (!tok_cfg_path.empty() && std::filesystem::is_regular_file(tok_cfg_path)) {
         try {
             Json tcfg = parse_json(read_file_to_string(tok_cfg_path));
             if (tcfg.contains("added_tokens_decoder") && tcfg["added_tokens_decoder"].is_object()) {
@@ -4544,8 +4554,8 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
     const int n_pieces = ane_->num_pieces();
     const int single_tail_max = 64; // <= 64 GPU tail rows absorbed onto Half B ONLY (keeps Half A exact 256/512!)
     const int gpu_cores = ctx_.estimated_gpu_cores();
-    const bool use_unified_r64 = (blk == 64) && (gpu_cores >= 16) &&
-                                 ane_share_ && (ane_share_->shared_count() == num_layers_);
+    const bool has_full_ane_share = ane_share_ && (ane_share_->shared_count() == num_layers_);
+    const bool use_unified_r64 = (blk == 64) && (gpu_cores >= 16) && (has_full_ane_share || !ane_share_);
     int mA = 0, mB = 0;
     int ane_m[2] = { 0, 0 };
     int gpu_m[2] = { 0, 0 };
@@ -4652,7 +4662,8 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
         const double mlp_dim_scale  = (static_cast<double>(hidden_size_) * static_cast<double>(intermediate_size_)) / (5120.0 * 17408.0);
         const double layer_scale    = static_cast<double>(std::max(1, num_layers_)) / 64.0;
         const double attn_dim_scale = (static_cast<double>(num_heads_) * static_cast<double>(head_dim_)) / (24.0 * 256.0);
-        const double ane_scale          = layer_scale * mlp_dim_scale;
+        const double ane_tops_ratio     = 38.0 / std::max(5.0, ane_->chip_profile().estimated_ane_tops);
+        const double ane_scale          = layer_scale * mlp_dim_scale * ane_tops_ratio;
         const double gpu_mlp_bw_scale   = layer_scale * mlp_dim_scale * bw_ratio;
         const double gpu_mlp_tile_scale = layer_scale * mlp_dim_scale * (0.5 * bw_ratio + 0.5 * alu_ratio);
         const double gdn_scale          = (static_cast<double>(n_gdn) / 48.0) * (static_cast<double>(hidden_size_) / 5120.0)
@@ -4670,6 +4681,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
             }
             return static_cast<double>((g + 31) / 32) * 78.0 * gpu_mlp_tile_scale;
         };
+        const int max_gpu_tail = std::max(128, chunk_size_);
         auto pick_best_ane = [&](int m, bool is_gdn) -> int {
             if (ane_prefill_thermal_throttled_ && m <= ane_max_half) {
                 return m; // Closed-loop thermal guard: shift back to ANE when GPU throttles
@@ -4684,7 +4696,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
             for (int q = 0; q <= q_max; ++q) {
                 const int a = std::min(m, q * blk);
                 const int g = m - a;
-                if (g > 128) continue;
+                if (g > max_gpu_tail) continue;
                 const double t_ane = frac * static_cast<double>(q) * (130.0 + 4.5 * static_cast<double>(q)) * ane_scale;
                 const double t_gpu = t_nonmlp + frac * est_tail_mlp_h(g);
                 const double wall  = std::max(t_ane, t_gpu);
@@ -7199,7 +7211,14 @@ const float* Qwen38Model::forward(const int* tokens, int n_tokens, int* out_argm
     ane_thermal_over_streak_ = 0;
     ane_thermal_under_streak_ = 0;
     const int ane_base_chunk = (ane_ && ane_->ready()) ? (2 * ane_->active_subs() * ane_->block_rows()) : 0;
-    const int ane_max_chunk = ane_base_chunk;
+    // On M1-M3 Max/Ultra (11-18 TOPS ANE paired with >=24 GPU cores) using r256, ANE takes ~34 ms/half
+    // while GPU Attn+GDN+pack takes ~23 ms/half -> soak up that ~10 ms GPU slack by running +64 GPU tail
+    // tokens per half (1152-tok co-exec chunks inside existing C_attn=576 scratch) while pos < 8k!
+    const bool ane_coexec_r256 = (ane_ && ane_->ready() &&
+                                  ane_->block_rows() == 256 &&
+                                  ane_->chip_profile().ane_gen > 0 &&
+                                  ane_->chip_profile().ane_gen <= 15 &&
+                                  ctx_.estimated_gpu_cores() >= 24);
     // Mid-chunk cancellation is checked inside forward_ane_chunk() on every half-layer step (~15-30 ms latency)
     // with lossless GDN rollback, so serve keeps full chunk sizing without throughput loss.
     const bool has_cancel = static_cast<bool>(prefill_cancel_fn_);
@@ -7212,6 +7231,9 @@ const float* Qwen38Model::forward(const int* tokens, int n_tokens, int* out_argm
             break;
         }
         int rem = n_tokens - offset;
+        const int ane_max_chunk = (ane_base_chunk > 0 && ane_coexec_r256)
+            ? (ane_base_chunk + ((pos_ < 8192) ? 128 : ((pos_ < 16384) ? 64 : 0)))
+            : ane_base_chunk;
         if (ane_max_chunk > 0 && rem >= ane_min) {
             int m = std::min(ane_max_chunk, rem);
             // Auto tail-absorption co-execution: absorb a <=128-tok tail onto GPU in the SAME ANE pass

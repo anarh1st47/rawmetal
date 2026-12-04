@@ -4,6 +4,7 @@
 #include "inkling2.hpp"
 #include "json.hpp"
 #include "metal_ctx.hpp"
+#include "ollama_loader.hpp"
 #include "prefix_cache.hpp"
 #include "qwen38.hpp"
 #include "safetensors.hpp"
@@ -80,20 +81,7 @@ static void print_usage() {
 }
 
 static std::string default_model_id(const std::string& model_dir) {
-    namespace fs = std::filesystem;
-    std::string cleaned = model_dir;
-    while (cleaned.size() > 1 && cleaned.back() == '/') cleaned.pop_back();
-    fs::path p(cleaned);
-    std::string base = p.filename().string();
-    if (base.empty() || base == "." || base == "..") {
-        std::error_code ec;
-        fs::path canon = fs::weakly_canonical(p, ec);
-        if (!ec) {
-            std::string cbase = canon.filename().string();
-            if (!cbase.empty()) base = cbase;
-        }
-    }
-    return base.empty() ? cleaned : base;
+    return model_spec_display_name(model_dir);
 }
 
 static std::unique_ptr<Model> load_model(
@@ -104,7 +92,9 @@ static std::unique_ptr<Model> load_model(
     const std::string& dflash_dir = "", bool dflash_explicit = false, int ane_rows = 256,
     bool ane_conv4d = true
 ) {
-    Json cfg = parse_json(read_file_to_string(dir + "/config.json"));
+    std::string cfg_path = resolve_model_file(dir, "config.json");
+    if (cfg_path.empty()) throw std::runtime_error("config.json not found for model: " + dir);
+    Json cfg = parse_json(read_file_to_string(cfg_path));
     std::string mtype = cfg["model_type"].as_string();
     if (mtype == "qwen3_5" || mtype == "qwen3_5_text") {
         int q_depth = (mtp_depth > 0) ? mtp_depth : 5;
@@ -412,7 +402,7 @@ int main(int argc, char** argv) {
     const uint64_t cache_max_bytes = static_cast<uint64_t>(max_disk_cache_gb) * 1024ull * 1024ull * 1024ull;
 
     if (cmd == "build-ane") {
-        if (!ane_rows_explicit) ane_rows = 64; // Unified r64-c4d default (explicit --ane-rows 256|64|32 still honored)
+        if (!ane_rows_explicit) ane_rows = default_ane_build_rows(); // 256 on M1-M3 (h13-h15), 64 on M4/M5+ (h16+)
         try {
             @autoreleasepool {
                 AneBuildOptions bopt;
@@ -499,33 +489,45 @@ int main(int argc, char** argv) {
             }
             bool is_qwen_model = false;
             try {
-                Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
-                std::string mtype = cfg["model_type"].as_string();
-                is_qwen_model = (mtype == "qwen3_5" || mtype == "qwen3_5_text");
+                std::string cfg_path = resolve_model_file(model_dir, "config.json");
+                if (!cfg_path.empty()) {
+                    Json cfg = parse_json(read_file_to_string(cfg_path));
+                    std::string mtype = cfg["model_type"].as_string();
+                    is_qwen_model = (mtype == "qwen3_5" || mtype == "qwen3_5_text");
+                }
             } catch (...) {}
 
             const char* sim_sip_env = std::getenv("MOMETAL_SIMULATE_SIP");
             const bool aned_accessible = (sim_sip_env == nullptr || std::string(sim_sip_env) != "1") &&
                                          (access("/Library/Caches/com.apple.aned", R_OK | X_OK) == 0);
-            if (is_qwen_model && !ane_rows_explicit && ane_models_dir == "auto" && ane_share_layers > 0 &&
-                aned_accessible && !(ane_conv4d_explicit && !ane_conv4d)) {
+            const int pref_rows = default_ane_build_rows();
+            if (is_qwen_model && !ane_rows_explicit && ane_models_dir == "auto" &&
+                !(ane_conv4d_explicit && !ane_conv4d)) {
                 std::string want_fmt = resolve_ane_build_format((ane_tag == "auto" || ane_tag.empty()) ? "auto" : ane_tag);
                 std::string want_tag = (ane_tag == "auto" || ane_tag.empty()) ? want_fmt : ane_tag;
-                std::string r64_c4d = default_ane_cache_dir(model_dir, want_fmt, 64, /*conv4d=*/true);
                 auto has_pack = [&](const std::string& dir, int exp_rows, int exp_c4d, bool req_meta) {
                     return verify_ane_pack_matches_model(model_dir, dir, want_tag, req_meta, exp_rows, exp_c4d);
                 };
-                if (has_pack(r64_c4d, 64, 1, true)) {
-                    ane_rows = 64;
-                    ane_models_dir = r64_c4d;
-                } else {
+                if (pref_rows == 64 && ane_share_layers > 0 && aned_accessible) {
+                    std::string r64_c4d = default_ane_cache_dir(model_dir, want_fmt, 64, /*conv4d=*/true);
+                    if (has_pack(r64_c4d, 64, 1, true)) {
+                        ane_rows = 64;
+                        ane_models_dir = r64_c4d;
+                    } else {
+                        std::string r256_c4d = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/true);
+                        std::string r256_2d  = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/false);
+                        bool has_legacy_256 = has_pack(model_dir + "/ane-models", 0, -1, false) ||
+                                              has_pack(model_dir + "-ane", 0, -1, false) ||
+                                              has_pack(r256_c4d, 256, 1, true) ||
+                                              has_pack(r256_2d, 256, 0, true);
+                        if (!has_legacy_256) ane_rows = 64;
+                    }
+                } else if (pref_rows == 256) {
+                    ane_rows = 256;
                     std::string r256_c4d = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/true);
-                    std::string r256_2d  = default_ane_cache_dir(model_dir, want_fmt, 256, /*conv4d=*/false);
-                    bool has_legacy_256 = has_pack(model_dir + "/ane-models", 0, -1, false) ||
-                                          has_pack(model_dir + "-ane", 0, -1, false) ||
-                                          has_pack(r256_c4d, 256, 1, true) ||
-                                          has_pack(r256_2d, 256, 0, true);
-                    if (!has_legacy_256) ane_rows = 64;
+                    if (has_pack(r256_c4d, 256, 1, true)) {
+                        ane_models_dir = r256_c4d;
+                    }
                 }
             }
 
@@ -572,10 +574,13 @@ int main(int argc, char** argv) {
         if (need_tokenizer) {
             std::string pre_arch;
             try {
-                Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
-                std::string mtype = cfg["model_type"].as_string();
-                if (mtype == "qwen3_5" || mtype == "qwen3_5_text") pre_arch = "qwen38";
-                else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
+                std::string cfg_path = resolve_model_file(model_dir, "config.json");
+                if (!cfg_path.empty()) {
+                    Json cfg = parse_json(read_file_to_string(cfg_path));
+                    std::string mtype = cfg["model_type"].as_string();
+                    if (mtype == "qwen3_5" || mtype == "qwen3_5_text") pre_arch = "qwen38";
+                    else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
+                }
             } catch (...) {}
             if (!pre_arch.empty()) {
                 tok_started = true;

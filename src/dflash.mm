@@ -1379,9 +1379,15 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
         // 4. Plan small FP16 arena (~3.1 MiB) with exact shape validation against DFlashConfig
         struct F16Job {
             const RawTensorMeta* src;
+            const RawTensorMeta* q4_s = nullptr;
+            const RawTensorMeta* q4_b = nullptr;
             TensorView* dst;
             size_t numel;
             size_t dst_off;
+            uint32_t q4_N = 0;
+            uint32_t q4_K = 0;
+            uint32_t q4_G = 0;
+            std::vector<int64_t> out_shape;
         };
         std::vector<F16Job> f16_jobs;
         std::vector<ShardRange> evict_ranges;
@@ -1389,6 +1395,45 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
 
         auto add_f16 = [&](const std::string& key, TensorView& dst, const std::vector<int64_t>& exp_shape) {
             const RawTensorMeta& rm = find_meta(key);
+            if (rm.dtype == DType::U32 && exp_shape.size() == 2 &&
+                key.size() > 7u && key.compare(key.size() - 7u, 7u, ".weight") == 0) {
+                const std::string pfx = key.substr(0, key.size() - 7u);
+                if (has_meta(pfx + ".scales") && has_meta(pfx + ".biases")) {
+                    const RawTensorMeta& ms = find_meta(pfx + ".scales");
+                    const RawTensorMeta& mb = find_meta(pfx + ".biases");
+                    const int64_t exp_N = exp_shape[0];
+                    const int64_t exp_K = exp_shape[1];
+                    if ((exp_K % 8) != 0 || rm.shape.size() != 2 ||
+                        rm.shape[0] != exp_N || rm.shape[1] != exp_K / 8 ||
+                        ms.shape.size() != 2 || mb.shape != ms.shape ||
+                        ms.shape[0] != exp_N || ms.shape[1] <= 0 ||
+                        (exp_K % ms.shape[1]) != 0) {
+                        throw std::runtime_error("DFlash Q4-to-F16 tensor shape mismatch: " + key);
+                    }
+                    if ((ms.dtype != DType::BF16 && ms.dtype != DType::F16 && ms.dtype != DType::F32) ||
+                        (mb.dtype != DType::BF16 && mb.dtype != DType::F16 && mb.dtype != DType::F32)) {
+                        throw std::runtime_error("DFlash Q4-to-F16 scale/bias dtype unsupported: " + key);
+                    }
+                    const size_t numel = static_cast<size_t>(exp_N) * static_cast<size_t>(exp_K);
+                    F16Job j{};
+                    j.src = &rm;
+                    j.q4_s = &ms;
+                    j.q4_b = &mb;
+                    j.dst = &dst;
+                    j.numel = numel;
+                    j.dst_off = f16_cursor;
+                    j.q4_N = static_cast<uint32_t>(exp_N);
+                    j.q4_K = static_cast<uint32_t>(exp_K);
+                    j.q4_G = static_cast<uint32_t>(ms.shape[1]);
+                    j.out_shape = exp_shape;
+                    f16_cursor += align256(numel * sizeof(uint16_t));
+                    f16_jobs.push_back(std::move(j));
+                    evict_ranges.push_back(ShardRange{rm.shard_idx, rm.byte_offset, rm.byte_offset + rm.nbytes});
+                    evict_ranges.push_back(ShardRange{ms.shard_idx, ms.byte_offset, ms.byte_offset + ms.nbytes});
+                    evict_ranges.push_back(ShardRange{mb.shard_idx, mb.byte_offset, mb.byte_offset + mb.nbytes});
+                    return;
+                }
+            }
             if (rm.dtype != DType::BF16 && rm.dtype != DType::F16 && rm.dtype != DType::F32) {
                 throw std::runtime_error("DFlash F16 tensor unsupported source dtype: " + key);
             }
@@ -1414,8 +1459,9 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
             j.dst = &dst;
             j.numel = numel;
             j.dst_off = f16_cursor;
+            j.out_shape = rm.shape;
             f16_cursor += align256(bytes);
-            f16_jobs.push_back(j);
+            f16_jobs.push_back(std::move(j));
             evict_ranges.push_back(ShardRange{rm.shard_idx, rm.byte_offset, rm.byte_offset + rm.nbytes});
         };
 
@@ -1442,16 +1488,59 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
         buf_f16_arena_ = ctx.alloc_shared(std::max<size_t>(f16_cursor, 256u));
         buf_dummy_ = ctx.alloc_private(sizeof(DraftDist));
         uint8_t* f16_base = reinterpret_cast<uint8_t*>([(id<MTLBuffer>)buf_f16_arena_ contents]);
+        auto read_scalar_f32 = [](const uint8_t* p, DType dt, size_t idx) -> float {
+            if (dt == DType::BF16) {
+                uint16_t raw = 0;
+                std::memcpy(&raw, p + idx * 2u, 2);
+                uint32_t u = static_cast<uint32_t>(raw) << 16;
+                float f = 0.0f;
+                std::memcpy(&f, &u, 4);
+                return f;
+            } else if (dt == DType::F16) {
+                __fp16 h;
+                std::memcpy(&h, p + idx * 2u, 2);
+                return static_cast<float>(h);
+            } else {
+                float f = 0.0f;
+                std::memcpy(&f, p + idx * 4u, 4);
+                return f;
+            }
+        };
         for (const auto& j : f16_jobs) {
             uint16_t* dst_ptr = reinterpret_cast<uint16_t*>(f16_base + j.dst_off);
-            convert_tensor_to_f16(shard_base(j.src->shard_idx) + j.src->byte_offset, j.src->dtype, j.numel, dst_ptr);
+            if (j.q4_s != nullptr && j.q4_b != nullptr) {
+                const uint8_t* wp = shard_base(j.src->shard_idx) + j.src->byte_offset;
+                const uint8_t* sp = shard_base(j.q4_s->shard_idx) + j.q4_s->byte_offset;
+                const uint8_t* bp = shard_base(j.q4_b->shard_idx) + j.q4_b->byte_offset;
+                const uint32_t gsize = j.q4_K / j.q4_G;
+                const size_t row_w_bytes = j.q4_K >> 1;
+                for (uint32_t r = 0; r < j.q4_N; ++r) {
+                    const uint8_t* wr = wp + static_cast<size_t>(r) * row_w_bytes;
+                    uint16_t* dr = dst_ptr + static_cast<size_t>(r) * j.q4_K;
+                    const size_t s_row = static_cast<size_t>(r) * j.q4_G;
+                    for (uint32_t g = 0; g < j.q4_G; ++g) {
+                        const float sc = read_scalar_f32(sp, j.q4_s->dtype, s_row + g);
+                        const float bi = read_scalar_f32(bp, j.q4_b->dtype, s_row + g);
+                        const uint32_t k0 = g * gsize;
+                        for (uint32_t c = 0; c < gsize; ++c) {
+                            const uint32_t ck = k0 + c;
+                            const uint8_t byte = wr[ck >> 1];
+                            const uint32_t q = (ck & 1u) ? (byte >> 4) : (byte & 0x0Fu);
+                            __fp16 h = static_cast<__fp16>(static_cast<float>(q) * sc + bi);
+                            std::memcpy(dr + ck, &h, 2);
+                        }
+                    }
+                }
+            } else {
+                convert_tensor_to_f16(shard_base(j.src->shard_idx) + j.src->byte_offset, j.src->dtype, j.numel, dst_ptr);
+            }
             TensorView& tv = *j.dst;
             tv.buffer   = buf_f16_arena_;
             tv.offset   = j.dst_off;
             tv.nbytes   = j.numel * sizeof(uint16_t);
             tv.host_ptr = reinterpret_cast<const uint8_t*>(dst_ptr);
             tv.dtype    = DType::F16;
-            tv.shape    = j.src->shape;
+            tv.shape    = j.out_shape;
         }
 
         const unsigned n_thr = detect_pcore_threads();

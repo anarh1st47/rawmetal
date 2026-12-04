@@ -1,6 +1,7 @@
 #include "ane_builder.hpp"
 #include "ane_mlp.hpp"
 #include "json.hpp"
+#include "ollama_loader.hpp"
 #include "safetensors.hpp"
 
 #include <algorithm>
@@ -548,6 +549,8 @@ inline float f16_bits_to_scale(uint16_t bits) {
 // Lightweight direct pointer descriptor to a safetensors weight matrix (ZERO FP32 matrix allocation!)
 struct RawWeightRef {
     bool is_q4 = false;
+    bool is_nvfp4 = false;
+    float global_scale = 1.0f;
     DType w_dtype = DType::UNKNOWN;
     DType s_dtype = DType::UNKNOWN;
     DType b_dtype = DType::UNKNOWN;
@@ -586,39 +589,65 @@ bool resolve_weight_ref(const ShardPool& pool,
     };
 
     if (wm.dtype == DType::U32) {
-        // Strictly validate 4-bit MLX U32 packing (8 nibbles per uint32 => shape[1] == exp_K / 8)
+        // Strictly validate 4-bit U32 packing (8 nibbles per uint32 => shape[1] == exp_K / 8)
         if ((exp_K % 8u) != 0u || wm.shape[1] != static_cast<int64_t>(exp_K / 8u)) return false;
         const size_t exp_w_bytes = static_cast<size_t>(exp_O) * (exp_K >> 1);
         if (wm.nbytes != exp_w_bytes) return false;
 
         auto sit = wmap.find(key_prefix + ".scales");
         auto bit = wmap.find(key_prefix + ".biases");
-        if (sit == wmap.end() || bit == wmap.end()) return false;
-        const RawShard* ssh = pool.get(sit->second);
-        const RawShard* bsh = pool.get(bit->second);
-        if (!ssh || !bsh) return false;
-        auto smit = ssh->metas.find(key_prefix + ".scales");
-        auto bmit = bsh->metas.find(key_prefix + ".biases");
-        if (smit == ssh->metas.end() || bmit == bsh->metas.end()) return false;
-        const RawTensorMeta& sm = smit->second;
-        const RawTensorMeta& bm = bmit->second;
-        if (sm.shape.size() != 2 || sm.shape[0] != static_cast<int64_t>(exp_O) ||
-            sm.shape[1] <= 0 || sm.shape[1] > static_cast<int64_t>(exp_K)) return false;
-        if (bm.shape != sm.shape) return false;
-        if (!is_float_dtype(sm.dtype) || !is_float_dtype(bm.dtype)) return false;
+        if (sit != wmap.end() && bit != wmap.end()) {
+            const RawShard* ssh = pool.get(sit->second);
+            const RawShard* bsh = pool.get(bit->second);
+            if (!ssh || !bsh) return false;
+            auto smit = ssh->metas.find(key_prefix + ".scales");
+            auto bmit = bsh->metas.find(key_prefix + ".biases");
+            if (smit == ssh->metas.end() || bmit == bsh->metas.end()) return false;
+            const RawTensorMeta& sm = smit->second;
+            const RawTensorMeta& bm = bmit->second;
+            if (sm.shape.size() != 2 || sm.shape[0] != static_cast<int64_t>(exp_O) ||
+                sm.shape[1] <= 0 || sm.shape[1] > static_cast<int64_t>(exp_K)) return false;
+            if (bm.shape != sm.shape) return false;
+            if (!is_float_dtype(sm.dtype) || !is_float_dtype(bm.dtype)) return false;
 
-        out.is_q4 = true;
-        out.s_dtype = sm.dtype;
-        out.b_dtype = bm.dtype;
-        out.s_ptr = reinterpret_cast<const uint8_t*>(ssh->ptr) + sm.data_off;
-        out.b_ptr = reinterpret_cast<const uint8_t*>(bsh->ptr) + bm.data_off;
-        out.groups_per_row = static_cast<uint32_t>(sm.shape[1]);
-        out.gsize = exp_K / out.groups_per_row;
-        out.bytes_per_row = exp_K >> 1;
-        const size_t n_groups = static_cast<size_t>(exp_O) * out.groups_per_row;
-        if (sm.nbytes < n_groups * dtype_size(sm.dtype)) return false;
-        if (bm.nbytes < n_groups * dtype_size(bm.dtype)) return false;
-        return (out.gsize > 0 && (out.gsize & 1u) == 0u && out.groups_per_row * out.gsize == exp_K);
+            out.is_q4 = true;
+            out.s_dtype = sm.dtype;
+            out.b_dtype = bm.dtype;
+            out.s_ptr = reinterpret_cast<const uint8_t*>(ssh->ptr) + sm.data_off;
+            out.b_ptr = reinterpret_cast<const uint8_t*>(bsh->ptr) + bm.data_off;
+            out.groups_per_row = static_cast<uint32_t>(sm.shape[1]);
+            out.gsize = exp_K / out.groups_per_row;
+            out.bytes_per_row = exp_K >> 1;
+            const size_t n_groups = static_cast<size_t>(exp_O) * out.groups_per_row;
+            if (sm.nbytes < n_groups * dtype_size(sm.dtype)) return false;
+            if (bm.nbytes < n_groups * dtype_size(bm.dtype)) return false;
+            return (out.gsize > 0 && (out.gsize & 1u) == 0u && out.groups_per_row * out.gsize == exp_K);
+        }
+
+        // Ollama NVFP4 format: <key>.weight (U32), <key>.weight.scale (U8/F8_E4M3, g=16), <key>.weight.global_scale (F32)
+        auto nvs_it = wsh->metas.find(key_prefix + ".weight.scale");
+        auto nvg_it = wsh->metas.find(key_prefix + ".weight.global_scale");
+        if (nvs_it != wsh->metas.end() && nvg_it != wsh->metas.end()) {
+            const RawTensorMeta& sm = nvs_it->second;
+            const RawTensorMeta& gm = nvg_it->second;
+            if ((sm.dtype != DType::U8 && sm.dtype != DType::F8_E4M3) ||
+                gm.dtype != DType::F32 || gm.nbytes != 4u) return false;
+            if ((exp_K % 16u) != 0u || sm.shape.size() != 2 ||
+                sm.shape[0] != static_cast<int64_t>(exp_O) ||
+                sm.shape[1] != static_cast<int64_t>(exp_K / 16u)) return false;
+            const size_t n_groups = static_cast<size_t>(exp_O) * (exp_K / 16u);
+            if (sm.nbytes < n_groups) return false;
+
+            out.is_nvfp4 = true;
+            out.s_dtype = sm.dtype;
+            out.s_ptr = reinterpret_cast<const uint8_t*>(wsh->ptr) + sm.data_off;
+            std::memcpy(&out.global_scale, reinterpret_cast<const uint8_t*>(wsh->ptr) + gm.data_off, sizeof(float));
+            out.groups_per_row = exp_K / 16u;
+            out.gsize = 16u;
+            out.bytes_per_row = exp_K >> 1;
+            return true;
+        }
+        return false;
     }
     if (!is_float_dtype(wm.dtype)) return false;
     if (wm.shape[1] != static_cast<int64_t>(exp_K)) return false;
@@ -641,6 +670,28 @@ struct WorkerScratch {
 
 // Pass 1 (zero FP32 matrix writes!): stream 4-bit safetensors directly into L1-resident aw[K] via pure NEON 32-wt unpack!
 void accumulate_col_amax(const RawWeightRef& w, float* aw) {
+    if (w.is_nvfp4) {
+        const float* e4m3 = nvfp4_e4m3_lut();
+        const float* e2m1 = nvfp4_e2m1_lut();
+        const float gs = w.global_scale;
+        for (uint32_t r = 0; r < w.O; ++r) {
+            const uint8_t* wr = w.w_ptr + static_cast<size_t>(r) * w.bytes_per_row;
+            const uint8_t* sr = w.s_ptr + static_cast<size_t>(r) * w.groups_per_row;
+            for (uint32_t g = 0; g < w.groups_per_row; ++g) {
+                const float sc = std::fabs(e4m3[sr[g]] * gs);
+                const uint8_t* gb = wr + static_cast<size_t>(g) * 8u;
+                float* ag = aw + static_cast<size_t>(g) * 16u;
+                for (uint32_t bi = 0; bi < 8u; ++bi) {
+                    const uint8_t b = gb[bi];
+                    const float a0 = std::fabs(e2m1[b & 0x0Fu]) * sc;
+                    const float a1 = std::fabs(e2m1[b >> 4]) * sc;
+                    if (a0 > ag[bi * 2u + 0u]) ag[bi * 2u + 0u] = a0;
+                    if (a1 > ag[bi * 2u + 1u]) ag[bi * 2u + 1u] = a1;
+                }
+            }
+        }
+        return;
+    }
     if (w.is_q4 && (w.gsize & 31u) == 0u) {
 #if defined(__aarch64__) || defined(__ARM_NEON)
         const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
@@ -727,6 +778,57 @@ inline void dequant_row_slice_scaled(const RawWeightRef& w, uint32_t r, uint32_t
                                      float& out_mean, float& out_rms) {
     if (K == 0u) {
         out_min = out_max = out_mean = out_rms = 0.0f;
+        return;
+    }
+    if (w.is_nvfp4) {
+        const float* e4m3 = nvfp4_e4m3_lut();
+        const float* e2m1 = nvfp4_e2m1_lut();
+        const float gs = w.global_scale * row_scale;
+        const uint8_t* wr = w.w_ptr + static_cast<size_t>(r) * w.bytes_per_row;
+        const uint8_t* sr = w.s_ptr + static_cast<size_t>(r) * w.groups_per_row;
+        float mn = 1e38f, mx = -1e38f;
+        double sum = 0.0, sum_sq = 0.0;
+        if ((col0 % 16u) == 0u && (K % 16u) == 0u) {
+            const uint32_t g0 = col0 / 16u;
+            const uint32_t ng = K / 16u;
+            for (uint32_t gi = 0; gi < ng; ++gi) {
+                const float sc = e4m3[sr[g0 + gi]] * gs;
+                const uint8_t* gb = wr + static_cast<size_t>(g0 + gi) * 8u;
+                float* dg = dst + static_cast<size_t>(gi) * 16u;
+                const float* cg = col_scale ? (col_scale + col0 + static_cast<size_t>(gi) * 16u) : nullptr;
+                for (uint32_t bi = 0; bi < 8u; ++bi) {
+                    const uint8_t b = gb[bi];
+                    float v0 = e2m1[b & 0x0Fu] * sc;
+                    float v1 = e2m1[b >> 4] * sc;
+                    if (cg) { v0 *= cg[bi * 2u + 0u]; v1 *= cg[bi * 2u + 1u]; }
+                    dg[bi * 2u + 0u] = v0;
+                    dg[bi * 2u + 1u] = v1;
+                    sum += static_cast<double>(v0) + static_cast<double>(v1);
+                    sum_sq += static_cast<double>(v0) * static_cast<double>(v0) +
+                              static_cast<double>(v1) * static_cast<double>(v1);
+                    if (v0 < mn) mn = v0; if (v0 > mx) mx = v0;
+                    if (v1 < mn) mn = v1; if (v1 > mx) mx = v1;
+                }
+            }
+        } else {
+            for (uint32_t k = 0; k < K; ++k) {
+                uint32_t ck = col0 + k;
+                float sc = e4m3[sr[ck >> 4]] * gs;
+                uint8_t b = wr[ck >> 1];
+                uint32_t q = (ck & 1u) ? (b >> 4) : (b & 0xFu);
+                float v = e2m1[q] * sc;
+                if (col_scale) v *= col_scale[ck];
+                dst[k] = v;
+                sum += static_cast<double>(v);
+                sum_sq += static_cast<double>(v) * static_cast<double>(v);
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+        }
+        out_min = mn;
+        out_max = mx;
+        out_mean = static_cast<float>(sum / static_cast<double>(K));
+        out_rms  = static_cast<float>(std::sqrt(std::max(0.0, sum_sq / static_cast<double>(K))));
         return;
     }
     if (w.is_q4 && (col0 % w.gsize) == 0u && (K % w.gsize) == 0u && (w.gsize & 31u) == 0u) {
@@ -2331,6 +2433,15 @@ std::string resolve_ane_build_format(const std::string& format) {
     return "hf4";
 }
 
+int default_ane_build_rows() {
+    std::string arch = AneMlpEngine::detect_ane_arch();
+    if (!arch.empty() &&
+        (arch.rfind("h13", 0) == 0 || arch.rfind("h14", 0) == 0 || arch.rfind("h15", 0) == 0)) {
+        return 256;
+    }
+    return 64;
+}
+
 bool verify_ane_pack_matches_model(const std::string& model_dir,
                                    const std::string& pack_dir,
                                    const std::string& tag,
@@ -2350,7 +2461,10 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
         if (tag.empty() || !is_safe_tag(tag)) {
             return fail("invalid tag");
         }
-        Json cfg = parse_json(read_file_to_string(model_dir + "/config.json"));
+        const bool is_ollama = is_ollama_model_spec(model_dir);
+        std::string cfg_path = resolve_model_file(model_dir, "config.json");
+        if (cfg_path.empty()) return fail("config.json missing");
+        Json cfg = parse_json(read_file_to_string(cfg_path));
         const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
         const int64_t hid_i64   = tc["hidden_size"].as_int(0);
         const int64_t inter_i64 = tc["intermediate_size"].as_int(0);
@@ -2363,29 +2477,34 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
         const int n_layers   = static_cast<int>(nl_i64);
         const size_t min_weight_bytes = (3ull * HID * INTER) / 2ull;
 
-        std::vector<std::string> shards;
-        std::string idx_path = model_dir + "/model.safetensors.index.json";
-        if (fs::is_regular_file(idx_path, ec) && !ec) {
-            Json idx = parse_json(read_file_to_string(idx_path));
-            std::unordered_set<std::string> sset;
-            for (const auto& kv : idx["weight_map"].as_object()) {
-                sset.insert(kv.second.as_string());
-            }
-            shards.assign(sset.begin(), sset.end());
+        std::string want_fp;
+        if (is_ollama) {
+            want_fp = parse_ollama_manifest(model_dir).fingerprint;
         } else {
-            std::error_code ec_sf;
-            for (auto it = fs::directory_iterator(model_dir, ec_sf);
-                 !ec_sf && it != fs::directory_iterator(); it.increment(ec_sf)) {
-                std::error_code ec_f;
-                if (!it->is_regular_file(ec_f) || ec_f) continue;
-                std::string fn = it->path().filename().string();
-                if (fn.size() > 12u && fn.compare(fn.size() - 12u, 12u, ".safetensors") == 0) {
-                    shards.push_back(std::move(fn));
+            std::vector<std::string> shards;
+            std::string idx_path = model_dir + "/model.safetensors.index.json";
+            if (fs::is_regular_file(idx_path, ec) && !ec) {
+                Json idx = parse_json(read_file_to_string(idx_path));
+                std::unordered_set<std::string> sset;
+                for (const auto& kv : idx["weight_map"].as_object()) {
+                    sset.insert(kv.second.as_string());
+                }
+                shards.assign(sset.begin(), sset.end());
+            } else {
+                std::error_code ec_sf;
+                for (auto it = fs::directory_iterator(model_dir, ec_sf);
+                     !ec_sf && it != fs::directory_iterator(); it.increment(ec_sf)) {
+                    std::error_code ec_f;
+                    if (!it->is_regular_file(ec_f) || ec_f) continue;
+                    std::string fn = it->path().filename().string();
+                    if (fn.size() > 12u && fn.compare(fn.size() - 12u, 12u, ".safetensors") == 0) {
+                        shards.push_back(std::move(fn));
+                    }
                 }
             }
+            std::sort(shards.begin(), shards.end());
+            want_fp = compute_model_fingerprint_shards(model_dir, shards);
         }
-        std::sort(shards.begin(), shards.end());
-        const std::string want_fp = compute_model_fingerprint_shards(model_dir, shards);
 
         const std::string meta_path = pack_dir + "/.ane_build_meta_" + tag;
         std::error_code ec_m;
@@ -2451,14 +2570,7 @@ bool verify_ane_pack_matches_model(const std::string& model_dir,
 }
 
 std::string default_ane_cache_dir(const std::string& model_dir, const std::string& fmt, int rows, bool conv4d) {
-    std::string cleaned = model_dir;
-    while (cleaned.size() > 1u && cleaned.back() == '/') cleaned.pop_back();
-    std::error_code ec;
-    fs::path mp = fs::weakly_canonical(fs::path(cleaned), ec);
-    if (ec) mp = fs::path(cleaned).lexically_normal();
-    std::string mp_s = mp.string();
-    while (mp_s.size() > 1u && mp_s.back() == '/') mp_s.pop_back();
-    std::string base = fs::path(mp_s).filename().string();
+    std::string base = model_spec_display_name(model_dir);
     if (base.empty() || base == "." || base == "..") base = "model";
 
     const char* home = std::getenv("HOME");
@@ -2490,7 +2602,8 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
     AneBuildResult res;
 
     try {
-        if (!fs::is_directory(opts.model_dir)) {
+        const bool is_ollama = is_ollama_model_spec(opts.model_dir);
+        if (!is_ollama && !fs::is_directory(opts.model_dir)) {
             res.error = "Model directory not found: " + opts.model_dir;
             return res;
         }
@@ -2529,7 +2642,12 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         res.tag = tag;
         res.out_dir = out_dir;
 
-        Json cfg = parse_json(read_file_to_string(opts.model_dir + "/config.json"));
+        std::string cfg_path = resolve_model_file(opts.model_dir, "config.json");
+        if (cfg_path.empty()) {
+            res.error = "config.json not found for model: " + opts.model_dir;
+            return res;
+        }
+        Json cfg = parse_json(read_file_to_string(cfg_path));
         const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
         const Json* qcfg = cfg.contains("quantization") ? &cfg["quantization"]
                          : (tc.contains("quantization") ? &tc["quantization"] : nullptr);
@@ -2578,37 +2696,55 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         }
 
         std::unordered_map<std::string, std::string> wmap;
-        std::string idx_path = opts.model_dir + "/model.safetensors.index.json";
-        if (fs::is_regular_file(idx_path)) {
-            Json idx = parse_json(read_file_to_string(idx_path));
-            for (const auto& kv : idx["weight_map"].as_object()) {
-                wmap.emplace(kv.first, kv.second.as_string());
+        std::string shard_root_dir = opts.model_dir;
+        std::string canon_model_dir = opts.model_dir;
+        std::string model_fp;
+
+        if (is_ollama) {
+            OllamaManifest om = parse_ollama_manifest(opts.model_dir);
+            shard_root_dir = om.blobs_dir;
+            canon_model_dir = om.manifest_path;
+            model_fp = om.fingerprint;
+            for (const auto& kv : om.tensor_blobs) {
+                wmap.emplace(kv.first, fs::path(kv.second).filename().string());
             }
         } else {
-            std::vector<std::string> sf_files;
-            std::error_code ec_sf;
-            for (auto it = fs::directory_iterator(opts.model_dir, ec_sf);
-                 !ec_sf && it != fs::directory_iterator(); it.increment(ec_sf)) {
-                std::error_code ec_f;
-                if (!it->is_regular_file(ec_f) || ec_f) continue;
-                std::string fn = it->path().filename().string();
-                if (fn.size() > 12u && fn.compare(fn.size() - 12u, 12u, ".safetensors") == 0) {
-                    sf_files.push_back(std::move(fn));
+            std::string idx_path = opts.model_dir + "/model.safetensors.index.json";
+            if (fs::is_regular_file(idx_path)) {
+                Json idx = parse_json(read_file_to_string(idx_path));
+                for (const auto& kv : idx["weight_map"].as_object()) {
+                    wmap.emplace(kv.first, kv.second.as_string());
                 }
-            }
-            std::sort(sf_files.begin(), sf_files.end());
-            if (sf_files.empty()) {
-                res.error = "Could not find *.safetensors or model.safetensors.index.json in " + opts.model_dir;
-                return res;
-            }
-            for (const auto& fn : sf_files) {
-                RawShard sh;
-                if (!sh.open_file(opts.model_dir + "/" + fn)) {
-                    res.error = "Could not open safetensors shard " + fn + " in " + opts.model_dir;
+            } else {
+                std::vector<std::string> sf_files;
+                std::error_code ec_sf;
+                for (auto it = fs::directory_iterator(opts.model_dir, ec_sf);
+                     !ec_sf && it != fs::directory_iterator(); it.increment(ec_sf)) {
+                    std::error_code ec_f;
+                    if (!it->is_regular_file(ec_f) || ec_f) continue;
+                    std::string fn = it->path().filename().string();
+                    if (fn.size() > 12u && fn.compare(fn.size() - 12u, 12u, ".safetensors") == 0) {
+                        sf_files.push_back(std::move(fn));
+                    }
+                }
+                std::sort(sf_files.begin(), sf_files.end());
+                if (sf_files.empty()) {
+                    res.error = "Could not find *.safetensors or model.safetensors.index.json in " + opts.model_dir;
                     return res;
                 }
-                for (const auto& kv : sh.metas) wmap.emplace(kv.first, fn);
+                for (const auto& fn : sf_files) {
+                    RawShard sh;
+                    if (!sh.open_file(opts.model_dir + "/" + fn)) {
+                        res.error = "Could not open safetensors shard " + fn + " in " + opts.model_dir;
+                        return res;
+                    }
+                    for (const auto& kv : sh.metas) wmap.emplace(kv.first, fn);
+                }
             }
+            std::error_code ec_canon;
+            fs::path canon_mp = fs::weakly_canonical(fs::path(opts.model_dir), ec_canon);
+            canon_model_dir = ec_canon ? opts.model_dir : canon_mp.string();
+            model_fp = compute_model_fingerprint(opts.model_dir, wmap);
         }
 
         std::string pfx = "language_model.model.";
@@ -2628,10 +2764,6 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         const size_t min_weight_bytes = (3ull * HID * INTER) / 2ull;
         const size_t min_inv1_bytes   = 64u + static_cast<size_t>(HID) * 2u;
 
-        std::error_code ec_canon;
-        fs::path canon_mp = fs::weakly_canonical(fs::path(opts.model_dir), ec_canon);
-        const std::string canon_model_dir = ec_canon ? opts.model_dir : canon_mp.string();
-        const std::string model_fp = compute_model_fingerprint(opts.model_dir, wmap);
         const std::string expected_meta = make_build_meta_string(
             canon_model_dir, model_fp, fmt, tag, opts.rows, opts.conv4d,
             HID, INTER, n_sb, opts.alpha, opts.max_sq_scale, opts.mse_clip);
@@ -2703,7 +2835,7 @@ AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts) {
         }
 
         ShardPool pool;
-        if (!pool.load_needed(opts.model_dir, wmap, pfx, todo)) {
+        if (!pool.load_needed(shard_root_dir, wmap, pfx, todo)) {
             if (created_out_dir) {
                 cleanup_stale_tmp_entries(out_dir);
                 std::error_code ec_rm;
