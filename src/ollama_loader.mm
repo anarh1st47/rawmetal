@@ -353,19 +353,20 @@ void quantize_f32_group64_q4_affine(const float* src64, uint32_t* dst_w8, uint16
     const float32x4_t vinv  = vdupq_n_f32(inv_s);
     const float32x4_t vzero = vdupq_n_f32(0.0f);
     const float32x4_t v15   = vdupq_n_f32(15.0f);
+    uint8_t* dst_u8 = reinterpret_cast<uint8_t*>(dst_w8);
 
-    for (int w = 0; w < 8; ++w) {
-        float32x4_t x0 = vmulq_f32(vsubq_f32(vld1q_f32(src64 + w * 8),     vb), vinv);
-        float32x4_t x1 = vmulq_f32(vsubq_f32(vld1q_f32(src64 + w * 8 + 4), vb), vinv);
-        x0 = vminq_f32(vmaxq_f32(vrndnq_f32(x0), vzero), v15);
-        x1 = vminq_f32(vmaxq_f32(vrndnq_f32(x1), vzero), v15);
-        uint32x4_t q0 = vcvtq_u32_f32(x0);
-        uint32x4_t q1 = vcvtq_u32_f32(x1);
-        alignas(16) uint32_t t0[4], t1[4];
-        vst1q_u32(t0, q0);
-        vst1q_u32(t1, q1);
-        dst_w8[w] = (t0[0]      ) | (t0[1] <<  4) | (t0[2] <<  8) | (t0[3] << 12) |
-                    (t1[0] << 16) | (t1[1] << 20) | (t1[2] << 24) | (t1[3] << 28);
+    for (int sub = 0; sub < 4; ++sub) {
+        const float* sp = src64 + sub * 16;
+        float32x4_t x0 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(vld1q_f32(sp +  0), vb), vinv)), vzero), v15);
+        float32x4_t x1 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(vld1q_f32(sp +  4), vb), vinv)), vzero), v15);
+        float32x4_t x2 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(vld1q_f32(sp +  8), vb), vinv)), vzero), v15);
+        float32x4_t x3 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(vld1q_f32(sp + 12), vb), vinv)), vzero), v15);
+        uint16x8_t p01 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(x0)), vmovn_u32(vcvtq_u32_f32(x1)));
+        uint16x8_t p23 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(x2)), vmovn_u32(vcvtq_u32_f32(x3)));
+        uint8x16_t nib = vcombine_u8(vmovn_u16(p01), vmovn_u16(p23));
+        uint8x8_t evens = vuzp1_u8(vget_low_u8(nib), vget_high_u8(nib));
+        uint8x8_t odds  = vuzp2_u8(vget_low_u8(nib), vget_high_u8(nib));
+        vst1_u8(dst_u8 + sub * 8, vsli_n_u8(evens, odds, 4));
     }
 #else
     float wmin = src64[0], wmax = src64[0];

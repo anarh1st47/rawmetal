@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
@@ -1030,6 +1031,231 @@ bool read_safetensors_header_only(const std::string& path, Json& out_hdr, size_t
     return true;
 }
 
+inline uint64_t ollama_fnv1a(uint64_t h, const void* data, size_t n) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+// -1 = disabled (--no-ollama-cache / MOMETAL_OLLAMA_CACHE=0),
+//  0 = auto-read if cache exists, else 0-SSD RAM repack (default),
+// +1 = read or build persistent zero-copy mmap cache (--ollama-cache / MOMETAL_OLLAMA_CACHE=1)
+int ollama_cache_mode() {
+    const char* env = std::getenv("MOMETAL_OLLAMA_CACHE");
+    if (!env || env[0] == '\0') return 0;
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return -1;
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) return 1;
+    return 0;
+}
+
+std::string ollama_q4_cache_path(const OllamaManifest& manifest,
+                                 const std::vector<std::string>& skip_prefixes,
+                                 const std::vector<std::string>& include_prefixes) {
+    std::string root;
+    if (const char* cd = std::getenv("MOMETAL_CACHE_DIR"); cd && cd[0] != '\0') {
+        root = std::string(cd) + "/ollama-q4";
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        root = std::string(home) + "/.cache/mometal/ollama-q4";
+    } else {
+        return "";
+    }
+    uint64_t fh = 14695981039346656037ull;
+    const char tag[] = "MMQ4C001";
+    fh = ollama_fnv1a(fh, tag, sizeof(tag) - 1u);
+    uint32_t ns = static_cast<uint32_t>(skip_prefixes.size());
+    uint32_t ni = static_cast<uint32_t>(include_prefixes.size());
+    fh = ollama_fnv1a(fh, &ns, sizeof(ns));
+    for (const auto& s : skip_prefixes) {
+        fh = ollama_fnv1a(fh, s.data(), s.size());
+        uint8_t sep = 0xFFu;
+        fh = ollama_fnv1a(fh, &sep, 1);
+    }
+    fh = ollama_fnv1a(fh, &ni, sizeof(ni));
+    for (const auto& s : include_prefixes) {
+        fh = ollama_fnv1a(fh, s.data(), s.size());
+        uint8_t sep = 0xFEu;
+        fh = ollama_fnv1a(fh, &sep, 1);
+    }
+    char hbuf[24];
+    std::snprintf(hbuf, sizeof(hbuf), "%016llx", static_cast<unsigned long long>(fh));
+    return root + "/" + manifest.display_name + "-" + manifest.fingerprint + "-" + hbuf + ".q4cache";
+}
+
+struct OllamaCacheHeaderV1 {
+    char     magic[8];
+    uint32_t version;
+    uint32_t page_size;
+    uint32_t num_arenas;
+    uint32_t num_tensors;
+    uint64_t total_file_size;
+};
+
+struct OllamaCacheArenaEntry {
+    uint64_t file_offset;
+    uint64_t size;
+};
+
+struct OllamaCacheTensorEntryHeader {
+    uint32_t key_len;
+    uint32_t arena_idx;
+    uint64_t offset;
+    uint64_t nbytes;
+    uint32_t dtype;
+    uint32_t ndims;
+};
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+// Pure ARM64 NEON NVFP4 (4x16 E2M1 nibbles + 4x FP8 E4M3 scales + F32 global_scale) -> Q4_AFFINE_G64.
+// Uses single-cycle vqtbl1q_s8 on E2M1*2 int8 LUT + integer vminvq_s8/vmaxvq_s8 + vsli_n_u8 nibble pack!
+inline void repack_nvfp4_group64_neon(const uint8_t* wg,
+                                      const uint8_t* sg,
+                                      float gs,
+                                      const float* e4m3,
+                                      uint32_t* dst_w8,
+                                      uint16_t* dst_s,
+                                      uint16_t* dst_b) {
+    static constexpr int8_t kE2M1x2[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12,
+        0, -1, -2, -3, -4, -6, -8, -12
+    };
+    const int8x16_t lut = vld1q_s8(kE2M1x2);
+    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+
+    const uint8x16_t raw0 = vld1q_u8(wg);
+    const uint8x16_t raw1 = vld1q_u8(wg + 16);
+    const uint8x16_t lo0 = vandq_u8(raw0, mask0f);
+    const uint8x16_t hi0 = vshrq_n_u8(raw0, 4);
+    const uint8x16_t lo1 = vandq_u8(raw1, mask0f);
+    const uint8x16_t hi1 = vshrq_n_u8(raw1, 4);
+
+    const int8x16_t q[4] = {
+        vqtbl1q_s8(lut, vzip1q_u8(lo0, hi0)),
+        vqtbl1q_s8(lut, vzip2q_u8(lo0, hi0)),
+        vqtbl1q_s8(lut, vzip1q_u8(lo1, hi1)),
+        vqtbl1q_s8(lut, vzip2q_u8(lo1, hi1))
+    };
+
+    const float sc[4] = {
+        (e4m3[sg[0]] * gs) * 0.5f,
+        (e4m3[sg[1]] * gs) * 0.5f,
+        (e4m3[sg[2]] * gs) * 0.5f,
+        (e4m3[sg[3]] * gs) * 0.5f
+    };
+
+    float wmin = std::numeric_limits<float>::infinity();
+    float wmax = -std::numeric_limits<float>::infinity();
+    for (int k = 0; k < 4; ++k) {
+        const float a = static_cast<float>(vminvq_s8(q[k])) * sc[k];
+        const float b = static_cast<float>(vmaxvq_s8(q[k])) * sc[k];
+        const float lo_v = (a < b) ? a : b;
+        const float hi_v = (a < b) ? b : a;
+        if (lo_v < wmin) wmin = lo_v;
+        if (hi_v > wmax) wmax = hi_v;
+    }
+
+    const float span = wmax - wmin;
+    const float scale = (span > 1e-12f) ? (span / 15.0f) : 0.0f;
+    const uint16_t s_bf16 = ollama_f32_to_bf16(scale);
+    const uint16_t b_bf16 = ollama_f32_to_bf16(wmin);
+    *dst_s = s_bf16;
+    *dst_b = b_bf16;
+
+    uint32_t su = static_cast<uint32_t>(s_bf16) << 16;
+    uint32_t bu = static_cast<uint32_t>(b_bf16) << 16;
+    float s_q = 0.0f, b_q = 0.0f;
+    std::memcpy(&s_q, &su, 4);
+    std::memcpy(&b_q, &bu, 4);
+    const float inv_s = (s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
+
+    const float32x4_t vb    = vdupq_n_f32(b_q);
+    const float32x4_t vinv  = vdupq_n_f32(inv_s);
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const float32x4_t v15   = vdupq_n_f32(15.0f);
+    uint8_t* dst_u8 = reinterpret_cast<uint8_t*>(dst_w8);
+
+    for (int k = 0; k < 4; ++k) {
+        const float32x4_t vsc = vdupq_n_f32(sc[k]);
+        const int16x8_t s16_lo = vmovl_s8(vget_low_s8(q[k]));
+        const int16x8_t s16_hi = vmovl_high_s8(q[k]);
+        float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_lo)));
+        float32x4_t f1 = vcvtq_f32_s32(vmovl_high_s16(s16_lo));
+        float32x4_t f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_hi)));
+        float32x4_t f3 = vcvtq_f32_s32(vmovl_high_s16(s16_hi));
+        f0 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(vmulq_f32(f0, vsc), vb), vinv)), vzero), v15);
+        f1 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(vmulq_f32(f1, vsc), vb), vinv)), vzero), v15);
+        f2 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(vmulq_f32(f2, vsc), vb), vinv)), vzero), v15);
+        f3 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(vmulq_f32(f3, vsc), vb), vinv)), vzero), v15);
+        uint16x8_t p01 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(f0)), vmovn_u32(vcvtq_u32_f32(f1)));
+        uint16x8_t p23 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(f2)), vmovn_u32(vcvtq_u32_f32(f3)));
+        uint8x16_t nib = vcombine_u8(vmovn_u16(p01), vmovn_u16(p23));
+        uint8x8_t evens = vuzp1_u8(vget_low_u8(nib), vget_high_u8(nib));
+        uint8x8_t odds  = vuzp2_u8(vget_low_u8(nib), vget_high_u8(nib));
+        vst1_u8(dst_u8 + k * 8, vsli_n_u8(evens, odds, 4));
+    }
+}
+
+// Pure ARM64 NEON BF16[64] -> Q4_AFFINE_G64 (zero vals[64] stack array, zero scalar bit-packing!).
+inline void repack_bf16_group64_neon(const uint16_t* sp,
+                                     uint32_t* dst_w8,
+                                     uint16_t* dst_s,
+                                     uint16_t* dst_b) {
+    float32x4_t v[16];
+    uint16x8_t b0 = vld1q_u16(sp + 0);
+    v[0] = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b0), 16));
+    v[1] = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b0), 16));
+    float32x4_t vmin0 = v[0], vmax0 = v[0];
+    float32x4_t vmin1 = v[1], vmax1 = v[1];
+    for (int i = 1; i < 8; ++i) {
+        uint16x8_t bi = vld1q_u16(sp + i * 8);
+        float32x4_t a = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(bi), 16));
+        float32x4_t b = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(bi), 16));
+        v[i * 2 + 0] = a;
+        v[i * 2 + 1] = b;
+        vmin0 = vminq_f32(vmin0, a);
+        vmax0 = vmaxq_f32(vmax0, a);
+        vmin1 = vminq_f32(vmin1, b);
+        vmax1 = vmaxq_f32(vmax1, b);
+    }
+    const float wmin = vminvq_f32(vminq_f32(vmin0, vmin1));
+    const float wmax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+    const float span = wmax - wmin;
+    const float scale = (span > 1e-12f) ? (span / 15.0f) : 0.0f;
+    const uint16_t s_bf16 = ollama_f32_to_bf16(scale);
+    const uint16_t b_bf16 = ollama_f32_to_bf16(wmin);
+    *dst_s = s_bf16;
+    *dst_b = b_bf16;
+
+    uint32_t su = static_cast<uint32_t>(s_bf16) << 16;
+    uint32_t bu = static_cast<uint32_t>(b_bf16) << 16;
+    float s_q = 0.0f, b_q = 0.0f;
+    std::memcpy(&s_q, &su, 4);
+    std::memcpy(&b_q, &bu, 4);
+    const float inv_s = (s_q > 0.0f) ? (1.0f / s_q) : 0.0f;
+
+    const float32x4_t vb    = vdupq_n_f32(b_q);
+    const float32x4_t vinv  = vdupq_n_f32(inv_s);
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const float32x4_t v15   = vdupq_n_f32(15.0f);
+    uint8_t* dst_u8 = reinterpret_cast<uint8_t*>(dst_w8);
+
+    for (int sub = 0; sub < 4; ++sub) {
+        float32x4_t f0 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(v[sub * 4 + 0], vb), vinv)), vzero), v15);
+        float32x4_t f1 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(v[sub * 4 + 1], vb), vinv)), vzero), v15);
+        float32x4_t f2 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(v[sub * 4 + 2], vb), vinv)), vzero), v15);
+        float32x4_t f3 = vminq_f32(vmaxq_f32(vrndnq_f32(vmulq_f32(vsubq_f32(v[sub * 4 + 3], vb), vinv)), vzero), v15);
+        uint16x8_t p01 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(f0)), vmovn_u32(vcvtq_u32_f32(f1)));
+        uint16x8_t p23 = vcombine_u16(vmovn_u32(vcvtq_u32_f32(f2)), vmovn_u32(vcvtq_u32_f32(f3)));
+        uint8x16_t nib = vcombine_u8(vmovn_u16(p01), vmovn_u16(p23));
+        uint8x8_t evens = vuzp1_u8(vget_low_u8(nib), vget_high_u8(nib));
+        uint8x8_t odds  = vuzp2_u8(vget_low_u8(nib), vget_high_u8(nib));
+        vst1_u8(dst_u8 + sub * 8, vsli_n_u8(evens, odds, 4));
+    }
+}
+#endif
+
 } // namespace
 
 void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
@@ -1037,6 +1263,152 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
                                    const std::vector<std::string>& include_prefixes) {
     auto t0 = std::chrono::steady_clock::now();
     OllamaManifest manifest = parse_ollama_manifest(model_spec);
+    id<MTLDevice> device = device_id;
+    const size_t page_sz = static_cast<size_t>(getpagesize());
+    auto align_page = [page_sz](size_t v) -> size_t { return (v + page_sz - 1u) & ~(page_sz - 1u); };
+
+    // 0. Fast-path zero-copy MAP_SHARED Q4 cache check (0 B dirty RAM, <0.2s warm load!)
+    const int cache_mode = ollama_cache_mode();
+    const std::string cache_path = (cache_mode >= 0)
+        ? ollama_q4_cache_path(manifest, skip_prefixes, include_prefixes)
+        : std::string();
+
+    auto try_load_mmap_cache = [&](const std::string& cpath) -> bool {
+        if (cpath.empty()) return false;
+        auto tc0 = std::chrono::steady_clock::now();
+        ScopedFd fd(::open(cpath.c_str(), O_RDONLY));
+        if (fd.fd < 0) return false;
+        struct stat st{};
+        if (fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(OllamaCacheHeaderV1))) {
+            return false;
+        }
+        const size_t fsz = static_cast<size_t>(st.st_size);
+        const size_t aligned_fsz = align_page(fsz);
+        void* ptr = mmap(nullptr, aligned_fsz, PROT_READ, MAP_SHARED, fd.fd, 0);
+        if (ptr == MAP_FAILED) return false;
+
+        const uint8_t* base = reinterpret_cast<const uint8_t*>(ptr);
+        OllamaCacheHeaderV1 hdr{};
+        std::memcpy(&hdr, base, sizeof(hdr));
+        if (std::memcmp(hdr.magic, "MMQ4C001", 8) != 0 || hdr.version != 1u ||
+            hdr.page_size != static_cast<uint32_t>(page_sz) || hdr.num_arenas == 0u ||
+            hdr.num_tensors == 0u || hdr.total_file_size != static_cast<uint64_t>(fsz)) {
+            munmap(ptr, aligned_fsz);
+            return false;
+        }
+
+        size_t cur = sizeof(OllamaCacheHeaderV1);
+        const size_t arenas_bytes = static_cast<size_t>(hdr.num_arenas) * sizeof(OllamaCacheArenaEntry);
+        if (cur > fsz || arenas_bytes > fsz - cur) {
+            munmap(ptr, aligned_fsz);
+            return false;
+        }
+        std::vector<OllamaCacheArenaEntry> a_entries(hdr.num_arenas);
+        std::memcpy(a_entries.data(), base + cur, arenas_bytes);
+        cur += arenas_bytes;
+        for (const auto& ae : a_entries) {
+            if ((ae.file_offset % page_sz) != 0 || (ae.size % page_sz) != 0 || ae.size == 0 ||
+                ae.file_offset > fsz || ae.size > fsz - ae.file_offset) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+        }
+
+        struct ParsedCacheTensor {
+            std::string key;
+            uint32_t arena_idx;
+            size_t offset;
+            size_t nbytes;
+            DType dtype;
+            std::vector<int64_t> shape;
+        };
+        std::vector<ParsedCacheTensor> t_entries;
+        t_entries.reserve(hdr.num_tensors);
+        for (uint32_t ti = 0; ti < hdr.num_tensors; ++ti) {
+            if (cur + sizeof(OllamaCacheTensorEntryHeader) > fsz) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+            OllamaCacheTensorEntryHeader th{};
+            std::memcpy(&th, base + cur, sizeof(th));
+            cur += sizeof(th);
+            if (th.arena_idx >= hdr.num_arenas || th.ndims > 8u || th.key_len == 0u || th.key_len > 4096u) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+            const size_t shape_bytes = static_cast<size_t>(th.ndims) * sizeof(int64_t);
+            if (shape_bytes > fsz - cur || th.key_len > fsz - cur - shape_bytes) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+            ParsedCacheTensor pt;
+            pt.arena_idx = th.arena_idx;
+            pt.offset = static_cast<size_t>(th.offset);
+            pt.nbytes = static_cast<size_t>(th.nbytes);
+            pt.dtype = static_cast<DType>(th.dtype);
+            pt.shape.resize(th.ndims);
+            if (shape_bytes > 0) std::memcpy(pt.shape.data(), base + cur, shape_bytes);
+            cur += shape_bytes;
+            pt.key.assign(reinterpret_cast<const char*>(base + cur), th.key_len);
+            cur += th.key_len;
+            const auto& ae = a_entries[pt.arena_idx];
+            if (pt.offset > ae.size || pt.nbytes > ae.size - pt.offset) {
+                munmap(ptr, aligned_fsz);
+                return false;
+            }
+            t_entries.push_back(std::move(pt));
+        }
+
+        auto region = std::make_shared<MmapRegion>(ptr, aligned_fsz);
+        MappedShard sh;
+        sh.path = cpath;
+        sh.region = region;
+        sh.mmap_ptr = ptr;
+        sh.file_size = fsz;
+        sh.mapped_size = aligned_fsz;
+        sh.mtl_buffer = nil;
+        sh.sub_ranges.reserve(a_entries.size());
+
+        std::atomic<size_t> pf_budget{default_working_set_prefetch_budget(device)};
+        size_t mapped_sum = 0;
+        @autoreleasepool {
+            for (const auto& ae : a_entries) {
+                advise_fd_readahead(fd.fd, static_cast<size_t>(ae.file_offset), static_cast<size_t>(ae.size), &pf_budget);
+                id<MTLBuffer> sub_buf = make_nocopy_weight_buffer(
+                    device, region, static_cast<size_t>(ae.file_offset), static_cast<size_t>(ae.size));
+                if (!sub_buf) return false;
+                sh.sub_ranges.push_back(MappedSubRange{static_cast<size_t>(ae.file_offset), static_cast<size_t>(ae.size), sub_buf});
+                mapped_sum += static_cast<size_t>(ae.size);
+            }
+        }
+        fd.reset();
+
+        tensors_.reserve(tensors_.size() + t_entries.size());
+        for (auto& pt : t_entries) {
+            const auto& sr = sh.sub_ranges[pt.arena_idx];
+            TensorView tv;
+            tv.buffer = sr.mtl_buffer;
+            tv.offset = pt.offset;
+            tv.nbytes = pt.nbytes;
+            tv.host_ptr = base + sr.offset + pt.offset;
+            tv.dtype = pt.dtype;
+            tv.shape = std::move(pt.shape);
+            tensors_[std::move(pt.key)] = std::move(tv);
+        }
+        shards_.push_back(std::move(sh));
+        total_mapped_bytes_ += mapped_sum;
+
+        const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        std::fprintf(stderr,
+                     "[ollama] Loaded %zu tensors from mmap cache (%s) in %.2fs (%.2f GiB zero-copy MAP_SHARED, 0 B dirty RAM)\n",
+                     t_entries.size(), manifest.display_name.c_str(), dt_s,
+                     static_cast<double>(mapped_sum) / (1024.0 * 1024.0 * 1024.0));
+        return true;
+    };
+
+    if (!cache_path.empty() && try_load_mmap_cache(cache_path)) {
+        return;
+    }
 
     // 1. Detect HF unsanitized conv1d ([C, 1, 4]) so Qwen3.5/3.8 RMSNorm weights receive +1.0 cleanly.
     bool has_unsanitized_conv1d = false;
@@ -1220,7 +1592,6 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
     }
 
     // 3. Assign 64B-aligned offsets inside <= 1 GiB untracked Metal arenas (100% _a16 fast-path aligned!)
-    id<MTLDevice> device = device_id;
     const size_t dev_max = static_cast<size_t>([device maxBufferLength]);
     const size_t arena_cap = std::min<size_t>(1024ull * 1024ull * 1024ull,
                                               dev_max > 0 ? dev_max : (1024ull * 1024ull * 1024ull));
@@ -1263,32 +1634,147 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
         }
     }
 
+    // If --ollama-cache (MOMETAL_OLLAMA_CACHE=1) is enabled, repack directly into a page-aligned temp
+    // file (0 B extra RAM copy!), atomically rename it, and zero-copy MAP_SHARED it via Metal!
+    const bool build_cache = (cache_mode > 0 && !cache_path.empty());
+    std::string tmp_cache_path;
+    void* tmp_cache_map = nullptr;
+    size_t tmp_cache_total = 0;
+    struct TmpCacheCleanup {
+        void*& map_ptr;
+        size_t& map_sz;
+        std::string& path;
+        bool active = false;
+        ~TmpCacheCleanup() {
+            if (map_ptr && map_ptr != MAP_FAILED && map_sz > 0) {
+                munmap(map_ptr, map_sz);
+                map_ptr = nullptr;
+            }
+            if (active && !path.empty()) {
+                ::unlink(path.c_str());
+            }
+        }
+    } tmp_guard{tmp_cache_map, tmp_cache_total, tmp_cache_path, false};
+
     std::vector<id<MTLBuffer>> arenas;
     std::vector<uint8_t*> arena_ptrs;
-    arenas.reserve(arena_sizes.size());
-    arena_ptrs.reserve(arena_sizes.size());
     size_t new_mapped_bytes = 0;
-    @autoreleasepool {
-        for (size_t sz : arena_sizes) {
-            size_t alloc_sz = std::max<size_t>(align64(sz), 64u);
-            id<MTLBuffer> buf =
-                [device newBufferWithLength:alloc_sz
-                                    options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
-            if (!buf) {
-                throw std::runtime_error("Metal buffer allocation failed during Ollama NVFP4 repack (" +
-                                         std::to_string(alloc_sz) + " bytes)");
+
+    if (build_cache) {
+        std::error_code ec_mk;
+        fs::create_directories(fs::path(cache_path).parent_path(), ec_mk);
+        std::vector<uint8_t> hdr_bytes;
+        uint32_t num_out_tensors = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (!item_valid[i]) continue;
+            const auto& pi = items[i];
+            num_out_tensors += (pi.kind == OllamaItemKind::NVFP4_TO_Q4 || pi.kind == OllamaItemKind::FLOAT_2D_TO_Q4) ? 3u : 1u;
+        }
+        std::vector<OllamaCacheArenaEntry> a_entries(arena_sizes.size());
+        auto append_raw = [&](const void* d, size_t n) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(d);
+            hdr_bytes.insert(hdr_bytes.end(), p, p + n);
+        };
+        auto append_tensor_hdr = [&](const std::string& key, uint32_t a_idx, size_t off, size_t nb,
+                                     DType dt, const std::vector<int64_t>& sh) {
+            OllamaCacheTensorEntryHeader th{};
+            th.key_len = static_cast<uint32_t>(key.size());
+            th.arena_idx = a_idx;
+            th.offset = static_cast<uint64_t>(off);
+            th.nbytes = static_cast<uint64_t>(nb);
+            th.dtype = static_cast<uint32_t>(dt);
+            th.ndims = static_cast<uint32_t>(sh.size());
+            append_raw(&th, sizeof(th));
+            if (!sh.empty()) append_raw(sh.data(), sh.size() * sizeof(int64_t));
+            append_raw(key.data(), key.size());
+        };
+
+        OllamaCacheHeaderV1 ch{};
+        std::memcpy(ch.magic, "MMQ4C001", 8);
+        ch.version = 1u;
+        ch.page_size = static_cast<uint32_t>(page_sz);
+        ch.num_arenas = static_cast<uint32_t>(arena_sizes.size());
+        ch.num_tensors = num_out_tensors;
+        append_raw(&ch, sizeof(ch));
+        append_raw(a_entries.data(), a_entries.size() * sizeof(OllamaCacheArenaEntry));
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (!item_valid[i]) continue;
+            const auto& pi = items[i];
+            if (pi.kind == OllamaItemKind::NVFP4_TO_Q4 || pi.kind == OllamaItemKind::FLOAT_2D_TO_Q4) {
+                append_tensor_hdr(pi.out_base_key + ".weight", static_cast<uint32_t>(pi.arena_idx),
+                                  pi.dst_w_off, pi.dst_w_bytes, DType::U32,
+                                  {static_cast<int64_t>(pi.O), static_cast<int64_t>(pi.K / 8u)});
+                append_tensor_hdr(pi.out_base_key + ".scales", static_cast<uint32_t>(pi.arena_idx),
+                                  pi.dst_s_off, pi.dst_s_bytes, DType::BF16,
+                                  {static_cast<int64_t>(pi.O), static_cast<int64_t>(pi.K / 64u)});
+                append_tensor_hdr(pi.out_base_key + ".biases", static_cast<uint32_t>(pi.arena_idx),
+                                  pi.dst_b_off, pi.dst_s_bytes, DType::BF16,
+                                  {static_cast<int64_t>(pi.O), static_cast<int64_t>(pi.K / 64u)});
+            } else {
+                append_tensor_hdr(pi.out_base_key, static_cast<uint32_t>(pi.arena_idx),
+                                  pi.dst_w_off, pi.dst_w_bytes, DType::BF16, pi.out_shape);
             }
-            uint8_t* ptr = reinterpret_cast<uint8_t*>([buf contents]);
-            if (!ptr) throw std::runtime_error("Metal buffer returned null contents during Ollama repack");
-            arenas.push_back(buf);
-            arena_ptrs.push_back(ptr);
-            new_mapped_bytes += alloc_sz;
+        }
+        size_t data_cur = align_page(hdr_bytes.size());
+        for (size_t ai = 0; ai < arena_sizes.size(); ++ai) {
+            const size_t asz = std::max(align_page(arena_sizes[ai]), page_sz);
+            a_entries[ai].file_offset = static_cast<uint64_t>(data_cur);
+            a_entries[ai].size = static_cast<uint64_t>(asz);
+            data_cur += asz;
+            new_mapped_bytes += asz;
+        }
+        ch.total_file_size = static_cast<uint64_t>(data_cur);
+        std::memcpy(hdr_bytes.data(), &ch, sizeof(ch));
+        std::memcpy(hdr_bytes.data() + sizeof(ch), a_entries.data(), a_entries.size() * sizeof(OllamaCacheArenaEntry));
+
+        tmp_cache_path = cache_path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+        ScopedFd cfd(::open(tmp_cache_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644));
+        if (cfd.fd < 0) {
+            throw std::runtime_error("Failed creating Ollama Q4 cache temp file: " + tmp_cache_path);
+        }
+        tmp_guard.active = true;
+        if (::ftruncate(cfd.fd, static_cast<off_t>(data_cur)) != 0) {
+            throw std::runtime_error("ftruncate failed for Ollama Q4 cache (" + std::to_string(data_cur) + " bytes)");
+        }
+        tmp_cache_total = data_cur;
+        tmp_cache_map = mmap(nullptr, data_cur, PROT_READ | PROT_WRITE, MAP_SHARED, cfd.fd, 0);
+        if (tmp_cache_map == MAP_FAILED) {
+            tmp_cache_map = nullptr;
+            throw std::runtime_error("mmap(RW) failed for Ollama Q4 cache temp file: " + tmp_cache_path);
+        }
+        std::memcpy(tmp_cache_map, hdr_bytes.data(), hdr_bytes.size());
+        arena_ptrs.reserve(a_entries.size());
+        uint8_t* mbase = reinterpret_cast<uint8_t*>(tmp_cache_map);
+        for (const auto& ae : a_entries) {
+            arena_ptrs.push_back(mbase + ae.file_offset);
+        }
+    } else {
+        arenas.reserve(arena_sizes.size());
+        arena_ptrs.reserve(arena_sizes.size());
+        @autoreleasepool {
+            for (size_t sz : arena_sizes) {
+                size_t alloc_sz = std::max<size_t>(align64(sz), 64u);
+                id<MTLBuffer> buf =
+                    [device newBufferWithLength:alloc_sz
+                                        options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
+                if (!buf) {
+                    throw std::runtime_error("Metal buffer allocation failed during Ollama NVFP4 repack (" +
+                                             std::to_string(alloc_sz) + " bytes)");
+                }
+                uint8_t* ptr = reinterpret_cast<uint8_t*>([buf contents]);
+                if (!ptr) throw std::runtime_error("Metal buffer returned null contents during Ollama repack");
+                arenas.push_back(buf);
+                arena_ptrs.push_back(ptr);
+                new_mapped_bytes += alloc_sz;
+            }
         }
     }
 
     // 4. Parallel ARM64 NEON repack (mega-tensors row-striped across all cores, regular tensors 1-per-core!)
     const float* e4m3 = nvfp4_e4m3_lut();
+#if !(defined(__aarch64__) || defined(__ARM_NEON))
     const float* e2m1 = nvfp4_e2m1_lut();
+#endif
 
     auto repack_rows = [&](const OllamaPlanItem& pi, const uint8_t* src_base, uint32_t r0, uint32_t r1) {
         uint8_t* abase = arena_ptrs[pi.arena_idx];
@@ -1305,7 +1791,6 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
             const size_t s_stride = pi.K / 16u;
             const size_t dw_stride = pi.K / 8u;
 
-            alignas(16) float vals[64];
             for (uint32_t r = r0; r < r1; ++r) {
                 const uint8_t* wr = w_base + static_cast<size_t>(r) * w_stride;
                 const uint8_t* sr = s_base + static_cast<size_t>(r) * s_stride;
@@ -1315,6 +1800,10 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
                 for (uint32_t g = 0; g < ng64; ++g) {
                     const uint8_t* wg = wr + static_cast<size_t>(g) * 32u;
                     const uint8_t* sg = sr + static_cast<size_t>(g) * 4u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                    repack_nvfp4_group64_neon(wg, sg, gs, e4m3, dwr + g * 8u, dsr + g, dbr + g);
+#else
+                    alignas(16) float vals[64];
                     for (uint32_t sub = 0; sub < 4u; ++sub) {
                         const float sc = e4m3[sg[sub]] * gs;
                         const uint8_t* wb = wg + sub * 8u;
@@ -1326,6 +1815,7 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
                         }
                     }
                     quantize_f32_group64_q4_affine(vals, dwr + g * 8u, dsr + g, dbr + g);
+#endif
                 }
             }
         } else if (pi.kind == OllamaItemKind::FLOAT_2D_TO_Q4) {
@@ -1338,7 +1828,6 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
             const size_t elem_sz  = dtype_size(pi.w_dtype);
             const size_t row_bytes = static_cast<size_t>(pi.K) * elem_sz;
 
-            alignas(16) float vals[64];
             for (uint32_t r = r0; r < r1; ++r) {
                 const uint8_t* sr = w_base + static_cast<size_t>(r) * row_bytes;
                 uint32_t* dwr = dst_w_base + static_cast<size_t>(r) * dw_stride;
@@ -1348,17 +1837,13 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
 #if defined(__aarch64__) || defined(__ARM_NEON)
                     if (pi.w_dtype == DType::BF16) {
                         const uint16_t* sp = reinterpret_cast<const uint16_t*>(sr) + static_cast<size_t>(g) * 64u;
-                        for (int i = 0; i < 64; i += 8) {
-                            uint16x8_t b16 = vld1q_u16(sp + i);
-                            vst1q_f32(vals + i,     vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b16), 16)));
-                            vst1q_f32(vals + i + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b16), 16)));
-                        }
-                    } else
+                        repack_bf16_group64_neon(sp, dwr + g * 8u, dsr + g, dbr + g);
+                        continue;
+                    }
 #endif
-                    {
-                        for (uint32_t j = 0; j < 64u; ++j) {
-                            vals[j] = ollama_read_float(sr, pi.w_dtype, static_cast<size_t>(g) * 64u + j);
-                        }
+                    alignas(16) float vals[64];
+                    for (uint32_t j = 0; j < 64u; ++j) {
+                        vals[j] = ollama_read_float(sr, pi.w_dtype, static_cast<size_t>(g) * 64u + j);
                     }
                     quantize_f32_group64_q4_affine(vals, dwr + g * 8u, dsr + g, dbr + g);
                 }
@@ -1475,7 +1960,24 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
         if (first_exc) std::rethrow_exception(first_exc);
     }
 
-    // 5. Commit arenas & TensorViews into SafetensorsStore
+    // 5. Commit arenas & TensorViews into SafetensorsStore (either atomic mmap cache or in-memory Metal arenas)
+    if (build_cache) {
+        munmap(tmp_cache_map, tmp_cache_total);
+        tmp_cache_map = nullptr;
+        if (::rename(tmp_cache_path.c_str(), cache_path.c_str()) != 0) {
+            throw std::runtime_error("Atomic rename failed for Ollama Q4 cache: " + cache_path);
+        }
+        tmp_guard.active = false;
+        const double dt_build = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr,
+                     "[ollama] Built mmap Q4 cache (%zu NVFP4->Q4, %zu BF16->Q4, %zu plain) in %.2fs -> %s\n",
+                     n_nvfp4, n_f2q4, n_plain, dt_build, cache_path.c_str());
+        if (!try_load_mmap_cache(cache_path)) {
+            throw std::runtime_error("Failed re-mapping freshly built Ollama Q4 cache: " + cache_path);
+        }
+        return;
+    }
+
     aligned_copies_.reserve(aligned_copies_.size() + arenas.size());
     for (id<MTLBuffer> buf : arenas) {
         aligned_copies_.push_back(buf);
