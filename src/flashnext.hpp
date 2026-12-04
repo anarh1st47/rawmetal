@@ -255,11 +255,11 @@ private:
     // commit_n: 0 = verify only (no state commit), M = commit all M tokens
     void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
                     bool head_last_only, int commit_n, bool capture_taps, bool save_gdn_qsa,
-                    StepStats* stats, bool row0_prefetched = false);
-    // Fast chunked prefill pass for PF = 9..64 tokens (Apple7 MMA GEMM + grouped MoE prefill)
-    void alloc_prefill_scratch();
+                    StepStats* stats, bool row0_prefetched = false, bool commit_df2_ctx = false);
+    // Fast chunked prefill pass for PF = 9..512 tokens (Metal 4 MPP GEMM + grouped MoE prefill)
+    void alloc_prefill_scratch(int need_ntok);
     void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax,
-                           bool capture_taps, StepStats* stats);
+                           bool capture_taps, StepStats* stats, int df2_ctx_min_pos = -1);
     void encode_gr_read(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
                         const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
     void encode_gr_read_pf(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
@@ -363,9 +363,9 @@ private:
     static constexpr int MAX_PF     = 512;
     static constexpr int PF_QSA_SUB = 64;
 
-    // Lazily allocated chunked prefill scratch (~215 MB; allocated only on prompts > MAX_WIN tokens)
+    // Lazily allocated size-adaptive chunked prefill scratch (cap grows 32 -> 64 -> 128 -> 256 -> 512)
     struct PrefillScratch {
-        bool allocated = false;
+        int cap = 0;
         id wh = nil, xh = nil; // reusable FP16 dequant weight & activation buffers for Metal 4 MPP matmul2d
         id R = nil, xn = nil, xnh = nil, lo = nil, up = nil;
         id inj[2] = {nil, nil};
