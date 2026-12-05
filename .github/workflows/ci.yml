@@ -1,0 +1,35 @@
+name: CI (macOS arm64)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  build-and-cpu-tests:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print toolchain info
+        run: |
+          uname -m
+          sw_vers
+          clang++ --version
+          cmake --version
+
+      - name: Configure and build Release
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake --build build -j
+
+      - name: Run CPU & Python regression tests (headless VM)
+        run: |
+          bash tests/run_tests.sh --cpu-only
+
+      - name: CLI smoke check
+        run: |
+          ./build/rawmetal --version
+          ./build/rawmetal --help >/dev/null

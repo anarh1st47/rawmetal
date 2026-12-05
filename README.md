@@ -1,8 +1,17 @@
 # RawMetal
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/anarh1st47/rawmetal/actions/workflows/ci.yml/badge.svg)](https://github.com/anarh1st47/rawmetal/actions/workflows/ci.yml)
+[![Platform: macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon%20(M1%E2%80%93M5)-black.svg)](#requirements)
+[![Release](https://img.shields.io/badge/release-v0.9.0--beta-brightgreen.svg)](CHANGELOG.md)
+
 A native C++20 / Objective-C++ / Metal LLM inference engine for **Apple Silicon (M1–M5)** with **zero runtime dependencies** (no Python, no MLX runtime, no `sudo sysctl`, works with **SIP ON**).
 
-Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** models zero-copy straight from disk (`20 ms – 1.4 s` startup) across **GPU (Metal 3 + Metal 4 MPP/NAX)**, **Apple Neural Engine (`h13g`–`h17g`)**, and a **wired NVMe SSD MoE streaming arena** capable of running 125B-parameter models at 40+ tok/s on a 48 GB MacBook Pro.
+Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** models zero-copy straight from disk (`0.17 s – 1.4 s` startup) across **GPU (Metal 3 + Metal 4 MPP/NAX)**, **Apple Neural Engine (`h13g`–`h17g`)**, and a **wired NVMe SSD MoE streaming arena** capable of running 125B-parameter models at 40+ tok/s on a 48 GB MacBook Pro.
+
+<p align="center">
+  <img src="docs/m5max_benchmarks.svg" alt="RawMetal vs llama.cpp NAX and LM Studio MLX-NAX benchmarks on Apple M5 Max 48 GB" width="100%">
+</p>
 
 > **Upstream attribution:** Originally forked from the MIT-licensed [`mometal`](https://github.com/tinjakr/mometal) (`f5ff330`) by Rijad Tinjak (starmo.ai), adding native GGUF (`17` GGML quant formats), `Gemma 4` (GGUF + MLX), `Qwen4-35B-A3B` & `Qwen3.8-Flash-Next` (`qwen4exp`), `Qwen3.5/3.8` MoE + Ollama NVFP4, wired SSD expert streaming + PLE offload, DFlash2/MTP/PLD speculative decoding, and `Apple10` (M5 Max NAX) Metal 4 kernels. See [NOTICE](NOTICE).
 
@@ -20,6 +29,16 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
 
 ---
 
+## How It Works
+
+- **Hand-tuned Metal 3 & Metal 4 NAX/MPP kernels:** Architecture-specific kernels for Apple7 (`simdgroup` MMA, coalesced 128-bit `uint4` / GGML streaming dequant) and Apple10 / M5 Max (`128×64` 2-pass `50.6 TFLOPS` NAX GEMM, `BM=64` MLX MoE MPP, `8 rows/TG` decode) with persistent `MTLBinaryArchive` caching.
+- **Zero-copy `mmap` weight loading:** Maps GGUF shards, MLX safetensors, and Ollama NVFP4/GGUF blobs straight into unified-memory `MTLBuffer`s without Python or weight conversion — `0.17–1.4 s` startup vs `6–8 s` in MLX.
+- **Wired NVMe SSD MoE Streaming Arena:** Keeps shared layers and hot experts pinned in a fixed physical budget (`--expert-cache-gb auto`, capped safely below macOS VM compressor cliffs via exact `phys - wired - anon - compressor` accounting) while streaming cold MoE experts & `PLE` tables directly from NVMe with `STRP` profile warmup and zero-bubble overlapped I/O.
+- **GPU + Apple Neural Engine (`h13g`–`h17g`) Co-Execution (SIP ON):** Offloads dense MLP prefill to the Neural Engine via zero-copy `IOSurface` buffers shared directly with Metal, delivering up to `+35%` prefill over GPU-only NAX without disabling SIP.
+- **Full Speculative Decoding Stack:** Combines native embedded/sidecar GGUF **MTP**, **DFlash2** (`DF2P` + Cyrillic/EN draft vocab + BTV tree verification), and **PLD** (`SuffixCache` prompt lookup) with calibrated per-chip verification cost models.
+
+---
+
 ## Supported Architectures & Formats
 
 | Architecture Family | Example Models | Formats | Speculative Decode | Extra Accelerators |
@@ -30,37 +49,51 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
 | **Inkling 2** (`inkling2_loop`) | `Inkling 2 Mini` | HF safetensors | Built-in **MTP** | Native NVFP4 Metal kernels |
 
 ### Honest Limitations (Not Yet Supported)
-- Architectures outside the 4 families above (**Llama 3/4, DeepSeek-V3/V4, Mistral, GLM-4/5, Qwen 2.5/3, Nemotron**) are not supported yet.
+- Architectures outside the 4 families above (**Llama 3/4, DeepSeek-V3/V4, Mistral, GLM-4/5, Qwen 2.5/3, Nemotron**) are not supported yet — open or upvote an [Architecture Request](https://github.com/anarh1st47/rawmetal/issues/new?template=model_request.yml).
 - **Gemma 4 Vision** (`vision_tower`) is currently skipped on load (text-only; vision is supported on Qwen 3.8 dense).
 - HTTP server currently handles **one active request at a time** (no multi-user continuous batching yet).
-- Metal 4 NAX/MPP paths require **macOS 26+** on Apple Silicon (M1–M5); older macOS falls back to Metal 3 kernels.
+- Metal 4 NAX/MPP paths require **macOS 26+** on Apple Silicon (M1–M5); macOS 15 runs all Metal 3 kernels cleanly.
 
 ---
 
 ## Quick Start
 
 ### Requirements
-- Apple Silicon Mac (**M1 / M2 / M3 / M4 / M5**), **macOS 26+** recommended (for Metal 4 MPP/NAX)
+- Apple Silicon Mac (**M1 / M2 / M3 / M4 / M5**), **macOS 26+** recommended for Metal 4 MPP/NAX (macOS 15+ supported via Metal 3)
 - Build from source: Xcode Command Line Tools + `cmake` (`brew install cmake`). Optional offline `.metallib` precompilation uses `xcodebuild -downloadComponent MetalToolchain` (falls back automatically to runtime Metal shader cache if absent).
 
-### Build from Source
+### Option 1: Install Prebuilt Binary (macOS arm64)
+
+```bash
+# Downloading via curl avoids macOS browser Gatekeeper quarantine:
+curl -fsSL https://github.com/anarh1st47/rawmetal/releases/download/v0.9.0-beta/rawmetal-v0.9.0-beta-macos-arm64.tar.gz \
+  | tar -xz
+./rawmetal-v0.9.0-beta-macos-arm64/bin/rawmetal --version
+```
+
+> **Note (macOS Gatekeeper):** Prebuilt release binaries are currently ad-hoc signed. If you download the `.tar.gz` through a web browser instead of `curl`, clear the quarantine attribute before running:
+> ```bash
+> xattr -dr com.apple.quarantine ./rawmetal-v0.9.0-beta-macos-arm64
+> ```
+
+### Option 2: Build from Source
 
 ```bash
 git clone https://github.com/anarh1st47/rawmetal.git
 cd rawmetal
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure   # 5/5 synthetic Metal E2E suites (~20–35 s)
+ctest --test-dir build --output-on-failure   # 5/5 synthetic Metal E2E suites (~20–55 s)
 ```
 
-### Install via Homebrew (or Release Archive)
+### Option 3: Homebrew Formula
 
 ```bash
-# Build a self-contained relocatable macOS arm64 tarball (bin/rawmetal + share/rawmetal/shaders/):
-./scripts/package_release.sh v0.9.0-beta
-
-# Or install via Homebrew formula (update URL/sha256 in Formula/rawmetal.rb after tagging a release):
+# Build latest main from source via local formula:
 brew install --HEAD ./Formula/rawmetal.rb
+
+# Or package your own relocatable macOS arm64 tarball (bin/rawmetal + share/rawmetal/shaders/):
+./scripts/package_release.sh v0.9.0-beta
 ```
 
 ### Run Models Already on Your Mac
@@ -81,8 +114,8 @@ brew install --HEAD ./Formula/rawmetal.rb
   --model /path/to/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --dflash /path/to/dflash2
 
-# 5. OpenAI / Anthropic compatible server (default http://127.0.0.1:8080)
-./build/rawmetal serve --model ollama://ornith-1.5:35b --port 8080
+# 5. OpenAI / Anthropic compatible server (default http://127.0.0.1:8089)
+./build/rawmetal serve --model ollama://ornith-1.5:35b --port 8089
 
 # 6. Pre-build CoreML ANE weights for dense Qwen3.5/3.8 prefill acceleration (SIP ON)
 ./build/rawmetal build-ane --model /path/to/Qwen3.8-27B-MLX-4bit
@@ -147,13 +180,14 @@ Every fast path (Metal 4 NAX/MPP prefill, `HC-Q8`, BF16 GDN, speculative verify)
 ## CLI Reference
 
 ```bash
-rawmetal models                                     # Scan local Ollama/LM Studio/HF/GGUF models
-rawmetal chat   --model <path-or-ollama://...>      # Interactive chat
-rawmetal run    --model <path> --prompt "..."       # Single-turn generation (--temp 0 --max-tokens 256)
-rawmetal serve  --model <path> --port 8080          # OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) API
-rawmetal bench  --model <path> --prompt-tokens 512  # Prefill & decode throughput benchmark
-rawmetal eval-ppl --model <path> --tokens-file ...  # Perplexity & KL divergence verification
-rawmetal build-ane --model <path>                   # Build CoreML ANE prefill cache (SIP ON)
+rawmetal --version                                 # Print version & license
+rawmetal models                                    # Scan local Ollama/LM Studio/HF/GGUF models
+rawmetal chat   --model <path-or-ollama://...>     # Interactive chat
+rawmetal run    --model <path> --prompt "..."      # Single-turn generation (--temp 0 --max-tokens 256)
+rawmetal serve  --model <path> --port 8089         # OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) API
+rawmetal bench  --model <path> --prompt-tokens 512 # Prefill & decode throughput benchmark
+rawmetal eval-ppl --model <path> --tokens-file ... # Perplexity & KL divergence verification
+rawmetal build-ane --model <path>                  # Build CoreML ANE prefill cache (SIP ON)
 ```
 
 Key tuning flags:

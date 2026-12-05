@@ -28,11 +28,12 @@ jobs:
           clang++ --version
           cmake --version
 
-      - name: Build, test, and package macOS arm64 archive
+      - name: Build, run CPU checks, and package macOS arm64 archive
         run: |
-          chmod +x scripts/package_release.sh
+          chmod +x scripts/package_release.sh tests/run_tests.sh
           VER="${{ github.ref_type == 'tag' && github.ref_name || inputs.version || 'ci' }}"
-          ./scripts/package_release.sh "$VER"
+          # GitHub-hosted macos-15 VMs do not expose a Metal GPU; GPU ctest suites are run on Apple Silicon hardware.
+          ./scripts/package_release.sh "$VER" --skip-gpu-tests
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

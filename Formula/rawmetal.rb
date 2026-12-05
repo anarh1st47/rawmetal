@@ -7,7 +7,7 @@ class Rawmetal < Formula
   # Update version and sha256 after publishing a GitHub Release:
   url "https://github.com/anarh1st47/rawmetal/releases/download/v0.9.0-beta/rawmetal-v0.9.0-beta-macos-arm64.tar.gz"
   version "0.9.0-beta"
-  sha256 "1d0469bf739c947f925adabaa990d6213b196801a8f79dd48aeb8907be3c8432"
+  sha256 "78f708309a32294c66f49606822f1e1647d4ef119cfe076909d88bdb045dd91e"
 
   # Option 2: build latest main from source (`brew install --HEAD`)
   head "https://github.com/anarh1st47/rawmetal.git", branch: "main"
@@ -37,6 +37,7 @@ class Rawmetal < Formula
   end
 
   test do
+    assert_match "rawmetal", shell_output("#{bin}/rawmetal --version")
     assert_match "rawmetal", shell_output("#{bin}/rawmetal --help")
     assert_predicate share/"rawmetal/shaders/gemma4.metal", :exist?
     assert_predicate share/"rawmetal/shaders/flashnext.metal", :exist?

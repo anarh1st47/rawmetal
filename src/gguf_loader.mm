@@ -1286,7 +1286,10 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     const bool is_qwen4exp = (arch == "qwen4exp");
     const bool is_gemma4 = (arch == "gemma4");
     if (arch != "qwen35" && arch != "qwen35moe" && !is_qwen4exp && !is_gemma4) {
-        throw std::runtime_error("Unsupported GGUF architecture '" + arch + "' (supported: qwen35, qwen35moe, qwen4exp, gemma4)");
+        throw std::runtime_error(
+            "Unsupported GGUF architecture '" + arch + "'.\n"
+            "Supported GGUF architectures: gemma4, qwen4exp (Qwen4 / Flash-Next), qwen35, qwen35moe (Qwen3.5/3.6/3.8).\n"
+            "Run 'rawmetal models' to discover compatible local models.");
     }
 
     const bool is_moe = (arch == "qwen35moe" || is_qwen4exp || exp_count > 0);

@@ -2,18 +2,49 @@
 # Build and package a self-contained, relocatable macOS arm64 release archive of RawMetal.
 #
 # Usage:
-#   ./scripts/package_release.sh [version]
+#   ./scripts/package_release.sh [version] [--skip-gpu-tests]
 #
 # Example:
 #   ./scripts/package_release.sh v0.9.0-beta
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)}"
+VERSION=""
+SKIP_GPU_TESTS="${RAWMETAL_SKIP_GPU_TESTS:-0}"
+
+for arg in "$@"; do
+    case "$arg" in
+        --skip-gpu-tests|--ci) SKIP_GPU_TESTS=1 ;;
+        -h|--help)
+            sed -n '2,8p' "$0"
+            exit 0 ;;
+        *)
+            if [[ -z "$VERSION" ]]; then
+                VERSION="$arg"
+            else
+                echo "Error: unexpected argument '$arg'" >&2
+                exit 1
+            fi ;;
+    esac
+done
+
+if [[ -z "$VERSION" ]]; then
+    VERSION="$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)"
+fi
+EMBED_VERSION="${VERSION#v}"
+
 ARCH="$(uname -m)"
 if [[ "$ARCH" != "arm64" ]]; then
     echo "Error: rawmetal targets Apple Silicon (arm64); detected $ARCH" >&2
     exit 1
+fi
+
+# Auto-detect headless CI VMs lacking a paravirtualized Metal GPU (e.g. GitHub Actions macos-15)
+if [[ "$SKIP_GPU_TESTS" -eq 0 && "${CI:-}" == "true" ]]; then
+    if ! system_profiler SPDisplaysDataType 2>/dev/null | grep -qi "Metal"; then
+        echo "==> Headless CI VM without Metal GPU detected; switching to CPU-only tests"
+        SKIP_GPU_TESTS=1
+    fi
 fi
 
 BUILD_DIR="$ROOT/build-release"
@@ -27,13 +58,19 @@ mkdir -p "$DIST_DIR"
 echo "==> Configuring Release build ($VERSION, $ARCH)"
 cmake -S "$ROOT" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
+    -DRAWMETAL_VERSION="$EMBED_VERSION" \
     -DBUILD_TESTING=ON
 
 echo "==> Compiling binary and precompiled .metallib shaders"
 cmake --build "$BUILD_DIR" -j
 
-echo "==> Running full ctest verification suite"
-ctest --test-dir "$BUILD_DIR" --output-on-failure
+if [[ "$SKIP_GPU_TESTS" -eq 1 ]]; then
+    echo "==> Running CPU + Python verification suite (--skip-gpu-tests)"
+    bash "$ROOT/tests/run_tests.sh" --cpu-only
+else
+    echo "==> Running full ctest Metal + E2E verification suite"
+    ctest --test-dir "$BUILD_DIR" --output-on-failure
+fi
 
 echo "==> Staging relocatable install tree -> $STAGE_DIR"
 cmake --install "$BUILD_DIR" --prefix "$STAGE_DIR"
@@ -49,6 +86,7 @@ else
 fi
 
 echo "==> Verifying relocated binary smoke test"
+"$STAGE_DIR/bin/rawmetal" --version
 "$STAGE_DIR/bin/rawmetal" --help >/dev/null
 
 ARCHIVE="$DIST_DIR/${PKG_NAME}.tar.gz"

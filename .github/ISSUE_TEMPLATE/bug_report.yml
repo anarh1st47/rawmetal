@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a crash, wrong output, or performance regression in RawMetal
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: RawMetal version
+      description: Output of `rawmetal --version` (or commit hash if built from source)
+      placeholder: "rawmetal 0.9.0-beta (macOS arm64, Apache-2.0)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & macOS version
+      description: Mac model, Apple Silicon chip, unified memory, macOS version
+      placeholder: "MacBook Pro M5 Max, 48 GB RAM, macOS 26.5.1, SIP ON"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model & format
+      description: Exact model name, quantization, format (GGUF / MLX safetensors / Ollama)
+      placeholder: "gemma-4-26B-A4B-it-MLX-4bit"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command & reproduction steps
+      description: Exact `rawmetal` command you ran
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Actual output / logs
+      description: Paste full stderr/stdout output (including `[rawmetal]` load lines)
+      render: text
+    validations:
+      required: true

@@ -37,9 +37,13 @@
 
 using namespace mi;
 
+#ifndef RAWMETAL_VERSION
+#define RAWMETAL_VERSION "0.9.0-beta"
+#endif
+
 static void print_usage() {
     std::fprintf(stderr,
-        "rawmetal - Zero-overhead C++20/Metal/ANE inference engine for Apple Silicon\n\n"
+        "rawmetal " RAWMETAL_VERSION " - Zero-overhead C++20/Metal/ANE inference engine for Apple Silicon\n\n"
         "Usage:\n"
         "  rawmetal run       --model <dir> --prompt <text> [options]\n"
         "  rawmetal chat      --model <dir> [options]\n"
@@ -48,7 +52,8 @@ static void print_usage() {
         "  rawmetal eval-ppl  --model <dir> --tokens-file <path> [--prefix-len 256] [--save-ref <file> | --eval-ref <file>]\n"
         "  rawmetal serve     --model <dir> [--host 127.0.0.1] [--port 8089] [options]\n"
         "  rawmetal models    [--scan <dir>]\n"
-        "  rawmetal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows 64|256|32] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n\n"
+        "  rawmetal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows 64|256|32] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n"
+        "  rawmetal --version\n\n"
         "Options:\n"
         "  --max-tokens N         Max tokens to generate (default: 256 for run, 2048 for chat)\n"
         "  --max-seq N            KV cache capacity for full-attention layers (default: 8192)\n"
@@ -136,7 +141,10 @@ static std::unique_ptr<Model> load_model(
         int i_depth = (mtp_depth > 0) ? mtp_depth : 3;
         return std::make_unique<Inkling2Model>(ctx, dir, max_seq, exact_nvfp4_act, mtp_dir, i_depth);
     }
-    throw std::runtime_error("Unsupported model_type in config.json: " + mtype);
+    throw std::runtime_error(
+        "Unsupported model_type '" + mtype + "' in config.json.\n"
+        "Supported architectures: gemma4, qwen4exp (Qwen4 / Flash-Next), qwen3_5 / qwen3_5_moe (Qwen3.5/3.6/3.8), inkling2_loop.\n"
+        "Run 'rawmetal models' to discover compatible local models.");
 }
 
 static bool is_eos_token(int tok, const std::vector<int>& eos_ids) {
@@ -190,6 +198,10 @@ int main(int argc, char** argv) {
     std::string cmd = argv[1];
     if (cmd == "-h" || cmd == "--help") {
         print_usage();
+        return 0;
+    }
+    if (cmd == "-V" || cmd == "-v" || cmd == "--version" || cmd == "version") {
+        std::printf("rawmetal %s (macOS arm64, Apache-2.0)\n", RAWMETAL_VERSION);
         return 0;
     }
 

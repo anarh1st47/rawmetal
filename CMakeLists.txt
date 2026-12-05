@@ -7,7 +7,9 @@ if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment version" FORCE)
 endif()
 
-project(rawmetal LANGUAGES C CXX OBJCXX)
+project(rawmetal VERSION 0.9.0 LANGUAGES C CXX OBJCXX)
+
+set(RAWMETAL_VERSION "0.9.0-beta" CACHE STRING "RawMetal version string")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,6 +48,7 @@ target_include_directories(rawmetal_core PUBLIC
 target_compile_definitions(rawmetal_core PUBLIC
     RAWMETAL_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
     RAWMETAL_METALLIB_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    RAWMETAL_VERSION="${RAWMETAL_VERSION}"
 )
 
 option(RAWMETAL_ENABLE_LTO "Enable ThinLTO in Release builds (AppleClang)" ON)

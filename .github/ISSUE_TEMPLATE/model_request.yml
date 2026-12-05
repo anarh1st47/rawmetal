@@ -1,0 +1,28 @@
+name: Architecture / Model Request
+description: Request native Metal / ANE support for a new model architecture
+title: "[Arch]: "
+labels: ["enhancement", "architecture"]
+body:
+  - type: input
+    id: arch
+    attributes:
+      label: Architecture & HuggingFace model ID
+      description: Exact architecture (`model_type` or GGUF `general.architecture`) and link
+      placeholder: "deepseek_v3 / llama4 / glm4_moe — https://huggingface.co/..."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: formats
+    attributes:
+      label: Preferred weight formats
+      options:
+        - label: GGUF (llama.cpp / Unsloth / Ollama)
+        - label: MLX / HuggingFace safetensors (Q4 / Q8)
+        - label: SSD MoE streaming (> RAM size)
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Why this model matters
+      description: Target hardware (e.g. 24 GB / 48 GB / 64 GB / 128 GB Mac) and use case
