@@ -3,6 +3,7 @@
 #include "gguf_loader.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
+#include "safetensors.hpp"
 #include "suffix_cache.hpp"
 
 #include <cstdint>
@@ -63,6 +64,17 @@ private:
         uint32_t cols = 0;
         uint32_t ggml_type = 0;
         uint32_t row_bytes = 0;
+        // Optional MLX Affine quantization (bits = 4 or 8, group_size = 32/64/128, BF16/F16 scales & biases)
+        id scales_buf = nil;
+        uint64_t scales_off = 0;
+        id biases_buf = nil;
+        uint64_t biases_off = 0;
+        uint32_t mlx_bits = 0;      // 0 = GGUF/dense, 4 = MLX Q4_AFFINE, 8 = MLX Q8_AFFINE
+        uint32_t mlx_group = 64;    // 32, 64, or 128
+        uint32_t mlx_sb_f16 = 0;    // 0 = BF16 scales/biases, 1 = FP16 scales/biases
+        uint32_t sb_row_bytes = 0;
+        uint64_t sb_exp_stride = 0;
+        bool is_mlx() const { return mlx_bits == 4u || mlx_bits == 8u; }
     };
 
     struct ShardMap {
@@ -152,6 +164,7 @@ private:
     int rope_dim_swa_ = 256;
     double rope_base_full_ = 1000000.0;
     double rope_base_swa_ = 10000.0;
+    double rope_partial_full_ = 1.0;
     int sliding_window_ = 1024;
     int swa_kv_cap_ = 1040;
     int shared_kv_layers_ = 0;
@@ -160,9 +173,12 @@ private:
     float rms_eps_ = 1e-6f;
     float softcap_ = 30.0f;
     bool is_moe_ = false;
+    bool is_mlx_ = false;
 
     std::vector<ShardMap> shards_;
+    SafetensorsStore st_store_;
     id router_bf16_buf_ = nil;
+    id mlx_f32_norms_buf_ = nil;
 
     TensorRef tok_embd_;
     TensorRef output_norm_;
@@ -238,7 +254,11 @@ private:
     uint64_t ram_snap_tick_ = 0;
 
     // Helpers
-    void build_routers_and_rope(const GgufModelMeta& meta);
+    void load_gguf(const std::string& model_spec, size_t& total_mapped_bytes,
+                   std::string& display_name, std::vector<int>& eos_ids);
+    void load_mlx_safetensors(const std::string& dir, size_t& total_mapped_bytes,
+                              std::string& display_name, std::vector<int>& eos_ids);
+    void build_routers_and_rope();
     void alloc_runtime_buffers();
     void ensure_pf_buffers(int chunk_cap);
     void fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_ple_tok);
@@ -248,6 +268,10 @@ private:
                         id y_buf, uint64_t y_off, int ntok, id xh_ready = nil);
     void encode_ffn_gu1(id enc, const TensorRef& w_gate, const TensorRef& w_up,
                         id x_buf, id out_buf);
+    void encode_mlx_moe_gu(id enc, const LayerWeights& lw, id x_buf, id moe_h_buf,
+                           int ntok, uint32_t max_act, bool prefill_m4);
+    void encode_mlx_moe_dn(id enc, const LayerWeights& lw, id moe_h_buf, id moe_ye_buf,
+                           int ntok, uint32_t max_act, bool prefill_m4);
     void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
                     bool head_last_only, int commit_n, StepStats* stats);
     void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats);

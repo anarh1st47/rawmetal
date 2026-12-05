@@ -1284,3 +1284,452 @@ G4_M4_MOE_INST(q4_k, FNX_Q4_K)
 G4_M4_MOE_INST(q4_0, FNX_Q4_0)
 G4_M4_MOE_INST(bf16, FNX_BF16)
 G4_M4_MOE_INST(f32,  FNX_F32)
+
+// =================================================================================================
+// 5. Gemma 4 MLX Affine Grouped MoE Prefill (Metal 4 matmul2d -> Native M5 Max NAX + Apple7-9 MPP)
+// =================================================================================================
+struct G4M4MlxMoeArgs {
+    ulong w_gu_stride_u32;
+    ulong sb_gu_stride_u16;
+    ulong w_dn_stride_u32;
+    ulong sb_dn_stride_u16;
+    uint w_gu_row_u32;
+    uint sb_gu_row_u16;
+    uint w_dn_row_u32;
+    uint sb_dn_row_u16;
+    uint n_embd;
+    uint n_ff_exp;
+    uint n_tok;
+    uint topk;
+    uint n_expert;
+    uint group_shift;
+    uint sb_is_f16;
+    uint tile_m;
+};
+
+static inline float g4_m4_mlx_sb(ushort raw, uint is_f16) {
+    return is_f16 ? float(as_type<half>(raw)) : as_type<float>(uint(raw) << 16);
+}
+
+template <int BITS>
+static inline void g4_m4_mlx_dec16(device const uint* wr, device const ushort* sr, device const ushort* br,
+                                   uint u16, uint group_shift, uint sb_is_f16, thread half4 (&out)[4]) {
+    const uint g = (u16 << 4) >> group_shift;
+    const half sc = half(g4_m4_mlx_sb(sr[g], sb_is_f16));
+    const half bi = half(g4_m4_mlx_sb(br[g], sb_is_f16));
+    if (BITS == 4) {
+        device const uint* p = wr + u16 * 2u;
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const uint w = p[k];
+            const half2 p0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 p1 = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 p2 = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 p3 = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            out[2 * k + 0] = fma(half4(p0.x, p1.x, p2.x, p3.x), sc, bi);
+            out[2 * k + 1] = fma(half4(p0.y, p1.y, p2.y, p3.y), sc, bi);
+        }
+    } else {
+        device const uint* p = wr + u16 * 4u;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            out[k] = fma(half4(as_type<uchar4>(p[k])), sc, bi);
+        }
+    }
+}
+
+template <int BITS, int NT>
+static inline void g4_m4_mlx_gu_small(device const uint* Wg, device const ushort* Sg, device const ushort* Bg,
+                                      device const uint* Wu, device const ushort* Su, device const ushort* Bu,
+                                      device const half* xh, device float* moe_h,
+                                      device const uint* plan, uint e, uint off0, uint row_base, ushort tid,
+                                      constant G4M4MlxMoeArgs& a) {
+    const uint row = row_base + (uint(tid) >> 2);
+    const uint li  = uint(tid) & 3u;
+    if (row >= a.n_ff_exp) return;
+    const ulong w_off  = ulong(e) * a.w_gu_stride_u32  + ulong(row) * a.w_gu_row_u32;
+    const ulong sb_off = ulong(e) * a.sb_gu_stride_u16 + ulong(row) * a.sb_gu_row_u16;
+    device const uint*   wgr = Wg + w_off;
+    device const ushort* sgr = Sg + sb_off;
+    device const ushort* bgr = Bg + sb_off;
+    device const uint*   wur = Wu + w_off;
+    device const ushort* sur = Su + sb_off;
+    device const ushort* bur = Bu + sb_off;
+
+    uint toks[NT], slts[NT];
+    ulong xoff[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        toks[t] = plan[G4_P_TOK + off0 + uint(t)];
+        slts[t] = plan[G4_P_SLT + off0 + uint(t)];
+        xoff[t] = ulong(toks[t]) * a.n_embd;
+    }
+    float ag[NT], au[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+    const uint U16 = a.n_embd >> 4;
+    for (uint u16 = li; u16 < U16; u16 += 4u) {
+        float4 xv[NT][4];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            device const half4* xp = (device const half4*)(xh + xoff[t] + u16 * 16u);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) xv[t][j] = float4(xp[j]);
+        }
+        half4 w[4];
+        g4_m4_mlx_dec16<BITS>(wgr, sgr, bgr, u16, a.group_shift, a.sb_is_f16, w);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+            ag[t] += dot(float4(w[0]), xv[t][0]) + dot(float4(w[1]), xv[t][1]) +
+                     dot(float4(w[2]), xv[t][2]) + dot(float4(w[3]), xv[t][3]);
+        g4_m4_mlx_dec16<BITS>(wur, sur, bur, u16, a.group_shift, a.sb_is_f16, w);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+            au[t] += dot(float4(w[0]), xv[t][0]) + dot(float4(w[1]), xv[t][1]) +
+                     dot(float4(w[2]), xv[t][2]) + dot(float4(w[3]), xv[t][3]);
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        ag[t] += simd_shuffle_xor(ag[t], 2); ag[t] += simd_shuffle_xor(ag[t], 1);
+        au[t] += simd_shuffle_xor(au[t], 2); au[t] += simd_shuffle_xor(au[t], 1);
+        if (li == 0u) {
+            moe_h[(ulong(toks[t]) * a.topk + slts[t]) * a.n_ff_exp + row] = g4_m4_gelu_tanh(ag[t]) * au[t];
+        }
+    }
+}
+
+template <int BITS>
+kernel void g4_m4_moe_gu_pf_mlx_t(device const uint* Wg      [[buffer(0)]],
+                                  device const ushort* Sg    [[buffer(1)]],
+                                  device const ushort* Bg    [[buffer(2)]],
+                                  device const uint* Wu      [[buffer(3)]],
+                                  device const ushort* Su    [[buffer(4)]],
+                                  device const ushort* Bu    [[buffer(5)]],
+                                  device const half* xh      [[buffer(6)]],
+                                  device float* moe_h        [[buffer(7)]],
+                                  device const uint* plan    [[buffer(8)]],
+                                  constant G4M4MlxMoeArgs& a [[buffer(9)]],
+                                  uint2 tg                   [[threadgroup_position_in_grid]],
+                                  ushort tid                 [[thread_index_in_threadgroup]]) {
+    const uint ai = tg.y;
+    if (ai >= plan[G4_P_NACT]) return;
+    const uint e    = plan[G4_P_EID + ai];
+    const uint off0 = plan[G4_P_OFF + ai];
+    const uint cnt  = plan[G4_P_CNT + ai];
+    const uint row_base = tg.x * 32u;
+    if (row_base >= a.n_ff_exp) return;
+
+    if (cnt == 1u) { g4_m4_mlx_gu_small<BITS, 1>(Wg, Sg, Bg, Wu, Su, Bu, xh, moe_h, plan, e, off0, row_base, tid, a); return; }
+    if (cnt == 2u) { g4_m4_mlx_gu_small<BITS, 2>(Wg, Sg, Bg, Wu, Su, Bu, xh, moe_h, plan, e, off0, row_base, tid, a); return; }
+    if (cnt == 3u) { g4_m4_mlx_gu_small<BITS, 3>(Wg, Sg, Bg, Wu, Su, Bu, xh, moe_h, plan, e, off0, row_base, tid, a); return; }
+
+    threadgroup half sX[64][32];
+    threadgroup half sWg[32][32];
+    threadgroup half sWu[32][32];
+
+    const bool is_up = (tid >= 64u);
+    const uint wt_id = is_up ? (uint(tid) - 64u) : uint(tid);
+    const uint r_loc = wt_id >> 1;
+    const uint h_idx = wt_id & 1u;
+    const uint gr = min(row_base + r_loc, a.n_ff_exp - 1u);
+    const ulong w_off  = ulong(e) * a.w_gu_stride_u32  + ulong(gr) * a.w_gu_row_u32;
+    const ulong sb_off = ulong(e) * a.sb_gu_stride_u16 + ulong(gr) * a.sb_gu_row_u16;
+    device const uint*   wp = (is_up ? Wu : Wg) + w_off;
+    device const ushort* sp = (is_up ? Su : Sg) + sb_off;
+    device const ushort* bp = (is_up ? Bu : Bg) + sb_off;
+    threadgroup half4* dst_w = (threadgroup half4*)(is_up ? &sWu[r_loc][h_idx * 16u] : &sWg[r_loc][h_idx * 16u]);
+
+    // 128 threads load 32 rows x 32 halfs via 16-byte uint4 loads (32 rows x 4 quarters = 128 thr)
+    const uint cc0 = uint(tid) >> 2;
+    const uint j8  = uint(tid) & 3u;
+    threadgroup uint4* dst_x0 = (threadgroup uint4*)(&sX[cc0][j8 * 8u]);
+    threadgroup uint4* dst_x1 = (threadgroup uint4*)(&sX[cc0 + 32u][j8 * 8u]);
+
+    using tX_t = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;
+    using tW_t = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;
+    tX_t tX0(&sX[0][0],  extents<int32_t, 32, 32>());
+    tX_t tX1(&sX[32][0], extents<int32_t, 32, 32>());
+    tW_t tWg(&sWg[0][0], extents<int32_t, 32, 32>());
+    tW_t tWu(&sWu[0][0], extents<int32_t, 32, 32>());
+
+    constexpr auto desc = matmul2d_descriptor(
+        32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    for (uint k_tok = 0u; k_tok < cnt; k_tok += 64u) {
+        const uint rem = min(64u, cnt - k_tok);
+        const bool has_hi = (rem > 32u);
+        const bool ok0 = (cc0 < rem);
+        const bool ok1 = (cc0 + 32u < rem);
+        const ulong x_off0 = ok0 ? (ulong(plan[G4_P_TOK + off0 + k_tok + cc0]) * a.n_embd) : 0ul;
+        const ulong x_off1 = ok1 ? (ulong(plan[G4_P_TOK + off0 + k_tok + cc0 + 32u]) * a.n_embd) : 0ul;
+
+        auto cG0 = op.template get_destination_cooperative_tensor<tX_t, tW_t, float>();
+        auto cU0 = op.template get_destination_cooperative_tensor<tX_t, tW_t, float>();
+        auto cG1 = op.template get_destination_cooperative_tensor<tX_t, tW_t, float>();
+        auto cU1 = op.template get_destination_cooperative_tensor<tX_t, tW_t, float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cG0.get_capacity(); ++i) {
+            if (cG0.is_valid_element(i)) { cG0[i] = 0.0f; cU0[i] = 0.0f; }
+        }
+        if (has_hi) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cG1.get_capacity(); ++i) {
+                if (cG1.is_valid_element(i)) { cG1[i] = 0.0f; cU1[i] = 0.0f; }
+            }
+        }
+
+        for (uint k0 = 0u; k0 < a.n_embd; k0 += 32u) {
+            const uint u16 = (k0 >> 4) + h_idx;
+            half4 wd[4];
+            g4_m4_mlx_dec16<BITS>(wp, sp, bp, u16, a.group_shift, a.sb_is_f16, wd);
+            const uint4 vx0 = ok0 ? *(device const uint4*)(xh + x_off0 + k0 + j8 * 8u) : uint4(0u);
+            const uint4 vx1 = ok1 ? *(device const uint4*)(xh + x_off1 + k0 + j8 * 8u) : uint4(0u);
+
+            if (k_tok > 0u || k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) dst_w[j] = wd[j];
+            *dst_x0 = vx0;
+            if (has_hi) *dst_x1 = vx1;
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            op.run(tX0, tWg, cG0);
+            op.run(tX0, tWu, cU0);
+            if (has_hi) {
+                op.run(tX1, tWg, cG1);
+                op.run(tX1, tWu, cU1);
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cG0.get_capacity(); ++i) {
+            if (cG0.is_valid_element(i)) {
+                auto idx = cG0.get_multidimensional_index(i);
+                const uint r = row_base + uint(idx[0]);
+                const uint t = uint(idx[1]);
+                if (t < rem && r < a.n_ff_exp) {
+                    const uint tok = plan[G4_P_TOK + off0 + k_tok + t];
+                    const uint slt = plan[G4_P_SLT + off0 + k_tok + t];
+                    moe_h[(ulong(tok) * a.topk + slt) * a.n_ff_exp + r] = g4_m4_gelu_tanh(cG0[i]) * cU0[i];
+                }
+            }
+        }
+        if (has_hi) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cG1.get_capacity(); ++i) {
+                if (cG1.is_valid_element(i)) {
+                    auto idx = cG1.get_multidimensional_index(i);
+                    const uint r = row_base + uint(idx[0]);
+                    const uint t = 32u + uint(idx[1]);
+                    if (t < rem && r < a.n_ff_exp) {
+                        const uint tok = plan[G4_P_TOK + off0 + k_tok + t];
+                        const uint slt = plan[G4_P_SLT + off0 + k_tok + t];
+                        moe_h[(ulong(tok) * a.topk + slt) * a.n_ff_exp + r] = g4_m4_gelu_tanh(cG1[i]) * cU1[i];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int BITS, int NT>
+static inline void g4_m4_mlx_dn_small(device const uint* Wd, device const ushort* Sd, device const ushort* Bd,
+                                      device const float* moe_h, device float* moe_ye,
+                                      device const uint* plan, uint e, uint off0, uint row_base, ushort tid,
+                                      constant G4M4MlxMoeArgs& a) {
+    const uint grp = uint(tid) >> 2;
+    const uint li  = uint(tid) & 3u;
+    const uint r0 = row_base + grp * 2u;
+    const uint r1 = r0 + 1u;
+    if (r0 >= a.n_embd) return;
+    const uint r1c = min(r1, a.n_embd - 1u);
+    const ulong ew  = ulong(e) * a.w_dn_stride_u32;
+    const ulong esb = ulong(e) * a.sb_dn_stride_u16;
+    device const uint*   w0 = Wd + ew  + ulong(r0)  * a.w_dn_row_u32;
+    device const ushort* s0 = Sd + esb + ulong(r0)  * a.sb_dn_row_u16;
+    device const ushort* b0 = Bd + esb + ulong(r0)  * a.sb_dn_row_u16;
+    device const uint*   w1 = Wd + ew  + ulong(r1c) * a.w_dn_row_u32;
+    device const ushort* s1 = Sd + esb + ulong(r1c) * a.sb_dn_row_u16;
+    device const ushort* b1 = Bd + esb + ulong(r1c) * a.sb_dn_row_u16;
+
+    uint toks[NT], slts[NT];
+    ulong hoff[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        toks[t] = plan[G4_P_TOK + off0 + uint(t)];
+        slts[t] = plan[G4_P_SLT + off0 + uint(t)];
+        hoff[t] = (ulong(toks[t]) * a.topk + slts[t]) * a.n_ff_exp;
+    }
+    float a0[NT], a1[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    const uint U16 = a.n_ff_exp >> 4;
+    for (uint u16 = li; u16 < U16; u16 += 4u) {
+        float4 xv[NT][4];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            device const float4* xp = (device const float4*)(moe_h + hoff[t] + u16 * 16u);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) xv[t][j] = xp[j];
+        }
+        half4 w[4];
+        g4_m4_mlx_dec16<BITS>(w0, s0, b0, u16, a.group_shift, a.sb_is_f16, w);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+            a0[t] += dot(float4(w[0]), xv[t][0]) + dot(float4(w[1]), xv[t][1]) +
+                     dot(float4(w[2]), xv[t][2]) + dot(float4(w[3]), xv[t][3]);
+        g4_m4_mlx_dec16<BITS>(w1, s1, b1, u16, a.group_shift, a.sb_is_f16, w);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+            a1[t] += dot(float4(w[0]), xv[t][0]) + dot(float4(w[1]), xv[t][1]) +
+                     dot(float4(w[2]), xv[t][2]) + dot(float4(w[3]), xv[t][3]);
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        a0[t] += simd_shuffle_xor(a0[t], 2); a0[t] += simd_shuffle_xor(a0[t], 1);
+        a1[t] += simd_shuffle_xor(a1[t], 2); a1[t] += simd_shuffle_xor(a1[t], 1);
+        if (li == 0u) {
+            const ulong yoff = (ulong(toks[t]) * a.topk + slts[t]) * a.n_embd;
+            moe_ye[yoff + r0] = a0[t];
+            if (r1 < a.n_embd) moe_ye[yoff + r1] = a1[t];
+        }
+    }
+}
+
+template <int BITS>
+kernel void g4_m4_moe_dn_pf_mlx_t(device const uint* Wd      [[buffer(0)]],
+                                  device const ushort* Sd    [[buffer(1)]],
+                                  device const ushort* Bd    [[buffer(2)]],
+                                  device const float* moe_h  [[buffer(3)]],
+                                  device float* moe_ye       [[buffer(4)]],
+                                  device const uint* plan    [[buffer(5)]],
+                                  constant G4M4MlxMoeArgs& a [[buffer(6)]],
+                                  uint2 tg                   [[threadgroup_position_in_grid]],
+                                  ushort tid                 [[thread_index_in_threadgroup]]) {
+    const uint ai = tg.y;
+    if (ai >= plan[G4_P_NACT]) return;
+    const uint e    = plan[G4_P_EID + ai];
+    const uint off0 = plan[G4_P_OFF + ai];
+    const uint cnt  = plan[G4_P_CNT + ai];
+    const uint row_base = tg.x * 64u;
+    if (row_base >= a.n_embd) return;
+
+    if (cnt == 1u) { g4_m4_mlx_dn_small<BITS, 1>(Wd, Sd, Bd, moe_h, moe_ye, plan, e, off0, row_base, tid, a); return; }
+    if (cnt == 2u) { g4_m4_mlx_dn_small<BITS, 2>(Wd, Sd, Bd, moe_h, moe_ye, plan, e, off0, row_base, tid, a); return; }
+
+    threadgroup half sX[64][32];
+    threadgroup half sW[64][32];
+
+    const uint r_loc = uint(tid) >> 1;
+    const uint h_idx = uint(tid) & 1u;
+    const uint gr = min(row_base + r_loc, a.n_embd - 1u);
+    device const uint*   dp = Wd + ulong(e) * a.w_dn_stride_u32  + ulong(gr) * a.w_dn_row_u32;
+    device const ushort* sp = Sd + ulong(e) * a.sb_dn_stride_u16 + ulong(gr) * a.sb_dn_row_u16;
+    device const ushort* bp = Bd + ulong(e) * a.sb_dn_stride_u16 + ulong(gr) * a.sb_dn_row_u16;
+    threadgroup half4* dst_w = (threadgroup half4*)(&sW[r_loc][h_idx * 16u]);
+
+    const uint cc0 = uint(tid) >> 2;
+    const uint j8  = uint(tid) & 3u;
+    threadgroup half4* dst_x0 = (threadgroup half4*)(&sX[cc0][j8 * 8u]);
+    threadgroup half4* dst_x1 = (threadgroup half4*)(&sX[cc0 + 32u][j8 * 8u]);
+
+    using tX_t = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;
+    using tW_t = tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>;
+    tX_t tX0(&sX[0][0],  extents<int32_t, 32, 32>());
+    tX_t tX1(&sX[32][0], extents<int32_t, 32, 32>());
+    tW_t tW(&sW[0][0],   extents<int32_t, 32, 64>());
+
+    constexpr auto desc = matmul2d_descriptor(
+        32, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    for (uint k_tok = 0u; k_tok < cnt; k_tok += 64u) {
+        const uint rem = min(64u, cnt - k_tok);
+        const bool has_hi = (rem > 32u);
+        const bool ok0 = (cc0 < rem);
+        const bool ok1 = (cc0 + 32u < rem);
+        const ulong x_off0 = ok0 ? ((ulong(plan[G4_P_TOK + off0 + k_tok + cc0]) * a.topk + plan[G4_P_SLT + off0 + k_tok + cc0]) * a.n_ff_exp) : 0ul;
+        const ulong x_off1 = ok1 ? ((ulong(plan[G4_P_TOK + off0 + k_tok + cc0 + 32u]) * a.topk + plan[G4_P_SLT + off0 + k_tok + cc0 + 32u]) * a.n_ff_exp) : 0ul;
+
+        auto cT0 = op.template get_destination_cooperative_tensor<tX_t, tW_t, float>();
+        auto cT1 = op.template get_destination_cooperative_tensor<tX_t, tW_t, float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT0.get_capacity(); ++i) {
+            if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+        }
+        if (has_hi) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT1.get_capacity(); ++i) {
+                if (cT1.is_valid_element(i)) cT1[i] = 0.0f;
+            }
+        }
+
+        for (uint k0 = 0u; k0 < a.n_ff_exp; k0 += 32u) {
+            const uint u16 = (k0 >> 4) + h_idx;
+            half4 wd[4];
+            g4_m4_mlx_dec16<BITS>(dp, sp, bp, u16, a.group_shift, a.sb_is_f16, wd);
+            half4 vx0_a = half4(0.0h), vx0_b = half4(0.0h);
+            if (ok0) {
+                device const float4* xp0 = (device const float4*)(moe_h + x_off0 + k0 + j8 * 8u);
+                vx0_a = half4(clamp(xp0[0], -65500.0f, 65500.0f));
+                vx0_b = half4(clamp(xp0[1], -65500.0f, 65500.0f));
+            }
+            half4 vx1_a = half4(0.0h), vx1_b = half4(0.0h);
+            if (ok1) {
+                device const float4* xp1 = (device const float4*)(moe_h + x_off1 + k0 + j8 * 8u);
+                vx1_a = half4(clamp(xp1[0], -65500.0f, 65500.0f));
+                vx1_b = half4(clamp(xp1[1], -65500.0f, 65500.0f));
+            }
+
+            if (k_tok > 0u || k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) dst_w[j] = wd[j];
+            dst_x0[0] = vx0_a; dst_x0[1] = vx0_b;
+            if (has_hi) { dst_x1[0] = vx1_a; dst_x1[1] = vx1_b; }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            op.run(tX0, tW, cT0);
+            if (has_hi) op.run(tX1, tW, cT1);
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT0.get_capacity(); ++i) {
+            if (cT0.is_valid_element(i)) {
+                auto idx = cT0.get_multidimensional_index(i);
+                const uint r = row_base + uint(idx[0]);
+                const uint t = uint(idx[1]);
+                if (t < rem && r < a.n_embd) {
+                    const uint tok = plan[G4_P_TOK + off0 + k_tok + t];
+                    const uint slt = plan[G4_P_SLT + off0 + k_tok + t];
+                    moe_ye[(ulong(tok) * a.topk + slt) * a.n_embd + r] = cT0[i];
+                }
+            }
+        }
+        if (has_hi) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cT1.get_capacity(); ++i) {
+                if (cT1.is_valid_element(i)) {
+                    auto idx = cT1.get_multidimensional_index(i);
+                    const uint r = row_base + uint(idx[0]);
+                    const uint t = 32u + uint(idx[1]);
+                    if (t < rem && r < a.n_embd) {
+                        const uint tok = plan[G4_P_TOK + off0 + k_tok + t];
+                        const uint slt = plan[G4_P_SLT + off0 + k_tok + t];
+                        moe_ye[(ulong(tok) * a.topk + slt) * a.n_embd + r] = cT1[i];
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define G4_M4_MLX_MOE_INST(NAME, BITS) \
+    template [[host_name("g4_m4_moe_gu_pf_mlx_" #NAME)]] kernel decltype(g4_m4_moe_gu_pf_mlx_t<BITS>) g4_m4_moe_gu_pf_mlx_t<BITS>; \
+    template [[host_name("g4_m4_moe_dn_pf_mlx_" #NAME)]] kernel decltype(g4_m4_moe_dn_pf_mlx_t<BITS>) g4_m4_moe_dn_pf_mlx_t<BITS>;
+
+G4_M4_MLX_MOE_INST(q4, 4)
+G4_M4_MLX_MOE_INST(q8, 8)

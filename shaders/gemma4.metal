@@ -3541,3 +3541,574 @@ G4_SG_MOE_INST(q4_k, G4_Q4_K)
 G4_SG_MOE_INST(q4_0, G4_Q4_0)
 G4_SG_MOE_INST(bf16, G4_BF16)
 G4_SG_MOE_INST(f32,  G4_F32)
+
+// =================================================================================================
+// 10. Gemma 4 MLX Affine Quantization Kernels (Q4_AFFINE & Q8_AFFINE, group_size 32/64/128, BF16/F16)
+//     Zero-copy mmap directly from HF/MLX safetensors (weight U32 + scales/biases BF16 or F16).
+//     Uses 4-byte-safe scalar uint loads (compiles to coalesced 128-bit loads on Apple Silicon)
+//     and exact 0x64006400u zero-cast FP16 nibble unpacking for Q4.
+// =================================================================================================
+struct G4MlxArgs {
+    uint n_in;          // K (multiple of 32)
+    uint n_out;         // N
+    uint w_row_u32;     // uint32s per row in W (K/8 for Q4, K/4 for Q8)
+    uint sb_row_u16;    // uint16s per row in S/B (K >> group_shift)
+    uint n_tok;         // M (1..8)
+    uint group_shift;   // 5 (g=32), 6 (g=64), 7 (g=128)
+    uint sb_is_f16;     // 0 = BF16, 1 = FP16
+    uint pad;
+};
+
+struct G4MlxMoeArgs {
+    ulong w_gu_stride_u32;   // uint32s per expert in gate & up
+    ulong sb_gu_stride_u16;  // uint16s per expert in gate & up S/B
+    ulong w_dn_stride_u32;   // uint32s per expert in down
+    ulong sb_dn_stride_u16;  // uint16s per expert in down S/B
+    uint w_gu_row_u32;
+    uint sb_gu_row_u16;
+    uint w_dn_row_u32;
+    uint sb_dn_row_u16;
+    uint n_embd;
+    uint n_ff_exp;
+    uint n_tok;
+    uint topk;
+    uint n_expert;
+    uint group_shift;
+    uint sb_is_f16;
+    uint tile_m;
+};
+
+static inline float g4_mlx_sb(ushort raw, uint is_f16) {
+    return is_f16 ? float(as_type<half>(raw)) : as_type<float>(uint(raw) << 16);
+}
+
+static inline void g4_mlx_unpack8_q4(uint w, thread float4& qlo, thread float4& qhi) {
+    const half2 p0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p1 = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p2 = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    const half2 p3 = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+    qlo = float4(p0.x, p1.x, p2.x, p3.x);
+    qhi = float4(p0.y, p1.y, p2.y, p3.y);
+}
+
+template <int BITS>
+static inline void g4_mlx_dot32_x(device const uint* wp, uint c32,
+                                  ushort sc_raw, ushort bi_raw, uint sb_is_f16,
+                                  thread const float4 (&xv)[8], float sx, thread float& acc) {
+    const float sc = g4_mlx_sb(sc_raw, sb_is_f16);
+    const float bi = g4_mlx_sb(bi_raw, sb_is_f16);
+    float qx = 0.0f;
+    if (BITS == 4) {
+        device const uint* p = wp + c32 * 4u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float4 qlo, qhi;
+            g4_mlx_unpack8_q4(p[j], qlo, qhi);
+            qx += dot(qlo, xv[2 * j]) + dot(qhi, xv[2 * j + 1]);
+        }
+    } else {
+        device const uint* p = wp + c32 * 8u;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            qx += dot(float4(as_type<uchar4>(p[j])), xv[j]);
+        }
+    }
+    acc = fma(sc, qx, fma(bi, sx, acc));
+}
+
+template <int BITS>
+static inline void g4_mlx_dot32(device const uint* wp, uint c32,
+                                ushort sc_raw, ushort bi_raw, uint sb_is_f16,
+                                device const float* x, uint k0, thread float& acc) {
+    device const float4* xp = (device const float4*)(x + k0);
+    float4 xv[8];
+    float sx = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        xv[j] = xp[j];
+        sx += (xv[j].x + xv[j].y) + (xv[j].z + xv[j].w);
+    }
+    g4_mlx_dot32_x<BITS>(wp, c32, sc_raw, bi_raw, sb_is_f16, xv, sx, acc);
+}
+
+// M=1 Dense MLX GEMV: 32 rows/TG, 256 threads (4 rows/SG, 8 lanes/row, coalesced 32-elem chunks)
+template <int BITS>
+kernel void g4_mlx_gemv1_t(device const uint* W      [[buffer(0)]],
+                           device const ushort* S    [[buffer(1)]],
+                           device const ushort* B    [[buffer(2)]],
+                           device const float* x     [[buffer(3)]],
+                           device float* y           [[buffer(4)]],
+                           constant G4MlxArgs& a     [[buffer(5)]],
+                           uint tg                   [[threadgroup_position_in_grid]],
+                           ushort sg                 [[simdgroup_index_in_threadgroup]],
+                           ushort lane               [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 32u + uint(sg) * 4u + (uint(lane) >> 3);
+    const uint rl  = uint(lane) & 7u;
+    if (row >= a.n_out) return;
+    device const uint*   wr = W + ulong(row) * a.w_row_u32;
+    device const ushort* sr = S + ulong(row) * a.sb_row_u16;
+    device const ushort* br = B + ulong(row) * a.sb_row_u16;
+    const uint nc32 = a.n_in >> 5;
+    float acc = 0.0f;
+    for (uint c32 = rl; c32 < nc32; c32 += 8u) {
+        const uint g = (c32 << 5) >> a.group_shift;
+        g4_mlx_dot32<BITS>(wr, c32, sr[g], br[g], a.sb_is_f16, x, c32 << 5, acc);
+    }
+    acc = g4_lane_sum<8>(acc);
+    if (rl == 0u) y[row] = acc;
+}
+
+// M=1 Medium-N Dense MLX GEMV (N <= 8192: Q/K/V/O/FFN_DN): 8 rows/TG, 128 threads (2 rows/SG, 16 lanes/row)
+// Eliminates 40-core M5 Max wave tails (2816 -> 352 TGs instead of 88 TGs, 1024 -> 128 TGs instead of 32).
+template <int BITS>
+kernel void g4_mlx_gemv1_s_t(device const uint* W      [[buffer(0)]],
+                             device const ushort* S    [[buffer(1)]],
+                             device const ushort* B    [[buffer(2)]],
+                             device const float* x     [[buffer(3)]],
+                             device float* y           [[buffer(4)]],
+                             constant G4MlxArgs& a     [[buffer(5)]],
+                             uint tg                   [[threadgroup_position_in_grid]],
+                             ushort sg                 [[simdgroup_index_in_threadgroup]],
+                             ushort lane               [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 8u + uint(sg) * 2u + (uint(lane) >> 4);
+    const uint rl  = uint(lane) & 15u;
+    if (row >= a.n_out) return;
+    device const uint*   wr = W + ulong(row) * a.w_row_u32;
+    device const ushort* sr = S + ulong(row) * a.sb_row_u16;
+    device const ushort* br = B + ulong(row) * a.sb_row_u16;
+    const uint nc32 = a.n_in >> 5;
+    float acc = 0.0f;
+    for (uint c32 = rl; c32 < nc32; c32 += 16u) {
+        const uint g = (c32 << 5) >> a.group_shift;
+        g4_mlx_dot32<BITS>(wr, c32, sr[g], br[g], a.sb_is_f16, x, c32 << 5, acc);
+    }
+    acc = g4_lane_sum<16>(acc);
+    if (rl == 0u) y[row] = acc;
+}
+
+// M=1 Small-N Dense MLX GEMV (router N<=512): 4 rows/TG, 128 threads (1 row/SG, 32 lanes/row)
+template <int BITS>
+kernel void g4_mlx_gemv1_nr1_t(device const uint* W    [[buffer(0)]],
+                               device const ushort* S  [[buffer(1)]],
+                               device const ushort* B  [[buffer(2)]],
+                               device const float* x   [[buffer(3)]],
+                               device float* y         [[buffer(4)]],
+                               constant G4MlxArgs& a   [[buffer(5)]],
+                               uint tg                 [[threadgroup_position_in_grid]],
+                               ushort sg               [[simdgroup_index_in_threadgroup]],
+                               ushort lane             [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 4u + uint(sg);
+    if (row >= a.n_out) return;
+    device const uint*   wr = W + ulong(row) * a.w_row_u32;
+    device const ushort* sr = S + ulong(row) * a.sb_row_u16;
+    device const ushort* br = B + ulong(row) * a.sb_row_u16;
+    const uint nc32 = a.n_in >> 5;
+    float acc = 0.0f;
+    for (uint c32 = uint(lane); c32 < nc32; c32 += 32u) {
+        const uint g = (c32 << 5) >> a.group_shift;
+        g4_mlx_dot32<BITS>(wr, c32, sr[g], br[g], a.sb_is_f16, x, c32 << 5, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// M=2..8 Batched Dense MLX GEMV (PLD verify & NO_PF): 16 rows/TG, 256 threads (16 lanes/row, zero barrier!)
+template <int BITS>
+kernel void g4_mlx_gemv_batched_t(device const uint* W    [[buffer(0)]],
+                                  device const ushort* S  [[buffer(1)]],
+                                  device const ushort* B  [[buffer(2)]],
+                                  device const float* x   [[buffer(3)]],
+                                  device float* y         [[buffer(4)]],
+                                  constant G4MlxArgs& a   [[buffer(5)]],
+                                  uint tg                 [[threadgroup_position_in_grid]],
+                                  ushort sg               [[simdgroup_index_in_threadgroup]],
+                                  ushort lane             [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 16u + uint(sg) * 2u + (uint(lane) >> 4);
+    const uint rl  = uint(lane) & 15u;
+    if (row >= a.n_out) return;
+    device const uint*   wr = W + ulong(row) * a.w_row_u32;
+    device const ushort* sr = S + ulong(row) * a.sb_row_u16;
+    device const ushort* br = B + ulong(row) * a.sb_row_u16;
+    const uint nc32 = a.n_in >> 5;
+    const uint M = a.n_tok;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+
+    for (uint c32 = rl; c32 < nc32; c32 += 16u) {
+        const uint k0 = c32 << 5;
+        const uint g  = k0 >> a.group_shift;
+        const float sc = g4_mlx_sb(sr[g], a.sb_is_f16);
+        const float bi = g4_mlx_sb(br[g], a.sb_is_f16);
+        float4 wv[8];
+        if (BITS == 4) {
+            device const uint* p = wr + c32 * 4u;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) g4_mlx_unpack8_q4(p[j], wv[2 * j], wv[2 * j + 1]);
+        } else {
+            device const uint* p = wr + c32 * 8u;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = float4(as_type<uchar4>(p[j]));
+        }
+        for (uint t = 0u; t < M; ++t) {
+            device const float4* xp = (device const float4*)(x + ulong(t) * a.n_in + k0);
+            float qx = 0.0f, sx = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float4 xv = xp[j];
+                qx += dot(wv[j], xv);
+                sx += (xv.x + xv.y) + (xv.z + xv.w);
+            }
+            acc[t] = fma(sc, qx, fma(bi, sx, acc[t]));
+        }
+    }
+    for (uint t = 0u; t < M; ++t) {
+        acc[t] = g4_lane_sum<16>(acc[t]);
+        if (rl == 0u) y[ulong(t) * a.n_out + row] = acc[t];
+    }
+}
+
+// M=1 Fused MLX Gate + Up + GEGLU: 16 rows/TG, 256 threads (single x read!)
+template <int BITS>
+kernel void g4_mlx_ffn_gu1_t(device const uint* Wg    [[buffer(0)]],
+                             device const ushort* Sg  [[buffer(1)]],
+                             device const ushort* Bg  [[buffer(2)]],
+                             device const uint* Wu    [[buffer(3)]],
+                             device const ushort* Su  [[buffer(4)]],
+                             device const ushort* Bu  [[buffer(5)]],
+                             device const float* x    [[buffer(6)]],
+                             device float* out        [[buffer(7)]],
+                             constant G4MlxArgs& a    [[buffer(8)]],
+                             uint tg                  [[threadgroup_position_in_grid]],
+                             ushort sg                [[simdgroup_index_in_threadgroup]],
+                             ushort lane              [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 16u + uint(sg) * 2u + (uint(lane) >> 4);
+    const uint rl  = uint(lane) & 15u;
+    if (row >= a.n_out) return;
+    device const uint*   wgr = Wg + ulong(row) * a.w_row_u32;
+    device const ushort* sgr = Sg + ulong(row) * a.sb_row_u16;
+    device const ushort* bgr = Bg + ulong(row) * a.sb_row_u16;
+    device const uint*   wur = Wu + ulong(row) * a.w_row_u32;
+    device const ushort* sur = Su + ulong(row) * a.sb_row_u16;
+    device const ushort* bur = Bu + ulong(row) * a.sb_row_u16;
+    const uint nc32 = a.n_in >> 5;
+    float ag = 0.0f, au = 0.0f;
+    for (uint c32 = rl; c32 < nc32; c32 += 16u) {
+        const uint k0 = c32 << 5;
+        const uint g  = k0 >> a.group_shift;
+        device const float4* xp = (device const float4*)(x + k0);
+        float4 xv[8];
+        float sx = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            xv[j] = xp[j];
+            sx += (xv[j].x + xv[j].y) + (xv[j].z + xv[j].w);
+        }
+        g4_mlx_dot32_x<BITS>(wgr, c32, sgr[g], bgr[g], a.sb_is_f16, xv, sx, ag);
+        g4_mlx_dot32_x<BITS>(wur, c32, sur[g], bur[g], a.sb_is_f16, xv, sx, au);
+    }
+    ag = g4_lane_sum<16>(ag);
+    au = g4_lane_sum<16>(au);
+    if (rl == 0u) out[row] = g4_gelu_tanh(ag) * au;
+}
+
+// M=1 Fused MoE MLX Gate + Up + GEGLU (16 rows/TG, 256 threads)
+template <int BITS>
+kernel void g4_mlx_moe_gu1_t(device const uint* Wg      [[buffer(0)]],
+                             device const ushort* Sg    [[buffer(1)]],
+                             device const ushort* Bg    [[buffer(2)]],
+                             device const uint* Wu      [[buffer(3)]],
+                             device const ushort* Su    [[buffer(4)]],
+                             device const ushort* Bu    [[buffer(5)]],
+                             device const float* x      [[buffer(6)]],
+                             device float* moe_h        [[buffer(7)]],
+                             device const uint* plan    [[buffer(8)]],
+                             constant G4MlxMoeArgs& a   [[buffer(9)]],
+                             uint2 tg                   [[threadgroup_position_in_grid]],
+                             ushort sg                  [[simdgroup_index_in_threadgroup]],
+                             ushort lane                [[thread_index_in_simdgroup]]) {
+    const uint ai = tg.y;
+    if (ai >= plan[G4_P_NACT]) return;
+    const uint e    = plan[G4_P_EID + ai];
+    const uint off0 = plan[G4_P_OFF + ai];
+    const uint slt  = plan[G4_P_SLT + off0];
+    const uint row  = tg.x * 16u + uint(sg) * 2u + (uint(lane) >> 4);
+    const uint rl   = uint(lane) & 15u;
+    if (row >= a.n_ff_exp) return;
+
+    const ulong w_off  = ulong(e) * a.w_gu_stride_u32  + ulong(row) * a.w_gu_row_u32;
+    const ulong sb_off = ulong(e) * a.sb_gu_stride_u16 + ulong(row) * a.sb_gu_row_u16;
+    device const uint*   wgr = Wg + w_off;
+    device const ushort* sgr = Sg + sb_off;
+    device const ushort* bgr = Bg + sb_off;
+    device const uint*   wur = Wu + w_off;
+    device const ushort* sur = Su + sb_off;
+    device const ushort* bur = Bu + sb_off;
+    const uint nc32 = a.n_embd >> 5;
+    float ag = 0.0f, au = 0.0f;
+    for (uint c32 = rl; c32 < nc32; c32 += 16u) {
+        const uint k0 = c32 << 5;
+        const uint g  = k0 >> a.group_shift;
+        device const float4* xp = (device const float4*)(x + k0);
+        float4 xv[8];
+        float sx = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            xv[j] = xp[j];
+            sx += (xv[j].x + xv[j].y) + (xv[j].z + xv[j].w);
+        }
+        g4_mlx_dot32_x<BITS>(wgr, c32, sgr[g], bgr[g], a.sb_is_f16, xv, sx, ag);
+        g4_mlx_dot32_x<BITS>(wur, c32, sur[g], bur[g], a.sb_is_f16, xv, sx, au);
+    }
+    ag = g4_lane_sum<16>(ag);
+    au = g4_lane_sum<16>(au);
+    if (rl == 0u) moe_h[ulong(slt) * a.n_ff_exp + row] = g4_gelu_tanh(ag) * au;
+}
+
+// M=2..8 Batched MoE MLX Gate + Up + GEGLU (16 rows/TG, 256 threads)
+template <int BITS>
+kernel void g4_mlx_moe_gu_t(device const uint* Wg      [[buffer(0)]],
+                            device const ushort* Sg    [[buffer(1)]],
+                            device const ushort* Bg    [[buffer(2)]],
+                            device const uint* Wu      [[buffer(3)]],
+                            device const ushort* Su    [[buffer(4)]],
+                            device const ushort* Bu    [[buffer(5)]],
+                            device const float* x      [[buffer(6)]],
+                            device float* moe_h        [[buffer(7)]],
+                            device const uint* plan    [[buffer(8)]],
+                            constant G4MlxMoeArgs& a   [[buffer(9)]],
+                            uint2 tg                   [[threadgroup_position_in_grid]],
+                            ushort sg                  [[simdgroup_index_in_threadgroup]],
+                            ushort lane                [[thread_index_in_simdgroup]]) {
+    const uint ai = tg.y;
+    if (ai >= plan[G4_P_NACT]) return;
+    const uint e    = plan[G4_P_EID + ai];
+    const uint off0 = plan[G4_P_OFF + ai];
+    const uint cnt  = plan[G4_P_CNT + ai];
+    const uint row  = tg.x * 16u + uint(sg) * 2u + (uint(lane) >> 4);
+    const uint rl   = uint(lane) & 15u;
+    if (row >= a.n_ff_exp) return;
+
+    const ulong w_off  = ulong(e) * a.w_gu_stride_u32  + ulong(row) * a.w_gu_row_u32;
+    const ulong sb_off = ulong(e) * a.sb_gu_stride_u16 + ulong(row) * a.sb_gu_row_u16;
+    device const uint*   wgr = Wg + w_off;
+    device const ushort* sgr = Sg + sb_off;
+    device const ushort* bgr = Bg + sb_off;
+    device const uint*   wur = Wu + w_off;
+    device const ushort* sur = Su + sb_off;
+    device const ushort* bur = Bu + sb_off;
+    const uint nc32 = a.n_embd >> 5;
+
+    for (uint b0 = 0u; b0 < cnt; b0 += 8u) {
+        const uint nb = min(8u, cnt - b0);
+        uint toks[8], slts[8];
+        float ag[8], au[8];
+        for (uint i = 0u; i < nb; ++i) {
+            toks[i] = plan[G4_P_TOK + off0 + b0 + i];
+            slts[i] = plan[G4_P_SLT + off0 + b0 + i];
+            ag[i] = 0.0f; au[i] = 0.0f;
+        }
+        for (uint c32 = rl; c32 < nc32; c32 += 16u) {
+            const uint k0 = c32 << 5;
+            const uint g  = k0 >> a.group_shift;
+            const float gsc = g4_mlx_sb(sgr[g], a.sb_is_f16), gbi = g4_mlx_sb(bgr[g], a.sb_is_f16);
+            const float usc = g4_mlx_sb(sur[g], a.sb_is_f16), ubi = g4_mlx_sb(bur[g], a.sb_is_f16);
+            float4 gw[8], uw[8];
+            if (BITS == 4) {
+                device const uint* gp = wgr + c32 * 4u;
+                device const uint* up = wur + c32 * 4u;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    g4_mlx_unpack8_q4(gp[j], gw[2 * j], gw[2 * j + 1]);
+                    g4_mlx_unpack8_q4(up[j], uw[2 * j], uw[2 * j + 1]);
+                }
+            } else {
+                device const uint* gp = wgr + c32 * 8u;
+                device const uint* up = wur + c32 * 8u;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    gw[j] = float4(as_type<uchar4>(gp[j]));
+                    uw[j] = float4(as_type<uchar4>(up[j]));
+                }
+            }
+            for (uint i = 0u; i < nb; ++i) {
+                device const float4* xp = (device const float4*)(x + ulong(toks[i]) * a.n_embd + k0);
+                float qg = 0.0f, qu = 0.0f, sx = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float4 xv = xp[j];
+                    qg += dot(gw[j], xv);
+                    qu += dot(uw[j], xv);
+                    sx += (xv.x + xv.y) + (xv.z + xv.w);
+                }
+                ag[i] = fma(gsc, qg, fma(gbi, sx, ag[i]));
+                au[i] = fma(usc, qu, fma(ubi, sx, au[i]));
+            }
+        }
+        for (uint i = 0u; i < nb; ++i) {
+            ag[i] = g4_lane_sum<16>(ag[i]);
+            au[i] = g4_lane_sum<16>(au[i]);
+            if (rl == 0u) {
+                moe_h[(ulong(toks[i]) * a.topk + slts[i]) * a.n_ff_exp + row] = g4_gelu_tanh(ag[i]) * au[i];
+            }
+        }
+    }
+}
+
+// M=1 MoE MLX Down (32 rows/TG, 256 threads, 8 lanes/row)
+template <int BITS>
+kernel void g4_mlx_moe_dn1_t(device const uint* Wd      [[buffer(0)]],
+                             device const ushort* Sd    [[buffer(1)]],
+                             device const ushort* Bd    [[buffer(2)]],
+                             device const float* moe_h  [[buffer(3)]],
+                             device float* moe_ye       [[buffer(4)]],
+                             device const uint* plan    [[buffer(5)]],
+                             constant G4MlxMoeArgs& a   [[buffer(6)]],
+                             uint2 tg                   [[threadgroup_position_in_grid]],
+                             ushort sg                  [[simdgroup_index_in_threadgroup]],
+                             ushort lane                [[thread_index_in_simdgroup]]) {
+    const uint ai = tg.y;
+    if (ai >= plan[G4_P_NACT]) return;
+    const uint e    = plan[G4_P_EID + ai];
+    const uint off0 = plan[G4_P_OFF + ai];
+    const uint slt  = plan[G4_P_SLT + off0];
+    const uint row  = tg.x * 32u + uint(sg) * 4u + (uint(lane) >> 3);
+    const uint rl   = uint(lane) & 7u;
+    if (row >= a.n_embd) return;
+
+    device const uint*   wr = Wd + ulong(e) * a.w_dn_stride_u32  + ulong(row) * a.w_dn_row_u32;
+    device const ushort* sr = Sd + ulong(e) * a.sb_dn_stride_u16 + ulong(row) * a.sb_dn_row_u16;
+    device const ushort* br = Bd + ulong(e) * a.sb_dn_stride_u16 + ulong(row) * a.sb_dn_row_u16;
+    device const float*  xh = moe_h + ulong(slt) * a.n_ff_exp;
+    const uint nc32 = a.n_ff_exp >> 5;
+    float acc = 0.0f;
+    for (uint c32 = rl; c32 < nc32; c32 += 8u) {
+        const uint g = (c32 << 5) >> a.group_shift;
+        g4_mlx_dot32<BITS>(wr, c32, sr[g], br[g], a.sb_is_f16, xh, c32 << 5, acc);
+    }
+    acc = g4_lane_sum<8>(acc);
+    if (rl == 0u) moe_ye[ulong(slt) * a.n_embd + row] = acc;
+}
+
+// M=2..8 Batched MoE MLX Down (32 rows/TG, 256 threads, 8 lanes/row)
+template <int BITS>
+kernel void g4_mlx_moe_dn_t(device const uint* Wd      [[buffer(0)]],
+                            device const ushort* Sd    [[buffer(1)]],
+                            device const ushort* Bd    [[buffer(2)]],
+                            device const float* moe_h  [[buffer(3)]],
+                            device float* moe_ye       [[buffer(4)]],
+                            device const uint* plan    [[buffer(5)]],
+                            constant G4MlxMoeArgs& a   [[buffer(6)]],
+                            uint2 tg                   [[threadgroup_position_in_grid]],
+                            ushort sg                  [[simdgroup_index_in_threadgroup]],
+                            ushort lane                [[thread_index_in_simdgroup]]) {
+    const uint ai = tg.y;
+    if (ai >= plan[G4_P_NACT]) return;
+    const uint e    = plan[G4_P_EID + ai];
+    const uint off0 = plan[G4_P_OFF + ai];
+    const uint cnt  = plan[G4_P_CNT + ai];
+    const uint row  = tg.x * 32u + uint(sg) * 4u + (uint(lane) >> 3);
+    const uint rl   = uint(lane) & 7u;
+    if (row >= a.n_embd) return;
+
+    device const uint*   wr = Wd + ulong(e) * a.w_dn_stride_u32  + ulong(row) * a.w_dn_row_u32;
+    device const ushort* sr = Sd + ulong(e) * a.sb_dn_stride_u16 + ulong(row) * a.sb_dn_row_u16;
+    device const ushort* br = Bd + ulong(e) * a.sb_dn_stride_u16 + ulong(row) * a.sb_dn_row_u16;
+    const uint nc32 = a.n_ff_exp >> 5;
+
+    for (uint b0 = 0u; b0 < cnt; b0 += 8u) {
+        const uint nb = min(8u, cnt - b0);
+        uint toks[8], slts[8];
+        float acc[8];
+        for (uint i = 0u; i < nb; ++i) {
+            toks[i] = plan[G4_P_TOK + off0 + b0 + i];
+            slts[i] = plan[G4_P_SLT + off0 + b0 + i];
+            acc[i] = 0.0f;
+        }
+        for (uint c32 = rl; c32 < nc32; c32 += 8u) {
+            const uint k0 = c32 << 5;
+            const uint g  = k0 >> a.group_shift;
+            const float sc = g4_mlx_sb(sr[g], a.sb_is_f16);
+            const float bi = g4_mlx_sb(br[g], a.sb_is_f16);
+            float4 wv[8];
+            if (BITS == 4) {
+                device const uint* p = wr + c32 * 4u;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) g4_mlx_unpack8_q4(p[j], wv[2 * j], wv[2 * j + 1]);
+            } else {
+                device const uint* p = wr + c32 * 8u;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) wv[j] = float4(as_type<uchar4>(p[j]));
+            }
+            for (uint i = 0u; i < nb; ++i) {
+                device const float4* xp = (device const float4*)(moe_h + (ulong(toks[i]) * a.topk + slts[i]) * a.n_ff_exp + k0);
+                float qx = 0.0f, sx = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float4 xv = xp[j];
+                    qx += dot(wv[j], xv);
+                    sx += (xv.x + xv.y) + (xv.z + xv.w);
+                }
+                acc[i] = fma(sc, qx, fma(bi, sx, acc[i]));
+            }
+        }
+        for (uint i = 0u; i < nb; ++i) {
+            acc[i] = g4_lane_sum<8>(acc[i]);
+            if (rl == 0u) moe_ye[(ulong(toks[i]) * a.topk + slts[i]) * a.n_embd + row] = acc[i];
+        }
+    }
+}
+
+// Flat coalesced MLX Affine -> FP16 dequant (1 thread = 16 elements, feeds Metal 4 NAX/MPP fnx_mpp_*)
+template <int BITS>
+kernel void g4_mlx_dq_f16_t(device const uint* W      [[buffer(0)]],
+                            device const ushort* S    [[buffer(1)]],
+                            device const ushort* B    [[buffer(2)]],
+                            device half* out          [[buffer(3)]],
+                            constant G4MlxArgs& a     [[buffer(4)]],
+                            uint gid                  [[thread_position_in_grid]]) {
+    const uint u16_per_row = a.n_in >> 4;
+    const uint tot_u16 = a.n_out * u16_per_row;
+    if (gid >= tot_u16) return;
+    const uint row   = gid / u16_per_row;
+    const uint col16 = gid - row * u16_per_row;
+    const uint g     = (col16 << 4) >> a.group_shift;
+    const half sc    = half(g4_mlx_sb(S[ulong(row) * a.sb_row_u16 + g], a.sb_is_f16));
+    const half bi    = half(g4_mlx_sb(B[ulong(row) * a.sb_row_u16 + g], a.sb_is_f16));
+    device half4* dst = (device half4*)(out + ulong(gid) * 16ul);
+
+    if (BITS == 4) {
+        device const uint* p = W + ulong(row) * a.w_row_u32 + col16 * 2u;
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const uint w = p[k];
+            const half2 p0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 p1 = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 p2 = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            const half2 p3 = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
+            dst[2 * k + 0] = fma(half4(p0.x, p1.x, p2.x, p3.x), sc, bi);
+            dst[2 * k + 1] = fma(half4(p0.y, p1.y, p2.y, p3.y), sc, bi);
+        }
+    } else {
+        device const uint* p = W + ulong(row) * a.w_row_u32 + col16 * 4u;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            dst[k] = fma(half4(as_type<uchar4>(p[k])), sc, bi);
+        }
+    }
+}
+
+#define G4_MLX_INST(NAME, BITS) \
+    template [[host_name("g4_mlx_gemv1_" #NAME)]]     kernel decltype(g4_mlx_gemv1_t<BITS>)        g4_mlx_gemv1_t<BITS>; \
+    template [[host_name("g4_mlx_gemv1_s_" #NAME)]]   kernel decltype(g4_mlx_gemv1_s_t<BITS>)      g4_mlx_gemv1_s_t<BITS>; \
+    template [[host_name("g4_mlx_gemv1_nr1_" #NAME)]] kernel decltype(g4_mlx_gemv1_nr1_t<BITS>)    g4_mlx_gemv1_nr1_t<BITS>; \
+    template [[host_name("g4_mlx_gemv_" #NAME)]]      kernel decltype(g4_mlx_gemv_batched_t<BITS>) g4_mlx_gemv_batched_t<BITS>; \
+    template [[host_name("g4_mlx_ffn_gu1_" #NAME)]]   kernel decltype(g4_mlx_ffn_gu1_t<BITS>)      g4_mlx_ffn_gu1_t<BITS>; \
+    template [[host_name("g4_mlx_moe_gu1_" #NAME)]]   kernel decltype(g4_mlx_moe_gu1_t<BITS>)      g4_mlx_moe_gu1_t<BITS>; \
+    template [[host_name("g4_mlx_moe_gu_" #NAME)]]    kernel decltype(g4_mlx_moe_gu_t<BITS>)       g4_mlx_moe_gu_t<BITS>; \
+    template [[host_name("g4_mlx_moe_dn1_" #NAME)]]   kernel decltype(g4_mlx_moe_dn1_t<BITS>)      g4_mlx_moe_dn1_t<BITS>; \
+    template [[host_name("g4_mlx_moe_dn_" #NAME)]]    kernel decltype(g4_mlx_moe_dn_t<BITS>)       g4_mlx_moe_dn_t<BITS>; \
+    template [[host_name("g4_mlx_dq_f16_" #NAME)]]    kernel decltype(g4_mlx_dq_f16_t<BITS>)       g4_mlx_dq_f16_t<BITS>;
+
+G4_MLX_INST(q4, 4)
+G4_MLX_INST(q8, 8)

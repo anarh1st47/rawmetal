@@ -492,11 +492,13 @@ kernel void qmm_q4_g64_to_f16(
     const uint KG = p.K >> 6;
     const half2 sc = half2(half(bf16_to_f32(S[(ulong)row * KG + g])));
     const half2 bi = half2(half(bf16_to_f32(B[(ulong)row * KG + g])));
-    const uint2 uq = ((const device uint2*)W)[(ulong)row * K16 + col16];
+    const ulong wi = ((ulong)row * K16 + col16) * 2ul;
+    const uint uq0 = W[wi];
+    const uint uq1 = W[wi + 1ul];
     device half4* dst = (device half4*)(H + (ulong)row * p.K + col16 * 16u);
     #pragma clang loop unroll(full)
     for (uint w = 0u; w < 2u; ++w) {
-        const uint u = (w == 0u) ? uq.x : uq.y;
+        const uint u = (w == 0u) ? uq0 : uq1;
         half2 h0 = fma(as_type<half2>(( u        & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
         half2 h1 = fma(as_type<half2>(((u >> 4)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
         half2 h2 = fma(as_type<half2>(((u >> 8)  & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc, bi);
@@ -546,4 +548,89 @@ kernel void qmm_mpp_f16_64_64_4_acc(
     auto mB = tB.slice(0, bx * 64);
     auto mY = tY.slice(bx * 64, by * 64);
     op.run(mA, mB, mY);
+}
+
+// Apple10 / M5 Max NAX 128x64x4 device-tensor MPP GEMM (~50.6 TFLOPS on M5 Max vs 27 TFLOPS 1-pass!)
+kernel void qmm_mpp_f16_128_64_4(
+    device half*          A [[buffer(0)]],
+    device half*          B [[buffer(1)]],
+    device float*         Y [[buffer(2)]],
+    constant QmmMppArgs&  a [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]]
+) {
+    const int bx = a.swap_xy ? int(tg.y) : int(tg.x);
+    const int by = a.swap_xy ? int(tg.x) : int(tg.y);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline>  tA(A, dextents<int32_t, 2>(a.K, a.M));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline>  tB(B, dextents<int32_t, 2>(a.K, a.N));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.N, a.M));
+    constexpr auto desc = matmul2d_descriptor(
+        128, 64, dynamic_length_v<int>, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, by * 128);
+    auto mB = tB.slice(0, bx * 64);
+    auto mY = tY.slice(bx * 64, by * 128);
+    op.run(mA, mB, mY);
+}
+
+kernel void qmm_mpp_f16_128_64_4_acc(
+    device half*          A [[buffer(0)]],
+    device half*          B [[buffer(1)]],
+    device float*         Y [[buffer(2)]],
+    constant QmmMppArgs&  a [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]]
+) {
+    const int bx = a.swap_xy ? int(tg.y) : int(tg.x);
+    const int by = a.swap_xy ? int(tg.x) : int(tg.y);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline>  tA(A, dextents<int32_t, 2>(a.K, a.M));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline>  tB(B, dextents<int32_t, 2>(a.K, a.N));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.N, a.M));
+    constexpr auto desc = matmul2d_descriptor(
+        128, 64, dynamic_length_v<int>, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, by * 128);
+    auto mB = tB.slice(0, bx * 64);
+    auto mY = tY.slice(bx * 64, by * 128);
+    op.run(mA, mB, mY);
+}
+
+kernel void qmm_mpp_f16_128_64_4_out16(
+    device half*          A [[buffer(0)]],
+    device half*          B [[buffer(1)]],
+    device half*          Y [[buffer(2)]],
+    constant QmmMppArgs&  a [[buffer(3)]],
+    uint3 tg [[threadgroup_position_in_grid]]
+) {
+    const int bx = a.swap_xy ? int(tg.y) : int(tg.x);
+    const int by = a.swap_xy ? int(tg.x) : int(tg.y);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(a.K, a.M));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(a.K, a.N));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.N, a.M));
+    constexpr auto desc = matmul2d_descriptor(
+        128, 64, dynamic_length_v<int>, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto mA = tA.slice(0, by * 128);
+    auto mB = tB.slice(0, bx * 64);
+    auto mY = tY.slice(bx * 64, by * 128);
+    op.run(mA, mB, mY);
+}
+
+kernel void qmm_silu_mul_f16_inplace(
+    device half*         g [[buffer(0)]],
+    device const half*   u [[buffer(1)]],
+    constant uint&       n [[buffer(2)]],
+    uint gid               [[thread_position_in_grid]]
+) {
+    const uint i4 = gid * 4u;
+    if (i4 + 4u <= n) {
+        float4 gv = float4(*(device const half4*)(g + i4));
+        float4 uv = float4(*(device const half4*)(u + i4));
+        float4 sv = (gv / (1.0f + exp(-gv))) * uv;
+        *(device half4*)(g + i4) = half4(clamp(sv, -65500.0f, 65500.0f));
+    } else if (i4 < n) {
+        for (uint i = i4; i < n; ++i) {
+            float gv = float(g[i]);
+            float uv = float(u[i]);
+            g[i] = half(clamp((gv / (1.0f + exp(-gv))) * uv, -65500.0f, 65500.0f));
+        }
+    }
 }

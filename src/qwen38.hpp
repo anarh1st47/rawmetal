@@ -488,11 +488,16 @@ private:
     std::unique_ptr<AneShareManager> ane_share_;
     bool metal4_nax_active_ = false;       // Metal 4 mpp::tensor_ops::matmul2d backend (Apple10/M5 NAX)
     bool metal4_mpp_2pass_active_ = false; // Metal 4 2-pass Q4->FP16 + SLC-swizzled MPP GEMM (Apple7-9)
-    id pso_q4_g64_to_f16_     = nil;
-    id pso_qmm_mpp_f16_       = nil;
-    id pso_qmm_mpp_f16_acc_   = nil;
-    id buf_mpp_wh_            = nil;
-    uint64_t mpp_wh_cap_elems_= 0;
+    id pso_q4_g64_to_f16_       = nil;
+    id pso_qmm_mpp_f16_         = nil;
+    id pso_qmm_mpp_f16_acc_     = nil;
+    id pso_qmm_mpp_f16_128_     = nil;
+    id pso_qmm_mpp_f16_128_acc_ = nil;
+    id pso_qmm_mpp_f16_128_out16_ = nil;
+    id pso_qmm_silu_mul_f16_    = nil;
+    id buf_mpp_wh_              = nil;
+    id buf_mpp_up_f16_          = nil;
+    uint64_t mpp_wh_cap_elems_  = 0;
     id buf_hidden_alt_     = nil; // Half-B hidden buffer for 2-half GPU || ANE pipeline
     id buf_gdn_cancel_bak_ = nil; // Lazy persistent GDN rollback buffer reused across preemptible ANE chunks
 

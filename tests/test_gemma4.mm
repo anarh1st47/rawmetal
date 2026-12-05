@@ -50,6 +50,12 @@ using namespace mi;
 
 namespace {
 
+static uint16_t f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
 static uint16_t f32_to_f16(float f) {
     __fp16 h = static_cast<__fp16>(f);
     uint16_t u = 0;
@@ -707,6 +713,173 @@ static void run_model_parity_suite(MetalContext& ctx, const std::string& gguf_pa
     }
 }
 
+static void write_synth_gemma4_mlx(const std::string& dir) {
+    namespace fs = std::filesystem;
+    fs::create_directories(dir);
+
+    const int n_layers = 4;
+    const int H = 256, FF = 256, n_head = 4, n_kv_swa = 2, n_kv_full = 1;
+    const int hd_swa = 256, hd_full = 512, swa_win = 64, vocab = 512;
+    const int n_exp = 16, topk = 4, ff_exp = 256, grp = 64;
+
+    // 1. config.json (mirrors google/gemma-4-26B-A4B-it-MLX-4bit schema)
+    {
+        std::ofstream os(dir + "/config.json", std::ios::trunc);
+        os << "{\n"
+           << "  \"model_type\": \"gemma4\",\n"
+           << "  \"quantization\": {\"group_size\": " << grp << ", \"bits\": 4},\n"
+           << "  \"text_config\": {\n"
+           << "    \"model_type\": \"gemma4_text\",\n"
+           << "    \"num_hidden_layers\": " << n_layers << ",\n"
+           << "    \"hidden_size\": " << H << ",\n"
+           << "    \"intermediate_size\": " << FF << ",\n"
+           << "    \"enable_moe_block\": true,\n"
+           << "    \"num_experts\": " << n_exp << ",\n"
+           << "    \"top_k_experts\": " << topk << ",\n"
+           << "    \"moe_intermediate_size\": " << ff_exp << ",\n"
+           << "    \"num_attention_heads\": " << n_head << ",\n"
+           << "    \"num_key_value_heads\": " << n_kv_swa << ",\n"
+           << "    \"num_global_key_value_heads\": " << n_kv_full << ",\n"
+           << "    \"head_dim\": " << hd_swa << ",\n"
+           << "    \"global_head_dim\": " << hd_full << ",\n"
+           << "    \"sliding_window\": " << swa_win << ",\n"
+           << "    \"vocab_size\": " << vocab << ",\n"
+           << "    \"rms_norm_eps\": 1e-6,\n"
+           << "    \"final_logit_softcapping\": 30.0,\n"
+           << "    \"eos_token_id\": [1, 106],\n"
+           << "    \"layer_types\": [\"sliding_attention\", \"sliding_attention\", \"sliding_attention\", \"full_attention\"],\n"
+           << "    \"rope_parameters\": {\n"
+           << "      \"sliding_attention\": {\"rope_theta\": 10000.0},\n"
+           << "      \"full_attention\": {\"rope_theta\": 1000000.0, \"partial_rotary_factor\": 0.25}\n"
+           << "    }\n"
+           << "  }\n"
+           << "}\n";
+    }
+
+    // 2. model.safetensors (Q4_AFFINE_G64 for attn/experts/embed + Q8_AFFINE_G64 for shared MLP/router)
+    struct StEntry {
+        std::string name;
+        std::string dtype;
+        std::vector<uint64_t> shape;
+        std::vector<uint8_t> data;
+    };
+    std::vector<StEntry> entries;
+    uint64_t seed = 4004;
+
+    auto add_bf16_1d = [&](const std::string& name, size_t n, float val) {
+        StEntry e{name, "BF16", {static_cast<uint64_t>(n)}, std::vector<uint8_t>(n * 2u)};
+        uint16_t bv = f32_to_bf16(val);
+        uint16_t* dst = reinterpret_cast<uint16_t*>(e.data.data());
+        for (size_t i = 0; i < n; ++i) dst[i] = bv;
+        entries.push_back(std::move(e));
+    };
+
+    auto add_mlx_linear = [&](const std::string& base, uint64_t experts, uint64_t rows, uint64_t cols,
+                              int bits, float w_range = 0.02f) {
+        std::mt19937 rng(static_cast<uint32_t>(seed ^ (seed >> 32)));
+        seed += 137;
+        const uint64_t w_u32 = (bits == 4) ? (cols / 8u) : (cols / 4u);
+        const uint64_t n_grp = cols / static_cast<uint64_t>(grp);
+        const uint64_t total_rows = (experts > 0 ? experts : 1u) * rows;
+
+        std::vector<uint64_t> wshape = (experts > 0) ? std::vector<uint64_t>{experts, rows, w_u32}
+                                                     : std::vector<uint64_t>{rows, w_u32};
+        std::vector<uint64_t> sshape = (experts > 0) ? std::vector<uint64_t>{experts, rows, n_grp}
+                                                     : std::vector<uint64_t>{rows, n_grp};
+
+        StEntry ew{base + ".weight", "U32", wshape, std::vector<uint8_t>(static_cast<size_t>(total_rows * w_u32 * 4u))};
+        StEntry es{base + ".scales", "BF16", sshape, std::vector<uint8_t>(static_cast<size_t>(total_rows * n_grp * 2u))};
+        StEntry eb{base + ".biases", "BF16", sshape, std::vector<uint8_t>(static_cast<size_t>(total_rows * n_grp * 2u))};
+
+        uint32_t* wp = reinterpret_cast<uint32_t*>(ew.data.data());
+        for (uint64_t i = 0; i < total_rows * w_u32; ++i) wp[i] = rng();
+
+        const float sc_f = (bits == 4) ? (w_range / 7.5f) : (w_range / 127.5f);
+        const float bi_f = (bits == 4) ? (-7.5f * sc_f) : (-127.5f * sc_f);
+        const uint16_t sc_b = f32_to_bf16(sc_f);
+        const uint16_t bi_b = f32_to_bf16(bi_f);
+        uint16_t* sp = reinterpret_cast<uint16_t*>(es.data.data());
+        uint16_t* bp = reinterpret_cast<uint16_t*>(eb.data.data());
+        for (uint64_t i = 0; i < total_rows * n_grp; ++i) { sp[i] = sc_b; bp[i] = bi_b; }
+
+        entries.push_back(std::move(ew));
+        entries.push_back(std::move(es));
+        entries.push_back(std::move(eb));
+    };
+
+    const std::string pfx = "language_model.model.";
+    add_mlx_linear(pfx + "embed_tokens", 0, vocab, H, 4, 0.05f);
+    add_bf16_1d(pfx + "norm.weight", H, 1.0f);
+
+    for (int il = 0; il < n_layers; ++il) {
+        const bool is_swa = (il < 3);
+        const int hd = is_swa ? hd_swa : hd_full;
+        const int nkv = is_swa ? n_kv_swa : n_kv_full;
+        const std::string lp = pfx + "layers." + std::to_string(il) + ".";
+
+        add_bf16_1d(lp + "input_layernorm.weight", H, 1.0f);
+        add_mlx_linear(lp + "self_attn.q_proj", 0, static_cast<uint64_t>(n_head * hd), H, 4);
+        add_mlx_linear(lp + "self_attn.k_proj", 0, static_cast<uint64_t>(nkv * hd), H, 4);
+        if (is_swa) {
+            add_mlx_linear(lp + "self_attn.v_proj", 0, static_cast<uint64_t>(nkv * hd), H, 4);
+        }
+        add_mlx_linear(lp + "self_attn.o_proj", 0, H, static_cast<uint64_t>(n_head * hd), 4);
+        add_bf16_1d(lp + "self_attn.q_norm.weight", hd, 0.25f);
+        add_bf16_1d(lp + "self_attn.k_norm.weight", hd, 0.25f);
+        add_bf16_1d(lp + "post_attention_layernorm.weight", H, 1.0f);
+
+        add_bf16_1d(lp + "pre_feedforward_layernorm.weight", H, 1.0f);
+        add_mlx_linear(lp + "mlp.gate_proj", 0, FF, H, 8);
+        add_mlx_linear(lp + "mlp.up_proj", 0, FF, H, 8);
+        add_mlx_linear(lp + "mlp.down_proj", 0, H, FF, 8);
+        add_bf16_1d(lp + "post_feedforward_layernorm.weight", H, 1.0f);
+
+        add_mlx_linear(lp + "router.proj", 0, n_exp, H, 8, 0.1f);
+        add_bf16_1d(lp + "router.scale", H, 1.0f);
+        add_bf16_1d(lp + "router.per_expert_scale", n_exp, 1.0f);
+        add_bf16_1d(lp + "pre_feedforward_layernorm_2.weight", H, 1.0f);
+        add_bf16_1d(lp + "post_feedforward_layernorm_1.weight", H, 1.0f);
+        add_bf16_1d(lp + "post_feedforward_layernorm_2.weight", H, 1.0f);
+        add_mlx_linear(lp + "experts.switch_glu.gate_proj", n_exp, ff_exp, H, 4);
+        add_mlx_linear(lp + "experts.switch_glu.up_proj", n_exp, ff_exp, H, 4);
+        add_mlx_linear(lp + "experts.switch_glu.down_proj", n_exp, H, ff_exp, 4);
+        add_bf16_1d(lp + "layer_scalar", 1, 1.0f);
+    }
+
+    // Serialize safetensors (align tensor offsets to 4B to also exercise non-16B alignment!)
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        const uint64_t s = off;
+        const uint64_t end = s + e.data.size();
+        off = align_up(static_cast<size_t>(end), 4u);
+        if (i > 0) hdr += ",";
+        hdr += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+        for (size_t d = 0; d < e.shape.size(); ++d) {
+            if (d > 0) hdr += ",";
+            hdr += std::to_string(e.shape[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(s) + "," + std::to_string(end) + "]}";
+    }
+    hdr += "}";
+    while ((hdr.size() & 7u) != 0u) hdr.push_back(' ');
+
+    std::ofstream os(dir + "/model.safetensors", std::ios::binary | std::ios::trunc);
+    const uint64_t hlen = hdr.size();
+    os.write(reinterpret_cast<const char*>(&hlen), 8);
+    os.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    std::vector<uint8_t> pad(4, 0);
+    for (const auto& e : entries) {
+        os.write(reinterpret_cast<const char*>(e.data.data()), static_cast<std::streamsize>(e.data.size()));
+        const size_t next_sz = align_up(e.data.size(), 4u);
+        if (next_sz > e.data.size()) {
+            os.write(reinterpret_cast<const char*>(pad.data()), static_cast<std::streamsize>(next_sz - e.data.size()));
+        }
+    }
+    os.flush();
+}
+
 static void test_gemma4_tokenizer(const std::string& gguf_path) {
     std::printf("[test_gemma4] === Suite: Tokenizer & Chat Template ===\n");
     Tokenizer tok;
@@ -823,6 +996,12 @@ int main() {
             }
             run_model_parity_suite(ctx, ple_path, "Gemma4-SharedKV-PLE-Q4K", /*pf_len=*/20,
                                    /*test_pld=*/false, /*test_m4_fallback=*/false);
+
+            // 4. MLX Affine Safetensors MoE (Q4_G64 + Q8_G64, mirrors gemma-4-26B-A4B-it-MLX-4bit)
+            const std::string mlx_dir = tmp_dir + "/gemma4_moe_mlx_synth";
+            write_synth_gemma4_mlx(mlx_dir);
+            run_model_parity_suite(ctx, mlx_dir, "Gemma4-MoE-MLX-Q4-Q8", /*pf_len=*/80,
+                                   /*test_pld=*/true, /*test_m4_fallback=*/true);
 
             std::printf("[test_gemma4] ALL TESTS PASSED!\n");
             return 0;

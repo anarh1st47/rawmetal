@@ -715,6 +715,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             if (m4_lib_ok) {
                 if (want_nax) {
                     metal4_nax_active_ = true;
+                    const char* no_2p = std::getenv("MOMETAL_Q38_NO_2PASS_NAX");
+                    if (!no_2p || std::atoi(no_2p) == 0) {
+                        metal4_mpp_2pass_active_ = true;
+                    }
                 } else {
                     metal4_mpp_2pass_active_ = true;
                 }
@@ -1627,10 +1631,20 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 pso_q4_g64_to_f16_   = ctx_.pipeline("m4_matmul", "qmm_q4_g64_to_f16");
                 pso_qmm_mpp_f16_     = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_64_64_4");
                 pso_qmm_mpp_f16_acc_ = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_64_64_4_acc");
+                if (ctx_.is_apple10_m5()) {
+                    pso_qmm_mpp_f16_128_       = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_128_64_4");
+                    pso_qmm_mpp_f16_128_acc_   = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_128_64_4_acc");
+                    pso_qmm_mpp_f16_128_out16_ = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_128_64_4_out16");
+                    pso_qmm_silu_mul_f16_      = ctx_.pipeline("m4_matmul", "qmm_silu_mul_f16_inplace");
+                }
                 if (pso_q4_g64_to_f16_ == nil || pso_qmm_mpp_f16_ == nil || pso_qmm_mpp_f16_acc_ == nil) {
                     metal4_mpp_2pass_active_ = false;
                 } else {
-                    constexpr uint64_t kMaxMppWhElems = 16ull * 1024ull * 1024ull; // 32 MiB cap (fits in 48 MB SLC!)
+                    // Apple7-9: cap Wh at 32 MiB so it stays in M1 Max's 48 MB SLC.
+                    // Apple10 (M5 Max NAX): allow up to 192 MiB so dense 17408x5120 MLP runs at 50+ TFLOPS!
+                    const uint64_t kMaxMppWhElems = ctx_.is_apple10_m5()
+                        ? (96ull * 1024ull * 1024ull)
+                        : (16ull * 1024ull * 1024ull);
                     uint64_t max_nk = 0;
                     auto track_nk = [&](const Q4Weight& w) {
                         if (w.w.buffer != nil && w.out_dim >= 512u && (w.in_dim & 63u) == 0u) {
@@ -1653,6 +1667,9 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                     if (max_nk > 0) {
                         buf_mpp_wh_ = ctx_.alloc_private(static_cast<size_t>(max_nk) * sizeof(uint16_t));
                         mpp_wh_cap_elems_ = max_nk;
+                        if (ctx_.is_apple10_m5() && !is_moe_ && pso_qmm_mpp_f16_128_out16_ != nil && pso_qmm_silu_mul_f16_ != nil) {
+                            buf_mpp_up_f16_ = ctx_.alloc_private(static_cast<size_t>(C_mlp) * static_cast<size_t>(intermediate_size_) * sizeof(uint16_t));
+                        }
                     } else {
                         metal4_mpp_2pass_active_ = false;
                     }
@@ -3421,16 +3438,21 @@ void Qwen38Model::encode_qmm_q4_f16x(
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         return;
     }
-    // Apple7-9 Metal 4.0 2-pass Q4_AFFINE_G64->FP16 + SLC-swizzled MPP GEMM (8.5-9.2 TFLOPS vs 6.3 TFLOPS!)
-    if (metal4_mpp_2pass_active_ && M >= 128u && a16 && (w.in_dim & 63u) == 0u &&
+    // Metal 4.0 2-pass Q4_AFFINE_G64->FP16 + MPP/NAX GEMM:
+    //   - Apple10 (M5 Max NAX): 128x64x4 sw=0 hits ~50 TFLOPS (1.8x faster than 1-pass TGSRAM NAX!)
+    //   - Apple7-9 (M1-M4):     64x64x4 sw=1 (SLC-swizzled) hits 8.5-9.2 TFLOPS (vs 6.3 TFLOPS fused Q4!)
+    const bool a4_ok = ((w.w.offset & 3ull) == 0ull) && ((w.s.offset & 1ull) == 0ull) && ((w.b.offset & 1ull) == 0ull);
+    if (metal4_mpp_2pass_active_ && M >= 128u && a4_ok && (w.in_dim & 63u) == 0u &&
         w.out_dim >= 512u && buf_mpp_wh_ != nil &&
         static_cast<uint64_t>(w.out_dim) * static_cast<uint64_t>(w.in_dim) <= mpp_wh_cap_elems_) {
         struct Q4DeqMppParams { uint32_t N, K; };
         struct QmmMppArgs { int32_t M, N, K, swap_xy; };
         const Q4DeqMppParams dp{w.out_dim, w.in_dim};
+        const bool use_128 = ctx_.is_apple10_m5() && (pso_qmm_mpp_f16_128_ != nil) && (w.out_dim >= 1024u);
+        const uint32_t tm = use_128 ? 128u : 64u;
         const uint32_t gx = ceil_div(w.out_dim, 64u);
-        const uint32_t gy = ceil_div(M, 64u);
-        const bool sw = (gy >= 2u && gx >= 4u);
+        const uint32_t gy = ceil_div(M, tm);
+        const bool sw = !ctx_.is_apple10_m5() && (gy >= 2u && gx >= 4u);
         const QmmMppArgs ma{static_cast<int32_t>(M), static_cast<int32_t>(w.out_dim),
                             static_cast<int32_t>(w.in_dim), sw ? 1 : 0};
         // Serialize shared buf_mpp_wh_ across concurrent qmm() calls (e.g. qkv+z, q+k+v, sh_down)
@@ -3444,7 +3466,10 @@ void Qwen38Model::encode_qmm_q4_f16x(
         [enc dispatchThreads:MTLSizeMake(w.in_dim >> 4, w.out_dim, 1)
             threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)(add_res ? pso_qmm_mpp_f16_acc_ : pso_qmm_mpp_f16_)];
+        id pso_mm = use_128
+            ? (add_res ? pso_qmm_mpp_f16_128_acc_ : pso_qmm_mpp_f16_128_)
+            : (add_res ? pso_qmm_mpp_f16_acc_     : pso_qmm_mpp_f16_);
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_mm];
         [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)buf_mpp_wh_ offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
@@ -4466,6 +4491,69 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
         }
         return;
     } else {
+        // Apple10 (M5 Max NAX) 2-pass Q4->FP16 + 128x64x4 device-tensor NAX SwiGLU (~50 TFLOPS vs 26 TFLOPS 1-pass!)
+        const uint64_t gu_nk = static_cast<uint64_t>(lw.gate_proj.out_dim) * static_cast<uint64_t>(lw.gate_proj.in_dim);
+        const bool sw_a4 = ((lw.gate_proj.w.offset & 3ull) == 0ull) && ((lw.gate_proj.s.offset & 1ull) == 0ull) && ((lw.gate_proj.b.offset & 1ull) == 0ull) &&
+                           ((lw.up_proj.w.offset & 3ull) == 0ull)   && ((lw.up_proj.s.offset & 1ull) == 0ull)   && ((lw.up_proj.b.offset & 1ull) == 0ull);
+        if (ctx_.is_apple10_m5() && metal4_mpp_2pass_active_ && M >= 128u && sw_a4 &&
+            (lw.gate_proj.in_dim & 63u) == 0u && lw.gate_proj.out_dim >= 1024u &&
+            buf_mpp_wh_ != nil && buf_mpp_up_f16_ != nil && gu_nk <= mpp_wh_cap_elems_ &&
+            pso_qmm_mpp_f16_128_out16_ != nil && pso_qmm_silu_mul_f16_ != nil) {
+            struct Q4DeqMppParams { uint32_t N, K; };
+            struct QmmMppArgs { int32_t M, N, K, swap_xy; };
+            const Q4DeqMppParams dp{lw.gate_proj.out_dim, lw.gate_proj.in_dim};
+            const QmmMppArgs ma{static_cast<int32_t>(M), static_cast<int32_t>(lw.gate_proj.out_dim),
+                                static_cast<int32_t>(lw.gate_proj.in_dim), 0};
+            const uint32_t gx = ceil_div(lw.gate_proj.out_dim, 64u);
+            const uint32_t gy = ceil_div(M, 128u);
+            // Gate: dequant -> 128x64x4 NAX -> FP16 buf_mlp_gate_
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_q4_g64_to_f16_];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.w.buffer offset:lw.gate_proj.w.offset atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.s.buffer offset:lw.gate_proj.s.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.b.buffer offset:lw.gate_proj.b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_mpp_wh_ offset:0 atIndex:3];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(lw.gate_proj.in_dim >> 4, lw.gate_proj.out_dim, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+            barrier();
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_mpp_f16_128_out16_];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_mpp_wh_ offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:2];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier();
+            // Up: dequant -> 128x64x4 NAX -> FP16 buf_mpp_up_f16_
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_q4_g64_to_f16_];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.w.buffer offset:lw.up_proj.w.offset atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.s.buffer offset:lw.up_proj.s.offset atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)lw.up_proj.b.buffer offset:lw.up_proj.b.offset atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_mpp_wh_ offset:0 atIndex:3];
+            [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(lw.up_proj.in_dim >> 4, lw.up_proj.out_dim, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+            barrier();
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_mpp_f16_128_out16_];
+            [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_mpp_wh_ offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_mpp_up_f16_ offset:0 atIndex:2];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            barrier();
+            // In-place FP16 SwiGLU: buf_mlp_gate_ = silu(buf_mlp_gate_) * buf_mpp_up_f16_
+            const uint32_t ne = M * lw.gate_proj.out_dim;
+            const uint32_t n4 = (ne + 3u) >> 2;
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmm_silu_mul_f16_];
+            [enc setBuffer:(id<MTLBuffer>)buf_mlp_gate_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_mpp_up_f16_ offset:0 atIndex:1];
+            [enc setBytes:&ne length:sizeof(ne) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(n4, 256u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            barrier();
+            // Down: automatically uses 2-pass 128x64x4_acc NAX!
+            encode_qmm_q4_f16x(enc, lw.down_proj, buf_mlp_gate_, 0, buf_hidden_, hid_off, M, true);
+            barrier();
+            return;
+        }
         // Single-pass fused FP16-X Gate+Up+SwiGLU -> FP16 buf_mlp_gate_:
         //   - M = 9..16 & 25..32: mma_qmm16_q4_g64_swiglu_f16 (BM=16, KS=8, reads W strictly ONCE for M<=16!)
         //   - M = 17..24 & 33..48: mma_qmm24_q4_g64_swiglu_f16 (BM=24, KS=8, reads W strictly ONCE for M<=24!)
@@ -14642,6 +14730,7 @@ void Qwen38Model::collect_keep_warm_buffers() {
     add_buf(buf_hidden_);
     add_buf(buf_hidden_alt_);
     add_buf(buf_mpp_wh_);
+    add_buf(buf_mpp_up_f16_);
     add_buf(buf_kv_page_table_);
     add_buf(buf_sk_part_sq_);
     if (is_moe_) {

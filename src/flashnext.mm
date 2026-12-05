@@ -2179,7 +2179,7 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
         // Swap tg.x/tg.y when multiple M-tiles exist so all M-tiles share each N-tile of Wh in SLC/L2!
         const uint32_t gx = (w.rows + tn - 1u) / tn;
         const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
-        const int32_t swap_xy = (gy >= 2u && gx >= 4u) ? 1 : 0;
+        const int32_t swap_xy = (!ctx_.is_apple10_m5() && gy >= 2u && gx >= 4u) ? 1 : 0;
         struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         id<MTLComputePipelineState> p_mm = ctx_.pipeline("fnx_m4", mpp_fn);
         [enc setComputePipelineState:p_mm];
@@ -4258,7 +4258,7 @@ void FlashNextModel::init_ane(const std::string& ane_models_dir, const std::stri
     }
 
     const std::string want_fmt = resolve_ane_build_format("auto");
-    const std::string want_tag = want_fmt;
+    std::string want_tag = want_fmt;
     const int want_rows = default_ane_build_rows(); // 256 on M1-M3 (h13-h15), 64 on M4/M5+
 
     std::string resolved;
@@ -4269,9 +4269,18 @@ void FlashNextModel::init_ane(const std::string& ane_models_dir, const std::stri
             resolved = c_c4d;
         }
     } else if (std::filesystem::is_directory(ane_models_dir)) {
-        if (verify_ane_pack_matches_model(model_spec, ane_models_dir, want_tag, /*require_meta=*/false, 0, -1, &reason)) {
-            resolved = ane_models_dir;
-        } else {
+        // Auto-detect pack tag in explicit directory (prefer chip default, then fall back to lut4/nf4/hf4)
+        const std::string tags[] = {want_fmt, "lut4", "nf4", "hf4"};
+        for (const auto& t : tags) {
+            std::string r;
+            if (verify_ane_pack_matches_model(model_spec, ane_models_dir, t, /*require_meta=*/false, 0, -1, &r)) {
+                resolved = ane_models_dir;
+                want_tag = t;
+                break;
+            }
+            if (reason.empty()) reason = r;
+        }
+        if (resolved.empty()) {
             std::fprintf(stderr, "[flashnext] Warning: ignoring ANE pack %s (%s)\n",
                          ane_models_dir.c_str(), reason.c_str());
         }
