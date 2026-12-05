@@ -730,4 +730,14 @@ void ModelBlocks::encode_argmax(id enc_id, id logits, uint64_t off, id out_id, u
     encode_argmax_batch(enc_id, logits, off, out_id, vocab, 1u);
 }
 
+void ModelBlocks::encode_softcap(id enc_id, id logits, uint64_t off, uint32_t count, float cap) {
+    if (count == 0u || cap <= 0.0f) return;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    struct { uint32_t count; float cap; } a{count, cap};
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk("blk_softcap")];
+    [enc setBuffer:(id<MTLBuffer>)logits offset:off atIndex:0];
+    [enc setBytes:&a length:sizeof(a) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 } // namespace mi

@@ -118,7 +118,7 @@ struct GgufModelMeta {
     float final_logit_softcapping = 0.0f;
     int gemma4_ple_dim = 0;
 
-    // UniversalLLM extensions (Llama 3/4, Qwen 2/3, Mistral/Mixtral, DeepSeek-V2/V3 MLA, GLM-4)
+    // UniversalLLM extensions (Llama 3/4, Qwen 2/3, Mistral/Mixtral, DeepSeek-V2/V3 MLA, GLM-4, Gemma 2/3)
     int v_head_dim = 0;
     int q_lora_rank = 0;
     int kv_lora_rank = 0;
@@ -128,6 +128,8 @@ struct GgufModelMeta {
     int expert_group_used_count = 0;
     float expert_weights_scale = 1.0f;
     double rope_scaling_factor = 1.0;
+    float attn_logit_softcapping = 0.0f;
+    int sliding_window_pattern = 0;   // scalar pattern (e.g. Gemma 3 = 6)
 
     std::vector<GgufTensorEntry> tensors;
     std::unordered_map<std::string, size_t> by_canonical; // canonical_name -> index in tensors

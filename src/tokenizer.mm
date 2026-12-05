@@ -2291,9 +2291,10 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     arch_ = arch;
     use_nfc_ = false;
     ignore_merges_ = false;
-    is_spm_bpe_ = (arch == "gemma4");
-    qwen_has_reasoning_effort_ = (arch != "qwen35");
-    qwen_preserve_thinking_ = (arch != "qwen35");
+    is_spm_bpe_ = (arch == "gemma4" || arch == "gemma2" || arch == "gemma3");
+    qwen_has_reasoning_effort_ = (arch != "qwen35" && arch != "qwen3_5" && arch != "qwen3_5_moe" &&
+                                  arch != "qwen3" && arch != "qwen3_moe");
+    qwen_preserve_thinking_ = (arch != "qwen35" && arch != "qwen3_5" && arch != "qwen3_5_moe");
     fast_pretok_ = is_spm_bpe_ ? FastPreTok::GEMMA4 : FastPreTok::NONE;
     instance_id_ = g_next_tokenizer_instance_id.fetch_add(1u, std::memory_order_relaxed);
     ensure_uni16_tables();
@@ -4399,6 +4400,30 @@ static std::string resolve_qwen4_effort_str(const std::string& reasoning_effort,
     return "high";
 }
 
+static std::string format_universal_tools_block(const std::vector<std::string>& tools_json) {
+    if (tools_json.empty()) return {};
+    std::string s = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (const auto& tj : tools_json) {
+        s += tj;
+        s += "\n";
+    }
+    s += "</tools>\n\nFor each function call, return a json object with function name and arguments within "
+         "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+    return s;
+}
+
+static std::string format_universal_assistant_body(const ChatMessage& m) {
+    std::string body = flatten_message_parts_str(m);
+    for (const auto& tc : m.tool_calls) {
+        if (!body.empty() && body.back() != '\n') body += "\n";
+        std::string args = tc.arguments_json.empty() ? "{}" : tc.arguments_json;
+        body += "<tool_call>\n{\"name\": " + Json::escape_string(tc.name) +
+                ", \"arguments\": " + args + "}\n</tool_call>";
+    }
+    return body;
+}
+
 std::string Tokenizer::apply_chat_template(
     const std::vector<ChatMessage>& messages,
     bool add_generation_prompt,
@@ -4407,15 +4432,126 @@ std::string Tokenizer::apply_chat_template(
     bool system_before_tools
 ) const {
     std::string out;
+    const std::string tools_block = format_universal_tools_block(tools_json);
+
     if (arch_ == "llama" || arch_ == "llama4") {
-        // Llama 3 / 3.1 / 3.2 / 3.3 / 4 official Instruct template
+        // Llama 3 / 3.1 / 3.2 / 3.3 / 4 official Instruct template (+ tool calling)
         out += "<|begin_of_text|>";
-        for (const auto& m : messages) {
-            out += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n";
-            out += flatten_message_parts_str(m);
+        size_t idx = 0;
+        std::string sys_txt;
+        while (idx < messages.size() && messages[idx].role == "system") {
+            std::string sc = flatten_message_parts_str(messages[idx]);
+            if (!sc.empty()) {
+                if (!sys_txt.empty()) sys_txt += "\n\n";
+                sys_txt += sc;
+            }
+            ++idx;
+        }
+        if (!sys_txt.empty() || !tools_block.empty()) {
+            out += "<|start_header_id|>system<|end_header_id|>\n\n";
+            if (system_before_tools) {
+                if (!sys_txt.empty()) out += sys_txt;
+                if (!sys_txt.empty() && !tools_block.empty()) out += "\n\n";
+                if (!tools_block.empty()) out += tools_block;
+            } else {
+                if (!tools_block.empty()) out += tools_block;
+                if (!sys_txt.empty() && !tools_block.empty()) out += "\n\n";
+                if (!sys_txt.empty()) out += sys_txt;
+            }
             out += "<|eot_id|>";
         }
+        for (; idx < messages.size(); ++idx) {
+            const auto& m = messages[idx];
+            if (m.role == "tool") {
+                out += "<|start_header_id|>ipython<|end_header_id|>\n\n<tool_response>\n" +
+                       flatten_message_parts_str(m) + "\n</tool_response><|eot_id|>";
+            } else if (m.role == "assistant") {
+                out += "<|start_header_id|>assistant<|end_header_id|>\n\n" +
+                       format_universal_assistant_body(m) + "<|eot_id|>";
+            } else {
+                out += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n" +
+                       flatten_message_parts_str(m) + "<|eot_id|>";
+            }
+        }
         if (add_generation_prompt) out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        return out;
+    }
+    if (arch_ == "gemma2" || arch_ == "gemma3") {
+        // Official Google Gemma 2 / Gemma 3 Instruct template (folds system + tools into first user turn)
+        out += "<bos>";
+        std::string sys_txt;
+        size_t idx = 0;
+        while (idx < messages.size() && messages[idx].role == "system") {
+            std::string sc = flatten_message_parts_str(messages[idx]);
+            if (!sc.empty()) {
+                if (!sys_txt.empty()) sys_txt += "\n\n";
+                sys_txt += sc;
+            }
+            ++idx;
+        }
+        if (!tools_block.empty()) {
+            if (!sys_txt.empty()) sys_txt = system_before_tools ? (sys_txt + "\n\n" + tools_block)
+                                                                : (tools_block + "\n\n" + sys_txt);
+            else sys_txt = tools_block;
+        }
+        for (; idx < messages.size(); ++idx) {
+            const auto& m = messages[idx];
+            if (m.role == "assistant" || m.role == "model") {
+                out += "<start_of_turn>model\n" + format_universal_assistant_body(m) + "<end_of_turn>\n";
+            } else if (m.role == "tool") {
+                out += "<start_of_turn>user\n";
+                if (!sys_txt.empty()) { out += sys_txt + "\n\n"; sys_txt.clear(); }
+                out += "<tool_response>\n" + flatten_message_parts_str(m) + "\n</tool_response><end_of_turn>\n";
+            } else {
+                out += "<start_of_turn>user\n";
+                if (!sys_txt.empty()) { out += sys_txt + "\n\n"; sys_txt.clear(); }
+                out += flatten_message_parts_str(m) + "<end_of_turn>\n";
+            }
+        }
+        if (!sys_txt.empty()) {
+            out += "<start_of_turn>user\n" + sys_txt + "<end_of_turn>\n";
+        }
+        if (add_generation_prompt) out += "<start_of_turn>model\n";
+        return out;
+    }
+    if (arch_ == "qwen2" || arch_ == "qwen2_moe" || arch_ == "qwen2moe") {
+        // Standard Qwen 2 / 2.5 ChatML template (non-thinking, with <tool_call> JSON support)
+        size_t idx = 0;
+        std::string sys_txt;
+        while (idx < messages.size() && messages[idx].role == "system") {
+            std::string sc = flatten_message_parts_str(messages[idx]);
+            if (!sc.empty()) {
+                if (!sys_txt.empty()) sys_txt += "\n\n";
+                sys_txt += sc;
+            }
+            ++idx;
+        }
+        if (sys_txt.empty() && tools_block.empty()) {
+            out += "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n";
+        } else {
+            out += "<|im_start|>system\n";
+            if (system_before_tools) {
+                if (!sys_txt.empty()) out += sys_txt;
+                if (!sys_txt.empty() && !tools_block.empty()) out += "\n\n";
+                if (!tools_block.empty()) out += tools_block;
+            } else {
+                if (!tools_block.empty()) out += tools_block;
+                if (!sys_txt.empty() && !tools_block.empty()) out += "\n\n";
+                if (!sys_txt.empty()) out += sys_txt;
+            }
+            out += "<|im_end|>\n";
+        }
+        for (; idx < messages.size(); ++idx) {
+            const auto& m = messages[idx];
+            if (m.role == "assistant") {
+                out += "<|im_start|>assistant\n" + format_universal_assistant_body(m) + "<|im_end|>\n";
+            } else if (m.role == "tool") {
+                out += "<|im_start|>user\n<tool_response>\n" + flatten_message_parts_str(m) + "\n</tool_response><|im_end|>\n";
+            } else {
+                out += "<|im_start|>" + m.role + "\n" + flatten_message_parts_str(m) + "<|im_end|>\n";
+            }
+        }
+        if (add_generation_prompt) out += "<|im_start|>assistant\n";
         return out;
     }
     if (arch_ == "mistral" || arch_ == "mixtral" || arch_ == "ministral") {
@@ -4425,30 +4561,84 @@ std::string Tokenizer::apply_chat_template(
             if (m.role == "system") {
                 if (!sys_txt.empty()) sys_txt += "\n\n";
                 sys_txt += flatten_message_parts_str(m);
-            } else if (m.role == "user") {
+            }
+        }
+        if (!tools_block.empty()) {
+            if (!sys_txt.empty()) sys_txt = system_before_tools ? (sys_txt + "\n\n" + tools_block)
+                                                                : (tools_block + "\n\n" + sys_txt);
+            else sys_txt = tools_block;
+        }
+        for (const auto& m : messages) {
+            if (m.role == "system") continue;
+            if (m.role == "user") {
                 out += "[INST] ";
                 if (!sys_txt.empty()) { out += sys_txt + "\n\n"; sys_txt.clear(); }
                 out += flatten_message_parts_str(m) + " [/INST]";
+            } else if (m.role == "tool") {
+                out += "[INST] ";
+                if (!sys_txt.empty()) { out += sys_txt + "\n\n"; sys_txt.clear(); }
+                out += "<tool_response>\n" + flatten_message_parts_str(m) + "\n</tool_response> [/INST]";
             } else if (m.role == "assistant") {
-                out += " " + flatten_message_parts_str(m) + "</s>";
+                out += " " + format_universal_assistant_body(m) + "</s>";
             }
         }
         return out;
     }
     if (arch_ == "deepseek_v2" || arch_ == "deepseek_v3" || arch_ == "deepseek2") {
         out += "<\xef\xbd\x9c""begin\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>";
-        for (const auto& m : messages) {
+        std::string sys_txt;
+        size_t idx = 0;
+        while (idx < messages.size() && messages[idx].role == "system") {
+            std::string sc = flatten_message_parts_str(messages[idx]);
+            if (!sc.empty()) {
+                if (!sys_txt.empty()) sys_txt += "\n\n";
+                sys_txt += sc;
+            }
+            ++idx;
+        }
+        if (!tools_block.empty()) {
+            if (!sys_txt.empty()) sys_txt = system_before_tools ? (sys_txt + "\n\n" + tools_block)
+                                                                : (tools_block + "\n\n" + sys_txt);
+            else sys_txt = tools_block;
+        }
+        if (!sys_txt.empty()) out += sys_txt + "\n\n";
+        for (; idx < messages.size(); ++idx) {
+            const auto& m = messages[idx];
             if (m.role == "system") out += flatten_message_parts_str(m) + "\n\n";
             else if (m.role == "user") out += "<\xef\xbd\x9c""User\xef\xbd\x9c>" + flatten_message_parts_str(m);
-            else if (m.role == "assistant") out += "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>" + flatten_message_parts_str(m) + "<\xef\xbd\x9c""end\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>";
+            else if (m.role == "tool") out += "<\xef\xbd\x9c""User\xef\xbd\x9c><tool_response>\n" + flatten_message_parts_str(m) + "\n</tool_response>";
+            else if (m.role == "assistant") out += "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>" + format_universal_assistant_body(m) + "<\xef\xbd\x9c""end\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>";
         }
         if (add_generation_prompt) out += "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>";
         return out;
     }
     if (arch_ == "glm4" || arch_ == "glm4_moe" || arch_ == "glm4moe") {
         out += "[gMASK]<sop>";
-        for (const auto& m : messages) {
-            out += "<|" + m.role + "|>\n" + flatten_message_parts_str(m);
+        std::string sys_txt;
+        size_t idx = 0;
+        while (idx < messages.size() && messages[idx].role == "system") {
+            std::string sc = flatten_message_parts_str(messages[idx]);
+            if (!sc.empty()) {
+                if (!sys_txt.empty()) sys_txt += "\n\n";
+                sys_txt += sc;
+            }
+            ++idx;
+        }
+        if (!tools_block.empty()) {
+            if (!sys_txt.empty()) sys_txt = system_before_tools ? (sys_txt + "\n\n" + tools_block)
+                                                                : (tools_block + "\n\n" + sys_txt);
+            else sys_txt = tools_block;
+        }
+        if (!sys_txt.empty()) out += "<|system|>\n" + sys_txt;
+        for (; idx < messages.size(); ++idx) {
+            const auto& m = messages[idx];
+            if (m.role == "tool") {
+                out += "<|observation|>\n<tool_response>\n" + flatten_message_parts_str(m) + "\n</tool_response>";
+            } else if (m.role == "assistant") {
+                out += "<|assistant|>\n" + format_universal_assistant_body(m);
+            } else {
+                out += "<|" + m.role + "|>\n" + flatten_message_parts_str(m);
+            }
         }
         if (add_generation_prompt) out += "<|assistant|>\n";
         return out;
@@ -4830,6 +5020,8 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
     const bool is_inkling = (arch_ == "inkling2");
     const bool is_gemma4 = (arch_ == "gemma4");
     const bool is_simple_template = (arch_ == "llama" || arch_ == "llama4" ||
+                                     arch_ == "gemma2" || arch_ == "gemma3" ||
+                                     arch_ == "qwen2" || arch_ == "qwen2_moe" || arch_ == "qwen2moe" ||
                                      arch_ == "mistral" || arch_ == "mixtral" || arch_ == "ministral" ||
                                      arch_ == "deepseek_v2" || arch_ == "deepseek_v3" || arch_ == "deepseek2" ||
                                      arch_ == "glm4" || arch_ == "glm4_moe" || arch_ == "glm4moe");

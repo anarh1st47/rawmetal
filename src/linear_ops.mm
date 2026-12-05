@@ -134,10 +134,13 @@ inline uint32_t fnx_unit_for_type(uint32_t type) {
     switch (static_cast<GgmlType>(type)) {
         case GgmlType::Q8_0:
         case GgmlType::Q4_0:
+        case GgmlType::Q4_1:
         case GgmlType::Q5_0:
         case GgmlType::Q5_1:
         case GgmlType::IQ4_NL:
         case GgmlType::IQ4_XS:
+        case GgmlType::Q2_K:
+        case GgmlType::Q3_K:
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
         case GgmlType::Q6_K:
@@ -168,9 +171,12 @@ const char* linear_ggml_suffix(uint32_t type) {
         case GgmlType::BF16:    return "bf16";
         case GgmlType::Q8_0:    return "q8_0";
         case GgmlType::Q4_0:    return "q4_0";
+        case GgmlType::Q4_1:    return "q4_1";
         case GgmlType::Q5_0:    return "q5_0";
         case GgmlType::Q5_1:    return "q5_1";
         case GgmlType::Q2_0:    return "q2_0";
+        case GgmlType::Q2_K:    return "q2_k";
+        case GgmlType::Q3_K:    return "q3_k";
         case GgmlType::Q4_K:    return "q4_k";
         case GgmlType::Q5_K:    return "q5_k";
         case GgmlType::Q6_K:    return "q6_k";
@@ -1013,11 +1019,12 @@ void LinearOps::encode_moe_gu(id enc_id, const LinearWeight& w_gate, const Linea
         return;
     }
 
-    // GGML / HF unquantized MoE GU
+    // GGML / HF unquantized MoE GU (ALL 21 GGML formats!)
     const char* suf = linear_ggml_suffix(w_gate.type);
-    if (!suf || !linear_g4_fused_supported(w_gate.type)) {
+    if (!suf) {
         throw std::runtime_error("LinearOps::encode_moe_gu: unsupported GGML MoE type " + std::to_string(w_gate.type));
     }
+    const bool use_g4_kern = linear_g4_fused_supported(w_gate.type);
     const uint32_t n_ff_exp = separate_up ? w_gate.rows : (w_gate.rows / 2u);
     G4MoeArgsCPU a{};
     a.gate_off    = 0ull;
@@ -1047,7 +1054,9 @@ void LinearOps::encode_moe_gu(id enc_id, const LinearWeight& w_gate, const Linea
     };
 
     if (M == 1u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_g4(std::string("g4_moe_gu1_") + suf)];
+        id pso = use_g4_kern ? pso_g4(std::string("g4_moe_gu1_") + suf)
+                             : pso_fnx(std::string("fnx_g4_moe_gu1_") + suf);
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
         [enc setBuffer:(id<MTLBuffer>)w_gate.buf offset:w_gate.offset atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)x_buf      offset:x_off         atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)moe_h_buf  offset:moe_h_off     atIndex:2];
@@ -1068,7 +1077,9 @@ void LinearOps::encode_moe_gu(id enc_id, const LinearWeight& w_gate, const Linea
         dispatch_gu(128u, 32u);
         return;
     }
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_g4(std::string("g4_moe_gu_") + suf)];
+    id pso = use_g4_kern ? pso_g4(std::string("g4_moe_gu_") + suf)
+                         : pso_fnx(std::string("fnx_g4_moe_gu_") + suf);
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
     [enc setBuffer:(id<MTLBuffer>)w_gate.buf offset:w_gate.offset atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)x_buf      offset:x_off         atIndex:1];
     [enc setBuffer:(id<MTLBuffer>)moe_h_buf  offset:moe_h_off     atIndex:2];
@@ -1151,9 +1162,10 @@ void LinearOps::encode_moe_dn(id enc_id, const LinearWeight& w_down,
     }
 
     const char* suf = linear_ggml_suffix(w_down.type);
-    if (!suf || !linear_g4_fused_supported(w_down.type)) {
+    if (!suf) {
         throw std::runtime_error("LinearOps::encode_moe_dn: unsupported GGML MoE type " + std::to_string(w_down.type));
     }
+    const bool use_g4_kern = linear_g4_fused_supported(w_down.type);
     G4MoeArgsCPU a{};
     a.d_stride = w_down.exp_stride;
     a.d_row    = w_down.row_bytes;
@@ -1165,7 +1177,9 @@ void LinearOps::encode_moe_dn(id enc_id, const LinearWeight& w_down,
     a.tile_m   = tile_m;
 
     if (M == 1u) {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_g4(std::string("g4_moe_dn1_") + suf)];
+        id pso = use_g4_kern ? pso_g4(std::string("g4_moe_dn1_") + suf)
+                             : pso_fnx(std::string("fnx_g4_moe_dn1_") + suf);
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
         [enc setBuffer:(id<MTLBuffer>)w_down.buf offset:w_down.offset atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)moe_h_buf  offset:moe_h_off     atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)moe_ye_buf offset:moe_ye_off    atIndex:2];
@@ -1184,7 +1198,9 @@ void LinearOps::encode_moe_dn(id enc_id, const LinearWeight& w_down,
         dispatch_dn(128u, 64u);
         return;
     }
-    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_g4(std::string("g4_moe_dn_") + suf)];
+    id pso = use_g4_kern ? pso_g4(std::string("g4_moe_dn_") + suf)
+                         : pso_fnx(std::string("fnx_g4_moe_dn_") + suf);
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso];
     [enc setBuffer:(id<MTLBuffer>)w_down.buf offset:w_down.offset atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)moe_h_buf  offset:moe_h_off     atIndex:1];
     [enc setBuffer:(id<MTLBuffer>)moe_ye_buf offset:moe_ye_off    atIndex:2];

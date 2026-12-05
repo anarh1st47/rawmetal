@@ -17,9 +17,12 @@ using namespace mpp::tensor_ops;
 #define FNX_F32      0
 #define FNX_F16      1
 #define FNX_Q4_0     2
+#define FNX_Q4_1     3
 #define FNX_Q5_0     6
 #define FNX_Q5_1     7
 #define FNX_Q8_0     8
+#define FNX_Q2_K    10
+#define FNX_Q3_K    11
 #define FNX_Q4_K    12
 #define FNX_Q5_K    13
 #define FNX_Q6_K    14
@@ -223,6 +226,70 @@ template <> struct M4Dec16<FNX_Q4_0> {
     }
 };
 
+template <> struct M4Dec16<FNX_Q4_1> {
+    static inline void decode(device const uchar* row, uint u16, thread half4 (&out)[4], threadgroup const uint*) {
+        device const uchar* b = row + ulong(u16 >> 1) * 20ul;
+        const half d = *(device const half*)b;
+        const half m = *(device const half*)(b + 2);
+        const uint sh = (u16 & 1u) ? 4u : 0u;
+        device const ushort* p = (device const ushort*)(b + 4);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
+            out[j] = fma(half4(as_type<uchar4>((w32 >> sh) & 0x0F0F0F0Fu)), d, m);
+        }
+    }
+};
+
+template <> struct M4Dec16<FNX_Q5_0> {
+    static inline void decode(device const uchar* row, uint u16, thread half4 (&out)[4], threadgroup const uint*) {
+        device const uchar* b = row + ulong(u16 >> 1) * 22ul;
+        const half d = *(device const half*)b;
+        const uint hb = m4_rd_u32_u16(b + 2);
+        const uint hi = u16 & 1u;
+        const uint sh = hi ? 4u : 0u;
+        const uint hbase = hi ? 16u : 0u;
+        device const ushort* p = (device const ushort*)(b + 6);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
+            const uchar4 q4 = as_type<uchar4>((w32 >> sh) & 0x0F0F0F0Fu);
+            const uint j0 = hbase + uint(4 * j);
+            out[j] = (half4(
+                half(int(q4.x) | int(((hb >> (j0 + 0u)) & 1u) << 4)),
+                half(int(q4.y) | int(((hb >> (j0 + 1u)) & 1u) << 4)),
+                half(int(q4.z) | int(((hb >> (j0 + 2u)) & 1u) << 4)),
+                half(int(q4.w) | int(((hb >> (j0 + 3u)) & 1u) << 4))
+            ) - 16.0h) * d;
+        }
+    }
+};
+
+template <> struct M4Dec16<FNX_Q5_1> {
+    static inline void decode(device const uchar* row, uint u16, thread half4 (&out)[4], threadgroup const uint*) {
+        device const uchar* b = row + ulong(u16 >> 1) * 24ul;
+        const half d = *(device const half*)b;
+        const half m = *(device const half*)(b + 2);
+        const uint hb = m4_rd_u32_u16(b + 4);
+        const uint hi = u16 & 1u;
+        const uint sh = hi ? 4u : 0u;
+        const uint hbase = hi ? 16u : 0u;
+        device const ushort* p = (device const ushort*)(b + 8);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
+            const uchar4 q4 = as_type<uchar4>((w32 >> sh) & 0x0F0F0F0Fu);
+            const uint j0 = hbase + uint(4 * j);
+            out[j] = fma(half4(
+                half(int(q4.x) | int(((hb >> (j0 + 0u)) & 1u) << 4)),
+                half(int(q4.y) | int(((hb >> (j0 + 1u)) & 1u) << 4)),
+                half(int(q4.z) | int(((hb >> (j0 + 2u)) & 1u) << 4)),
+                half(int(q4.w) | int(((hb >> (j0 + 3u)) & 1u) << 4))
+            ), d, m);
+        }
+    }
+};
+
 template <> struct M4Dec16<FNX_Q2_0> {
     static inline void decode(device const uchar* row, uint u16, thread half4 (&out)[4], threadgroup const uint*) {
         device const uchar* b = row + ulong(u16 >> 2) * 18ul;
@@ -375,6 +442,69 @@ template <> struct M4Dec16<FNX_IQ3_S> {
             const uint s = (s2 >> (8u * l2)) & 255u;
             out[2u * l2]      = m4_signed4_h4(tab[i1], s)      * db;
             out[2u * l2 + 1u] = m4_signed4_h4(tab[i2], s >> 4) * db;
+        }
+    }
+};
+
+static inline int m4_scale_k3(uint s_idx, device const uchar* sc) {
+    const uint q4 = s_idx >> 2;
+    const uint r4 = s_idx & 3u;
+    const uint lo = (s_idx < 8u) ? (uint(sc[s_idx]) & 0x0Fu) : (uint(sc[s_idx - 8u]) >> 4);
+    const uint hi = (uint(sc[8u + r4]) >> (2u * q4)) & 3u;
+    return int(lo | (hi << 4)) - 32;
+}
+
+template <> struct M4Dec16<FNX_Q2_K> {
+    static inline void decode(device const uchar* row, uint u16, thread half4 (&out)[4], threadgroup const uint*) {
+        device const uchar* b = row + ulong(u16 >> 4) * 84ul;
+        const uint ui = (u16 >> 1) & 7u;
+        const uint half16 = u16 & 1u;
+        const uint h = ui >> 2;
+        const uint sh = (ui & 3u) * 2u;
+        const uint sc = uint(b[2u * ui + half16]);
+        const half ds = half(m4_rd_f16(b + 80) * float(sc & 0x0Fu));
+        const half ms = half(-m4_rd_f16(b + 82) * float(sc >> 4));
+        device const ushort* qp = (device const ushort*)(b + 16u + 32u * h + 16u * half16);
+        const ushort4 q0 = ushort4(*(device const packed_ushort4*)qp);
+        const ushort4 q1 = ushort4(*(device const packed_ushort4*)(qp + 4u));
+        const uint qv[4] = {
+            uint(q0.x) | (uint(q0.y) << 16), uint(q0.z) | (uint(q0.w) << 16),
+            uint(q1.x) | (uint(q1.y) << 16), uint(q1.z) | (uint(q1.w) << 16)
+        };
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j] = fma(half4(as_type<uchar4>((qv[j] >> sh) & 0x03030303u)), ds, ms);
+        }
+    }
+};
+
+template <> struct M4Dec16<FNX_Q3_K> {
+    static inline void decode(device const uchar* row, uint u16, thread half4 (&out)[4], threadgroup const uint*) {
+        device const uchar* b = row + ulong(u16 >> 4) * 110ul;
+        const uint ui = (u16 >> 1) & 7u;
+        const uint half16 = u16 & 1u;
+        const uint h = ui >> 2;
+        const uint sh = (ui & 3u) * 2u;
+        const half ds = half(m4_rd_f16(b + 108) * float(m4_scale_k3(2u * ui + half16, b + 96)));
+        device const ushort* hm = (device const ushort*)(b + 16u * half16);
+        device const ushort* qp = (device const ushort*)(b + 32u + 32u * h + 16u * half16);
+        const ushort4 h0 = ushort4(*(device const packed_ushort4*)hm);
+        const ushort4 h1 = ushort4(*(device const packed_ushort4*)(hm + 4u));
+        const ushort4 q0 = ushort4(*(device const packed_ushort4*)qp);
+        const ushort4 q1 = ushort4(*(device const packed_ushort4*)(qp + 4u));
+        const uint hv[4] = {
+            uint(h0.x) | (uint(h0.y) << 16), uint(h0.z) | (uint(h0.w) << 16),
+            uint(h1.x) | (uint(h1.y) << 16), uint(h1.z) | (uint(h1.w) << 16)
+        };
+        const uint qv[4] = {
+            uint(q0.x) | (uint(q0.y) << 16), uint(q0.z) | (uint(q0.w) << 16),
+            uint(q1.x) | (uint(q1.y) << 16), uint(q1.z) | (uint(q1.w) << 16)
+        };
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint qlo = (qv[j] >> sh) & 0x03030303u;
+            const uint qhi = ((hv[j] >> ui) & 0x01010101u) << 2;
+            out[j] = (half4(as_type<uchar4>(qlo | qhi)) - 4.0h) * ds;
         }
     }
 };
@@ -992,6 +1122,8 @@ FNX_M4_MOE_INST(iq2_s,   FNX_IQ2_S)
 FNX_M4_MOE_INST(iq3_xxs, FNX_IQ3_XXS)
 FNX_M4_MOE_INST(iq3_s,   FNX_IQ3_S)
 FNX_M4_MOE_INST(q2_0,    FNX_Q2_0)
+FNX_M4_MOE_INST(q2_k,    FNX_Q2_K)
+FNX_M4_MOE_INST(q3_k,    FNX_Q3_K)
 FNX_M4_MOE_INST(iq4_nl,  FNX_IQ4_NL)
 FNX_M4_MOE_INST(iq4_xs,  FNX_IQ4_XS)
 FNX_M4_MOE_INST(q4_k,    FNX_Q4_K)
@@ -999,6 +1131,9 @@ FNX_M4_MOE_INST(q5_k,    FNX_Q5_K)
 FNX_M4_MOE_INST(q6_k,    FNX_Q6_K)
 FNX_M4_MOE_INST(q8_0,    FNX_Q8_0)
 FNX_M4_MOE_INST(q4_0,    FNX_Q4_0)
+FNX_M4_MOE_INST(q4_1,    FNX_Q4_1)
+FNX_M4_MOE_INST(q5_0,    FNX_Q5_0)
+FNX_M4_MOE_INST(q5_1,    FNX_Q5_1)
 FNX_M4_MOE_INST(f32,     FNX_F32)
 FNX_M4_MOE_INST(f16,     FNX_F16)
 FNX_M4_MOE_INST(bf16,    FNX_BF16)
@@ -1506,14 +1641,27 @@ kernel void g4_m4_moe_down_pf_t(device const uchar* w_dn  [[buffer(0)]],
     template [[host_name("g4_m4_moe_gu_pf_" #NAME)]]   kernel decltype(g4_m4_moe_gu_pf_t<F>)   g4_m4_moe_gu_pf_t<F>; \
     template [[host_name("g4_m4_moe_down_pf_" #NAME)]] kernel decltype(g4_m4_moe_down_pf_t<F>) g4_m4_moe_down_pf_t<F>;
 
-G4_M4_MOE_INST(q8_0, FNX_Q8_0)
-G4_M4_MOE_INST(q6_k, FNX_Q6_K)
-G4_M4_MOE_INST(q5_k, FNX_Q5_K)
-G4_M4_MOE_INST(q4_k, FNX_Q4_K)
-G4_M4_MOE_INST(q4_0, FNX_Q4_0)
-G4_M4_MOE_INST(bf16, FNX_BF16)
-G4_M4_MOE_INST(f16,  FNX_F16)
-G4_M4_MOE_INST(f32,  FNX_F32)
+G4_M4_MOE_INST(q8_0,    FNX_Q8_0)
+G4_M4_MOE_INST(q6_k,    FNX_Q6_K)
+G4_M4_MOE_INST(q5_k,    FNX_Q5_K)
+G4_M4_MOE_INST(q4_k,    FNX_Q4_K)
+G4_M4_MOE_INST(q3_k,    FNX_Q3_K)
+G4_M4_MOE_INST(q2_k,    FNX_Q2_K)
+G4_M4_MOE_INST(q4_0,    FNX_Q4_0)
+G4_M4_MOE_INST(q4_1,    FNX_Q4_1)
+G4_M4_MOE_INST(q5_0,    FNX_Q5_0)
+G4_M4_MOE_INST(q5_1,    FNX_Q5_1)
+G4_M4_MOE_INST(q2_0,    FNX_Q2_0)
+G4_M4_MOE_INST(iq4_nl,  FNX_IQ4_NL)
+G4_M4_MOE_INST(iq4_xs,  FNX_IQ4_XS)
+G4_M4_MOE_INST(iq3_s,   FNX_IQ3_S)
+G4_M4_MOE_INST(iq3_xxs, FNX_IQ3_XXS)
+G4_M4_MOE_INST(iq2_xxs, FNX_IQ2_XXS)
+G4_M4_MOE_INST(iq2_xs,  FNX_IQ2_XS)
+G4_M4_MOE_INST(iq2_s,   FNX_IQ2_S)
+G4_M4_MOE_INST(bf16,    FNX_BF16)
+G4_M4_MOE_INST(f16,     FNX_F16)
+G4_M4_MOE_INST(f32,     FNX_F32)
 
 // =================================================================================================
 // 5. Gemma 4 MLX Affine Grouped MoE Prefill (Metal 4 matmul2d -> Native M5 Max NAX + Apple7-9 MPP)

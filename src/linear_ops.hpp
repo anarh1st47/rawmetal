@@ -19,11 +19,12 @@ typedef void* id;
 
 namespace mi {
 
-// Universal linear weight descriptor spanning ALL 24 supported formats:
-//   - 18 GGML / HF unquantized formats:
-//     F32(0), F16(1), Q4_0(2), Q5_0(6), Q5_1(7), Q8_0(8),
-//     Q4_K(12), Q5_K(13), Q6_K(14), IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18),
-//     IQ4_NL(20), IQ3_S(21), IQ2_S(22), IQ4_XS(23), BF16(30), Q2_0(42)
+// Universal linear weight descriptor spanning ALL 27 supported formats:
+//   - 21 GGML / HF unquantized formats:
+//     F32(0), F16(1), Q4_0(2), Q4_1(3), Q5_0(6), Q5_1(7), Q8_0(8),
+//     Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14),
+//     IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18), IQ4_NL(20), IQ3_S(21), IQ2_S(22), IQ4_XS(23),
+//     BF16(30), Q2_0(42)
 //   - 6 MLX Affine bit-widths:
 //     0x102 (2-bit), 0x103 (3-bit), 0x104 (4-bit), 0x105 (5-bit), 0x106 (6-bit), 0x108 (8-bit)
 //     with group_size in {32, 64, 128}, BF16 or FP16 scales/biases, and mixed per-tensor bit-widths.
@@ -136,7 +137,7 @@ public:
     bool use_m4_moe(uint32_t M, const LinearWeight& w) const {
         return has_metal4_ && M >= 16u &&
                ((w.cols & 31u) == 0u) && ((w.rows & 31u) == 0u) &&
-               (w.is_mlx() || linear_g4_fused_supported(w.type));
+               (w.is_mlx() || linear_ggml_suffix(w.type) != nullptr);
     }
 
     // Grouped MoE Gate + Up + (SiLU | GeGLU-tanh) using G4_P_* indirect plan buffer (or direct grid when max_act > 0).

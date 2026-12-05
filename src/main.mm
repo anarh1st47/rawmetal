@@ -222,7 +222,7 @@ static std::unique_ptr<Model> load_model(
     }
     throw std::runtime_error(
         "Unsupported model_type '" + mtype + "' in config.json.\n"
-        "Supported architectures: gemma4, qwen4exp/qwen4_moe, qwen3_5/qwen3_5_moe, llama/llama4, qwen2/qwen3, mistral/mixtral, deepseek_v2/v3, glm4/glm4_moe, inkling2_loop.\n"
+        "Supported architectures: gemma4, gemma2/gemma3, qwen4exp/qwen4_moe, qwen3_5/qwen3_5_moe, llama/llama4, qwen2/qwen3, mistral/mixtral, deepseek_v2/v3, glm4/glm4_moe, inkling2_loop.\n"
         "Run 'rawmetal models' to discover compatible local models.");
 }
 
@@ -1002,6 +1002,12 @@ int main(int argc, char** argv) {
                         mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text" ||
                         mtype == "qwen4exp" || mtype == "qwen4_moe" || mtype == "qwen4_moe_text") pre_arch = "qwen38";
                     else if (mtype == "gemma4" || mtype == "gemma4_text") pre_arch = "gemma4";
+                    else if (mtype == "gemma3_text") pre_arch = "gemma3";
+                    else if (mtype == "llama4_text") pre_arch = "llama4";
+                    else if (mtype == "qwen2moe") pre_arch = "qwen2_moe";
+                    else if (mtype == "qwen3moe") pre_arch = "qwen3_moe";
+                    else if (mtype == "glm4moe") pre_arch = "glm4_moe";
+                    else if (mtype == "deepseek2") pre_arch = "deepseek_v2";
                     else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
                     else if (is_universal_llm_arch(mtype)) pre_arch = mtype;
                 }
@@ -2199,6 +2205,10 @@ int main(int argc, char** argv) {
                         }
                     } else {
                         std::string s = std::move(reply_raw);
+                        const bool chat_opens_think =
+                            (info.arch == "qwen38" || info.arch == "qwen4exp" ||
+                             info.arch == "qwen3_5" || info.arch == "qwen3_5_moe" ||
+                             info.arch == "qwen3" || info.arch == "qwen3_moe");
                         if (s.rfind("<think>", 0) == 0) {
                             s.erase(0, 7);
                             size_t close_pos = s.find("</think>");
@@ -2208,7 +2218,7 @@ int main(int argc, char** argv) {
                             } else {
                                 clean_reasoning = std::move(s);
                             }
-                        } else if (thinking_enabled) {
+                        } else if (thinking_enabled && chat_opens_think) {
                             size_t close_pos = s.find("</think>");
                             if (close_pos != std::string::npos) {
                                 clean_reasoning = s.substr(0, close_pos);

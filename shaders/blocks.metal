@@ -2069,3 +2069,17 @@ kernel void blk_argmax(device const float* logits [[buffer(0)]],
         out_id[0] = int(bi);
     }
 }
+
+struct BlkSoftcapArgs {
+    uint count;
+    float cap;
+};
+
+// In-place final logit softcapping: y[i] = cap * tanh(y[i] / cap) (Gemma 2 / Gemma 3 optional)
+kernel void blk_softcap(device float* y               [[buffer(0)]],
+                        constant BlkSoftcapArgs& a    [[buffer(1)]],
+                        uint gid                      [[thread_position_in_grid]]) {
+    if (gid >= a.count) return;
+    const float inv_cap = 1.0f / a.cap;
+    y[gid] = a.cap * precise::tanh(y[gid] * inv_cap);
+}

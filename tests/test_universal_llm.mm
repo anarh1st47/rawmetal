@@ -4,11 +4,15 @@
 //   Suite C: Mixtral GGUF Q8_0 (interleaved RoPE, Sliding Window Attention W=8, 8E MoE, GPU vs CPU FP64, GGUF SSD MoE bit-exact!)
 //   Suite D: DeepSeek-V3 MLA + Sigmoid Group-Limited MoE (decoupled RoPE MLA, e_score_correction_bias, n_group=4 topk_group=2, GPU vs CPU FP64)
 //   Suite E: GLM-4-MoE (partial RoPE 0.5, post-norms, sigmoid MoE, MLX SSD MoE Streaming bit-exact parity!)
+//   Suite F: ModelBlocks FA/Split-K + ALL 21 GGML dense & MoE formats (incl. Q2_K, Q3_K, Q4_1, IQ*) vs CPU FP64
+//   Suite G: Gemma 3 (MLX 4-bit, add_one 4-norm, QK-norm, dual RoPE 10k/1M, 5:1 SWA, embed_scale, GeGLU, softcap)
+//   Suite H: UniversalLLM Chat Templates & Tool Calling (gemma3, llama, mistral, deepseek_v3, glm4, qwen2)
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include "metal_ctx.hpp"
+#include "tokenizer.hpp"
 #include "universal_llm.hpp"
 
 #include <algorithm>
@@ -1352,6 +1356,385 @@ static void test_suite_f_blocks_fa_splitk_and_q4k(MetalContext& ctx) {
         }
         std::fprintf(stderr, "  [PASS] Q4_K & Q5_K flat dequant + g4_sg_gemm + MPP + superblock-hoisted g4_m4_moe_gu/dn vs CPU FP64!\n");
     }
+
+    // 4. Test ALL 13 remaining GGML formats (Q4_1, Q5_0, Q5_1, Q2_0, Q2_K, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S)
+    //    across BOTH Dense M={1,4,32,128} AND Grouped MoE M={1,4,40} (fnx_g4_moe_*1, fnx_g4_moe_*, g4_m4_moe_*) vs CPU FP64!
+    {
+        struct FmtSpec { GgmlType gt; uint32_t qk; uint32_t bb; int d_off; int dm_off; };
+        const FmtSpec specs[] = {
+            {GgmlType::Q4_1,    32u,  20u,  0,  2},
+            {GgmlType::Q5_0,    32u,  22u,  0, -1},
+            {GgmlType::Q5_1,    32u,  24u,  0,  2},
+            {GgmlType::Q2_0,    64u,  18u,  0, -1},
+            {GgmlType::Q2_K,   256u,  84u, 80, 82},
+            {GgmlType::Q3_K,   256u, 110u,108, -1},
+            {GgmlType::IQ4_NL,  32u,  18u,  0, -1},
+            {GgmlType::IQ4_XS, 256u, 136u,  0, -1},
+            {GgmlType::IQ3_S,  256u, 110u,  0, -1},
+            {GgmlType::IQ3_XXS,256u,  98u,  0, -1},
+            {GgmlType::IQ2_XXS,256u,  66u,  0, -1},
+            {GgmlType::IQ2_XS, 256u,  74u,  0, -1},
+            {GgmlType::IQ2_S,  256u,  82u,  0, -1},
+        };
+        const uint32_t NE = 4u, TOPK = 2u, H = 256u, FF = 256u;
+        auto xh = rand_vec(128u * H, seed++, 0.25f);
+        id bx = ctx.alloc_shared_copy(xh.data(), xh.size() * 4u);
+        id by = ctx.alloc_shared(128u * FF * 4u);
+        lin.ensure_scratch(static_cast<size_t>(FF) * H, 128u * H);
+
+        for (const auto& sp : specs) {
+            auto make_rand_ggml = [&](uint32_t rows, uint32_t cols, uint64_t sd, std::vector<float>& deq) -> LinearWeight {
+                const uint32_t nb_row = cols / sp.qk;
+                std::vector<uint8_t> raw(static_cast<size_t>(rows) * nb_row * sp.bb);
+                std::mt19937 rng(static_cast<uint32_t>(sd));
+                std::uniform_int_distribution<int> byte_d(0, 255);
+                std::uniform_real_distribution<float> sc_d(0.005f, 0.03f);
+                for (size_t b = 0; b < static_cast<size_t>(rows) * nb_row; ++b) {
+                    uint8_t* p = raw.data() + b * sp.bb;
+                    for (uint32_t i = 0; i < sp.bb; ++i) p[i] = static_cast<uint8_t>(byte_d(rng));
+                    uint16_t d = f32_to_f16(sc_d(rng));
+                    std::memcpy(p + sp.d_off, &d, 2);
+                    if (sp.dm_off >= 0) {
+                        uint16_t dm = f32_to_f16(sc_d(rng) * 0.5f);
+                        std::memcpy(p + sp.dm_off, &dm, 2);
+                    }
+                }
+                LinearWeight lw{};
+                lw.buf       = ctx.alloc_shared_copy(raw.data(), raw.size());
+                lw.bytes     = raw.size();
+                lw.rows      = rows;
+                lw.cols      = cols;
+                lw.row_bytes = nb_row * sp.bb;
+                lw.type      = static_cast<uint32_t>(sp.gt);
+                deq.resize(static_cast<size_t>(rows) * cols);
+                for (uint32_t r = 0; r < rows; ++r) dequantize_linear_row(lw, r, deq.data() + static_cast<size_t>(r) * cols);
+                return lw;
+            };
+
+            // 4a. Dense M={1, 4, 32, 128}
+            std::vector<float> wd_deq;
+            LinearWeight lw = make_rand_ggml(FF, H, seed++, wd_deq);
+            for (uint32_t M : {1u, 4u, 32u, 128u}) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    lin.encode_linear(enc, lw, bx, 0, by, 0, M);
+                    [enc endEncoding];
+                    ctx.commit_and_wait(cb, "t_all_ggml_lin");
+                }
+                const float* yg = static_cast<const float*>([(id<MTLBuffer>)by contents]);
+                double me = 0.0, mm = 1e-6;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t r = 0; r < FF; ++r) {
+                        double s = 0.0;
+                        for (uint32_t k = 0; k < H; ++k) s += static_cast<double>(xh[m * H + k]) * wd_deq[r * H + k];
+                        me = std::max(me, std::fabs(static_cast<double>(yg[m * FF + r]) - s));
+                        mm = std::max(mm, std::fabs(s));
+                    }
+                }
+                require(me / mm < 6e-3, std::string("Dense ") + ggml_type_name(lw.type) +
+                        " M=" + std::to_string(M) + " rel=" + std::to_string(me / mm));
+            }
+
+            // 4b. MoE M={1 (fnx_g4_moe_*1), 4 (fnx_g4_moe_*), 40 (g4_m4_moe_* / fnx_g4_moe_*)}!
+            std::vector<float> eg_d, eu_d, ed_d;
+            LinearWeight wg = make_rand_ggml(NE * FF, H, seed++, eg_d);
+            LinearWeight wu = make_rand_ggml(NE * FF, H, seed++, eu_d);
+            LinearWeight wd = make_rand_ggml(NE * H, FF, seed++, ed_d);
+            wg.n_experts = NE; wg.rows = FF; wg.exp_stride = static_cast<uint64_t>(FF) * wg.row_bytes;
+            wu.n_experts = NE; wu.rows = FF; wu.exp_stride = static_cast<uint64_t>(FF) * wu.row_bytes;
+            wd.n_experts = NE; wd.rows = H;  wd.exp_stride = static_cast<uint64_t>(H)  * wd.row_bytes;
+
+            for (uint32_t M : {1u, 4u, 40u}) {
+                auto mx = rand_vec(M * H, seed++, 0.2f);
+                std::vector<int32_t> rids(M * TOPK);
+                for (uint32_t t = 0; t < M; ++t) { rids[t * 2u] = int(t % NE); rids[t * 2u + 1u] = int((t + 1u) % NE); }
+                id b_mx   = ctx.alloc_shared_copy(mx.data(), mx.size() * 4u);
+                id b_mxh  = ctx.alloc_private(M * H * 2u);
+                id b_rids = ctx.alloc_shared_copy(rids.data(), rids.size() * 4u);
+                id b_plan = ctx.alloc_shared(11272u * 4u);
+                id b_mh   = ctx.alloc_private(M * TOPK * FF * 4u);
+                id b_mye  = ctx.alloc_shared(M * TOPK * H * 4u);
+
+                const bool m4 = lin.use_m4_moe(M, wg);
+                const uint32_t tm = m4 ? 64u : 0u;
+                const uint32_t gx_gu = m4 ? ((FF + 31u) / 32u) : ((FF + 15u) / 16u);
+                const uint32_t gx_dn = m4 ? ((H + 63u) / 64u)  : ((H + 31u) / 32u);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    blk.encode_moe_plan_build(enc, b_rids, b_plan, M, TOPK, NE, gx_gu, gx_dn, tm);
+                    if (m4) lin.encode_act_f16(enc, b_mx, 0, b_mxh, 0, M * H);
+                    lin.encode_moe_gu(enc, wg, wu, true, b_mx, 0, m4 ? b_mxh : nil, 0, b_mh, 0, b_plan, M, TOPK, NE, true, tm);
+                    lin.encode_moe_dn(enc, wd, b_mh, 0, b_mye, 0, b_plan, M, TOPK, NE, tm);
+                    [enc endEncoding];
+                    ctx.commit_and_wait(cb, "t_all_ggml_moe");
+                }
+                const float* ye = static_cast<const float*>([(id<MTLBuffer>)b_mye contents]);
+                double me = 0.0, mm = 1e-6;
+                for (uint32_t t = 0; t < M; ++t) {
+                    for (uint32_t k = 0; k < TOPK; ++k) {
+                        const uint32_t e = static_cast<uint32_t>(rids[t * TOPK + k]);
+                        std::vector<double> hv(FF);
+                        for (uint32_t r = 0; r < FF; ++r) {
+                            double g = 0.0, u = 0.0;
+                            const size_t ro = (static_cast<size_t>(e) * FF + r) * H;
+                            for (uint32_t c = 0; c < H; ++c) {
+                                g += static_cast<double>(mx[t * H + c]) * eg_d[ro + c];
+                                u += static_cast<double>(mx[t * H + c]) * eu_d[ro + c];
+                            }
+                            hv[r] = (g / (1.0 + std::exp(-g))) * u;
+                        }
+                        for (uint32_t r = 0; r < H; ++r) {
+                            double s = 0.0;
+                            const size_t ro = (static_cast<size_t>(e) * H + r) * FF;
+                            for (uint32_t c = 0; c < FF; ++c) s += hv[c] * ed_d[ro + c];
+                            const float gv = ye[(t * TOPK + k) * H + r];
+                            me = std::max(me, std::fabs(static_cast<double>(gv) - s));
+                            mm = std::max(mm, std::fabs(s));
+                        }
+                    }
+                }
+                require(me / mm < 6e-3, std::string("MoE ") + ggml_type_name(wg.type) +
+                        " M=" + std::to_string(M) + " rel=" + std::to_string(me / mm));
+            }
+        }
+        std::fprintf(stderr, "  [PASS] ALL 13 GGML formats (Q4_1/Q5_0/Q5_1/Q2_0/Q2_K/Q3_K/IQ*) Dense M={1,4,32,128} + MoE M={1,4,40} vs CPU FP64!\n");
+    }
+}
+
+// =================================================================================================
+// Suite G: Gemma 3 (MLX 4-bit, add_one 4-norm, QK-norm, dual RoPE 10k/1M, 5:1 SWA, embed_scale,
+//          GeGLU-tanh, query_pre_attn_scalar, attn_logit_softcapping, final_logit_softcapping)
+// =================================================================================================
+static void test_suite_g_gemma3(MetalContext& ctx, const std::string& tmp) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite G: Gemma 3 (MLX 4-bit, 4-Norm add_one, 5:1 SWA, Dual RoPE, Softcap) ===\n");
+    const std::string dir = tmp + "/gemma3_mlx4";
+    std::filesystem::create_directories(dir);
+    const int L = 6, H = 128, FF = 256, V = 128, NH = 4, NKV = 2, HD = 64, SWA = 6, PAT = 6;
+    const double theta_global = 1000000.0, theta_local = 10000.0, rope_factor = 2.0, eps = 1e-6;
+    const double qpas = 144.0, attn_cap = 50.0, final_cap = 30.0;
+
+    {
+        std::ofstream cf(dir + "/config.json");
+        cf << "{\n"
+           << "  \"model_type\": \"gemma3\",\n"
+           << "  \"text_config\": {\n"
+           << "    \"model_type\": \"gemma3_text\",\n"
+           << "    \"hidden_size\": " << H << ", \"intermediate_size\": " << FF << ",\n"
+           << "    \"num_hidden_layers\": " << L << ", \"vocab_size\": " << V << ",\n"
+           << "    \"num_attention_heads\": " << NH << ", \"num_key_value_heads\": " << NKV << ", \"head_dim\": " << HD << ",\n"
+           << "    \"rms_norm_eps\": 1e-6, \"hidden_activation\": \"gelu_pytorch_tanh\",\n"
+           << "    \"sliding_window\": " << SWA << ", \"sliding_window_pattern\": " << PAT << ",\n"
+           << "    \"rope_theta\": 1000000.0, \"rope_local_base_freq\": 10000.0,\n"
+           << "    \"rope_scaling\": {\"rope_type\": \"linear\", \"factor\": 2.0},\n"
+           << "    \"query_pre_attn_scalar\": " << qpas << ",\n"
+           << "    \"attn_logit_softcapping\": " << attn_cap << ", \"final_logit_softcapping\": " << final_cap << ",\n"
+           << "    \"tie_word_embeddings\": true, \"eos_token_id\": [1, 106]\n"
+           << "  },\n"
+           << "  \"quantization\": {\"bits\": 4, \"group_size\": 64}\n"
+           << "}\n";
+    }
+
+    StWriter st;
+    uint64_t s = 0x7700ull;
+    const std::string pfx = "language_model.model.";
+    auto emb = st.add_mlx_2d(pfx + "embed_tokens", V, H, 4u, 64u, false, s++, 0.12f);
+    auto out_nw_raw = rand_vec(H, s++, 0.1f);
+    st.add_bf16(pfx + "norm.weight", {H}, out_nw_raw);
+    std::vector<float> out_nw(H);
+    for (int i = 0; i < H; ++i) out_nw[i] = bf16_to_f32(f32_to_bf16(out_nw_raw[i])) + 1.0f;
+
+    struct G3Layer {
+        std::vector<float> in_n, post_a, pre_f, post_f, qn, kn;
+        std::vector<float> q, k, v, o, g, u, d;
+    };
+    std::vector<G3Layer> cl(L);
+    auto add_g3_norm = [&](const std::string& key, int n, std::vector<float>& eff) {
+        auto raw = rand_vec(static_cast<size_t>(n), s++, 0.1f);
+        st.add_bf16(key, {n}, raw);
+        eff.resize(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) eff[i] = bf16_to_f32(f32_to_bf16(raw[i])) + 1.0f;
+    };
+    for (int l = 0; l < L; ++l) {
+        std::string lp = pfx + "layers." + std::to_string(l) + ".";
+        add_g3_norm(lp + "input_layernorm.weight",           H, cl[l].in_n);
+        add_g3_norm(lp + "post_attention_layernorm.weight",  H, cl[l].post_a);
+        add_g3_norm(lp + "pre_feedforward_layernorm.weight", H, cl[l].pre_f);
+        add_g3_norm(lp + "post_feedforward_layernorm.weight",H, cl[l].post_f);
+        add_g3_norm(lp + "self_attn.q_norm.weight",          HD, cl[l].qn);
+        add_g3_norm(lp + "self_attn.k_norm.weight",          HD, cl[l].kn);
+        cl[l].q = st.add_mlx_2d(lp + "self_attn.q_proj", NH * HD, H, 4u, 64u, false, s++, 0.05f);
+        cl[l].k = st.add_mlx_2d(lp + "self_attn.k_proj", NKV * HD, H, 4u, 64u, false, s++, 0.05f);
+        cl[l].v = st.add_mlx_2d(lp + "self_attn.v_proj", NKV * HD, H, 4u, 64u, false, s++, 0.05f);
+        cl[l].o = st.add_mlx_2d(lp + "self_attn.o_proj", H, NH * HD, 4u, 64u, false, s++, 0.05f);
+        cl[l].g = st.add_mlx_2d(lp + "mlp.gate_proj", FF, H, 4u, 64u, false, s++, 0.05f);
+        cl[l].u = st.add_mlx_2d(lp + "mlp.up_proj",   FF, H, 4u, 64u, false, s++, 0.05f);
+        cl[l].d = st.add_mlx_2d(lp + "mlp.down_proj", H, FF, 4u, 64u, false, s++, 0.05f);
+    }
+    st.write(dir + "/model.safetensors");
+
+    // Independent CPU FP64 Gemma 3 reference over T=10 > SWA(6)
+    const std::vector<int> toks = {3, 19, 44, 7, 81, 12, 63, 28, 95, 5};
+    std::vector<double> inv_g(HD / 2), inv_l(HD / 2);
+    for (int i = 0; i < HD / 2; ++i) {
+        inv_g[i] = std::pow(theta_global, -2.0 * i / HD) / rope_factor;
+        inv_l[i] = std::pow(theta_local,  -2.0 * i / HD);
+    }
+    const double esc = std::sqrt(static_cast<double>(H));
+    const double attn_scale = 1.0 / std::sqrt(qpas);
+    auto geglu = [](double x) {
+        constexpr double kS = 0.7978845608028654;
+        return 0.5 * x * (1.0 + std::tanh(kS * (x + 0.044715 * x * x * x)));
+    };
+    std::vector<std::vector<std::vector<double>>> kc(L), vc(L);
+    std::vector<double> cpu_logits;
+
+    for (size_t pos = 0; pos < toks.size(); ++pos) {
+        std::vector<double> x(H);
+        for (int i = 0; i < H; ++i) x[i] = emb[static_cast<size_t>(toks[pos]) * H + i] * esc;
+        for (int l = 0; l < L; ++l) {
+            const bool is_swa = (((l + 1) % PAT) != 0);
+            const auto& inv = is_swa ? inv_l : inv_g;
+            std::vector<double> h;
+            cpu_rmsnorm(x, &cl[l].in_n, eps, h);
+            auto q = cpu_matvec(cl[l].q, NH * HD, H, h);
+            auto k = cpu_matvec(cl[l].k, NKV * HD, H, h);
+            auto v = cpu_matvec(cl[l].v, NKV * HD, H, h);
+            for (int hh = 0; hh < NH; ++hh) {
+                std::vector<double> qh(q.begin() + hh * HD, q.begin() + (hh + 1) * HD), qhn;
+                cpu_rmsnorm(qh, &cl[l].qn, eps, qhn);
+                for (int j = 0; j < HD / 2; ++j) {
+                    double ang = static_cast<double>(pos) * inv[j];
+                    double a = qhn[j], b = qhn[j + HD / 2];
+                    q[hh * HD + j]          = a * std::cos(ang) - b * std::sin(ang);
+                    q[hh * HD + j + HD / 2] = b * std::cos(ang) + a * std::sin(ang);
+                }
+            }
+            for (int hh = 0; hh < NKV; ++hh) {
+                std::vector<double> kh(k.begin() + hh * HD, k.begin() + (hh + 1) * HD), khn;
+                cpu_rmsnorm(kh, &cl[l].kn, eps, khn);
+                for (int j = 0; j < HD / 2; ++j) {
+                    double ang = static_cast<double>(pos) * inv[j];
+                    double a = khn[j], b = khn[j + HD / 2];
+                    k[hh * HD + j]          = a * std::cos(ang) - b * std::sin(ang);
+                    k[hh * HD + j + HD / 2] = b * std::cos(ang) + a * std::sin(ang);
+                }
+            }
+            kc[l].push_back(k); vc[l].push_back(v);
+            std::vector<double> ao(NH * HD, 0.0);
+            const size_t lo = (is_swa && pos + 1 > static_cast<size_t>(SWA)) ? (pos + 1 - SWA) : 0;
+            for (int hh = 0; hh < NH; ++hh) {
+                int kh_i = hh / (NH / NKV);
+                std::vector<double> scs(pos + 1, 0.0);
+                double mx = -1e30;
+                for (size_t p = lo; p <= pos; ++p) {
+                    double dot = 0.0;
+                    for (int d = 0; d < HD; ++d) dot += q[hh * HD + d] * kc[l][p][kh_i * HD + d];
+                    double sc = attn_cap * std::tanh((dot * attn_scale) / attn_cap);
+                    scs[p] = sc;
+                    mx = std::max(mx, sc);
+                }
+                double ls = 0.0;
+                for (size_t p = lo; p <= pos; ++p) { scs[p] = std::exp(scs[p] - mx); ls += scs[p]; }
+                for (size_t p = lo; p <= pos; ++p) {
+                    double w = scs[p] / ls;
+                    for (int d = 0; d < HD; ++d) ao[hh * HD + d] += w * vc[l][p][kh_i * HD + d];
+                }
+            }
+            auto op = cpu_matvec(cl[l].o, H, NH * HD, ao);
+            std::vector<double> op_n;
+            cpu_rmsnorm(op, &cl[l].post_a, eps, op_n);
+            for (int i = 0; i < H; ++i) x[i] += op_n[i];
+
+            cpu_rmsnorm(x, &cl[l].pre_f, eps, h);
+            auto fg = cpu_matvec(cl[l].g, FF, H, h);
+            auto fu = cpu_matvec(cl[l].u, FF, H, h);
+            std::vector<double> fm(FF);
+            for (int i = 0; i < FF; ++i) fm[i] = geglu(fg[i]) * fu[i];
+            auto fd = cpu_matvec(cl[l].d, H, FF, fm);
+            std::vector<double> fd_n;
+            cpu_rmsnorm(fd, &cl[l].post_f, eps, fd_n);
+            for (int i = 0; i < H; ++i) x[i] += fd_n[i];
+        }
+        if (pos + 1 == toks.size()) {
+            std::vector<double> hn;
+            cpu_rmsnorm(x, &out_nw, eps, hn);
+            cpu_logits = cpu_matvec(emb, V, H, hn);
+            for (double& lv : cpu_logits) lv = final_cap * std::tanh(lv / final_cap);
+        }
+    }
+    int cpu_am = static_cast<int>(std::max_element(cpu_logits.begin(), cpu_logits.end()) - cpu_logits.begin());
+
+    UniversalLLM m_pf(ctx, dir, 512, true, 16);
+    int am_pf = -1;
+    const float* lg_pf = m_pf.forward(toks.data(), static_cast<int>(toks.size()), &am_pf);
+    std::vector<float> v_pf(lg_pf, lg_pf + V);
+    double err_cpu = rel_l_inf(v_pf, cpu_logits);
+    require(am_pf == cpu_am && err_cpu < 3e-3, "Gemma 3 GPU vs CPU err=" + std::to_string(err_cpu));
+
+    m_pf.reset();
+    int am_m1 = -1;
+    const float* lg_m1 = nullptr;
+    for (int t : toks) lg_m1 = m_pf.forward(&t, 1, &am_m1);
+    std::vector<float> v_m1(lg_m1, lg_m1 + V);
+    double err_m1 = rel_l_inf_f(v_pf, v_m1);
+    require(am_m1 == am_pf && err_m1 < 2e-3, "Gemma 3 PF vs M1 err=" + std::to_string(err_m1));
+    std::fprintf(stderr, "  [PASS] Gemma 3 MLX 4-bit (4-norm add_one, 5:1 SWA, dual RoPE 10k/1M, GeGLU, softcap): CPU rel=%.5f, PF-vs-M1=%.5f\n",
+                 err_cpu, err_m1);
+}
+
+// =================================================================================================
+// Suite H: UniversalLLM Chat Templates & Tool-Call Formatting (gemma3, llama, mistral, deepseek_v3, glm4, qwen2)
+// =================================================================================================
+static void test_suite_h_chat_templates(const std::string& tmp) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite H: UniversalLLM Chat Templates & Tool-Calling ===\n");
+    const std::string tdir = tmp + "/tok_dummy";
+    std::filesystem::create_directories(tdir);
+    {
+        std::ofstream tf(tdir + "/tokenizer.json");
+        tf << "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[]},\"added_tokens\":[]}\n";
+    }
+    const std::vector<std::string> tools = {
+        R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object"}}})"
+    };
+    std::vector<ChatMessage> msgs;
+    { ChatMessage m{}; m.role = "system"; m.content = "You are concise."; msgs.push_back(std::move(m)); }
+    { ChatMessage m{}; m.role = "user";   m.content = "Weather in Tokyo?"; msgs.push_back(std::move(m)); }
+    {
+        ChatMessage am{};
+        am.role = "assistant";
+        am.tool_calls.push_back(ToolCall{"tc_1", "get_weather", R"({"city":"Tokyo"})"});
+        msgs.push_back(std::move(am));
+    }
+    {
+        ChatMessage tm{};
+        tm.role = "tool";
+        tm.content = R"({"temp_c":22})";
+        tm.name = "get_weather";
+        tm.tool_call_id = "tc_1";
+        msgs.push_back(std::move(tm));
+    }
+
+    auto check_arch = [&](const std::string& arch, const std::string& must_a, const std::string& must_b, const std::string& forbid) {
+        Tokenizer tok;
+        tok.load(tdir, arch);
+        std::string s = tok.apply_chat_template(msgs, true, "high", tools);
+        require(s.find(must_a) != std::string::npos, arch + " template missing " + must_a);
+        require(s.find(must_b) != std::string::npos, arch + " template missing " + must_b);
+        require(s.find("<tool_call>") != std::string::npos, arch + " template missing <tool_call>");
+        require(s.find("<tool_response>") != std::string::npos, arch + " template missing <tool_response>");
+        if (!forbid.empty()) {
+            require(s.find(forbid) == std::string::npos, arch + " template unexpectedly contains " + forbid);
+        }
+    };
+    check_arch("gemma3",      "<start_of_turn>user\n",  "<start_of_turn>model\n", "<think>");
+    check_arch("llama",       "<|begin_of_text|>",      "<|start_header_id|>assistant<|end_header_id|>", "<think>");
+    check_arch("mistral",     "[INST]",                 "[/INST]", "<think>");
+    check_arch("deepseek_v3", "begin",                  "Assistant", "<think>");
+    check_arch("glm4",        "[gMASK]<sop>",           "<|assistant|>\n", "<think>");
+    check_arch("qwen2",       "<|im_start|>system\n",   "<|im_start|>assistant\n", "<think>");
+    std::fprintf(stderr, "  [PASS] Chat templates + <tool_call>/<tool_response> verified across gemma3/llama/mistral/deepseek_v3/glm4/qwen2!\n");
 }
 
 } // namespace
@@ -1372,8 +1755,10 @@ int main() {
             test_suite_d_deepseek_v3_mla(ctx, tmp);
             test_suite_e_glm4_moe_ssd(ctx, tmp);
             test_suite_f_blocks_fa_splitk_and_q4k(ctx);
+            test_suite_g_gemma3(ctx, tmp);
+            test_suite_h_chat_templates(tmp);
         }
-        std::fprintf(stderr, "[test_universal_llm] ALL 6 SUITES PASSED!\n");
+        std::fprintf(stderr, "[test_universal_llm] ALL 8 SUITES PASSED!\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "[test_universal_llm] FAILED: %s\n", ex.what());

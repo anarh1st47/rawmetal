@@ -2,13 +2,14 @@
 
 // src/universal_llm.hpp - v1.0 Universal Multi-Family LLM Engine
 // Built cleanly on ModelBlocks + LinearOps + SsdMoeArena + BlockPrefixCache.
-// Supports GGUF (all 18 GGML formats), MLX safetensors (2/3/4/5/6/8-bit + mixed per-tensor),
+// Supports GGUF (all 21 GGML formats), MLX safetensors (2/3/4/5/6/8-bit + mixed per-tensor),
 // unquantized HF safetensors (BF16/F16/F32), and Ollama GGUF across:
 //   - Llama 3 / 3.1 / 3.2 / 3.3 / 4 (llama, llama4, llama4_text)
 //   - Qwen 2 / 2.5 / 3 / 3-MoE      (qwen2, qwen2_moe, qwen3, qwen3_moe)
 //   - Mistral / Mixtral / Ministral (mistral, mixtral, ministral)
 //   - DeepSeek-V2 / V3 / R1         (deepseek_v2, deepseek_v3, deepseek2 — full MLA + group MoE!)
 //   - GLM-4 / GLM-4-MoE / GLM-4.5   (glm4, glm4_moe)
+//   - Gemma 2 / Gemma 3             (gemma2, gemma3, gemma3_text — GeGLU, 4-norm, SWA 5:1, dual RoPE, softcap!)
 
 #include "gguf_loader.hpp"
 #include "linear_ops.hpp"
@@ -82,6 +83,7 @@ private:
         bool has_sh_gate = false;
         bool has_post_norms = false;
         bool ssd_streamed = false;
+        bool use_local_rope = false;
         uint32_t swa_win = 0;
 
         NormVec attn_norm;
@@ -145,9 +147,13 @@ private:
     int max_seq_len_ = 8192;
     int kv_bits_ = 16;
     float rms_eps_ = 1e-5f;
+    float embed_scale_ = 1.0f;
     float attn_scale_ = 0.0f;
     float attn_softcap_ = 0.0f;
+    float logit_softcap_ = 0.0f;
     float rope_mscale_ = 1.0f;
+    float rope_local_mscale_ = 1.0f;
+    double rope_local_theta_ = 0.0;
     float attn_temp_scale_ = 0.0f;
     float attn_floor_scale_ = 8192.0f;
     bool has_qk_norm_ = false;
@@ -189,8 +195,9 @@ private:
     NormVec output_norm_;
     std::vector<LayerWeights> layers_;
 
-    // Precomputed RoPE inv_freq
+    // Precomputed RoPE inv_freq (global + optional SWA local for Gemma 3)
     id buf_inv_freq_ = nil;
+    id buf_inv_freq_local_ = nil;
 
     // Persistent KV cache
     std::vector<KvLayer> kv_;

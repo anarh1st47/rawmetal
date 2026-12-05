@@ -27,7 +27,8 @@ bool is_universal_llm_arch(const std::string& a) {
            a == "qwen3" || a == "qwen3moe" || a == "qwen3_moe" ||
            a == "mistral" || a == "mixtral" || a == "ministral" ||
            a == "deepseek_v2" || a == "deepseek_v3" || a == "deepseek2" ||
-           a == "glm4" || a == "glm4moe" || a == "glm4_moe";
+           a == "glm4" || a == "glm4moe" || a == "glm4_moe" ||
+           a == "gemma2" || a == "gemma3" || a == "gemma3_text";
 }
 
 namespace {
@@ -154,6 +155,13 @@ UniversalLLM::UniversalLLM(MetalContext& ctx,
 
     rope_spec.rot_dim = static_cast<uint32_t>(rot_dim_);
     buf_inv_freq_ = blk_.build_inv_freq_buffer(rope_spec, &rope_mscale_);
+    if (rope_local_theta_ > 0.0) {
+        RopeSpec local_spec{};
+        local_spec.rot_dim = static_cast<uint32_t>(rot_dim_);
+        local_spec.theta = rope_local_theta_;
+        local_spec.schedule = RopeSchedule::DEFAULT;
+        buf_inv_freq_local_ = blk_.build_inv_freq_buffer(local_spec, &rope_local_mscale_);
+    }
     alloc_kv_cache();
     ensure_scratch(64u);
     reset();
@@ -238,10 +246,15 @@ void UniversalLLM::load_safetensors(const std::string& dir,
 
     family_ = mtype;
     if (family_ == "llama4_text") family_ = "llama4";
+    if (family_ == "gemma3_text") family_ = "gemma3";
     if (family_ == "qwen2moe") family_ = "qwen2_moe";
     if (family_ == "qwen3moe") family_ = "qwen3_moe";
     if (family_ == "glm4moe") family_ = "glm4_moe";
     if (family_ == "deepseek2") family_ = "deepseek_v2";
+
+    const bool is_gemma2 = (family_ == "gemma2");
+    const bool is_gemma3 = (family_ == "gemma3");
+    const bool is_gemma23 = is_gemma2 || is_gemma3;
 
     n_layers_   = static_cast<int>(tc["num_hidden_layers"].as_int(0));
     n_embd_     = static_cast<int>(tc["hidden_size"].as_int(0));
@@ -251,18 +264,30 @@ void UniversalLLM::load_safetensors(const std::string& dir,
     n_head_kv_  = static_cast<int>(tc["num_key_value_heads"].as_int(n_head_));
     head_dim_   = static_cast<int>(tc["head_dim"].as_int(n_head_ > 0 ? (n_embd_ / n_head_) : 128));
     v_head_dim_ = head_dim_;
-    rms_eps_    = static_cast<float>(tc["rms_norm_eps"].as_double(1e-5));
+    rms_eps_    = static_cast<float>(tc["rms_norm_eps"].as_double(is_gemma23 ? 1e-6 : 1e-5));
     swa_win_    = tc.contains("sliding_window") && tc["sliding_window"].is_number()
                       ? static_cast<int>(tc["sliding_window"].as_int(0))
-                      : 0;
-    tie_word_embeddings_ = tc["tie_word_embeddings"].as_bool(cfg["tie_word_embeddings"].as_bool(false));
+                      : (is_gemma2 ? 4096 : (is_gemma3 ? 1024 : 0));
+    tie_word_embeddings_ = tc["tie_word_embeddings"].as_bool(cfg["tie_word_embeddings"].as_bool(is_gemma23));
+
+    // Activation function (Gemma 2 / Gemma 3 use GeGLU-tanh)
+    std::string act_str;
+    if (tc.contains("hidden_activation") && tc["hidden_activation"].is_string()) act_str = tc["hidden_activation"].as_string();
+    else if (tc.contains("hidden_act") && tc["hidden_act"].is_string()) act_str = tc["hidden_act"].as_string();
+    if (is_gemma23 || act_str == "gelu_pytorch_tanh" || act_str == "gelu_tanh") {
+        ffn_act_mode_ = 1u;
+    }
 
     // Partial RoPE (GLM-4 uses 0.5; others use 1.0)
     const double partial_rot = tc["partial_rotary_factor"].as_double(1.0);
     rot_dim_ = static_cast<int>(std::round(static_cast<double>(head_dim_) * partial_rot));
     rot_dim_ = std::max(2, (rot_dim_ / 2) * 2);
-    rope_spec.theta = tc["rope_theta"].as_double(500000.0);
+    const double default_theta = is_gemma2 ? 10000.0 : (is_gemma3 ? 1000000.0 : 500000.0);
+    rope_spec.theta = tc["rope_theta"].as_double(default_theta);
     parse_rope_scaling_json(tc, rope_spec);
+    if (is_gemma3) {
+        rope_local_theta_ = tc["rope_local_base_freq"].as_double(10000.0);
+    }
 
     // DeepSeek-V2 / V3 MLA detection
     if (tc.contains("kv_lora_rank") && tc["kv_lora_rank"].as_int(0) > 0) {
@@ -285,7 +310,26 @@ void UniversalLLM::load_safetensors(const std::string& dir,
         }
     } else {
         rope_mode_ = 1u; // HF / MLX safetensors use NeoX half-split RoPE
-        attn_scale_ = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+        if (is_gemma23 && tc.contains("query_pre_attn_scalar") && tc["query_pre_attn_scalar"].is_number()) {
+            const double qpas = tc["query_pre_attn_scalar"].as_double(static_cast<double>(head_dim_));
+            attn_scale_ = 1.0f / std::sqrt(static_cast<float>(std::max(1.0, qpas)));
+        } else {
+            attn_scale_ = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+        }
+    }
+
+    if (is_gemma23) {
+        if (tc.contains("attn_logit_softcapping") && tc["attn_logit_softcapping"].is_number()) {
+            attn_softcap_ = static_cast<float>(tc["attn_logit_softcapping"].as_double(0.0));
+        } else if (is_gemma2) {
+            attn_softcap_ = 50.0f;
+        }
+        if (tc.contains("final_logit_softcapping") && tc["final_logit_softcapping"].is_number()) {
+            logit_softcap_ = static_cast<float>(tc["final_logit_softcapping"].as_double(0.0));
+        } else if (is_gemma2) {
+            logit_softcap_ = 30.0f;
+        }
+        if (is_gemma3) has_qk_norm_ = true;
     }
 
     // Llama 4 attention temperature tuning & QK-norm
@@ -383,13 +427,14 @@ void UniversalLLM::load_safetensors(const std::string& dir,
     tok_embd_ = bind_lin(pfx + "embed_tokens", true);
     if (vocab_size_ <= 0) vocab_size_ = static_cast<int>(tok_embd_.rows);
     if (n_embd_ <= 0) n_embd_ = static_cast<int>(tok_embd_.cols);
+    if (is_gemma23) embed_scale_ = std::sqrt(static_cast<float>(n_embd_));
 
     std::string head_k = "lm_head";
     if (st_store_.has("language_model.lm_head.weight")) head_k = "language_model.lm_head";
     else if (!st_store_.has("lm_head.weight") && st_store_.has(pfx + "lm_head.weight")) head_k = pfx + "lm_head";
     lm_head_ = tie_word_embeddings_ ? tok_embd_ : bind_lin(head_k, false);
     if (!lm_head_.valid()) lm_head_ = tok_embd_;
-    defer_norm(output_norm_, pfx + "norm.weight", true);
+    defer_norm(output_norm_, pfx + "norm.weight", true, is_gemma23);
 
     // Helper: pack raw HF per-expert 2D tensors (experts.0..E-1.<subname>.weight) into one 3D LinearWeight
     auto pack_per_expert_2d = [&](const std::string& base_pfx,
@@ -441,11 +486,18 @@ void UniversalLLM::load_safetensors(const std::string& dir,
         return out;
     };
 
-    // Optional Llama 4 NoPE layer pattern (default: every 4th layer is NoPE)
+    // Optional Llama 4 NoPE layer pattern & Gemma 3 layer_types / sliding_window_pattern
     std::vector<int> nope_layers;
     if (tc.contains("no_rope_layers") && tc["no_rope_layers"].is_array()) {
         for (const auto& v : tc["no_rope_layers"].as_array()) nope_layers.push_back(static_cast<int>(v.as_int(1)));
     }
+    std::vector<std::string> layer_types;
+    if (tc.contains("layer_types") && tc["layer_types"].is_array()) {
+        for (const auto& v : tc["layer_types"].as_array()) {
+            layer_types.push_back(v.is_string() ? v.as_string() : std::string());
+        }
+    }
+    const int gemma3_swa_pattern = std::max(1, static_cast<int>(tc["sliding_window_pattern"].as_int(6)));
 
     std::vector<SsdLayerSpec> ssd_layers(static_cast<size_t>(n_layers_));
     auto build_st_ssd_slice = [&](const std::string& base) -> SsdTensorSlice {
@@ -510,16 +562,36 @@ void UniversalLLM::load_safetensors(const std::string& dir,
             if (l < static_cast<int>(nope_layers.size())) lw.is_nope = (nope_layers[static_cast<size_t>(l)] == 0);
             else lw.is_nope = (((l + 1) % 4) == 0);
         }
-        lw.swa_win = static_cast<uint32_t>(swa_win_);
+        if (is_gemma2) {
+            const bool is_swa = (l < static_cast<int>(layer_types.size()))
+                                    ? (layer_types[static_cast<size_t>(l)] == "sliding_attention")
+                                    : ((l % 2) == 0);
+            lw.swa_win = is_swa ? static_cast<uint32_t>(swa_win_) : 0u;
+        } else if (is_gemma3) {
+            const bool is_swa = (l < static_cast<int>(layer_types.size()))
+                                    ? (layer_types[static_cast<size_t>(l)] == "sliding_attention")
+                                    : (((l + 1) % gemma3_swa_pattern) != 0);
+            lw.swa_win = is_swa ? static_cast<uint32_t>(swa_win_) : 0u;
+            lw.use_local_rope = is_swa;
+        } else {
+            lw.swa_win = static_cast<uint32_t>(swa_win_);
+        }
 
-        defer_norm(lw.attn_norm, lp + "input_layernorm.weight", true);
-        if (st_store_.has(lp + "post_self_attn_layernorm.weight")) {
+        defer_norm(lw.attn_norm, lp + "input_layernorm.weight", true, is_gemma23);
+        if (st_store_.has(lp + "pre_feedforward_layernorm.weight")) {
+            // Gemma 2 / Gemma 3 4-norm block: post_attention_layernorm is post-attn, pre_feedforward_layernorm is pre-FFN!
+            lw.has_post_norms = true;
+            defer_norm(lw.post_attn_norm, lp + "post_attention_layernorm.weight",   true, is_gemma23);
+            defer_norm(lw.ffn_norm,       lp + "pre_feedforward_layernorm.weight",  true, is_gemma23);
+            defer_norm(lw.post_ffn_norm,  lp + "post_feedforward_layernorm.weight", false, is_gemma23);
+        } else if (st_store_.has(lp + "post_self_attn_layernorm.weight")) {
+            // GLM-4 4-norm block
             lw.has_post_norms = true;
             defer_norm(lw.post_attn_norm, lp + "post_self_attn_layernorm.weight", true);
             defer_norm(lw.ffn_norm,       lp + "post_attention_layernorm.weight", true);
             defer_norm(lw.post_ffn_norm,  lp + "post_mlp_layernorm.weight", false);
         } else {
-            defer_norm(lw.ffn_norm, lp + "post_attention_layernorm.weight", true);
+            defer_norm(lw.ffn_norm, lp + "post_attention_layernorm.weight", true, is_gemma23);
         }
 
         if (lw.is_mla) {
@@ -543,8 +615,8 @@ void UniversalLLM::load_safetensors(const std::string& dir,
             defer_norm(lw.k_bias, lp + "self_attn.k_proj.bias", false);
             defer_norm(lw.v_bias, lp + "self_attn.v_proj.bias", false);
             defer_norm(lw.o_bias, lp + "self_attn.o_proj.bias", false);
-            defer_norm(lw.q_norm, lp + "self_attn.q_norm.weight", false);
-            defer_norm(lw.k_norm, lp + "self_attn.k_norm.weight", false);
+            defer_norm(lw.q_norm, lp + "self_attn.q_norm.weight", false, is_gemma23);
+            defer_norm(lw.k_norm, lp + "self_attn.k_norm.weight", false, is_gemma23);
             if (lw.q_norm.valid() && lw.k_norm.valid()) has_qk_norm_ = true;
         }
 
@@ -654,6 +726,10 @@ void UniversalLLM::load_gguf(const std::string& spec,
     if (family_ == "glm4moe") family_ = "glm4_moe";
     if (family_ == "deepseek2") family_ = "deepseek_v2";
 
+    const bool is_gemma2 = (family_ == "gemma2");
+    const bool is_gemma3 = (family_ == "gemma3");
+    const bool is_gemma23 = is_gemma2 || is_gemma3;
+
     n_layers_   = meta.num_layers;
     n_embd_     = meta.hidden_size;
     n_ff_       = meta.intermediate_size;
@@ -663,7 +739,7 @@ void UniversalLLM::load_gguf(const std::string& spec,
     head_dim_   = meta.head_dim;
     v_head_dim_ = (meta.v_head_dim > 0) ? meta.v_head_dim : head_dim_;
     rms_eps_    = static_cast<float>(meta.rms_eps);
-    swa_win_    = meta.sliding_window;
+    swa_win_    = (meta.sliding_window > 0) ? meta.sliding_window : (is_gemma2 ? 4096 : (is_gemma3 ? 1024 : 0));
     tie_word_embeddings_ = meta.tie_word_embeddings;
     rot_dim_    = (meta.rope_dim > 0) ? meta.rope_dim : head_dim_;
     rope_spec.theta = meta.rope_freq_base;
@@ -673,11 +749,22 @@ void UniversalLLM::load_gguf(const std::string& spec,
                                  ? RopeSchedule::YARN
                                  : RopeSchedule::LINEAR;
     }
+    if (is_gemma23) {
+        embed_scale_ = std::sqrt(static_cast<float>(n_embd_));
+        ffn_act_mode_ = 1u; // GeGLU-tanh
+        attn_softcap_ = (meta.attn_logit_softcapping > 0.0f) ? meta.attn_logit_softcapping : (is_gemma2 ? 50.0f : 0.0f);
+        logit_softcap_ = (meta.final_logit_softcapping > 0.0f) ? meta.final_logit_softcapping : (is_gemma2 ? 30.0f : 0.0f);
+        if (is_gemma3) {
+            rope_local_theta_ = (meta.rope_freq_base_swa > 0.0) ? meta.rope_freq_base_swa : 10000.0;
+            has_qk_norm_ = true;
+        }
+    }
 
-    // GGUF RoPE layout: Llama/Mistral/Mixtral/DeepSeek use interleaved (2), Qwen2/3 & GLM4 use NeoX (1)!
+    // GGUF RoPE layout: Llama/Mistral/Mixtral/DeepSeek use interleaved (2), Qwen2/3, GLM4 & Gemma2/3 use NeoX (1)!
     const bool gguf_neox = (family_ == "qwen2" || family_ == "qwen2_moe" ||
                             family_ == "qwen3" || family_ == "qwen3_moe" ||
-                            family_ == "glm4" || family_ == "glm4_moe");
+                            family_ == "glm4" || family_ == "glm4_moe" ||
+                            is_gemma23);
     rope_mode_ = gguf_neox ? 1u : 2u;
 
     if (meta.kv_lora_rank > 0) {
@@ -690,7 +777,13 @@ void UniversalLLM::load_gguf(const std::string& spec,
         n_head_kv_    = n_head_;
         rot_dim_      = qk_rope_dim_;
     }
-    attn_scale_ = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+    if (is_gemma2 && n_embd_ == 4608 && n_head_ == 32) {
+        attn_scale_ = 1.0f / std::sqrt(144.0f); // Gemma 2 27B query_pre_attn_scalar = 144
+    } else if (is_gemma3 && n_embd_ == 5376 && n_head_ == 32) {
+        attn_scale_ = 1.0f / std::sqrt(168.0f); // Gemma 3 27B query_pre_attn_scalar = 168
+    } else {
+        attn_scale_ = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+    }
 
     if (meta.is_moe && meta.num_experts > 0) {
         is_moe_ = true;
@@ -767,13 +860,24 @@ void UniversalLLM::load_gguf(const std::string& spec,
     if (!lm_head_.valid()) lm_head_ = tok_embd_;
     bind_norm(output_norm_, "output_norm.weight", true);
 
+    const int g3_pat = (meta.sliding_window_pattern > 0) ? meta.sliding_window_pattern : 6;
     std::vector<SsdLayerSpec> ssd_layers(static_cast<size_t>(n_layers_));
     layers_.assign(static_cast<size_t>(n_layers_), LayerWeights{});
     for (int l = 0; l < n_layers_; ++l) {
         LayerWeights& lw = layers_[static_cast<size_t>(l)];
         const std::string bp = "blk." + std::to_string(l) + ".";
         lw.is_mla = is_mla_;
-        lw.swa_win = static_cast<uint32_t>(swa_win_);
+        if (is_gemma2) {
+            lw.swa_win = ((l % 2) == 0) ? static_cast<uint32_t>(swa_win_) : 0u;
+        } else if (is_gemma3) {
+            const bool is_swa = (l < static_cast<int>(meta.swa_pattern.size()))
+                                    ? (meta.swa_pattern[static_cast<size_t>(l)] != 0u)
+                                    : (((l + 1) % g3_pat) != 0);
+            lw.swa_win = is_swa ? static_cast<uint32_t>(swa_win_) : 0u;
+            lw.use_local_rope = is_swa;
+        } else {
+            lw.swa_win = static_cast<uint32_t>(swa_win_);
+        }
 
         bind_norm(lw.attn_norm, bp + "attn_norm.weight", true);
         if (meta.by_canonical.count(bp + "post_attention_norm.weight") > 0) {
@@ -993,18 +1097,28 @@ void UniversalLLM::reset() {
 
 void UniversalLLM::fill_embeddings(const int* tokens, uint32_t T, id dst_buf) {
     float* dst = static_cast<float*>([(id<MTLBuffer>)dst_buf contents]);
+    const float esc = embed_scale_;
     if (T >= 64u) {
         const int vmax = vocab_size_ - 1;
         const size_t H = static_cast<size_t>(n_embd_);
         dispatch_apply(static_cast<size_t>(T), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t t) {
             const uint32_t tid = static_cast<uint32_t>(std::clamp(tokens[t], 0, vmax));
-            dequantize_linear_row(tok_embd_, tid, dst + t * H);
+            float* row = dst + t * H;
+            dequantize_linear_row(tok_embd_, tid, row);
+            if (esc != 1.0f) {
+                for (size_t i = 0; i < H; ++i) row[i] *= esc;
+            }
         });
         return;
     }
+    const size_t H = static_cast<size_t>(n_embd_);
     for (uint32_t t = 0; t < T; ++t) {
         const uint32_t tid = static_cast<uint32_t>(std::clamp(tokens[t], 0, vocab_size_ - 1));
-        dequantize_linear_row(tok_embd_, tid, dst + static_cast<size_t>(t) * static_cast<size_t>(n_embd_));
+        float* row = dst + static_cast<size_t>(t) * H;
+        dequantize_linear_row(tok_embd_, tid, row);
+        if (esc != 1.0f) {
+            for (size_t i = 0; i < H; ++i) row[i] *= esc;
+        }
     }
 }
 
@@ -1105,16 +1219,17 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
                 ac.swa_win = lw.swa_win;
                 ac.kv_bits = static_cast<uint32_t>(kv_bits_);
                 ac.eps = rms_eps_;
-                ac.mscale = rope_mscale_;
+                ac.mscale = (lw.use_local_rope && buf_inv_freq_local_ != nil) ? rope_local_mscale_ : rope_mscale_;
                 ac.attn_temp_scale = lw.is_nope ? attn_temp_scale_ : 0.0f;
                 ac.attn_floor_scale = attn_floor_scale_;
                 ac.has_qk_norm = has_qk_norm_ && ((lw.q_norm.valid() && lw.k_norm.valid()) ||
                                                   (family_ == "llama4" && !lw.is_nope));
                 ac.qk_norm_add_one = qk_norm_add_one_;
+                id inv_freq_use = (lw.use_local_rope && buf_inv_freq_local_ != nil) ? buf_inv_freq_local_ : buf_inv_freq_;
                 blk_.encode_qkv_prep(enc, buf_q_, buf_k_, buf_v_,
                                      lw.q_bias, lw.k_bias, lw.v_bias,
                                      lw.q_norm, lw.k_norm,
-                                     buf_inv_freq_, buf_q_prep_,
+                                     inv_freq_use, buf_q_prep_,
                                      kvl.k, kvl.v, kvl.ksc, kvl.vsc, T, pos0, ac);
                 barrier();
             }
@@ -1295,6 +1410,10 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
             blk_.encode_rmsnorm(enc, buf_x_, last_off, output_norm_, buf_norm_, 0, H, 1u, rms_eps_);
             barrier();
             lin_.encode_linear(enc, lm_head_, buf_norm_, 0, buf_logits_, 0, 1u);
+            if (logit_softcap_ > 0.0f) {
+                barrier();
+                blk_.encode_softcap(enc, buf_logits_, 0, static_cast<uint32_t>(vocab_size_), logit_softcap_);
+            }
             if (out_argmax) {
                 barrier();
                 blk_.encode_argmax(enc, buf_logits_, 0, buf_argmax_, static_cast<uint32_t>(vocab_size_));

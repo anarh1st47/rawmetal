@@ -200,7 +200,8 @@ struct FnxShexpGuArgs {
 static bool shexp_gu1_supported(uint32_t t) {
     switch (static_cast<GgmlType>(t)) {
         case GgmlType::Q8_0: case GgmlType::BF16: case GgmlType::F16: case GgmlType::F32:
-        case GgmlType::Q4_0: case GgmlType::Q4_K: case GgmlType::Q5_K:
+        case GgmlType::Q4_0: case GgmlType::Q4_1: case GgmlType::Q2_K: case GgmlType::Q3_K:
+        case GgmlType::Q4_K: case GgmlType::Q5_K:
         case GgmlType::Q6_K: case GgmlType::IQ4_NL: case GgmlType::IQ4_XS: case GgmlType::IQ3_S:
             return true;
         default:
@@ -389,11 +390,18 @@ static bool fnx_is_safetensors_dir(const std::string& spec) {
 
 uint32_t moe_down_rows_per_tg(uint32_t t) {
     // Matches FNX_DN_INST in shaders/flashnext.metal:
-    //   IQ4_NL / IQ4_XS / Q4_K / Q5_K / Q6_K -> LPR=8, NR=1 = 32 rows/TG
-    //   Q2_0 / Q8_0 / Q4_0 / Q5_0 / Q5_1     -> LPR=8, NR=2 = 64 rows/TG
+    //   IQ* / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K -> LPR=8, NR=1 = 32 rows/TG
+    //   Q2_0 / Q8_0 / Q4_0 / Q4_1 / Q5_0 / Q5_1 / BF16 / F16 / F32 -> LPR=8, NR=2 = 64 rows/TG
     switch (static_cast<GgmlType>(t)) {
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ2_S:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
         case GgmlType::IQ4_NL:
         case GgmlType::IQ4_XS:
+        case GgmlType::Q2_K:
+        case GgmlType::Q3_K:
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
         case GgmlType::Q6_K:
@@ -3005,15 +3013,7 @@ void FlashNextModel::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64
 }
 
 static bool m4_dec16_supported(uint32_t ggml_type) {
-    switch (static_cast<GgmlType>(ggml_type)) {
-        case GgmlType::F32: case GgmlType::F16: case GgmlType::BF16: case GgmlType::Q8_0: case GgmlType::Q4_0:
-        case GgmlType::Q2_0: case GgmlType::Q4_K: case GgmlType::Q5_K: case GgmlType::Q6_K:
-        case GgmlType::IQ4_NL: case GgmlType::IQ4_XS: case GgmlType::IQ3_XXS: case GgmlType::IQ3_S:
-        case GgmlType::IQ2_XXS: case GgmlType::IQ2_XS: case GgmlType::IQ2_S:
-            return true;
-        default:
-            return false;
-    }
+    return linear_ggml_suffix(ggml_type) != nullptr;
 }
 
 void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64_t x_off,

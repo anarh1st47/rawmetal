@@ -195,6 +195,7 @@ public:
 
     void encode_argmax(id enc, id logits, uint64_t off, id out_id, uint32_t vocab);
     void encode_argmax_batch(id enc, id logits, uint64_t off, id out_ids, uint32_t vocab, uint32_t n_tok);
+    void encode_softcap(id enc, id logits, uint64_t off, uint32_t count, float cap);
 
     id dummy_buf() const { return dummy_; }
 

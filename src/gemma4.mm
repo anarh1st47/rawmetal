@@ -68,15 +68,7 @@ bool g4_fused_gu_supported(uint32_t t) {
 }
 
 bool g4_m4_dq_supported(uint32_t t) {
-    switch (static_cast<GgmlType>(t)) {
-        case GgmlType::F32: case GgmlType::F16: case GgmlType::BF16: case GgmlType::Q8_0: case GgmlType::Q4_0:
-        case GgmlType::Q2_0: case GgmlType::Q4_K: case GgmlType::Q5_K: case GgmlType::Q6_K:
-        case GgmlType::IQ4_NL: case GgmlType::IQ4_XS: case GgmlType::IQ3_XXS: case GgmlType::IQ3_S:
-        case GgmlType::IQ2_XXS: case GgmlType::IQ2_XS: case GgmlType::IQ2_S:
-            return true;
-        default:
-            return false;
-    }
+    return linear_ggml_suffix(t) != nullptr;
 }
 
 // Mirror structs matching shaders/flashnext.metal & shaders/gemma4.metal
@@ -2086,8 +2078,11 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
                     if (lw.exp_gu.is_mlx()) {
                         encode_mlx_moe_gu(enc, lw, buf_h_moe_, buf_moe_h_, ntok, 0u, /*prefill_m4=*/false);
                     } else {
-                        const std::string gu_fn = std::string(ntok == 1 ? "g4_moe_gu1_" : "g4_moe_gu_") + g4_gemv_suffix(lw.exp_gu.ggml_type);
-                        [enc setComputePipelineState:ctx_.pipeline("gemma4", gu_fn)];
+                        const bool use_g4 = g4_fused_gu_supported(lw.exp_gu.ggml_type);
+                        const std::string gu_fn = std::string(use_g4 ? (ntok == 1 ? "g4_moe_gu1_" : "g4_moe_gu_")
+                                                                     : (ntok == 1 ? "fnx_g4_moe_gu1_" : "fnx_g4_moe_gu_")) +
+                                                  g4_gemv_suffix(lw.exp_gu.ggml_type);
+                        [enc setComputePipelineState:ctx_.pipeline(use_g4 ? "gemma4" : "flashnext", gu_fn)];
                         [enc setBuffer:(id<MTLBuffer>)lw.exp_gu.buf offset:static_cast<NSUInteger>(lw.exp_gu.offset) atIndex:0];
                         [enc setBuffer:(id<MTLBuffer>)buf_h_moe_ offset:0 atIndex:1];
                         [enc setBuffer:(id<MTLBuffer>)buf_moe_h_ offset:0 atIndex:2];
@@ -2103,8 +2098,11 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
                     if (lw.exp_down.is_mlx()) {
                         encode_mlx_moe_dn(enc, lw, buf_moe_h_, buf_moe_ye_, ntok, 0u, /*prefill_m4=*/false);
                     } else {
-                        const std::string dn_fn = std::string(ntok == 1 ? "g4_moe_dn1_" : "g4_moe_dn_") + g4_gemv_suffix(lw.exp_down.ggml_type);
-                        [enc setComputePipelineState:ctx_.pipeline("gemma4", dn_fn)];
+                        const bool use_g4 = g4_fused_gu_supported(lw.exp_down.ggml_type);
+                        const std::string dn_fn = std::string(use_g4 ? (ntok == 1 ? "g4_moe_dn1_" : "g4_moe_dn_")
+                                                                     : (ntok == 1 ? "fnx_g4_moe_dn1_" : "fnx_g4_moe_dn_")) +
+                                                  g4_gemv_suffix(lw.exp_down.ggml_type);
+                        [enc setComputePipelineState:ctx_.pipeline(use_g4 ? "gemma4" : "flashnext", dn_fn)];
                         [enc setBuffer:(id<MTLBuffer>)lw.exp_down.buf offset:static_cast<NSUInteger>(lw.exp_down.offset) atIndex:0];
                         [enc setBuffer:(id<MTLBuffer>)buf_moe_h_ offset:0 atIndex:1];
                         [enc setBuffer:(id<MTLBuffer>)buf_moe_ye_ offset:0 atIndex:2];
@@ -2446,12 +2444,16 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                     return e ? std::atoi(e) : -1;
                 }();
                 const bool allow_sg_moe = (kSgMoeEnv >= 0) ? (kSgMoeEnv != 0) : !ctx_.is_apple10_m5();
-                const bool moe_fmt_ok = !is_mlx_moe &&
-                                        g4_fused_gu_supported(lw.exp_gu.ggml_type) &&
-                                        g4_fused_gu_supported(lw.exp_down.ggml_type) &&
-                                        ((H & 31u) == 0u) && ((static_cast<uint32_t>(n_ff_exp_) & 31u) == 0u);
-                const bool use_sg_moe = allow_sg_moe && moe_fmt_ok && (ntok >= 16) && (ntok > 64 || !m4_loaded_);
-                const bool use_m4_moe = !is_mlx_moe && !use_sg_moe && m4_loaded_ && moe_fmt_ok && (ntok >= 16);
+                const bool sg_fmt_ok = !is_mlx_moe &&
+                                       g4_fused_gu_supported(lw.exp_gu.ggml_type) &&
+                                       g4_fused_gu_supported(lw.exp_down.ggml_type) &&
+                                       ((H & 31u) == 0u) && ((static_cast<uint32_t>(n_ff_exp_) & 31u) == 0u);
+                const bool m4_fmt_ok = !is_mlx_moe &&
+                                       g4_m4_dq_supported(lw.exp_gu.ggml_type) &&
+                                       g4_m4_dq_supported(lw.exp_down.ggml_type) &&
+                                       ((H & 31u) == 0u) && ((static_cast<uint32_t>(n_ff_exp_) & 31u) == 0u);
+                const bool use_sg_moe = allow_sg_moe && sg_fmt_ok && (ntok >= 16) && (ntok > 64 || !m4_loaded_);
+                const bool use_m4_moe = !is_mlx_moe && !use_sg_moe && m4_loaded_ && m4_fmt_ok && (ntok >= 16);
                 const bool use_moe_mma = !is_mlx_moe && !use_sg_moe && !use_m4_moe &&
                                          (lw.exp_gu.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0)) &&
                                          (lw.exp_down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0)) &&
@@ -2526,10 +2528,11 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                                           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     pf_flush(ms_moe_dn);
                 } else {
+                    const bool use_g4_gu = use_moe_mma || g4_fused_gu_supported(lw.exp_gu.ggml_type);
                     const std::string gu_fn = use_moe_mma
                         ? std::string("g4_moe_gu_mma_q8_0")
-                        : (std::string("g4_moe_gu_") + g4_gemv_suffix(lw.exp_gu.ggml_type));
-                    [enc setComputePipelineState:ctx_.pipeline("gemma4", gu_fn)];
+                        : (std::string(use_g4_gu ? "g4_moe_gu_" : "fnx_g4_moe_gu_") + g4_gemv_suffix(lw.exp_gu.ggml_type));
+                    [enc setComputePipelineState:ctx_.pipeline(use_g4_gu ? "gemma4" : "flashnext", gu_fn)];
                     [enc setBuffer:(id<MTLBuffer>)lw.exp_gu.buf offset:static_cast<NSUInteger>(lw.exp_gu.offset) atIndex:0];
                     [enc setBuffer:(id<MTLBuffer>)pf_.h_moe offset:0 atIndex:1];
                     [enc setBuffer:(id<MTLBuffer>)pf_.moe_h offset:0 atIndex:2];
@@ -2541,10 +2544,11 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     pf_flush(ms_moe_gu);
 
+                    const bool use_g4_dn = use_moe_mma || g4_fused_gu_supported(lw.exp_down.ggml_type);
                     const std::string dn_fn = use_moe_mma
                         ? std::string("g4_moe_dn_mma_q8_0")
-                        : (std::string("g4_moe_dn_") + g4_gemv_suffix(lw.exp_down.ggml_type));
-                    [enc setComputePipelineState:ctx_.pipeline("gemma4", dn_fn)];
+                        : (std::string(use_g4_dn ? "g4_moe_dn_" : "fnx_g4_moe_dn_") + g4_gemv_suffix(lw.exp_down.ggml_type));
+                    [enc setComputePipelineState:ctx_.pipeline(use_g4_dn ? "gemma4" : "flashnext", dn_fn)];
                     [enc setBuffer:(id<MTLBuffer>)lw.exp_down.buf offset:static_cast<NSUInteger>(lw.exp_down.offset) atIndex:0];
                     [enc setBuffer:(id<MTLBuffer>)pf_.moe_h offset:0 atIndex:1];
                     [enc setBuffer:(id<MTLBuffer>)pf_.moe_ye offset:0 atIndex:2];

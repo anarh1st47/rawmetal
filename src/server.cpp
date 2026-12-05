@@ -3542,11 +3542,17 @@ void handle_connection(ServerState& st, int fd) {
 
                             // Streaming & non-streaming state machine for reasoning_content + content + tool_calls + stop sequences!
                             enum class OutMode { THINKING, CONTENT, TOOL_CALL };
-                            const bool is_inkling = (st.model.info().arch == "inkling2");
-                            const bool is_gemma4  = (st.model.info().arch == "gemma4");
-                            // Gemma 4 emits <|channel>thought\n...<channel|> itself (including after tool_response),
-                            // so Gemma 4 starts in CONTENT and dynamically enters THINKING on <|channel>thought\n.
-                            OutMode mode = (is_chat && thinking_enabled && !is_gemma4) ? OutMode::THINKING : OutMode::CONTENT;
+                            const std::string& m_arch = st.model.info().arch;
+                            const bool is_inkling = (m_arch == "inkling2");
+                            const bool is_gemma4  = (m_arch == "gemma4");
+                            // Only Qwen 3/3.5/3.8/4 templates pre-open `<think>\n` in the prompt when thinking is enabled.
+                            // All other families (Gemma 2/3/4, Llama 3/4, Mistral, Qwen 2, DeepSeek, GLM-4) start in CONTENT
+                            // and dynamically enter THINKING if the model emits `<think>` (or `<|channel>thought\n` on Gemma 4).
+                            const bool prompt_opens_think =
+                                (m_arch == "qwen38" || m_arch == "qwen4exp" ||
+                                 m_arch == "qwen3_5" || m_arch == "qwen3_5_moe" ||
+                                 m_arch == "qwen3" || m_arch == "qwen3_moe");
+                            OutMode mode = (is_chat && thinking_enabled && prompt_opens_think) ? OutMode::THINKING : OutMode::CONTENT;
                             std::string pending;
                             std::string tool_buf;
                             std::string utf8_reasoning_buf;
@@ -4001,21 +4007,37 @@ void handle_connection(ServerState& st, int fd) {
                                             }
                                             break;
                                         }
-                                        if (!allow_tool_parsing) {
+                                        static constexpr const char* kOpenThink = "<think>";
+                                        static constexpr size_t kOpenThinkLen = 7u;
+                                        const bool detect_open_think = !prompt_opens_think && thinking_enabled;
+                                        if (!allow_tool_parsing && !detect_open_think) {
                                             emit_content(std::move(pending), flush_all);
                                             pending.clear();
                                             break;
                                         }
-                                        size_t pos = pending.find(open_tool_tag);
-                                        if (pos != std::string::npos) {
-                                            emit_content(pending.substr(0, pos), true);
+                                        size_t pos_th = detect_open_think ? pending.find(kOpenThink) : std::string::npos;
+                                        size_t pos_tc = allow_tool_parsing ? pending.find(open_tool_tag) : std::string::npos;
+                                        if (pos_th != std::string::npos && (pos_tc == std::string::npos || pos_th < pos_tc)) {
+                                            if (pos_th > 0) emit_content(pending.substr(0, pos_th), true);
                                             if (hit_stop) break;
-                                            pending.erase(0, pos + open_tool_len);
+                                            pending.erase(0, pos_th + kOpenThinkLen);
+                                            if (!pending.empty() && pending[0] == '\n') pending.erase(0, 1);
+                                            mode = OutMode::THINKING;
+                                            continue;
+                                        }
+                                        if (pos_tc != std::string::npos) {
+                                            emit_content(pending.substr(0, pos_tc), true);
+                                            if (hit_stop) break;
+                                            pending.erase(0, pos_tc + open_tool_len);
                                             tool_buf.clear();
                                             mode = OutMode::TOOL_CALL;
                                             continue;
                                         }
-                                        size_t hold = flush_all ? 0 : partial_tag_overlap(pending, open_tool_tag);
+                                        size_t hold = 0;
+                                        if (!flush_all) {
+                                            if (detect_open_think) hold = std::max(hold, partial_tag_overlap(pending, kOpenThink));
+                                            if (allow_tool_parsing) hold = std::max(hold, partial_tag_overlap(pending, open_tool_tag));
+                                        }
                                         if (pending.size() > hold) {
                                             emit_content(pending.substr(0, pending.size() - hold), flush_all);
                                             pending.erase(0, pending.size() - hold);
@@ -4116,17 +4138,20 @@ void handle_connection(ServerState& st, int fd) {
                                     if (!is_chat) {
                                         emit_content(piece);
                                     } else {
-                                        // Gemma 4 emits <|tool_response> immediately after <|tool_call>...<tool_call|>
-                                        // when yielding control to the tool harness; stop cleanly so it never hallucinates tool output.
-                                        if (is_gemma4 && allow_tool_parsing && piece == "<|tool_response>") {
+                                        // Stop cleanly on family end-of-turn tokens even if a checkpoint omitted them from eos_token_id
+                                        if ((is_gemma4 && allow_tool_parsing && piece == "<|tool_response>") ||
+                                            piece == "<|eot_id|>" || piece == "<|eom_id|>" ||
+                                            piece == "<end_of_turn>" || piece == "<|user|>" || piece == "<|observation|>" ||
+                                            piece == "<\xef\xbd\x9c""end\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>") {
                                             --gen_count;
                                             was_emitted = false;
                                             finish_reason = "stop";
                                             return false;
                                         }
                                         if (piece == "<|im_start|>" || piece == "<|im_end|>" || piece == "<|endoftext|>" ||
-                                            (is_gemma4 && (piece == "<bos>" || piece == "<eos>" ||
-                                                           piece == "<|turn>" || piece == "<turn|>"))) {
+                                            piece == "<|begin_of_text|>" || piece == "<start_of_turn>" ||
+                                            piece == "<bos>" || piece == "<eos>" || piece == "<s>" || piece == "</s>" ||
+                                            (is_gemma4 && (piece == "<|turn>" || piece == "<turn|>"))) {
                                             return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                                         }
                                         pending += piece;
