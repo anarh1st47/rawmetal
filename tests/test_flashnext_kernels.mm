@@ -594,6 +594,18 @@ bool test_mhc_parity(MetalContext& ctx) {
             fill_valid_ggml_blocks(wt, w_down.data(), LR, HCD, rng);
             fill_valid_ggml_blocks(wt, w_inj.data(),  HC, HCD, rng);
             fill_valid_ggml_blocks(wt, w_up.data(),   HCD, LR, rng);
+            if (use_q8) {
+                // Keep Q8_0 weights in ~[-0.5, 0.5] like BF16 (avoid 64x-inflated ±32 scales blowing up sigmoid(w_up*lo)!)
+                std::mt19937 rng_sc(42 + NTOK);
+                std::uniform_real_distribution<float> sd(0.0005f, 0.004f);
+                auto rescale_q8 = [&](std::vector<uint8_t>& buf) {
+                    for (size_t off = 0; off + 34 <= buf.size(); off += 34) {
+                        uint16_t h2 = f32_to_f16_bits(sd(rng_sc));
+                        std::memcpy(buf.data() + off, &h2, 2);
+                    }
+                };
+                rescale_q8(w_down); rescale_q8(w_inj); rescale_q8(w_up);
+            }
 
             std::vector<float> R0(NTOK * HCD), bo(NTOK * N), inj_in(NTOK * HC), wn(HCD);
             for (auto& v : R0) v = dist(rng);
@@ -683,19 +695,19 @@ bool test_mhc_parity(MetalContext& ctx) {
             [enc dispatchThreadgroups:MTLSizeMake(HC, NTOK, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc setComputePipelineState:p_dn];
-            const bool use_mma = (!use_q8 && NTOK > 1u);
+            const bool use_mma = (NTOK > 1u);
             [enc setBuffer:b_wd offset:0 atIndex:0]; [enc setBuffer:b_wi offset:0 atIndex:1];
             [enc setBuffer:(use_mma ? b_xnh : b_xn) offset:0 atIndex:2]; [enc setBuffer:b_lo offset:0 atIndex:3];
             [enc setBuffer:b_io offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof(ga) atIndex:5];
             const NSUInteger dn_gx = (NTOK == 1u) ? ((LR + HC + 1u) / 2u) : ((LR + HC + 7u) / 8u);
-            const NSUInteger dn_th = (NTOK == 1u) ? 64 : (use_mma ? 256 : 128);
+            const NSUInteger dn_th = (NTOK == 1u) ? 64 : 256;
             [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
 
             [enc setComputePipelineState:p_up];
             [enc setBuffer:b_wu offset:0 atIndex:0]; [enc setBuffer:b_lo offset:0 atIndex:1];
             [enc setBuffer:b_xn offset:0 atIndex:2]; [enc setBuffer:b_mix offset:0 atIndex:3];
             [enc setBytes:&ga length:sizeof(ga) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(N / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(NTOK == 1u ? 128 : 256, 1, 1)];
 
             [enc endEncoding];
             ctx.commit_and_wait(cb, "mhc_parity");
@@ -1945,9 +1957,9 @@ void run_kernel_microbench(MetalContext& ctx) {
             double t_dq = time_gpu_ms(15, [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:p_dq];
                 [enc setBuffer:b_dnq offset:0 atIndex:0]; [enc setBuffer:b_injb offset:0 atIndex:1];
-                [enc setBuffer:b_xn offset:0 atIndex:2]; [enc setBuffer:b_lo offset:0 atIndex:3];
+                [enc setBuffer:(m == 1u ? b_xn : b_xnh) offset:0 atIndex:2]; [enc setBuffer:b_lo offset:0 atIndex:3];
                 [enc setBuffer:b_inj offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof(ga) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(m == 1u ? 64 : 128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(m == 1u ? 64 : 256, 1, 1)];
             });
             double t_db = time_gpu_ms(15, [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:p_db];
@@ -1961,14 +1973,14 @@ void run_kernel_microbench(MetalContext& ctx) {
                 [enc setBuffer:b_upq offset:0 atIndex:0]; [enc setBuffer:b_lo offset:0 atIndex:1];
                 [enc setBuffer:b_xn offset:0 atIndex:2]; [enc setBuffer:b_out offset:0 atIndex:3];
                 [enc setBytes:&ga length:sizeof(ga) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(N / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(m == 1u ? 128 : 256, 1, 1)];
             });
             double t_ub = time_gpu_ms(15, [&](id<MTLComputeCommandEncoder> enc) {
                 [enc setComputePipelineState:p_ub];
                 [enc setBuffer:b_upb offset:0 atIndex:0]; [enc setBuffer:b_lo offset:0 atIndex:1];
                 [enc setBuffer:b_xn offset:0 atIndex:2]; [enc setBuffer:b_out offset:0 atIndex:3];
                 [enc setBytes:&ga length:sizeof(ga) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(N / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(m == 1u ? 128 : 256, 1, 1)];
             });
             std::printf("  mHC M=%u: gr_norm=%.3f | dn_q8=%.3f (%.0f GB/s) dn_bf16=%.3f (%.0f GB/s) | up_q8=%.3f (%.0f GB/s) up_bf16=%.3f (%.0f GB/s) | x97 Q8=%.1f BF16=%.1f ms\n",
                         m, t_gn,

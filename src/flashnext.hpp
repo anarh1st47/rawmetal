@@ -276,7 +276,7 @@ private:
                    bool overlap_anchor_ple = false);
     // Native qwen4exp GGUF MTP block catch-up & chained drafter
     bool mtp_active() const { return mtp_loaded_ && !df2_loaded_; }
-    void mtp_encode_block(id enc, int ntok, int pos0, bool need_logits, bool need_argmax);
+    void mtp_encode_block(id enc, int ntok, int pos0, bool need_logits, bool need_argmax, bool concurrent = false);
     void mtp_catchup(const int* toks, int n, int pos0, const float* tgt_h_rows, bool use_pending_first);
     void mtp_draft(int anchor_tok, int cap, int* out_toks, float* out_probs, int& out_n);
     void alloc_tree_scratch();
@@ -296,7 +296,8 @@ private:
                            bool ple_preloaded = false, const int* next_ple_tokens = nullptr,
                            int next_ple_ntok = 0, bool* out_next_ple_ready = nullptr);
     void encode_gr_read(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
-                        const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
+                        const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj,
+                        bool concurrent = false, bool fused_moe_combine = false);
     void encode_gr_read_pf(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
                            const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
     void encode_gemv(id enc, const TensorRef& w, id x_buf, uint64_t x_off, id y_buf, uint64_t y_off,
