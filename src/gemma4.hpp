@@ -64,17 +64,17 @@ private:
         uint32_t cols = 0;
         uint32_t ggml_type = 0;
         uint32_t row_bytes = 0;
-        // Optional MLX Affine quantization (bits = 4 or 8, group_size = 32/64/128, BF16/F16 scales & biases)
+        // Optional MLX Affine quantization (bits in {2,3,4,5,6,8}, group_size in {32,64,128}, BF16/F16 scales & biases)
         id scales_buf = nil;
         uint64_t scales_off = 0;
         id biases_buf = nil;
         uint64_t biases_off = 0;
-        uint32_t mlx_bits = 0;      // 0 = GGUF/dense, 4 = MLX Q4_AFFINE, 8 = MLX Q8_AFFINE
+        uint32_t mlx_bits = 0;      // 0 = GGUF/dense, or 2/3/4/5/6/8 = MLX Affine
         uint32_t mlx_group = 64;    // 32, 64, or 128
         uint32_t mlx_sb_f16 = 0;    // 0 = BF16 scales/biases, 1 = FP16 scales/biases
         uint32_t sb_row_bytes = 0;
         uint64_t sb_exp_stride = 0;
-        bool is_mlx() const { return mlx_bits == 4u || mlx_bits == 8u; }
+        bool is_mlx() const { return mlx_bits != 0u; }
     };
 
     struct ShardMap {

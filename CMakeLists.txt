@@ -25,6 +25,7 @@ add_library(rawmetal_core STATIC
     src/ollama_loader.mm
     src/safetensors.mm
     src/metal_ctx.mm
+    src/linear_ops.mm
     src/ane_mlp.mm
     src/ane_share.mm
     src/ane_builder.mm
@@ -37,6 +38,7 @@ add_library(rawmetal_core STATIC
     src/flashnext.mm
     src/gemma4.mm
     src/inkling2.mm
+    src/qwen35_universal.mm
     src/server.cpp
 )
 
@@ -305,6 +307,26 @@ if(BUILD_TESTING)
         add_test(
             NAME gemma4_e2e
             COMMAND $<TARGET_FILE:test_gemma4>
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_universal_formats.mm")
+        add_executable(test_universal_formats tests/test_universal_formats.mm)
+        target_link_libraries(test_universal_formats PRIVATE rawmetal_core)
+        target_compile_options(test_universal_formats PRIVATE
+            $<$<CONFIG:Release>:-O2>
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -Wno-unused-function
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+        )
+        if(TARGET rawmetal_shaders)
+            add_dependencies(test_universal_formats rawmetal_shaders)
+        endif()
+        add_test(
+            NAME universal_formats
+            COMMAND $<TARGET_FILE:test_universal_formats>
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         )
     endif()

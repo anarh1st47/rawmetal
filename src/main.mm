@@ -4,6 +4,7 @@
 #include "gguf_loader.hpp"
 #include "flashnext.hpp"
 #include "gemma4.hpp"
+#include "qwen35_universal.hpp"
 #include "inkling2.hpp"
 #include "json.hpp"
 #include "metal_ctx.hpp"
@@ -98,6 +99,73 @@ static std::string default_model_id(const std::string& model_dir) {
     return model_spec_display_name(model_dir);
 }
 
+static bool should_use_universal_qwen35(const std::string& dir, const Json& cfg) {
+    if (const char* env = std::getenv("RAWMETAL_Q35_UNIVERSAL"); env && *env) {
+        return std::atoi(env) != 0;
+    }
+    if (is_ollama_model_spec(dir)) {
+        return false;
+    }
+    if (is_gguf_model_spec(dir)) {
+        try {
+            GgufModelMeta meta = parse_gguf_model(dir);
+            auto is_hi_prec = [](uint32_t t) {
+                switch (static_cast<GgmlType>(t)) {
+                    case GgmlType::F32:
+                    case GgmlType::F16:
+                    case GgmlType::BF16:
+                    case GgmlType::Q8_0:
+                    case GgmlType::Q6_K:
+                    case GgmlType::Q5_K:
+                    case GgmlType::Q5_0:
+                    case GgmlType::Q5_1:
+                        return true;
+                    default:
+                        return false;
+                }
+            };
+            // Inspect bulk FFN/MoE gate weight in layer 0 (in Q4_K_M, small norms/in_proj_a/qkv may be F32/Q6_K
+            // while bulk weights are Q4_K — keep Q4-class GGUFs on tuned/ANE Qwen38Model, route Q5/Q6/Q8/F16/BF16 natively).
+            for (const char* probe : {"model.layers.0.mlp.switch_mlp.gate_proj",
+                                      "model.layers.0.mlp.gate_proj"}) {
+                auto it = meta.by_canonical.find(probe);
+                if (it != meta.by_canonical.end()) {
+                    return is_hi_prec(meta.tensors[it->second].ggml_type);
+                }
+            }
+            for (const auto& t : meta.tensors) {
+                if (t.dims.size() < 2) continue;
+                if (t.canonical_name.find("layers.0.") == std::string::npos) continue;
+                return is_hi_prec(t.ggml_type);
+            }
+        } catch (...) {}
+        return false;
+    }
+    const Json* qcfg = cfg.contains("quantization") ? &cfg["quantization"]
+                     : (cfg.contains("quantization_config") ? &cfg["quantization_config"] : nullptr);
+    if (!qcfg || !qcfg->is_object()) {
+        return true; // Unquantized HF/MLX BF16/F16/F32 safetensors
+    }
+    const int base_bits  = qcfg->contains("bits")       ? static_cast<int>((*qcfg)["bits"].as_int(4)) : 4;
+    const int base_group = qcfg->contains("group_size") ? static_cast<int>((*qcfg)["group_size"].as_int(64)) : 64;
+    if (base_bits != 4 || base_group != 64) {
+        return true;
+    }
+    for (const auto& kv : qcfg->as_object()) {
+        if (!kv.second.is_object()) continue;
+        if (kv.first.rfind("vision_tower", 0) == 0 || kv.first.rfind("visual", 0) == 0 ||
+            kv.first.rfind("model.visual", 0) == 0 || kv.first.rfind("mtp", 0) == 0) {
+            continue;
+        }
+        const int b = kv.second.contains("bits")       ? static_cast<int>(kv.second["bits"].as_int(base_bits)) : base_bits;
+        const int g = kv.second.contains("group_size") ? static_cast<int>(kv.second["group_size"].as_int(base_group)) : base_group;
+        if (b != 4 || g != 64) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static std::unique_ptr<Model> load_model(
     MetalContext& ctx, const std::string& dir, int max_seq, bool exact_nvfp4_act,
     const std::string& mtp_dir, int mtp_depth, bool enable_pld,
@@ -112,15 +180,19 @@ static std::unique_ptr<Model> load_model(
     std::string mtype = cfg["model_type"].as_string();
     if (mtype == "qwen3_5" || mtype == "qwen3_5_text" ||
         mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text") {
+        if (should_use_universal_qwen35(dir, cfg)) {
+            int q35_kv_bits = kv_bits_explicit ? kv_bits : 16;
+            return std::make_unique<UniversalQwen35Model>(ctx, dir, max_seq, enable_pld, q35_kv_bits);
+        }
         int q_depth = (mtp_depth > 0) ? mtp_depth : 5;
         return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag,
                                              kv_bits, ane_share_layers, sparse_kv_budget, dflash_dir, ane_rows,
                                              ane_conv4d, ane_share_explicit);
     }
-    if (mtype == "qwen4exp") {
+    if (mtype == "qwen4exp" || mtype == "qwen4_moe" || mtype == "qwen4_moe_text") {
         return std::make_unique<FlashNextModel>(ctx, dir, max_seq, dflash_dir, -1.0, enable_pld, mtp_dir, mtp_depth, ane_models_dir);
     }
-    if (mtype == "gemma4") {
+    if (mtype == "gemma4" || mtype == "gemma4_text") {
         // Gemma 4 uses unscaled (1.0f) attention and 5/6 SWA ring buffers (tiny FP16 KV: 0.35-1.42 GiB);
         // default to FP16 KV when --kv-bits was not explicitly requested (matches llama.cpp & avoids Q8_0 KV drift).
         int g4_kv_bits = kv_bits_explicit ? kv_bits : 16;
@@ -415,14 +487,14 @@ int main(int argc, char** argv) {
                     dm.status = "unsupported (" + (dm.arch.empty() ? "unknown" : dm.arch) + ")";
                     return;
                 }
-                if (dm.arch == "gemma4") {
+                if (dm.arch == "gemma4" || dm.arch == "gemma4_text") {
                     if (dm.size_gb + 2.0 <= ws_gb) {
                         dm.status = dm.is_moe ? "READY (Gemma4 MoE ZeroCopy-mmap)" : "READY (Gemma4 Dense ZeroCopy-mmap)";
                         dm.launch_cmd = "rawmetal chat --model " + dm.spec;
                     } else {
                         dm.status = "TOO LARGE (> GPU working set)";
                     }
-                } else if (dm.arch == "qwen4exp") {
+                } else if (dm.arch == "qwen4exp" || dm.arch == "qwen4_moe" || dm.arch == "qwen4_moe_text") {
                     const double w_gb = (dm.shard0_gb > 0.0) ? dm.shard0_gb : dm.size_gb;
                     if (w_gb + 2.0 <= ws_gb) {
                         dm.status = "READY (FlashNext ZeroCopy-mmap + DFlash2)";
@@ -577,6 +649,8 @@ int main(int argc, char** argv) {
                         dm.has_mtp = (tc["mtp_num_hidden_layers"].as_int(0) > 0);
                         dm.supported = (dm.arch == "qwen3_5" || dm.arch == "qwen3_5_text" ||
                                         dm.arch == "qwen3_5_moe" || dm.arch == "qwen3_5_moe_text" ||
+                                        dm.arch == "qwen4_moe" || dm.arch == "qwen4_moe_text" ||
+                                        dm.arch == "gemma4" || dm.arch == "gemma4_text" ||
                                         dm.arch == "inkling2_loop" || dm.arch == "inkling2_loop_text");
                         classify_supported(dm, d.filename().string(), false);
                         found.push_back(std::move(dm));
@@ -813,7 +887,8 @@ int main(int argc, char** argv) {
                 if (!cfg_path.empty()) {
                     Json cfg = parse_json(read_file_to_string(cfg_path));
                     std::string mtype = cfg["model_type"].as_string();
-                    is_qwen_model = (mtype == "qwen3_5" || mtype == "qwen3_5_text");
+                    is_qwen_model = (mtype == "qwen3_5" || mtype == "qwen3_5_text") &&
+                                    !should_use_universal_qwen35(model_dir, cfg);
                 }
             } catch (...) {}
 
@@ -900,8 +975,8 @@ int main(int argc, char** argv) {
                     std::string mtype = cfg["model_type"].as_string();
                     if (mtype == "qwen3_5" || mtype == "qwen3_5_text" ||
                         mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text" ||
-                        mtype == "qwen4exp") pre_arch = "qwen38";
-                    else if (mtype == "gemma4") pre_arch = "gemma4";
+                        mtype == "qwen4exp" || mtype == "qwen4_moe" || mtype == "qwen4_moe_text") pre_arch = "qwen38";
+                    else if (mtype == "gemma4" || mtype == "gemma4_text") pre_arch = "gemma4";
                     else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
                 }
             } catch (...) {}

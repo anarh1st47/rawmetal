@@ -3,6 +3,7 @@
 
 #include "gemma4.hpp"
 #include "json.hpp"
+#include "linear_ops.hpp"
 #include "sampler.hpp"
 
 #include <algorithm>
@@ -35,32 +36,20 @@ double now_ms() {
 }
 
 const char* g4_gemv_suffix(uint32_t t) {
-    switch (static_cast<GgmlType>(t)) {
-        case GgmlType::F32:     return "f32";
-        case GgmlType::BF16:    return "bf16";
-        case GgmlType::Q8_0:    return "q8_0";
-        case GgmlType::Q4_0:    return "q4_0";
-        case GgmlType::Q5_0:    return "q5_0";
-        case GgmlType::Q5_1:    return "q5_1";
-        case GgmlType::Q2_0:    return "q2_0";
-        case GgmlType::IQ4_NL:  return "iq4_nl";
-        case GgmlType::IQ4_XS:  return "iq4_xs";
-        case GgmlType::Q4_K:    return "q4_k";
-        case GgmlType::Q5_K:    return "q5_k";
-        case GgmlType::Q6_K:    return "q6_k";
-        case GgmlType::IQ2_XXS: return "iq2_xxs";
-        case GgmlType::IQ2_XS:  return "iq2_xs";
-        case GgmlType::IQ2_S:   return "iq2_s";
-        case GgmlType::IQ3_XXS: return "iq3_xxs";
-        case GgmlType::IQ3_S:   return "iq3_s";
-        default:
-            throw std::runtime_error("Gemma4: unsupported GGML type " + std::to_string(t));
-    }
+    if (const char* s = linear_ggml_suffix(t)) return s;
+    throw std::runtime_error("Gemma4: unsupported GGML type " + std::to_string(t));
+}
+
+const char* g4_mlx_suffix(uint32_t bits) {
+    const char* s = linear_mlx_suffix(linear_mlx_type_from_bits(bits));
+    if (!s) throw std::runtime_error("Gemma4: unsupported MLX bits " + std::to_string(bits));
+    return s;
 }
 
 uint32_t g4_gemv_rows_per_tg(uint32_t t) {
     switch (static_cast<GgmlType>(t)) {
         case GgmlType::F32:
+        case GgmlType::F16:
         case GgmlType::BF16:
         case GgmlType::Q2_0:
         case GgmlType::IQ2_XXS:
@@ -75,24 +64,12 @@ uint32_t g4_gemv_rows_per_tg(uint32_t t) {
 }
 
 bool g4_fused_gu_supported(uint32_t t) {
-    if (t == 0x104u || t == 0x108u) return true; // MLX Q4_AFFINE / Q8_AFFINE
-    switch (static_cast<GgmlType>(t)) {
-        case GgmlType::Q8_0:
-        case GgmlType::Q6_K:
-        case GgmlType::Q5_K:
-        case GgmlType::Q4_K:
-        case GgmlType::Q4_0:
-        case GgmlType::BF16:
-        case GgmlType::F32:
-            return true;
-        default:
-            return false;
-    }
+    return linear_g4_fused_supported(t);
 }
 
 bool g4_m4_dq_supported(uint32_t t) {
     switch (static_cast<GgmlType>(t)) {
-        case GgmlType::F32: case GgmlType::BF16: case GgmlType::Q8_0: case GgmlType::Q4_0:
+        case GgmlType::F32: case GgmlType::F16: case GgmlType::BF16: case GgmlType::Q8_0: case GgmlType::Q4_0:
         case GgmlType::Q2_0: case GgmlType::Q4_K: case GgmlType::Q5_K: case GgmlType::Q6_K:
         case GgmlType::IQ4_NL: case GgmlType::IQ4_XS: case GgmlType::IQ3_XXS: case GgmlType::IQ3_S:
         case GgmlType::IQ2_XXS: case GgmlType::IQ2_XS: case GgmlType::IQ2_S:
@@ -192,7 +169,7 @@ static bool is_mlx_safetensors_dir(const std::string& spec) {
 
 constexpr uint32_t G4_P_IGU = 1u;
 constexpr uint32_t G4_P_IDN = 4u;
-constexpr uint32_t G4_PLAN_UINTS = 5640u + 4096u; // up to 512 tile-split work items + 4096 pairs
+constexpr uint32_t G4_PLAN_UINTS = 7176u + 4096u; // up to 1024 tile-split work items (<=512 experts) + 4096 pairs
 
 } // namespace
 
@@ -537,9 +514,10 @@ void Gemma4Model::load_mlx_safetensors(const std::string& dir, size_t& total_map
         default_group = static_cast<uint32_t>((*qcfg)["group_size"].as_int(64));
     }
 
-    // Zero-copy mmap all language-model safetensors shards (skip vision tower)
-    st_store_.load_dir(ctx_.device(), dir, {"vision_tower.", "embed_vision.", "multi_modal_projector."},
-                       /*prefetch_now=*/false, /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/false);
+    // Zero-copy mmap all language-model safetensors shards (skip vision & audio towers; 2-byte-safe packed BF16/F16 loads!)
+    st_store_.load_dir(ctx_.device(), dir,
+                       {"vision_tower.", "embed_vision.", "multi_modal_projector.", "audio_tower.", "embed_audio."},
+                       /*prefetch_now=*/false, /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
     total_mapped_bytes = st_store_.total_mapped_bytes();
 
     const std::string pfx = st_store_.has("language_model.model.norm.weight") ? "language_model.model." : "model.";
@@ -572,68 +550,25 @@ void Gemma4Model::load_mlx_safetensors(const std::string& dir, size_t& total_map
     };
 
     auto bind_mlx_linear = [&](const std::string& base, bool required) -> TensorRef {
+        LinearWeight lw = bind_safetensors_linear(st_store_, base, qcfg, default_group, required);
         TensorRef r{};
-        TensorView wv = st_store_.get_optional(base + ".weight");
-        if (!wv.valid()) {
-            if (required) throw std::runtime_error("Gemma4 MLX: missing required linear '" + base + ".weight'");
-            return r;
-        }
-        TensorView sv = st_store_.get_optional(base + ".scales");
-        TensorView bv = st_store_.get_optional(base + ".biases");
-        if (sv.valid() && bv.valid() && wv.dtype == DType::U32) {
-            uint32_t grp = default_group;
-            if (qcfg && qcfg->is_object() && qcfg->contains(base)) {
-                const Json& sub = (*qcfg)[base];
-                if (sub.is_object() && sub.contains("group_size")) {
-                    grp = static_cast<uint32_t>(sub["group_size"].as_int(default_group));
-                }
-            }
-            if (grp != 32u && grp != 64u && grp != 128u) {
-                throw std::runtime_error("Gemma4 MLX: unsupported group_size " + std::to_string(grp) + " for " + base);
-            }
-            const size_t nd = wv.shape.size();
-            if (nd != 2 && nd != 3) {
-                throw std::runtime_error("Gemma4 MLX: unexpected weight rank " + std::to_string(nd) + " for " + base);
-            }
-            const uint32_t rows = static_cast<uint32_t>(wv.shape[nd - 2]);
-            const uint32_t w_u32 = static_cast<uint32_t>(wv.shape[nd - 1]);
-            const uint32_t n_grp = static_cast<uint32_t>(sv.shape[nd - 1]);
-            const uint32_t cols = n_grp * grp;
-            const uint32_t bits = (cols > 0u) ? ((w_u32 * 32u) / cols) : 0u;
-            if (bits != 4u && bits != 8u) {
-                throw std::runtime_error("Gemma4 MLX: unsupported bits=" + std::to_string(bits) + " for " + base);
-            }
-            r.buf           = wv.buffer;
-            r.offset        = wv.offset;
-            r.bytes         = wv.nbytes;
-            r.rows          = rows;
-            r.cols          = cols;
-            r.row_bytes     = w_u32 * 4u;
-            r.scales_buf    = sv.buffer;
-            r.scales_off    = sv.offset;
-            r.biases_buf    = bv.buffer;
-            r.biases_off    = bv.offset;
-            r.mlx_bits      = bits;
-            r.mlx_group     = grp;
-            r.mlx_sb_f16    = (sv.dtype == DType::F16) ? 1u : 0u;
-            r.sb_row_bytes  = n_grp * 2u;
-            r.sb_exp_stride = (nd == 3) ? (static_cast<uint64_t>(rows) * static_cast<uint64_t>(r.sb_row_bytes)) : 0ull;
-            r.ggml_type     = (bits == 4u) ? 0x104u : 0x108u;
-            return r;
-        }
-        // Dense unquantized weight (BF16 or F32)
-        if (wv.dtype != DType::BF16 && wv.dtype != DType::F32) {
-            throw std::runtime_error("Gemma4 MLX: unsupported unquantized weight dtype for " + base);
-        }
-        const size_t nd = wv.shape.size();
-        const uint32_t elem_b = (wv.dtype == DType::F32) ? 4u : 2u;
-        r.buf       = wv.buffer;
-        r.offset    = wv.offset;
-        r.bytes     = wv.nbytes;
-        r.rows      = static_cast<uint32_t>(wv.shape[nd - 2]);
-        r.cols      = static_cast<uint32_t>(wv.shape[nd - 1]);
-        r.row_bytes = r.cols * elem_b;
-        r.ggml_type = static_cast<uint32_t>(wv.dtype == DType::F32 ? GgmlType::F32 : GgmlType::BF16);
+        if (!lw.valid()) return r;
+        r.buf           = lw.buf;
+        r.offset        = lw.offset;
+        r.bytes         = lw.bytes;
+        r.rows          = lw.rows;
+        r.cols          = lw.cols;
+        r.ggml_type     = lw.type;
+        r.row_bytes     = lw.row_bytes;
+        r.scales_buf    = lw.scales_buf;
+        r.scales_off    = lw.scales_off;
+        r.biases_buf    = lw.biases_buf;
+        r.biases_off    = lw.biases_off;
+        r.mlx_bits      = lw.mlx_bits;
+        r.mlx_group     = lw.mlx_group;
+        r.mlx_sb_f16    = lw.mlx_sb_f16;
+        r.sb_row_bytes  = lw.sb_row_bytes;
+        r.sb_exp_stride = lw.sb_exp_stride;
         return r;
     };
 
@@ -974,27 +909,21 @@ static void dequant_mlx_row_to_f32(const uint8_t* w_base, uint64_t w_row_bytes,
     const uint16_t* sr = reinterpret_cast<const uint16_t*>(s_base + static_cast<uint64_t>(tok) * sb_row_bytes);
     const uint16_t* br = reinterpret_cast<const uint16_t*>(b_base + static_cast<uint64_t>(tok) * sb_row_bytes);
     const uint32_t gsh = mlx_group_shift(group_size);
-    if (bits == 4u) {
-        for (size_t k = 0; k < cols; k += 8u) {
-            const uint32_t g = static_cast<uint32_t>(k >> gsh);
-            const float sc = sb_is_f16 ? f16_to_f32(sr[g]) : bf16_to_f32(sr[g]);
-            const float bi = sb_is_f16 ? f16_to_f32(br[g]) : bf16_to_f32(br[g]);
-            uint32_t w = wr[k >> 3];
-            for (int i = 0; i < 8; ++i) {
-                dst[k + i] = static_cast<float>(w & 0xFu) * sc + bi;
-                w >>= 4;
-            }
-        }
-    } else {
-        for (size_t k = 0; k < cols; k += 4u) {
-            const uint32_t g = static_cast<uint32_t>(k >> gsh);
-            const float sc = sb_is_f16 ? f16_to_f32(sr[g]) : bf16_to_f32(sr[g]);
-            const float bi = sb_is_f16 ? f16_to_f32(br[g]) : bf16_to_f32(br[g]);
-            uint32_t w = wr[k >> 2];
-            for (int i = 0; i < 4; ++i) {
-                dst[k + i] = static_cast<float>(w & 0xFFu) * sc + bi;
-                w >>= 8;
-            }
+    const uint32_t mask = (1u << bits) - 1u;
+    const size_t nc32 = cols >> 5;
+    for (size_t c32 = 0; c32 < nc32; ++c32) {
+        const uint32_t g = static_cast<uint32_t>((c32 << 5) >> gsh);
+        const float sc = sb_is_f16 ? f16_to_f32(sr[g]) : bf16_to_f32(sr[g]);
+        const float bi = sb_is_f16 ? f16_to_f32(br[g]) : bf16_to_f32(br[g]);
+        const uint32_t* p = wr + c32 * bits;
+        float* out = dst + (c32 << 5);
+        for (uint32_t k = 0u; k < 32u; ++k) {
+            const uint32_t bit = k * bits;
+            const uint32_t wi  = bit >> 5;
+            const uint32_t sh  = bit & 31u;
+            uint32_t v = (p[wi] >> sh) & mask;
+            if (sh + bits > 32u) v |= (p[wi + 1u] << (32u - sh)) & mask;
+            out[k] = std::fma(sc, static_cast<float>(v), bi);
         }
     }
 }
@@ -1050,7 +979,7 @@ void Gemma4Model::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64_t 
                               id y_buf, uint64_t y_off, int ntok, bool use_nr1) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     if (w.is_mlx()) {
-        const char* suf = (w.mlx_bits == 4u) ? "q4" : "q8";
+        const char* suf = g4_mlx_suffix(w.mlx_bits);
         std::string fn;
         uint32_t rows_per_tg = 32u;
         NSUInteger tg_threads = 256;
@@ -1149,7 +1078,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
             [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             xh_use = pf_.xh;
         }
-        const std::string dq_fn = std::string("g4_mlx_dq_f16_") + (w.mlx_bits == 4u ? "q4" : "q8");
+        const std::string dq_fn = std::string("g4_mlx_dq_f16_") + g4_mlx_suffix(w.mlx_bits);
         G4MlxArgs ma_dq{w.cols, w.rows, w.row_bytes / 4u, w.sb_row_bytes / 2u,
                         static_cast<uint32_t>(ntok), mlx_group_shift(w.mlx_group), w.mlx_sb_f16, 0u};
         const uint32_t tot_u16 = (w.rows * w.cols) >> 4;
@@ -1198,7 +1127,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
     if (w.ggml_type == static_cast<uint32_t>(GgmlType::BF16) &&
         (w.rows <= 64u || (w.rows <= 128u && ntok <= 64)) &&
         w.row_bytes == w.cols * 2u && (w.cols & 7u) == 0u &&
-        (w.offset & 15ull) == 0ull && (x_off & 15ull) == 0ull) {
+        (w.offset & 1ull) == 0ull && (x_off & 15ull) == 0ull) {
         const uint32_t t4 = (static_cast<uint32_t>(ntok) + 3u) / 4u;
         const bool use_mt1 = (w.rows * t4 < 32u);
         id<MTLComputePipelineState> p_sk = ctx_.pipeline("flashnext", use_mt1 ? "fnx_gemm_skinny1_bf16" : "fnx_gemm_skinny4_bf16");
@@ -1267,7 +1196,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
             xh_use = pf_.xh;
         }
         if (w.ggml_type == static_cast<uint32_t>(GgmlType::BF16) &&
-            w.row_bytes == w.cols * 2u && ((w.rows * w.cols) & 7u) == 0u && (w.offset & 15ull) == 0ull) {
+            w.row_bytes == w.cols * 2u && ((w.rows * w.cols) & 7u) == 0u && (w.offset & 1ull) == 0ull) {
             const uint32_t n8 = (w.rows * w.cols) / 8u;
             id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_bf16_flat");
             [enc setComputePipelineState:p_dq];
@@ -1363,7 +1292,7 @@ void Gemma4Model::encode_ffn_gu1(id enc_id, const TensorRef& w_gate, const Tenso
                                  id x_buf, id out_buf) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     if (w_gate.is_mlx()) {
-        const std::string fn = std::string("g4_mlx_ffn_gu1_") + (w_gate.mlx_bits == 4u ? "q4" : "q8");
+        const std::string fn = std::string("g4_mlx_ffn_gu1_") + g4_mlx_suffix(w_gate.mlx_bits);
         G4MlxArgs a{w_gate.cols, w_gate.rows, w_gate.row_bytes / 4u, w_gate.sb_row_bytes / 2u,
                     1u, mlx_group_shift(w_gate.mlx_group), w_gate.mlx_sb_f16, 0u};
         [enc setComputePipelineState:ctx_.pipeline("gemma4", fn)];
@@ -1397,7 +1326,7 @@ void Gemma4Model::encode_ffn_gu1(id enc_id, const TensorRef& w_gate, const Tenso
 void Gemma4Model::encode_mlx_moe_gu(id enc_id, const LayerWeights& lw, id x_buf, id moe_h_buf,
                                     int ntok, uint32_t max_act, bool prefill_m4) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
-    const char* suf = (lw.exp_gu.mlx_bits == 4u) ? "q4" : "q8";
+    const char* suf = g4_mlx_suffix(lw.exp_gu.mlx_bits);
     G4MlxMoeArgs ma{};
     ma.w_gu_stride_u32  = lw.exp_gu_stride / 4ull;
     ma.sb_gu_stride_u16 = lw.exp_gu.sb_exp_stride / 2ull;
@@ -1446,7 +1375,7 @@ void Gemma4Model::encode_mlx_moe_gu(id enc_id, const LayerWeights& lw, id x_buf,
 void Gemma4Model::encode_mlx_moe_dn(id enc_id, const LayerWeights& lw, id moe_h_buf, id moe_ye_buf,
                                     int ntok, uint32_t max_act, bool prefill_m4) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
-    const char* suf = (lw.exp_down.mlx_bits == 4u) ? "q4" : "q8";
+    const char* suf = g4_mlx_suffix(lw.exp_down.mlx_bits);
     G4MlxMoeArgs ma{};
     ma.w_gu_stride_u32  = lw.exp_gu_stride / 4ull;
     ma.sb_gu_stride_u16 = lw.exp_gu.sb_exp_stride / 2ull;
@@ -1649,6 +1578,8 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
                 const bool can_fuse_gu = (ntok == 1) &&
                     (lw.ffn_gate.ggml_type == lw.ffn_up.ggml_type) &&
                     (lw.ffn_gate.row_bytes == lw.ffn_up.row_bytes) &&
+                    (!lw.ffn_gate.is_mlx() || (lw.ffn_gate.mlx_group == lw.ffn_up.mlx_group &&
+                                               lw.ffn_gate.mlx_sb_f16 == lw.ffn_up.mlx_sb_f16)) &&
                     g4_fused_gu_supported(lw.ffn_gate.ggml_type);
                 if (can_fuse_gu) {
                     encode_ffn_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_h_, buf_ffn_mid_);
@@ -1708,6 +1639,8 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
                 const bool can_fuse_gu = (ntok == 1) &&
                     (lw.ffn_gate.ggml_type == lw.ffn_up.ggml_type) &&
                     (lw.ffn_gate.row_bytes == lw.ffn_up.row_bytes) &&
+                    (!lw.ffn_gate.is_mlx() || (lw.ffn_gate.mlx_group == lw.ffn_up.mlx_group &&
+                                               lw.ffn_gate.mlx_sb_f16 == lw.ffn_up.mlx_sb_f16)) &&
                     g4_fused_gu_supported(lw.ffn_gate.ggml_type);
                 if (can_fuse_gu) {
                     encode_ffn_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_h_, buf_ffn_mid_);
@@ -2011,7 +1944,10 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
                     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 });
                 run_timed(ms_ffn_gu, [&](id<MTLComputeCommandEncoder> enc) {
-                    if (ntok == 1 && lw.ffn_gate.ggml_type == lw.ffn_up.ggml_type && g4_fused_gu_supported(lw.ffn_gate.ggml_type)) {
+                    if (ntok == 1 && lw.ffn_gate.ggml_type == lw.ffn_up.ggml_type &&
+                        (!lw.ffn_gate.is_mlx() || (lw.ffn_gate.mlx_group == lw.ffn_up.mlx_group &&
+                                                   lw.ffn_gate.mlx_sb_f16 == lw.ffn_up.mlx_sb_f16)) &&
+                        g4_fused_gu_supported(lw.ffn_gate.ggml_type)) {
                         encode_ffn_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_h_, buf_ffn_mid_);
                     } else {
                         encode_gemv(enc, lw.ffn_gate, buf_h_, 0, buf_ffn_gate_, 0, ntok);
@@ -2090,7 +2026,10 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
                     }
                 });
                 run_timed(ms_ffn_gu, [&](id<MTLComputeCommandEncoder> enc) {
-                    if (ntok == 1 && g4_fused_gu_supported(lw.ffn_gate.ggml_type)) {
+                    if (ntok == 1 && lw.ffn_gate.ggml_type == lw.ffn_up.ggml_type &&
+                        (!lw.ffn_gate.is_mlx() || (lw.ffn_gate.mlx_group == lw.ffn_up.mlx_group &&
+                                                   lw.ffn_gate.mlx_sb_f16 == lw.ffn_up.mlx_sb_f16)) &&
+                        g4_fused_gu_supported(lw.ffn_gate.ggml_type)) {
                         encode_ffn_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_h_, buf_ffn_mid_);
                     } else {
                         encode_gemv(enc, lw.ffn_gate, buf_h_, 0, buf_ffn_gate_, 0, ntok);

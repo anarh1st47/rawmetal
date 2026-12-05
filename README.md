@@ -13,7 +13,7 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
   <img src="docs/m5max_benchmarks.svg" alt="RawMetal vs llama.cpp NAX and LM Studio MLX-NAX benchmarks on Apple M5 Max 48 GB" width="100%">
 </p>
 
-> **Upstream attribution:** Originally forked from the MIT-licensed [`mometal`](https://github.com/tinjakr/mometal) (`f5ff330`) by Rijad Tinjak (starmo.ai), adding native GGUF (`17` GGML quant formats), `Gemma 4` (GGUF + MLX), `Qwen4-35B-A3B` & `Qwen3.8-Flash-Next` (`qwen4exp`), `Qwen3.5/3.8` MoE + Ollama NVFP4, wired SSD expert streaming + PLE offload, DFlash2/MTP/PLD speculative decoding, and `Apple10` (M5 Max NAX) Metal 4 kernels. See [NOTICE](NOTICE).
+> **Upstream attribution:** Originally forked from the MIT-licensed [`mometal`](https://github.com/tinjakr/mometal) (`f5ff330`) by Rijad Tinjak (starmo.ai), adding a universal zero-copy weight format layer (**18** GGML formats, **MLX `2/3/4/5/6/8`-bit** + mixed per-tensor, and unquantized **HF `BF16/F16/F32`**), `Gemma 4` (GGUF + MLX + HF), `Qwen4-35B-A3B` & `Qwen3.8-Flash-Next` (`qwen4exp` / `qwen4_moe`), `Qwen3.5/3.6/3.8` Dense & MoE + Ollama NVFP4, wired SSD expert streaming + PLE offload, DFlash2/MTP/PLD speculative decoding, and `Apple10` (M5 Max NAX) Metal 4 kernels. See [NOTICE](NOTICE).
 
 ---
 
@@ -43,9 +43,9 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
 
 | Architecture Family | Example Models | Formats | Speculative Decode | Extra Accelerators |
 |---|---|---|---|---|
-| **Gemma 4** (`gemma4`) | `Gemma 4 26B-A4B MoE`, `31B Dense`, `E2B` / `E4B` (Shared-KV + PLE) | GGUF (all GGML quants), **HF/MLX safetensors (`Q4`/`Q8`)**, Ollama GGUF | PLD (`SuffixCache`) | Metal 4 NAX/MPP (`BM=64` MLX, `BM=32` GGUF), Apple7 `simdgroup` MoE & GEMM, FP16/Q8_0 KV |
-| **Qwen 4 / Flash-Next** (`qwen4exp`) | `Qwen4-35B-A3B` (`UD-Q4_K_XL` + MTP), `Qwen3.8-Flash-Next` (`125B-A5B` `IQ1..Q8`) | Single & multi-shard GGUF (`17` GGML formats) | Native GGUF **MTP** (embedded & sidecar), **DFlash2** (`DF2P` + Cyrillic/EN vocab + BTV tree), **PLD** | Wired NVMe **SSD expert streaming** (`--expert-cache-gb auto`), `PLE(SSD+LRU)`, `HC-Q8`, `MICACHE3`, optional ANE `shexp` |
-| **Qwen 3.5 / 3.6 / 3.8** (`qwen35`, `qwen35moe`, `qwen3_5`) | `Qwen3.8-27B` (MLX/NVFP4), `Qwen3.5/3.6-35B-A3B`, `Ornith-1.5-9B/35B`, `OmniCoder-9B` | HF/MLX safetensors, **Ollama NVFP4** zero-copy, GGUF, Ollama GGUF | Built-in **MTP**, **DFlash2**, **PLD** | **Apple Neural Engine (`h13g`–`h17g`)** prefill (SIP ON & single-copy ANE-Share), 2-pass 50.6 TFLOPS NAX (`128×64`), SSD MoE streaming, Vision (dense) |
+| **Gemma 4** (`gemma4`, `gemma4_text`) | `Gemma 4 26B-A4B MoE`, `31B Dense`, `E2B` / `E4B` (Shared-KV + PLE) | **GGUF (18 GGML formats)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`**, Ollama GGUF | PLD (`SuffixCache`) | Metal 4 NAX/MPP (`BM=64` MLX, `BM=32` GGUF), Apple7 `simdgroup` MoE & GEMM, FP16/Q8_0 KV |
+| **Qwen 4 / Flash-Next** (`qwen4exp`, `qwen4_moe`) | `Qwen4-35B-A3B` (`UD-Q4_K_XL` / MLX `4/5/8`-bit + MTP), `Qwen3.8-Flash-Next` (`125B-A5B`) | **GGUF (18 GGML formats)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`** | Native GGUF **MTP** (embedded & sidecar), **DFlash2** (`DF2P` + Cyrillic/EN vocab + BTV tree), **PLD** | Wired NVMe **SSD expert streaming** (`--expert-cache-gb auto`), direct-NVMe `PLE(SSD+LRU)`, `HC-Q8`, `MICACHE3`, optional ANE `shexp` |
+| **Qwen 3.5 / 3.6 / 3.8** (`qwen35`, `qwen35moe`, `qwen3_5`, `qwen3_5_moe`) | `Qwen3.8-27B` (MLX/NVFP4), `Qwen3.5/3.6-35B-A3B`, `Qwen3.5-0.8B/9B`, `Ornith-1.5-9B/35B`, `OmniCoder-9B` | **GGUF (18 GGML formats)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`** (raw & MLX), **Ollama NVFP4 & GGUF** | Built-in **MTP**, **DFlash2**, **PLD** | **Apple Neural Engine (`h13g`–`h17g`)** prefill (SIP ON & single-copy ANE-Share), 2-pass 50.6 TFLOPS NAX (`128×64`), zero-copy `UniversalQwen35` for non-4bit/HF/high-prec GGUF, SSD MoE streaming, Vision (dense) |
 | **Inkling 2** (`inkling2_loop`) | `Inkling 2 Mini` | HF safetensors | Built-in **MTP** | Native NVFP4 Metal kernels |
 
 ### Honest Limitations (Not Yet Supported)
@@ -83,7 +83,7 @@ git clone https://github.com/anarh1st47/rawmetal.git
 cd rawmetal
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure   # 5/5 synthetic Metal E2E suites (~20–55 s)
+ctest --test-dir build --output-on-failure   # 6/6 synthetic Metal E2E suites (~20–45 s)
 ```
 
 ### Option 3: Homebrew Formula
@@ -125,7 +125,7 @@ brew install --HEAD ./Formula/rawmetal.rb
 
 ## Benchmarks
 
-All numbers below are measured directly on hardware with **SIP enabled**, **no `sysctl` changes**, greedy `T=0`, and verified for accuracy via `eval-ppl` KL divergence and `ctest` (**5/5 PASS** on both M1 Max and M5 Max). Reproduce on your own machine with `./benchmarks/repro_h2h.sh --model <path>`.
+All numbers below are measured directly on hardware with **SIP enabled**, **no `sysctl` changes**, greedy `T=0`, and verified for accuracy via `eval-ppl` KL divergence and `ctest` (**6/6 PASS** on Apple Silicon). Reproduce on your own machine with `./benchmarks/repro_h2h.sh --model <path>`.
 
 ### 1. Apple M5 Max (`Mac17,6`, 40 GPU cores, 18 CPU cores, 48 GB RAM, macOS 26.5.1, Metal 4 NAX, SIP ON)
 
@@ -170,7 +170,7 @@ All numbers below are measured directly on hardware with **SIP enabled**, **no `
 
 Every fast path (Metal 4 NAX/MPP prefill, `HC-Q8`, BF16 GDN, speculative verify) is validated against FP32 / `M=1` reference logits via `rawmetal eval-ppl` and automated synthetic Metal tests (`ctest`):
 
-- **`ctest --test-dir build --output-on-failure`:** **5/5 PASS** on both M1 Max and M5 Max (`wave0_regression`, `e2e_synthetic`, `flashnext_kernels`, `flashnext_e2e`, `gemma4_e2e` including Dense Q5K/Q6K, MoE Q8_0, Shared-KV+PLE, and MLX Q4/Q8 safetensors).
+- **`ctest --test-dir build --output-on-failure`:** **6/6 PASS** (`wave0_regression`, `e2e_synthetic`, `flashnext_kernels`, `flashnext_e2e`, `gemma4_e2e`, and `universal_formats` covering all 6 MLX bit-widths `2/3/4/5/6/8` × `g{32,64,128}` × `{BF16,F16}`, unaligned zero-copy `F16/BF16/F32`, 320-expert mixed-bit MoE, Gemma 4 MLX-6bit/BF16, FlashNext `qwen4_moe` mixed `4/5/8`-bit + direct-NVMe PLE, UniversalQwen35 Dense/MoE + exact Raw-HF == MLX BF16 `max_diff=0.00000`, and cross-engine parity vs `Qwen38Model` with `cos_sim=0.99977` on zero-copy GGUF modulo-V GDN).
 - **`gemma-4-26B-A4B-it-MLX-4bit` (`BM=64` NAX-PF vs FP32 `NO_PF` on M5 Max):** `mean_kl = 0.001257`, `median_kl = 0.000000`, `top1_agree = 100.00%` (155 scored tokens), bit-exact `PLD == M=1`.
 - **`Qwen3.8-27B-MLX-4bit` (2-pass 50.6 TFLOPS NAX vs Metal 3 ref on M5 Max):** `mean_kl = 0.000047`, `median_kl = 0.000003`, `top1_agree = 100.00%`, 100% character-for-character greedy parity (`331/331` chars).
 - **`Gemma 4 31B Dense` & `26B-A4B MoE` GGUF:** 100% greedy parity vs `llama.cpp`, `mean_kl = 0.000005` (`31B`), `median_kl = 0.000035` (`26B-A4B`).

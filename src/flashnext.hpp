@@ -3,8 +3,10 @@
 #include "ane_builder.hpp"
 #include "ane_mlp.hpp"
 #include "gguf_loader.hpp"
+#include "linear_ops.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
+#include "safetensors.hpp"
 #include "suffix_cache.hpp"
 
 #include <atomic>
@@ -95,7 +97,7 @@ private:
     };
 
     struct TensorRef {
-        id buf = nil;         // id<MTLBuffer> (non-owning pointer into mmap_chunks_, dense_buf_, or q8_buf_)
+        id buf = nil;         // id<MTLBuffer> (non-owning pointer into mmap_chunks_, dense_buf_, q8_buf_, or st_store_)
         uint64_t offset = 0;  // byte offset inside buf
         uint64_t bytes = 0;
         uint32_t ggml_type = 0;
@@ -103,6 +105,17 @@ private:
         uint32_t cols = 0;
         uint32_t row_bytes = 0;
         uint64_t file_offset = 0; // original byte offset in shard 0 (for CPU embed or streaming pread)
+        // Optional MLX Affine quantization (2/3/4/5/6/8-bit, group_size 32/64/128, BF16/F16 scales & biases)
+        id scales_buf = nil;
+        uint64_t scales_off = 0;
+        id biases_buf = nil;
+        uint64_t biases_off = 0;
+        uint32_t mlx_bits = 0;
+        uint32_t mlx_group = 64;
+        uint32_t mlx_sb_f16 = 0;
+        uint32_t sb_row_bytes = 0;
+        uint64_t sb_exp_stride = 0;
+        bool is_mlx() const { return mlx_bits != 0u; }
     };
 
     struct LayerWeights {
@@ -169,6 +182,11 @@ private:
         uint64_t exp_up_file_off = 0;
         uint64_t exp_down_file_off = 0;
         int arena_cls = -1;
+        // Native MLX/HF 3D MoE weights (zero-copy mmap via g4_mlx_moe / g4_m4_moe)
+        bool use_g4_moe = false;
+        TensorRef exp_gate_ref;
+        TensorRef exp_up_ref;
+        TensorRef exp_down_ref;
     };
 
     // Streaming arena (used only when streaming_ == true)
@@ -202,6 +220,11 @@ private:
 
     void load_weights_resident(const GgufModelMeta& meta);
     void load_weights_streaming(const GgufModelMeta& meta, double cache_gb, const std::string& model_spec);
+    void load_mlx_safetensors(const std::string& dir, std::string& display_name,
+                              std::vector<int>& eos_ids, uint64_t& total_weight_bytes);
+    void dequant_tensor_row(const TensorRef& t, uint32_t row, float* out_f32) const;
+    void encode_g4_moe_window(id enc, const LayerWeights& lw, int ntok, bool concurrent);
+    void encode_g4_moe_pf(id enc, const LayerWeights& lw, int ntok);
     size_t warm_profile_experts(const std::string& model_spec);
     void build_q8_hc_and_routers(const GgufModelMeta& meta);
     void init_ple_reader(const GgufModelMeta& meta);
@@ -364,7 +387,24 @@ private:
     TensorRef lm_head_;
     std::vector<LayerWeights> layers_;
 
-    // PLE state (shard 2)
+    // PLE state (shard 2 or direct-disk MLX ngram safetensors shards)
+    struct MlxPleHeadFile {
+        int fd_w = -1, fd_s = -1, fd_b = -1;
+        uint64_t off_w = 0, off_s = 0, off_b = 0;
+        uint32_t w_row_bytes = 0, sb_row_bytes = 0;
+        uint32_t bits = 0, group_size = 64, sb_is_f16 = 0;
+        uint32_t ggml_type = 0;
+        bool is_mlx = false;
+    };
+    bool is_mlx_safetensors_ = false;
+    bool gdn_grouped_v_ = false;
+    SafetensorsStore st_store_;
+    id mlx_f32_norms_buf_ = nil;
+    id buf_g4_moe_plan_ = nil;
+    id buf_dummy_f32_ = nil;
+    bool ple_is_mlx_ = false;
+    std::vector<int> ple_shard_fds_;
+    MlxPleHeadFile ple_mlx_heads_[16];
     bool ple_on_ = false;
     int ple_fd_ = -1;
     uint64_t ple_data_off_ = 0;
