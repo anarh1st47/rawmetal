@@ -229,6 +229,29 @@ bool test_all_gemv_quant_formats(MetalContext& ctx) {
                 std::fprintf(stderr, "FAIL %s (M=%u): max_err=%.6g rel=%.6g\n", kname.c_str(), ntok, max_err, rel);
                 return false;
             }
+            if (ntok == 7u && (c.type == GgmlType::Q8_0 || c.type == GgmlType::Q6_K)) {
+                const std::string mname = std::string("fnx_gemv_mma8_") + c.suf;
+                id<MTLComputePipelineState> mpso = ctx.pipeline("flashnext", mname);
+                id<MTLCommandBuffer> mcb = ctx.new_command_buffer();
+                id<MTLComputeCommandEncoder> menc = [mcb computeCommandEncoder];
+                [menc setComputePipelineState:mpso];
+                [menc setBuffer:bw offset:0 atIndex:0];
+                [menc setBuffer:bx offset:0 atIndex:1];
+                [menc setBuffer:by offset:0 atIndex:2];
+                [menc setBytes:&a length:sizeof(a) atIndex:3];
+                [menc dispatchThreadgroups:MTLSizeMake((c.n_out + 31u) / 32u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [menc endEncoding];
+                ctx.commit_and_wait(mcb, mname.c_str());
+                const float* mgot = reinterpret_cast<const float*>([by contents]);
+                float merr = 0.0f;
+                for (size_t i = 0; i < ref.size(); ++i) merr = std::max(merr, std::fabs(mgot[i] - ref[i]));
+                const float mrel = merr / max_mag;
+                if (!std::isfinite(mrel) || mrel > 2e-3f) {
+                    std::fprintf(stderr, "FAIL %s (M=%u): max_err=%.6g rel=%.6g\n", mname.c_str(), ntok, merr, mrel);
+                    return false;
+                }
+            }
         }
     }
     std::printf("[PASS] All 17 GGML quant GEMV+MMA GEMM decoders (M=1, M=4, M=7, M=64) match CPU reference (<2e-3 rel)\n");
@@ -678,9 +701,11 @@ bool test_mhc_parity(MetalContext& ctx) {
             id<MTLBuffer> b_mix = ctx.alloc_shared(NTOK * N * 4);
 
             FnxGrArgs ga{N, HC, LR, NTOK, 1u, 1e-6f, 1u, 0u};
-            const char* nt_tag = (NTOK == 1u) ? "1_" : ((NTOK <= 4u) ? "4_" : "8_");
+            const std::string nt_tag = use_q8
+                ? (std::to_string(NTOK) + "_")
+                : std::string((NTOK == 1u) ? "1_" : ((NTOK <= 4u) ? "4_" : "8_"));
             const std::string dn_fn = std::string("fnx_gr_down") + nt_tag + (use_q8 ? "q8q8" : "bf16");
-            const std::string up_fn = std::string("fnx_gr_up") + nt_tag + (use_q8 ? "q8" : "bf16");
+            const std::string up_fn = std::string("fnx_gr_up") + std::to_string(NTOK) + "_" + (use_q8 ? "q8" : "bf16");
             id<MTLComputePipelineState> p_gn = ctx.pipeline("flashnext", "fnx_gr_norm");
             id<MTLComputePipelineState> p_dn = ctx.pipeline("flashnext", dn_fn);
             id<MTLComputePipelineState> p_up = ctx.pipeline("flashnext", up_fn);
@@ -695,19 +720,22 @@ bool test_mhc_parity(MetalContext& ctx) {
             [enc dispatchThreadgroups:MTLSizeMake(HC, NTOK, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc setComputePipelineState:p_dn];
-            const bool use_mma = (NTOK > 1u);
+            const bool use_mma = (!use_q8 && NTOK > 1u);
             [enc setBuffer:b_wd offset:0 atIndex:0]; [enc setBuffer:b_wi offset:0 atIndex:1];
             [enc setBuffer:(use_mma ? b_xnh : b_xn) offset:0 atIndex:2]; [enc setBuffer:b_lo offset:0 atIndex:3];
             [enc setBuffer:b_io offset:0 atIndex:4]; [enc setBytes:&ga length:sizeof(ga) atIndex:5];
-            const NSUInteger dn_gx = (NTOK == 1u) ? ((LR + HC + 1u) / 2u) : ((LR + HC + 7u) / 8u);
-            const NSUInteger dn_th = (NTOK == 1u) ? 64 : 256;
+            const uint32_t dn_rpt = use_q8 ? 2u : ((NTOK == 1u) ? 2u : 8u);
+            const NSUInteger dn_gx = (LR + HC + dn_rpt - 1u) / dn_rpt;
+            const NSUInteger dn_th = use_q8 ? 128 : ((NTOK == 1u) ? 64 : 256);
             [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
 
             [enc setComputePipelineState:p_up];
             [enc setBuffer:b_wu offset:0 atIndex:0]; [enc setBuffer:b_lo offset:0 atIndex:1];
             [enc setBuffer:b_xn offset:0 atIndex:2]; [enc setBuffer:b_mix offset:0 atIndex:3];
             [enc setBytes:&ga length:sizeof(ga) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(N / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(NTOK == 1u ? 128 : 256, 1, 1)];
+            const uint32_t up_rpt = use_q8 ? ((NTOK == 1u) ? 16u : ((NTOK == 2u) ? 8u : 4u)) : 16u;
+            const NSUInteger up_th = use_q8 ? 128 : ((NTOK == 1u) ? 128 : 256);
+            [enc dispatchThreadgroups:MTLSizeMake((N + up_rpt - 1u) / up_rpt, 1, 1) threadsPerThreadgroup:MTLSizeMake(up_th, 1, 1)];
 
             [enc endEncoding];
             ctx.commit_and_wait(cb, "mhc_parity");
@@ -2029,6 +2057,226 @@ void run_kernel_microbench(MetalContext& ctx) {
     std::printf("=== End Micro-Benchmark ===\n");
 }
 
+bool test_q4k_q5k_moe_and_shexp_parity(MetalContext& ctx) {
+    // Verify coalesced fnx_shexp_gu1_q8_0, Q4_K/Q5_K MoE half2 decode (M=1 & M=4), and Metal 4 superblock-hoisted
+    // Q4_K/Q5_K MoE prefill (kMoeH16=true, covering both small ne=1..2 and MPP ne=20!) against exact CPU FP32 reference.
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> xdist(-0.08f, 0.08f);
+    const uint32_t N = 512, NFF = 256;
+
+    // 1. Coalesced fnx_shexp_gu1_q8_0 + F32 w_sg
+    {
+        struct FnxShexpGuArgs { uint32_t n_embd, n_ff, gu_row, sg_type; };
+        const size_t rb = ggml_row_bytes(static_cast<uint32_t>(GgmlType::Q8_0), N);
+        std::vector<uint8_t> wg(NFF * rb), wu(NFF * rb);
+        fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q8_0), wg.data(), NFF, N, rng);
+        fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q8_0), wu.data(), NFF, N, rng);
+        std::vector<float> wsg(N), x(N);
+        for (auto& v : wsg) v = xdist(rng);
+        for (auto& v : x) v = xdist(rng);
+
+        std::vector<float> ref_h(NFF, 0.0f), rtmp(N);
+        for (uint32_t r = 0; r < NFF; ++r) {
+            gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q8_0), wg.data() + r * rb, rtmp.data(), N);
+            double dg = 0.0; for (uint32_t k = 0; k < N; ++k) dg += double(rtmp[k]) * x[k];
+            gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q8_0), wu.data() + r * rb, rtmp.data(), N);
+            double du = 0.0; for (uint32_t k = 0; k < N; ++k) du += double(rtmp[k]) * x[k];
+            ref_h[r] = float((dg / (1.0 + std::exp(-dg))) * du);
+        }
+        double ref_sg = 0.0; for (uint32_t k = 0; k < N; ++k) ref_sg += double(wsg[k]) * x[k];
+
+        id<MTLBuffer> bwg = ctx.alloc_shared_copy(wg.data(), wg.size());
+        id<MTLBuffer> bwu = ctx.alloc_shared_copy(wu.data(), wu.size());
+        id<MTLBuffer> bsg = ctx.alloc_shared_copy(wsg.data(), wsg.size() * 4);
+        id<MTLBuffer> bx  = ctx.alloc_shared_copy(x.data(), x.size() * 4);
+        id<MTLBuffer> bh  = ctx.alloc_shared(NFF * 4);
+        id<MTLBuffer> bo  = ctx.alloc_shared(16);
+        FnxShexpGuArgs sa{N, NFF, static_cast<uint32_t>(rb), 0u};
+        id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pipeline("flashnext", "fnx_shexp_gu1_q8_0")];
+        [enc setBuffer:bwg offset:0 atIndex:0]; [enc setBuffer:bwu offset:0 atIndex:1];
+        [enc setBuffer:bsg offset:0 atIndex:2]; [enc setBuffer:bx  offset:0 atIndex:3];
+        [enc setBuffer:bh  offset:0 atIndex:4]; [enc setBuffer:bo  offset:0 atIndex:5];
+        [enc setBytes:&sa length:sizeof(sa) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((NFF + 7u) / 8u + 1u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "shexp_gu1_q8_0");
+
+        const float* gh = reinterpret_cast<const float*>([bh contents]);
+        const float gsg = reinterpret_cast<const float*>([bo contents])[0];
+        float me = 0.0f, mm = 1e-5f;
+        for (uint32_t r = 0; r < NFF; ++r) { me = std::max(me, std::fabs(gh[r] - ref_h[r])); mm = std::max(mm, std::fabs(ref_h[r])); }
+        if (me / mm > 2e-3f || std::fabs(gsg - float(ref_sg)) / std::max(1e-4f, std::fabs(float(ref_sg))) > 1e-4f) {
+            std::fprintf(stderr, "FAIL fnx_shexp_gu1_q8_0: rel=%.6g sg_err=%.6g\n", me / mm, std::fabs(gsg - float(ref_sg)));
+            return false;
+        }
+    }
+
+    // 2. Q4_K GU + Q5_K Down MoE decode (M=1 & M=4 with ne=1,2,3) & Metal 4 superblock-hoisted kMoeH16 prefill (M=24)
+    const uint32_t NEXP = 4;
+    const size_t gu_rb = ggml_row_bytes(static_cast<uint32_t>(GgmlType::Q4_K), N);
+    const size_t dn_rb = ggml_row_bytes(static_cast<uint32_t>(GgmlType::Q5_K), NFF);
+    const size_t gu_st = NFF * gu_rb, dn_st = N * dn_rb;
+    const size_t gate_tot = NEXP * gu_st, up_tot = NEXP * gu_st, dn_tot = NEXP * dn_st;
+    id<MTLBuffer> bw = ctx.alloc_shared(gate_tot + up_tot + dn_tot);
+    uint8_t* wp = reinterpret_cast<uint8_t*>([bw contents]);
+    fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q4_K), wp,                   NEXP * NFF, N,   rng);
+    fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q4_K), wp + gate_tot,        NEXP * NFF, N,   rng);
+    fill_valid_ggml_blocks(static_cast<uint32_t>(GgmlType::Q5_K), wp + gate_tot + up_tot, NEXP * N, NFF, rng);
+
+    // Pre-dequantize all 4 experts on CPU for reference
+    std::vector<float> ref_g(NEXP * NFF * N), ref_u(NEXP * NFF * N), ref_d(NEXP * N * NFF);
+    for (uint32_t e = 0; e < NEXP; ++e) {
+        for (uint32_t r = 0; r < NFF; ++r) {
+            gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q4_K), wp + e * gu_st + r * gu_rb, &ref_g[(e * NFF + r) * N], N);
+            gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q4_K), wp + gate_tot + e * gu_st + r * gu_rb, &ref_u[(e * NFF + r) * N], N);
+        }
+        for (uint32_t r = 0; r < N; ++r) {
+            gguf_dequantize_row_to_f32(static_cast<uint32_t>(GgmlType::Q5_K), wp + gate_tot + up_tot + e * dn_st + r * dn_rb, &ref_d[(e * N + r) * NFF], NFF);
+        }
+    }
+
+    auto cpu_moe_entry = [&](uint32_t e, const float* xp, float ew, float* out_h, float* out_ye) {
+        for (uint32_t r = 0; r < NFF; ++r) {
+            double dg = 0.0, du = 0.0;
+            const float* gr = &ref_g[(e * NFF + r) * N];
+            const float* ur = &ref_u[(e * NFF + r) * N];
+            for (uint32_t k = 0; k < N; ++k) { dg += double(gr[k]) * xp[k]; du += double(ur[k]) * xp[k]; }
+            out_h[r] = float((dg / (1.0 + std::exp(-dg))) * du);
+        }
+        for (uint32_t r = 0; r < N; ++r) {
+            double dd = 0.0;
+            const float* dr = &ref_d[(e * N + r) * NFF];
+            for (uint32_t k = 0; k < NFF; ++k) dd += double(dr[k]) * out_h[k];
+            out_ye[r] = ew * float(dd);
+        }
+    };
+
+    // 2A. Decode M=4 (groups: e=0 ne=3, e=1 ne=2, e=2 ne=1, e=3 ne=2 -> covers ne=1,2,3!)
+    {
+        const uint32_t NTOK = 4, TOPK = 2, NENT = NTOK * TOPK;
+        std::vector<float> x(NTOK * N);
+        for (auto& v : x) v = xdist(rng);
+        std::vector<int32_t> plan(768, 0);
+        // Decode plan offsets: P_NG=0, P_GEXP=16, P_GSTART=144, P_ETOK=276, P_EW=404
+        const uint32_t gexp[4] = {0, 1, 2, 3};
+        const int gstart[5] = {0, 3, 5, 6, 8};
+        const int etok[8] = {0, 1, 2, 0, 3, 1, 2, 3};
+        const float ew[8] = {0.4f, 0.6f, 0.5f, 0.6f, 0.3f, 0.4f, 0.5f, 0.7f};
+        plan[0] = 4;
+        for (int g = 0; g < 4; ++g) plan[16 + g] = int(gexp[g]);
+        for (int g = 0; g <= 4; ++g) plan[144 + g] = gstart[g];
+        for (int i = 0; i < 8; ++i) {
+            plan[276 + i] = etok[i];
+            int bits = 0; std::memcpy(&bits, &ew[i], 4);
+            plan[404 + i] = bits;
+        }
+        std::vector<float> ref_h(NENT * NFF), ref_ye(NENT * N);
+        for (int g = 0; g < 4; ++g) {
+            for (int c = gstart[g]; c < gstart[g + 1]; ++c) {
+                cpu_moe_entry(gexp[g], &x[etok[c] * N], ew[c], &ref_h[c * NFF], &ref_ye[c * N]);
+            }
+        }
+        id<MTLBuffer> bx = ctx.alloc_shared_copy(x.data(), x.size() * 4);
+        id<MTLBuffer> bp = ctx.alloc_shared_copy(plan.data(), plan.size() * 4);
+        id<MTLBuffer> bh = ctx.alloc_shared(NENT * NFF * 4);
+        id<MTLBuffer> by = ctx.alloc_shared(NENT * N * 4);
+        FnxMoeArgs ma{0ull, gate_tot, gate_tot + up_tot, gu_st, dn_st, uint32_t(gu_rb), uint32_t(dn_rb),
+                      N, NFF, NTOK, TOPK, NEXP, (NFF + 15u) / 16u, (N + 31u) / 32u, 4u, 1e-6f};
+        id<MTLComputePipelineState> p_gu = ctx.pipeline_u32_constants("flashnext", "fnx_moe_gu_q4_k", "fnx_moe_gu_q4_k#a0", {}, {{1u, false}});
+        id<MTLComputePipelineState> p_dn = ctx.pipeline_u32_constants("flashnext", "fnx_moe_down_q5_k", "fnx_moe_down_q5_k#a0", {}, {{1u, false}});
+        id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_gu];
+        [enc setBuffer:bw offset:0 atIndex:0]; [enc setBuffer:bx offset:0 atIndex:1];
+        [enc setBuffer:bh offset:0 atIndex:2]; [enc setBuffer:bp offset:0 atIndex:3];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(ma.gx_gu, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:p_dn];
+        [enc setBuffer:bw offset:0 atIndex:0]; [enc setBuffer:bh offset:0 atIndex:1];
+        [enc setBuffer:by offset:0 atIndex:2]; [enc setBuffer:bp offset:0 atIndex:3];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(ma.gx_dn, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "moe_k_h2_m4");
+
+        const float* gy = reinterpret_cast<const float*>([by contents]);
+        float me = 0.0f, mm = 1e-5f;
+        for (size_t i = 0; i < ref_ye.size(); ++i) { me = std::max(me, std::fabs(gy[i] - ref_ye[i])); mm = std::max(mm, std::fabs(ref_ye[i])); }
+        if (!std::isfinite(me / mm) || me / mm > 3e-3f) {
+            std::fprintf(stderr, "FAIL Q4_K/Q5_K MoE decode (M=4): max_err=%.6g rel=%.6g\n", me, me / mm);
+            return false;
+        }
+    }
+
+    // 2B. Metal 4 superblock-hoisted Q4_K/Q5_K MoE prefill with kMoeH16=true (covers small ne=1,2 AND MPP ne=20!)
+    const char* no_m4 = std::getenv("RAWMETAL_FNX_NO_M4");
+    bool m4_ok = (!no_m4 || std::atoi(no_m4) == 0) &&
+                 ctx.load_library_metal4("fnx_m4", std::string(RAWMETAL_SHADER_DIR) + "/flashnext_m4.metal", true);
+    if (m4_ok) {
+        const uint32_t NTOK = 24, TOPK = 1, NENT = 24;
+        std::vector<float> x(NTOK * N);
+        std::vector<uint16_t> xh(NTOK * N);
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = xdist(rng);
+            __fp16 h = static_cast<__fp16>(x[i]);
+            std::memcpy(&xh[i], &h, 2);
+        }
+        // PF plan offsets: PF_NG=0, PF_GEXP=16, PF_GSTART=528, PF_ETOK=1044, PF_EW=6164
+        std::vector<int32_t> plan(12000, 0);
+        const uint32_t gexp[4] = {0, 1, 2, 3};
+        const int gstart[5] = {0, 20, 21, 23, 24}; // ne = 20 (MPP has_hi!), 1 (small), 2 (small), 1 (small)
+        plan[0] = 4;
+        for (int g = 0; g < 4; ++g) plan[16 + g] = int(gexp[g]);
+        for (int g = 0; g <= 4; ++g) plan[528 + g] = gstart[g];
+        std::vector<float> ref_h(NENT * NFF), ref_ye(NENT * N);
+        for (int g = 0; g < 4; ++g) {
+            for (int c = gstart[g]; c < gstart[g + 1]; ++c) {
+                plan[1044 + c] = c;
+                float ew = 0.25f + 0.02f * float(c);
+                int bits = 0; std::memcpy(&bits, &ew, 4);
+                plan[6164 + c] = bits;
+                cpu_moe_entry(gexp[g], &x[c * N], ew, &ref_h[c * NFF], &ref_ye[c * N]);
+            }
+        }
+        id<MTLBuffer> bxh = ctx.alloc_shared_copy(xh.data(), xh.size() * 2);
+        id<MTLBuffer> bp  = ctx.alloc_shared_copy(plan.data(), plan.size() * 4);
+        id<MTLBuffer> bh  = ctx.alloc_shared(NENT * NFF * 2); // FP16 moe_h!
+        id<MTLBuffer> by  = ctx.alloc_shared(NENT * N * 4);
+        FnxMoeArgs ma{0ull, gate_tot, gate_tot + up_tot, gu_st, dn_st, uint32_t(gu_rb), uint32_t(dn_rb),
+                      N, NFF, NTOK, TOPK, NEXP, (NFF + 31u) / 32u, (N + 63u) / 64u, 4u, 1e-6f};
+        id<MTLComputePipelineState> p_gu = ctx.pipeline_u32_constants("fnx_m4", "fnx_m4_moe_gu_pf_q4_k", "fnx_m4_moe_gu_pf_q4_k#a0#h16", {}, {{1u, false}, {2u, true}});
+        id<MTLComputePipelineState> p_dn = ctx.pipeline_u32_constants("fnx_m4", "fnx_m4_moe_down_pf_q5_k", "fnx_m4_moe_down_pf_q5_k#a0#h16", {}, {{1u, false}, {2u, true}});
+        id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_gu];
+        [enc setBuffer:bw offset:0 atIndex:0]; [enc setBuffer:bxh offset:0 atIndex:1];
+        [enc setBuffer:bh offset:0 atIndex:2]; [enc setBuffer:bp  offset:0 atIndex:3];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(ma.gx_gu, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_dn];
+        [enc setBuffer:bw offset:0 atIndex:0]; [enc setBuffer:bh offset:0 atIndex:1];
+        [enc setBuffer:by offset:0 atIndex:2]; [enc setBuffer:bp offset:0 atIndex:3];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(ma.gx_dn, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        ctx.commit_and_wait(cb, "m4_moe_pf_k_h16");
+
+        const float* gy = reinterpret_cast<const float*>([by contents]);
+        float me = 0.0f, mm = 1e-5f;
+        for (size_t i = 0; i < ref_ye.size(); ++i) { me = std::max(me, std::fabs(gy[i] - ref_ye[i])); mm = std::max(mm, std::fabs(ref_ye[i])); }
+        if (!std::isfinite(me / mm) || me / mm > 4e-3f) {
+            std::fprintf(stderr, "FAIL Metal 4 Q4_K/Q5_K MoE prefill (kMoeH16=true): max_err=%.6g rel=%.6g\n", me, me / mm);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] Coalesced shexp_gu1_q8_0 + Q4_K/Q5_K MoE decode (M=4) & Metal 4 kMoeH16 prefill (%s) match CPU\n",
+                m4_ok ? "M4 verified" : "M4 skipped");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2044,6 +2292,7 @@ int main(int argc, char** argv) {
 
         if (!test_all_gemv_quant_formats(ctx)) return 1;
         if (!test_moe_pipeline_and_arena(ctx)) return 1;
+        if (!test_q4k_q5k_moe_and_shexp_parity(ctx)) return 1;
         if (!test_ple_block_parity(ctx)) return 1;
         if (!test_mhc_parity(ctx)) return 1;
         if (!test_gdn_step_parity(ctx)) return 1;

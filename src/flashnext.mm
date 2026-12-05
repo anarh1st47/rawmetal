@@ -677,11 +677,11 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
     if (n_layers_ <= 40 && n_embd_ <= 2048) {
         if (ctx_.is_apple10_m5()) {
             // Calibrated verify curve for Qwen4-35B-A3B (40L, H=2048, top-8) on Apple10 (M5 Max)
-            const double q4_35b_m5[9] = {0.0, 9.5, 13.3, 15.4, 19.2, 24.0, 29.0, 34.0, 39.0};
+            const double q4_35b_m5[9] = {0.0, 8.8, 11.4, 13.8, 16.0, 21.0, 25.5, 30.0, 34.5};
             for (int i = 0; i < 9; ++i) verify_ema_ms_[i] = q4_35b_m5[i];
         } else {
             // Calibrated verify curve for Qwen4-35B-A3B (40L, H=2048, top-8) on Apple7
-            const double q4_35b_ms[9] = {0.0, 15.2, 21.2, 27.4, 36.2, 42.5, 49.0, 55.5, 62.0};
+            const double q4_35b_ms[9] = {0.0, 14.8, 19.3, 24.4, 28.0, 36.5, 42.5, 48.5, 54.5};
             for (int i = 0; i < 9; ++i) verify_ema_ms_[i] = q4_35b_ms[i];
         }
     }
@@ -2079,7 +2079,11 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 used = true;
             }
             if (used) {
-                fcntl(fd, F_NOCACHE, 1);
+                // Keep F_NOCACHE=1 by default: random 128B PLE reads would otherwise pull 16 KB OS pages (128x amp)
+                // and evict mmap'd model weights from macOS page cache; opt-out via RAWMETAL_FNX_PLE_NOCACHE=0.
+                const char* nc_env = std::getenv("RAWMETAL_FNX_PLE_NOCACHE");
+                const bool use_ple_nocache = (!nc_env || !*nc_env || std::atoi(nc_env) != 0);
+                if (use_ple_nocache) fcntl(fd, F_NOCACHE, 1);
                 fcntl(fd, F_RDAHEAD, 0);
                 ple_shard_fds_.push_back(fd);
             } else {
@@ -2336,7 +2340,12 @@ void FlashNextModel::init_ple_reader(const GgufModelMeta& meta) {
         ple_on_ = false;
         return;
     }
-    fcntl(ple_fd_, F_NOCACHE, 1);
+    // Keep F_NOCACHE=1 by default so random 128B PLE reads never cause 128x page-cache amplification or evict
+    // mmap'd shard-0 weights (in-process 194 MB ple_cache_ caches raw 128B rows with 1x footprint); opt-out via
+    // RAWMETAL_FNX_PLE_NOCACHE=0 on high-RAM systems if desired.
+    const char* nc_env = std::getenv("RAWMETAL_FNX_PLE_NOCACHE");
+    const bool use_ple_nocache = (!nc_env || !*nc_env || std::atoi(nc_env) != 0);
+    if (use_ple_nocache) fcntl(ple_fd_, F_NOCACHE, 1);
     fcntl(ple_fd_, F_RDAHEAD, 0);
 
     ple_data_off_  = te.file_offset;
@@ -2962,11 +2971,12 @@ void FlashNextModel::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64
         tg_threads = use_nr1 ? 128 : 256;
     } else {
         // Hardware simdgroup_half8x8 MMA for batched decode:
-        // - Q8_0 / Q6_K dense projections (Qwen4-35B-A3B): fnx_gemv2/3 wins at M=2..3, MMA8 wins at M=4..8 (rows>=512)!
+        // - Q8_0 / Q6_K dense projections (Qwen4-35B-A3B): coalesced fnx_gemv2..4 wins at M=2..4 (~300 GB/s!),
+        //   coalesced BK=64 MMA8 wins at M=5..8 (rows>=512)!
         // - LUT/IQ dense projections (Flash-Next IQ3_S/IQ4_XS): MMA8 kicks in at M=6..8 (rows>=2048) to eliminate spill.
         const bool fast_mma_q = (w.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0) ||
                                  w.ggml_type == static_cast<uint32_t>(GgmlType::Q6_K));
-        if (((fast_mma_q && ntok >= 4 && ntok <= 8 && w.rows >= 512u) ||
+        if (((fast_mma_q && ntok >= 5 && ntok <= 8 && w.rows >= 512u) ||
              (ntok >= 6 && ntok <= 8 && w.rows >= 2048u)) &&
             (w.cols & 31u) == 0u) {
             fn = std::string("fnx_gemv_mma8_") + suf;
@@ -3168,6 +3178,8 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
             mpp_fn = "fnx_mpp_32_32_4"; tm = 32u; tn = 32u; sg = 4u;
         } else if (w.rows <= 512u) {
             mpp_fn = "fnx_mpp_64_32_4"; tm = 64u; tn = 32u; sg = 4u;
+        } else if (ctx_.is_apple10_m5() && ntok >= 128 && w.rows >= 2048u) {
+            mpp_fn = "fnx_mpp_128_64_4"; tm = 128u; tn = 64u; sg = 4u;
         }
         // Note: fnx_mpp_64_64_4 (default) outperforms 128_64_4 on Apple7 PF=512 (zero register spill!)
         // Swap tg.x/tg.y when multiple M-tiles exist so all M-tiles share each N-tile of Wh in SLC/L2!
@@ -3389,12 +3401,24 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
     auto bar = [&]() {
         if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     };
+    const auto is_fast_gr = [](const TensorRef& t) {
+        return !t.is_mlx() &&
+               ((t.ggml_type == static_cast<uint32_t>(GgmlType::BF16) && (t.offset & 15ull) == 0ull) ||
+                t.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
+    };
+    const bool fast_dn = is_fast_gr(down) && (!has_inj || !inj_w || is_fast_gr(*inj_w)) &&
+                         !(down.ggml_type == static_cast<uint32_t>(GgmlType::BF16) && has_inj && inj_w &&
+                           inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
+    const bool fast_up = is_fast_gr(up);
+    const bool dn_q8   = (down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
+    const bool need_xnh = fast_dn && !dn_q8 && (ntok > 1); // Only BF16 MMA gr_down reads FP16 buf_xnh_!
+
     FnxGrArgs a{
         static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_), static_cast<uint32_t>(hc_lr_),
         static_cast<uint32_t>(ntok),
         fused_moe_combine ? static_cast<uint32_t>(topk_) : (apply_prev ? 1u : 0u),
         rms_eps_, has_inj ? 1u : 0u,
-        (ntok == 1) ? 2u : 0u // skip FP16 xnh write when M=1 (never read by gr_down1!)
+        need_xnh ? 0u : 2u
     };
 
     // 1. gr_norm (or fused MoE combine + gr_norm eliminating buf_bo_ round-trip & combine barrier!)
@@ -3428,29 +3452,21 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
     }
     bar();
 
-    // 2. gr_down + gr_up: fused Apple7 MMA fast path for BF16/Q8_0, universal GEMV fallback for MLX/Q5_K/Q4_K/unaligned!
-    const auto is_fast_gr = [](const TensorRef& t) {
-        return !t.is_mlx() &&
-               ((t.ggml_type == static_cast<uint32_t>(GgmlType::BF16) && (t.offset & 15ull) == 0ull) ||
-                t.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
-    };
-    const bool fast_dn = is_fast_gr(down) && (!has_inj || !inj_w || is_fast_gr(*inj_w)) &&
-                         !(down.ggml_type == static_cast<uint32_t>(GgmlType::BF16) && has_inj && inj_w &&
-                           inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
-    const bool fast_up = is_fast_gr(up);
-
+    // 2. gr_down + gr_up: coalesced zero-barrier Q8_0 (M=1..8) / BF16 MMA fast paths, universal GEMV fallback otherwise!
     if (fast_dn) {
-        const bool dn_q8 = (down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
         const bool inj_q8 = (has_inj && inj_w != nullptr && inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
         const char* dn_suf = dn_q8 ? (inj_q8 ? "q8q8" : "q8") : "bf16";
-        const char* nt_tag = (ntok == 1) ? "1_" : ((ntok <= 4) ? "4_" : "8_");
+        const std::string nt_tag = dn_q8
+            ? (std::to_string(ntok) + "_")
+            : std::string((ntok == 1) ? "1_" : ((ntok <= 4) ? "4_" : "8_"));
         const std::string dn_fn = std::string("fnx_gr_down") + nt_tag + dn_suf;
         id<MTLComputePipelineState> p_dn = ctx_.pipeline("flashnext", dn_fn);
         const TensorRef& iw = (has_inj && inj_w) ? *inj_w : down;
         const uint32_t n_rows = static_cast<uint32_t>(hc_lr_ + (has_inj ? hc_ : 0));
-        const bool use_mma = (ntok > 1);
-        const NSUInteger dn_gx = (ntok == 1) ? static_cast<NSUInteger>((n_rows + 1u) / 2u) : static_cast<NSUInteger>((n_rows + 7u) / 8u);
-        const NSUInteger dn_th = (ntok == 1) ? 64 : 256;
+        const bool use_mma = (!dn_q8 && ntok > 1);
+        const uint32_t dn_rpt = dn_q8 ? 2u : ((ntok == 1) ? 2u : 8u);
+        const NSUInteger dn_gx = static_cast<NSUInteger>((n_rows + dn_rpt - 1u) / dn_rpt);
+        const NSUInteger dn_th = dn_q8 ? 128 : ((ntok == 1) ? 64 : 256);
         [enc setComputePipelineState:p_dn];
         [enc setBuffer:(id<MTLBuffer>)down.buf offset:static_cast<NSUInteger>(down.offset) atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)iw.buf offset:static_cast<NSUInteger>(iw.offset) atIndex:1];
@@ -3475,18 +3491,20 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
     bar();
 
     if (fast_up) {
-        // 3. gr_up -> flat mixed[ntok, n_embd] (NT=1 zero-barrier 128th; NT=2..8 exact-NT 256th!)
+        // 3. gr_up -> flat mixed[ntok, n_embd] (Q8_0 zero-barrier coalesced 128th for all M=1..8; BF16 128/256th!)
         const bool up_q8 = (up.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
         const std::string up_fn = "fnx_gr_up" + std::to_string(ntok) + "_" + (up_q8 ? "q8" : "bf16");
         id<MTLComputePipelineState> p_up = ctx_.pipeline("flashnext", up_fn);
+        const uint32_t up_rpt = up_q8 ? ((ntok == 1) ? 16u : ((ntok == 2) ? 8u : 4u)) : 16u;
+        const NSUInteger up_th = up_q8 ? 128 : (ntok == 1 ? 128 : 256);
         [enc setComputePipelineState:p_up];
         [enc setBuffer:(id<MTLBuffer>)up.buf offset:static_cast<NSUInteger>(up.offset) atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)buf_lo_ offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)buf_xn_ offset:0 atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)out_buf offset:0 atIndex:3];
         [enc setBytes:&a length:sizeof(a) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n_embd_ + 15) / 16), 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(ntok == 1 ? 128 : 256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((static_cast<uint32_t>(n_embd_) + up_rpt - 1u) / up_rpt), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(up_th, 1, 1)];
     } else {
         encode_gemv(enc, up, buf_lo_, 0, buf_up_, 0, ntok);
         bar();
@@ -5736,10 +5754,11 @@ void FlashNextModel::mtp_draft(int anchor_tok, int cap, int* out_toks, float* ou
         }
 
         // Exact cumulative reach probability + marginal tok/ms stopping rule!
-        // Step 0 uses true 40L target hidden state: greedy argmax agreement P(argmax_tgt==argmax_mtp) is concave in
-        // softmax top-1 prob (~prob^0.55), whereas autoregressive s>=1 feeds MTP's own 1L state (lower conditional acc).
+        // Step 0 uses true 40L target hidden state (~86-90% agreement); step 1 feeds 1L MTP state (~72%);
+        // steps >= 2 chain 2+ autoregressive 1L MTP states where raw softmax is overconfident (~62% cap -> fires only on near-1.0 boilerplate!).
         const double p_raw = std::clamp(static_cast<double>(prob), 0.0, 1.0);
-        const double p_cal = (s == 0) ? std::pow(p_raw, 0.45) : (0.72 * p_raw);
+        const double p_cal = (s == 0) ? std::pow(p_raw, 0.45)
+                           : ((s == 1) ? (0.72 * p_raw) : (0.62 * p_raw));
         prod *= p_cal;
         const int m_cur = out_n + 1;
         const int m_new = out_n + 2;
@@ -5756,7 +5775,7 @@ void FlashNextModel::mtp_draft(int anchor_tok, int cap, int* out_toks, float* ou
 
         // Early stop BEFORE launching autoregressive step s+1 if even an optimistic next token cannot raise tok/ms!
         if (s + 1 < n_steps && out_n + 2 <= MAX_WIN) {
-            const double opt_p = (s == 0) ? 0.78 : 0.68;
+            const double opt_p = (s == 0) ? 0.78 : ((s == 1) ? 0.62 : 0.55);
             const double opt_eacc = eacc + prod * opt_p;
             const double opt_t = draft_ms + m.step_ema_ms + verify_ema_ms_[out_n + 2] + kFoldMs;
             if (opt_eacc / opt_t <= eacc / t_new) break;
@@ -6736,13 +6755,23 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
     const bool overlap_ple_l0 = ple_on_ && !ple_preloaded && (n_layers_ > 1) && !kFnxProfile;
     {
         float* R_ptr = static_cast<float*>([(id<MTLBuffer>)pf_.R contents]);
-        for (int t = 0; t < ntok; ++t) {
+        auto fill_emb = [&](int t) {
             const int tok = std::clamp(tokens[t], 0, vocab_size_ - 1);
             float* r = R_ptr + static_cast<size_t>(t * hc_ * n_embd_);
             dequant_tensor_row(tok_embd_, static_cast<uint32_t>(tok), r);
             for (int c = 1; c < hc_; ++c) {
                 std::memcpy(r + static_cast<size_t>(c * n_embd_), r, static_cast<size_t>(n_embd_) * sizeof(float));
             }
+        };
+        if (ntok >= 64) {
+            const int n_blk = (ntok + 15) / 16;
+            parallel_for_io(n_blk, [&](int bi) {
+                const int a = bi * 16;
+                const int b = std::min(ntok, a + 16);
+                for (int t = a; t < b; ++t) fill_emb(t);
+            });
+        } else {
+            for (int t = 0; t < ntok; ++t) fill_emb(t);
         }
         if (ple_on_ && !ple_preloaded && !overlap_ple_l0) {
             gather_ple_rows(tokens, ntok, static_cast<float*>([(id<MTLBuffer>)pf_.ple_emb contents]), 0);
@@ -7252,7 +7281,8 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                 enc = [cb computeCommandEncoder];
             }
 
-            const std::string moe_tag = streaming_ ? "#a1" : "#a0";
+            const bool moe_h16 = use_m4_gu && use_m4_dn;
+            const std::string moe_tag = std::string(streaming_ ? "#a1" : "#a0") + (moe_h16 ? "#h16" : "");
 
             id<MTLBuffer> w0_buf = streaming_ ? (id<MTLBuffer>)arena_chunks_[0] : (id<MTLBuffer>)lw.exp_chunk_buf;
             const NSUInteger w0_off = streaming_ ? 0 : static_cast<NSUInteger>(lw.exp_chunk_base_off);
@@ -7267,7 +7297,9 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
 
             const std::string gu_lib = use_m4_gu ? "fnx_m4" : "flashnext";
             const std::string gu_fn = std::string(use_m4_gu ? "fnx_m4_moe_gu_pf_" : "fnx_moe_gu_pf_") + gemv_kernel_suffix(lw.exp_gu_type);
-            id<MTLComputePipelineState> p_gu = ctx_.pipeline_u32_constants(gu_lib, gu_fn, gu_fn + moe_tag, {}, {{1u, streaming_}});
+            id<MTLComputePipelineState> p_gu = use_m4_gu
+                ? ctx_.pipeline_u32_constants(gu_lib, gu_fn, gu_fn + moe_tag, {}, {{1u, streaming_}, {2u, moe_h16}})
+                : ctx_.pipeline_u32_constants(gu_lib, gu_fn, gu_fn + (streaming_ ? "#a1" : "#a0"), {}, {{1u, streaming_}});
             [enc setComputePipelineState:p_gu];
             [enc setBuffer:w0_buf offset:w0_off atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)(use_m4_gu ? pf_.xh : pf_.x_ffn) offset:0 atIndex:1];
@@ -7282,8 +7314,9 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
 
             const std::string dn_lib = use_m4_dn ? "fnx_m4" : "flashnext";
             const std::string dn_fn = std::string(use_m4_dn ? "fnx_m4_moe_down_pf_" : "fnx_moe_down_pf_") + gemv_kernel_suffix(lw.exp_dn_type);
-            id<MTLComputePipelineState> p_dn = ctx_.pipeline_u32_constants(
-                dn_lib, dn_fn, dn_fn + moe_tag, {}, {{1u, streaming_}});
+            id<MTLComputePipelineState> p_dn = use_m4_dn
+                ? ctx_.pipeline_u32_constants(dn_lib, dn_fn, dn_fn + moe_tag, {}, {{1u, streaming_}, {2u, moe_h16}})
+                : ctx_.pipeline_u32_constants(dn_lib, dn_fn, dn_fn + (streaming_ ? "#a1" : "#a0"), {}, {{1u, streaming_}});
             [enc setComputePipelineState:p_dn];
             [enc setBuffer:w0_buf offset:w0_off atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)pf_.moe_h offset:0 atIndex:1];
