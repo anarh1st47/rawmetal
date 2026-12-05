@@ -976,18 +976,27 @@ template <> struct FnxDec<FNX_Q6_K> {
         #pragma unroll
         for (int half16 = 0; half16 < 2; ++half16) {
             const float ds = (half16 == 0) ? ds0 : ds1;
+            const ushort4 l0 = ushort4(*(device const packed_ushort4*)(ql + 8 * half16));
+            const ushort4 l1 = ushort4(*(device const packed_ushort4*)(ql + 8 * half16 + 4));
+            const ushort4 h0 = ushort4(*(device const packed_ushort4*)(qh + 8 * half16));
+            const ushort4 h1 = ushort4(*(device const packed_ushort4*)(qh + 8 * half16 + 4));
+            const uint lv[4] = {
+                uint(l0.x) | (uint(l0.y) << 16), uint(l0.z) | (uint(l0.w) << 16),
+                uint(l1.x) | (uint(l1.y) << 16), uint(l1.z) | (uint(l1.w) << 16)
+            };
+            const uint hv[4] = {
+                uint(h0.x) | (uint(h0.y) << 16), uint(h0.z) | (uint(h0.w) << 16),
+                uint(h1.x) | (uint(h1.y) << 16), uint(h1.z) | (uint(h1.w) << 16)
+            };
             float ua[NT];
             #pragma unroll
             for (int t = 0; t < NT; ++t) ua[t] = 0.0f;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int jj = 4 * half16 + j;
-                const uint ql4 = uint(ql[2 * jj]) | (uint(ql[2 * jj + 1]) << 16);
-                const uint qh4 = uint(qh[2 * jj]) | (uint(qh[2 * jj + 1]) << 16);
-                const uint qlo = (ql4 >> ql_shr) & 0x0F0F0F0Fu;
-                const uint qhi = ((qh4 >> qh_shr) & 0x03030303u) << 4;
+                const uint qlo = (lv[j] >> ql_shr) & 0x0F0F0F0Fu;
+                const uint qhi = ((hv[j] >> qh_shr) & 0x03030303u) << 4;
                 const float4 qv = float4(as_type<uchar4>(qlo | qhi)) - 32.0f;
-                xa.acc4(qv, k0 + uint(4 * jj), ua);
+                xa.acc4(qv, k0 + uint(16 * half16 + 4 * j), ua);
             }
             #pragma unroll
             for (int t = 0; t < NT; ++t) acc[t] = fma(ds, ua[t], acc[t]);
@@ -1010,14 +1019,23 @@ template <> struct FnxDec<FNX_Q6_K> {
         #pragma unroll
         for (int half16 = 0; half16 < 2; ++half16) {
             const half ds = (half16 == 0) ? ds0 : ds1;
+            const ushort4 l0 = ushort4(*(device const packed_ushort4*)(ql + 8 * half16));
+            const ushort4 l1 = ushort4(*(device const packed_ushort4*)(ql + 8 * half16 + 4));
+            const ushort4 h0 = ushort4(*(device const packed_ushort4*)(qh + 8 * half16));
+            const ushort4 h1 = ushort4(*(device const packed_ushort4*)(qh + 8 * half16 + 4));
+            const uint lv[4] = {
+                uint(l0.x) | (uint(l0.y) << 16), uint(l0.z) | (uint(l0.w) << 16),
+                uint(l1.x) | (uint(l1.y) << 16), uint(l1.z) | (uint(l1.w) << 16)
+            };
+            const uint hv[4] = {
+                uint(h0.x) | (uint(h0.y) << 16), uint(h0.z) | (uint(h0.w) << 16),
+                uint(h1.x) | (uint(h1.y) << 16), uint(h1.z) | (uint(h1.w) << 16)
+            };
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int jj = 4 * half16 + j;
-                const uint ql4 = uint(ql[2 * jj]) | (uint(ql[2 * jj + 1]) << 16);
-                const uint qh4 = uint(qh[2 * jj]) | (uint(qh[2 * jj + 1]) << 16);
-                const uint qlo = (ql4 >> ql_shr) & 0x0F0F0F0Fu;
-                const uint qhi = ((qh4 >> qh_shr) & 0x03030303u) << 4;
-                d4[jj] = (half4(as_type<uchar4>(qlo | qhi)) - 32.0h) * ds;
+                const uint qlo = (lv[j] >> ql_shr) & 0x0F0F0F0Fu;
+                const uint qhi = ((hv[j] >> qh_shr) & 0x03030303u) << 4;
+                d4[4 * half16 + j] = (half4(as_type<uchar4>(qlo | qhi)) - 32.0h) * ds;
             }
         }
     }

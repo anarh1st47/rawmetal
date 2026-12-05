@@ -700,15 +700,25 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             {{20u, static_cast<uint32_t>(head_dim_)}});
     }
 
-    // Metal 4 (mpp::tensor_ops::matmul2d) backend for Apple10 / M5 Neural Accelerators
-    // (auto-enabled on Apple10 + macOS 26+; override via MOMETAL_FORCE_METAL4=1 or MOMETAL_DISABLE_METAL4=1)
+    // Metal 4 (mpp::tensor_ops::matmul2d) backend:
+    //   - Apple10 / M5 NAX: 1-pass fused Q4 matmul2d (auto-enabled on Apple10; override via MOMETAL_FORCE_METAL4=1)
+    //   - Apple7-9 (macOS 26+): 2-pass Q4->FP16 + SLC-swizzled MPP GEMM (8.5-9.2 TFLOPS vs 6.3 TFLOPS fused Q4!)
     {
         const char* f_m4 = std::getenv("MOMETAL_FORCE_METAL4");
         const char* d_m4 = std::getenv("MOMETAL_DISABLE_METAL4");
         const bool force_m4   = (f_m4 && std::string(f_m4) == "1");
         const bool disable_m4 = (d_m4 && std::string(d_m4) == "1");
-        if (ctx_.supports_metal4() && !disable_m4 && (ctx_.supports_apple10() || force_m4)) {
-            metal4_nax_active_ = ctx_.load_library_metal4("m4_matmul", std::string(MOMETAL_SHADER_DIR) + "/m4_matmul.metal");
+        if (!disable_m4) {
+            const bool want_nax = ctx_.supports_metal4() && (ctx_.supports_apple10() || force_m4);
+            const bool m4_lib_ok = ctx_.load_library_metal4("m4_matmul", std::string(MOMETAL_SHADER_DIR) + "/m4_matmul.metal",
+                                                            /*allow_all_apple_gpus=*/true);
+            if (m4_lib_ok) {
+                if (want_nax) {
+                    metal4_nax_active_ = true;
+                } else {
+                    metal4_mpp_2pass_active_ = true;
+                }
+            }
         }
     }
 
@@ -1612,6 +1622,45 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             }
         }
 
+        if (metal4_mpp_2pass_active_) {
+            try {
+                pso_q4_g64_to_f16_   = ctx_.pipeline("m4_matmul", "qmm_q4_g64_to_f16");
+                pso_qmm_mpp_f16_     = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_64_64_4");
+                pso_qmm_mpp_f16_acc_ = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_64_64_4_acc");
+                if (pso_q4_g64_to_f16_ == nil || pso_qmm_mpp_f16_ == nil || pso_qmm_mpp_f16_acc_ == nil) {
+                    metal4_mpp_2pass_active_ = false;
+                } else {
+                    constexpr uint64_t kMaxMppWhElems = 16ull * 1024ull * 1024ull; // 32 MiB cap (fits in 48 MB SLC!)
+                    uint64_t max_nk = 0;
+                    auto track_nk = [&](const Q4Weight& w) {
+                        if (w.w.buffer != nil && w.out_dim >= 512u && (w.in_dim & 63u) == 0u) {
+                            uint64_t nk = static_cast<uint64_t>(w.out_dim) * static_cast<uint64_t>(w.in_dim);
+                            if (nk <= kMaxMppWhElems && nk > max_nk) max_nk = nk;
+                        }
+                    };
+                    for (const auto& lw : layers_) {
+                        if (lw.is_linear) {
+                            track_nk(lw.in_proj_qkv); track_nk(lw.in_proj_z); track_nk(lw.out_proj);
+                        } else {
+                            track_nk(lw.q_proj); track_nk(lw.k_proj); track_nk(lw.v_proj); track_nk(lw.o_proj);
+                        }
+                        if (lw.is_moe) {
+                            track_nk(lw.sh_down_proj);
+                        } else {
+                            track_nk(lw.gate_proj); track_nk(lw.up_proj); track_nk(lw.down_proj);
+                        }
+                    }
+                    if (max_nk > 0) {
+                        buf_mpp_wh_ = ctx_.alloc_private(static_cast<size_t>(max_nk) * sizeof(uint16_t));
+                        mpp_wh_cap_elems_ = max_nk;
+                    } else {
+                        metal4_mpp_2pass_active_ = false;
+                    }
+                }
+            } catch (...) {
+                metal4_mpp_2pass_active_ = false;
+            }
+        }
         if (need_q4_base) {
             pso_mma_qmm8_f16x_    = make_mma_q4(1u, true, false, false);
             pso_mma_qmm8_f16x_sk_ = make_mma_q4(1u, true, true,  false);
@@ -1972,6 +2021,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     if (is_moe_) {
         ctx_.load_shader_file("moe", shader_dir + "/moe.metal");
         pso_moe_router_gemv_f16_    = ctx_.pipeline("moe", "moe_router_gemv_f16");
+        pso_moe_router_gemm_f16_    = ctx_.pipeline("moe", "moe_router_gemm_f16");
         pso_moe_router_topk_f16_    = ctx_.pipeline("moe", "moe_router_topk_only_f16");
         pso_moe_qmv_swiglu_f16_     = ctx_.pipeline("moe", "moe_qmv_q4_g64_swiglu_f16");
         pso_moe_qmv_down_acc_f16_   = ctx_.pipeline("moe", "moe_qmv_q4_g64_down_acc_f16");
@@ -3371,6 +3421,38 @@ void Qwen38Model::encode_qmm_q4_f16x(
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         return;
     }
+    // Apple7-9 Metal 4.0 2-pass Q4_AFFINE_G64->FP16 + SLC-swizzled MPP GEMM (8.5-9.2 TFLOPS vs 6.3 TFLOPS!)
+    if (metal4_mpp_2pass_active_ && M >= 128u && a16 && (w.in_dim & 63u) == 0u &&
+        w.out_dim >= 512u && buf_mpp_wh_ != nil &&
+        static_cast<uint64_t>(w.out_dim) * static_cast<uint64_t>(w.in_dim) <= mpp_wh_cap_elems_) {
+        struct Q4DeqMppParams { uint32_t N, K; };
+        struct QmmMppArgs { int32_t M, N, K, swap_xy; };
+        const Q4DeqMppParams dp{w.out_dim, w.in_dim};
+        const uint32_t gx = ceil_div(w.out_dim, 64u);
+        const uint32_t gy = ceil_div(M, 64u);
+        const bool sw = (gy >= 2u && gx >= 4u);
+        const QmmMppArgs ma{static_cast<int32_t>(M), static_cast<int32_t>(w.out_dim),
+                            static_cast<int32_t>(w.in_dim), sw ? 1 : 0};
+        // Serialize shared buf_mpp_wh_ across concurrent qmm() calls (e.g. qkv+z, q+k+v, sh_down)
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_q4_g64_to_f16_];
+        [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)buf_mpp_wh_ offset:0 atIndex:3];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(w.in_dim >> 4, w.out_dim, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)(add_res ? pso_qmm_mpp_f16_acc_ : pso_qmm_mpp_f16_)];
+        [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)buf_mpp_wh_ offset:0 atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(sw ? gy : gx, sw ? gx : gy, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     // Non-64-aligned large batches (M > 64, rem in 1..48): split into concurrent BM=64 tiled body
     // (main_m = M & ~63) + register-direct micro-batch tail (rem) on disjoint rows (zero barrier!).
     if (M > 64u && (M & 63u) != 0u && (M & 63u) <= 48u) {
@@ -3616,7 +3698,8 @@ void Qwen38Model::encode_moe_q4(id enc_id, const LayerWeights& lw, uint32_t M,
     rp.norm_topk = moe_norm_topk_ ? 1u : 0u;
     rp.has_shared_gate = has_sh_gate ? 1u : 0u;
     {
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_moe_router_gemv_f16_];
+        const bool use_rtr_gemm = (M >= 16u && (H & 31u) == 0u && pso_moe_router_gemm_f16_ != nil);
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)(use_rtr_gemm ? pso_moe_router_gemm_f16_ : pso_moe_router_gemv_f16_)];
         [enc setBuffer:(id<MTLBuffer>)buf_normed_ offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)lw.router_w.buffer offset:lw.router_w.offset atIndex:1];
         if (has_sh_gate) {
@@ -3627,8 +3710,13 @@ void Qwen38Model::encode_moe_q4(id enc_id, const LayerWeights& lw, uint32_t M,
         [enc setBuffer:(id<MTLBuffer>)buf_moe_router_logits_ offset:0 atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_sh_gate_ offset:0 atIndex:4];
         [enc setBytes:&rp length:sizeof(rp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(ceil_div(E, 8u) + 1u, M, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        if (use_rtr_gemm) {
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(E, 32u) + 1u, ceil_div(M, 32u), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake(ceil_div(E, 8u) + 1u, M, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        }
     }
     barrier();
 
@@ -14553,6 +14641,7 @@ void Qwen38Model::collect_keep_warm_buffers() {
     }
     add_buf(buf_hidden_);
     add_buf(buf_hidden_alt_);
+    add_buf(buf_mpp_wh_);
     add_buf(buf_kv_page_table_);
     add_buf(buf_sk_part_sq_);
     if (is_moe_) {

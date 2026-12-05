@@ -2175,15 +2175,19 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
         } else if (w.rows <= 512u) {
             mpp_fn = "fnx_mpp_64_32_4"; tm = 64u; tn = 32u; sg = 4u;
         }
-        // Note: fnx_mpp_64_64_4 (default) outperforms 128_64_4 by -147 ms on Apple7 PF=512 (zero register spill!)
-        struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), 0};
+        // Note: fnx_mpp_64_64_4 (default) outperforms 128_64_4 on Apple7 PF=512 (zero register spill!)
+        // Swap tg.x/tg.y when multiple M-tiles exist so all M-tiles share each N-tile of Wh in SLC/L2!
+        const uint32_t gx = (w.rows + tn - 1u) / tn;
+        const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
+        const int32_t swap_xy = (gy >= 2u && gx >= 4u) ? 1 : 0;
+        struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         id<MTLComputePipelineState> p_mm = ctx_.pipeline("fnx_m4", mpp_fn);
         [enc setComputePipelineState:p_mm];
         [enc setBuffer:(id<MTLBuffer>)xh_use offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)y_buf offset:static_cast<NSUInteger>(y_off) atIndex:2];
         [enc setBytes:&ma length:sizeof(ma) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((w.rows + tn - 1u) / tn, (static_cast<uint32_t>(ntok) + tm - 1u) / tm, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gy : gx, swap_xy ? gx : gy, 1)
             threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(sg * 32u), 1, 1)];
         return;
     }
