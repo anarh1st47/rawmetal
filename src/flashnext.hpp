@@ -220,6 +220,8 @@ private:
     void parallel_for_io(int count, const std::function<void(int)>& fn);
 
     // PLE host helpers
+    void gather_ple_rows_with_prev(const int* tokens, int ntok, const int32_t prev2[2], float* out_emb,
+                                   int start_t = 0, const int* tree_parent = nullptr);
     void gather_ple_rows(const int* tokens, int ntok, float* out_emb, int start_t = 0, const int* tree_parent = nullptr);
     void commit_ple_history(int n_commit, const int* tokens, id normw_buf = nil, const int* node_map = nullptr);
 
@@ -290,7 +292,9 @@ private:
     // Fast chunked prefill pass for PF = 9..512 tokens (Metal 4 MPP GEMM + grouped MoE prefill)
     void alloc_prefill_scratch(int need_ntok);
     void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax,
-                           bool capture_taps, StepStats* stats, int df2_ctx_min_pos = -1);
+                           bool capture_taps, StepStats* stats, int df2_ctx_min_pos = -1,
+                           bool ple_preloaded = false, const int* next_ple_tokens = nullptr,
+                           int next_ple_ntok = 0, bool* out_next_ple_ready = nullptr);
     void encode_gr_read(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
                         const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
     void encode_gr_read_pf(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
@@ -406,7 +410,7 @@ private:
         id qcur = nil, qidx = nil, qsa_scores = nil, qsa_ids = nil, qsa_part = nil, qsa_y = nil;
         id rt_logits = nil, rt_ids = nil, rt_wts = nil, moe_plan = nil, moe_h = nil, moe_ye = nil;
         id sh_gate = nil, sh_up = nil, sh_h = nil, sh_y = nil, sh_sg = nil;
-        id ple_emb = nil, ple_pkey = nil, ple_pval = nil, ple_kn = nil, ple_qn = nil, ple_gated = nil, ple_normw = nil;
+        id ple_emb = nil, ple_emb_bg = nil, ple_pkey = nil, ple_pval = nil, ple_kn = nil, ple_qn = nil, ple_gated = nil, ple_normw = nil;
         id taps = nil;
     };
     PrefillScratch pf_;
