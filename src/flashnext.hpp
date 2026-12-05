@@ -486,7 +486,7 @@ private:
     float df2_conf_ = 0.50f;       // cumulative probability cutoff when MOMETAL_FNX_DF2_CONF is explicitly set
     bool df2_conf_override_ = false;
     bool tree_enabled_ = true;     // BTV tree DFlash2 & multi-branch PLD verify (opt-out MOMETAL_FNX_NO_TREE=1)
-    double verify_ema_ms_[9] = {0.0, 29.0, 40.6, 50.3, 57.0, 68.5, 76.5, 82.0, 88.0};
+    double verify_ema_ms_[9] = {0.0, 28.6, 44.5, 54.0, 61.5, 68.5, 74.0, 85.0, 89.0};
     double draft_ema_ms_ = 4.5;
     double df2_cal_scale_ = 1.00;  // online empirical acceptance/predicted calibration around positional curve
     double last_pred_eacc_ = 0.0;  // predicted E[acc] of last DFlash2 round for online calibration update

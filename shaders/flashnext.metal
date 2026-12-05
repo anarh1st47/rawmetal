@@ -1631,16 +1631,125 @@ kernel void fnx_gemv_batched_t(device const uchar* W        [[buffer(0)]],
     }
 }
 
+// Hardware simdgroup_half8x8 MMA batched GEMV for M=2..8 (32 rows/TG, 128 threads = 4 SGs, BK=64):
+// Eliminates the scalar NT=5..8 register/TGSRAM cliff! Each SG holds ONE simdgroup_float8x8 C (2 floats/lane);
+// TGSRAM <= 7.8 KB on all dense formats (IQ4_XS/IQ3_S/Q6_K/Q4_K/BF16) -> 4 TGs/core on Apple7!
+template <int F>
+kernel void fnx_gemv_mma8_t(device const uchar* W        [[buffer(0)]],
+                            device const float* x        [[buffer(1)]],
+                            device float* y              [[buffer(2)]],
+                            constant FnxGemvArgs& a      [[buffer(3)]],
+                            uint3 tg    [[threadgroup_position_in_grid]],
+                            ushort sg   [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]],
+                            ushort tid  [[thread_index_in_threadgroup]]) {
+    constexpr int UNIT = FnxFmt<F>::UNIT;
+    constexpr uint K_STRIDE = 72u; // 64 + 8 half padding -> zero bank conflicts in simdgroup_load!
+    threadgroup union {
+        half  ws[32u * K_STRIDE];
+        float cs[4][64];
+    } sh;
+    threadgroup half xs[8u * K_STRIDE];
+    threadgroup uint tab[FnxFmt<F>::TAB];
+    if (FnxFmt<F>::TAB > 1) {
+        fnx_load_tab<F>(tab, tid, 128);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint n_f4 = a.n_in >> 2;
+    const uint wr_u32 = uint(tid) >> 1; // 0..31 (tid < 64)
+    const uint wl_u32 = uint(tid) & 1u; // 0..1
+    const uint wr_u16 = uint(tid) >> 2; // 0..31 (all 128 threads)
+    const uint wl_u16 = uint(tid) & 3u; // 0..3
+    const uint wr = (UNIT == 32) ? min(wr_u32, 31u) : wr_u16;
+    const uint row = tg.x * 32u + wr;
+    device const uchar* rp = W + ulong(min(row, a.n_out - 1u)) * ulong(a.row_bytes);
+
+    simdgroup_float8x8 C = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup const half* wa = sh.ws + uint(sg) * 8u * K_STRIDE;
+
+    for (uint k0 = 0u; k0 < a.n_in; k0 += 64u) {
+        if (k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (UNIT == 32) {
+            // Overlap W dequant (SG 0..1) and X load (SG 2..3: 2 float4/thread = 128 float4) concurrently!
+            if (tid < 64u) {
+                const uint k_off = k0 + wl_u32 * 32u;
+                threadgroup half* wdst = sh.ws + wr_u32 * K_STRIDE + wl_u32 * 32u;
+                if (k_off < a.n_in) {
+                    FnxDec<F>::dequant_to_tg(rp, int(k_off >> 5), wdst, tab);
+                } else {
+                    threadgroup half4* z = (threadgroup half4*)wdst;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) z[j] = half4(0.0h);
+                }
+            } else {
+                const uint t64 = uint(tid) - 64u;
+                #pragma unroll
+                for (uint step = 0u; step < 2u; ++step) {
+                    const uint i = step * 64u + t64; // 0..127 -> 8 tokens x 16 float4
+                    const uint c = i >> 4;
+                    const uint j = i & 15u;
+                    const uint kf4 = (k0 >> 2) + j;
+                    const half4 v = (c < a.n_tok && kf4 < n_f4)
+                        ? half4(clamp(*(device const float4*)(x + c * a.x_stride + kf4 * 4u), -65500.0f, 65500.0f))
+                        : half4(0.0h);
+                    *(threadgroup half4*)(xs + c * K_STRIDE + j * 4u) = v;
+                }
+            }
+        } else {
+            // UNIT == 16: all 128 threads decode 1 unit of W + load 1 float4 of X
+            const uint k_off = k0 + wl_u16 * 16u;
+            threadgroup half* wdst = sh.ws + wr_u16 * K_STRIDE + wl_u16 * 16u;
+            if (k_off < a.n_in) {
+                FnxDec<F>::dequant_to_tg(rp, int(k_off >> 4), wdst, tab);
+            } else {
+                threadgroup half4* z = (threadgroup half4*)wdst;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) z[j] = half4(0.0h);
+            }
+            const uint c = uint(tid) >> 4;
+            const uint j = uint(tid) & 15u;
+            const uint kf4 = (k0 >> 2) + j;
+            const half4 v = (c < a.n_tok && kf4 < n_f4)
+                ? half4(clamp(*(device const float4*)(x + c * a.x_stride + kf4 * 4u), -65500.0f, 65500.0f))
+                : half4(0.0h);
+            *(threadgroup half4*)(xs + c * K_STRIDE + j * 4u) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 A, B;
+            simdgroup_load(A, wa + kk, K_STRIDE);
+            simdgroup_load(B, xs + kk, K_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(C, A, B, C);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(C, &sh.cs[sg][0], 8u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = uint(lane); i < 64u; i += 32u) {
+        const uint r = i >> 3;
+        const uint t = i & 7u;
+        const uint gr = tg.x * 32u + uint(sg) * 8u + r;
+        if (t < a.n_tok && gr < a.n_out) {
+            y[t * a.y_stride + gr] = sh.cs[sg][i];
+        }
+    }
+}
+
 #define FNX_GEMV_INST(NAME, F) \
-    template [[host_name("fnx_gemv_" #NAME)]]  kernel decltype(fnx_gemv_m1_t<F, 2>)      fnx_gemv_m1_t<F, 2>; \
-    template [[host_name("fnx_gemv1_" #NAME)]] kernel decltype(fnx_gemv_m1_t<F, 1>)      fnx_gemv_m1_t<F, 1>; \
-    template [[host_name("fnx_gemv2_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 2>) fnx_gemv_batched_t<F, 2>; \
-    template [[host_name("fnx_gemv3_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 3>) fnx_gemv_batched_t<F, 3>; \
-    template [[host_name("fnx_gemv4_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 4>) fnx_gemv_batched_t<F, 4>; \
-    template [[host_name("fnx_gemv5_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 5>) fnx_gemv_batched_t<F, 5>; \
-    template [[host_name("fnx_gemv6_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 6>) fnx_gemv_batched_t<F, 6>; \
-    template [[host_name("fnx_gemv7_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 7>) fnx_gemv_batched_t<F, 7>; \
-    template [[host_name("fnx_gemv8_" #NAME)]] kernel decltype(fnx_gemv_batched_t<F, 8>) fnx_gemv_batched_t<F, 8>;
+    template [[host_name("fnx_gemv_" #NAME)]]      kernel decltype(fnx_gemv_m1_t<F, 2>)      fnx_gemv_m1_t<F, 2>; \
+    template [[host_name("fnx_gemv1_" #NAME)]]     kernel decltype(fnx_gemv_m1_t<F, 1>)      fnx_gemv_m1_t<F, 1>; \
+    template [[host_name("fnx_gemv2_" #NAME)]]     kernel decltype(fnx_gemv_batched_t<F, 2>) fnx_gemv_batched_t<F, 2>; \
+    template [[host_name("fnx_gemv3_" #NAME)]]     kernel decltype(fnx_gemv_batched_t<F, 3>) fnx_gemv_batched_t<F, 3>; \
+    template [[host_name("fnx_gemv4_" #NAME)]]     kernel decltype(fnx_gemv_batched_t<F, 4>) fnx_gemv_batched_t<F, 4>; \
+    template [[host_name("fnx_gemv5_" #NAME)]]     kernel decltype(fnx_gemv_batched_t<F, 5>) fnx_gemv_batched_t<F, 5>; \
+    template [[host_name("fnx_gemv6_" #NAME)]]     kernel decltype(fnx_gemv_batched_t<F, 6>) fnx_gemv_batched_t<F, 6>; \
+    template [[host_name("fnx_gemv7_" #NAME)]]     kernel decltype(fnx_gemv_batched_t<F, 7>) fnx_gemv_batched_t<F, 7>; \
+    template [[host_name("fnx_gemv8_" #NAME)]]     kernel decltype(fnx_gemv_batched_t<F, 8>) fnx_gemv_batched_t<F, 8>; \
+    template [[host_name("fnx_gemv_mma8_" #NAME)]] kernel decltype(fnx_gemv_mma8_t<F>)       fnx_gemv_mma8_t<F>;
 
 FNX_GEMV_INST(f32,     FNX_F32)
 FNX_GEMV_INST(bf16,    FNX_BF16)

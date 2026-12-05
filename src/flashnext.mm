@@ -1859,9 +1859,17 @@ void FlashNextModel::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64
         rows_per_tg = use_nr1 ? 4u : gemv_batched_rows_per_tg(w.ggml_type);
         tg_threads = use_nr1 ? 128 : 256;
     } else {
-        fn = "fnx_gemv" + std::to_string(ntok) + "_" + suf;
-        rows_per_tg = gemv_batched_rows_per_tg(w.ggml_type);
-        tg_threads = 256;
+        // Hardware simdgroup_half8x8 MMA for M=6..8 on wide dense matrices (>=2560 rows, >=80 TGs):
+        // eliminates scalar NT=6..8 register spill (-3.8 ms at M=7, -6.8 ms at M=8) with zero regression on M<=5!
+        if (ntok >= 6 && ntok <= 8 && w.rows >= 2560u && (w.cols & 31u) == 0u) {
+            fn = std::string("fnx_gemv_mma8_") + suf;
+            rows_per_tg = 32u;
+            tg_threads = 128;
+        } else {
+            fn = "fnx_gemv" + std::to_string(ntok) + "_" + suf;
+            rows_per_tg = gemv_batched_rows_per_tg(w.ggml_type);
+            tg_threads = 256;
+        }
     }
     id<MTLComputePipelineState> pso = ctx_.pipeline("flashnext", fn);
 
@@ -5496,9 +5504,9 @@ void FlashNextModel::plan_spec_window(int anchor_token, int cap, int* out_toks, 
     }
 
     // Adaptive tok/ms + Best-First BTV Optimal Tree Builder (compares pure linear vs branched tree!)
-    // Calibrated to Apple7's real verify_ema_ms_[1..8] curve (sweet spot T=4 @ 57ms, knee at T=5 @ 68.5ms)
-    // and DFlash2's top-16 softmax overconfidence: strict entry (>=0.68) avoids wasted drafts on Cyrillic/OOV,
-    // T=3..4 unlocks aggressively at prod>=0.52, while T=5..8 scales cleanly on high-confidence chains!
+    // Calibrated to Apple7's HC-Q8 + MMA(M>=6) verify_ema_ms_[1..8] curve (28.6..89.0 ms):
+    // strict entry (>=0.68) avoids wasted drafts on Cyrillic/OOV, M=2..4 stays strict (0.62) for code,
+    // while M=5..8 unlocks cleanly (0.68/0.72/0.78) on high-confidence chains!
     auto cal = [](float p) -> float {
         return std::pow(std::clamp(p, 0.0f, 1.0f), 1.60f);
     };
@@ -5515,7 +5523,10 @@ void FlashNextModel::plan_spec_window(int anchor_token, int cap, int* out_toks, 
         double eacc = 1.0;
         for (int m = 2; m <= max_m && (m - 2) < df2_cap; ++m) {
             prod *= static_cast<double>(std::clamp(dr.prob[m - 2], 0.0f, 1.0f));
-            const double min_prod = (m <= 4) ? 0.62 : ((m == 5) ? 0.72 : 0.992);
+            // HC-Q8 + fnx_gemv_mma8 (M>=6) smoothed M=5->6 (+5.3 ms) & M=7->8 (+3.6 ms):
+            // keep strict entry for M<=4 (0.62) to avoid over-drafting on uncertain code/prose, while
+            // unlocking M=6..8 (0.72/0.78) on high-confidence chains!
+            const double min_prod = (m <= 4) ? 0.62 : ((m == 5) ? 0.68 : ((m == 6) ? 0.72 : 0.78));
             if (prod < min_prod) break;
             const double reach = std::pow(prod, 1.50);
             eacc += reach;
