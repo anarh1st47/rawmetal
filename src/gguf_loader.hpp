@@ -45,7 +45,7 @@ enum class GgufVHeadPerm : uint8_t {
 
 struct GgufTensorEntry {
     std::string gguf_name;
-    std::string canonical_name; // mometal HF/MLX name (without .weight suffix for Q4 linear/MoE weights)
+    std::string canonical_name; // rawmetal HF/MLX name (without .weight suffix for Q4 linear/MoE weights)
     uint32_t shard_idx = 0;
     uint64_t file_offset = 0;   // absolute byte offset in shard file
     uint64_t nbytes = 0;

@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#include "mometal_math.h"
-#include "mometal_abi.h"
+#include "rawmetal_math.h"
+#include "rawmetal_abi.h"
 using namespace metal;
 
 // Unified kernel specialization function constants for common.metal (IDs 0..8; 10=FC_BS_D, 30=FC_Q4_ALIGNED16)
@@ -4626,7 +4626,7 @@ kernel void mtp_sample_draft_batch_gpu(
 //    vocab than Q4 32k, eliminates ~95% OOV misses, 100% lossless!)
 // ============================================================================
 
-// BitScreenParams is defined in mometal_abi.h
+// BitScreenParams is defined in rawmetal_abi.h
 
 // Optional hidden-dim specialization constant for BitScreen (default/undefined -> 5120u, supports D <= 8192!)
 constant uint FC_BS_D [[function_constant(10)]];

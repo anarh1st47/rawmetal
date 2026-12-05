@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#include "mometal_math.h"
+#include "rawmetal_math.h"
 using namespace metal;
 
 constant bool FC_DF_APPLE7 [[function_constant(8)]]; // true on Apple7 (M1): KS=4 (128 thr) streaming-t AMX

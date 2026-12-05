@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#include "mometal_math.h"
-#include "mometal_abi.h"
+#include "rawmetal_math.h"
+#include "rawmetal_abi.h"
 using namespace metal;
 
 // ============================================================================

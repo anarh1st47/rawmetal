@@ -778,7 +778,7 @@ def main():
     r = sub.add_parser("run")
     r.add_argument("--model", required=True)
     r.add_argument("--dflash", required=True)
-    r.add_argument("--bin", default=os.path.join(REPO, "build", "mometal"))
+    r.add_argument("--bin", default=os.path.join(REPO, "build", "rawmetal"))
     r.add_argument("--out", required=True)
     r.add_argument("--prompts", default=None)
     r.add_argument("--arms", default="")

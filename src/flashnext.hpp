@@ -332,7 +332,7 @@ private:
     int max_seq_len_ = 16384;
     int pos_ = 0;
     int gdn_hp_ = 0; // GDN conv history ping-pong parity (0 or 1)
-    bool gdn_bf16_ = true; // Store 36-layer GDN state as BF16 (56.6 MB vs 113.2 MB, FP32 inner math; opt-out MOMETAL_FNX_GDN_FP32=1)
+    bool gdn_bf16_ = true; // Store 36-layer GDN state as BF16 (56.6 MB vs 113.2 MB, FP32 inner math; opt-out RAWMETAL_FNX_GDN_FP32=1)
     bool hc_q8_ = false; // Native BF16 mHC + simdgroup MMA is faster than Q8_0, saves 740 MB RAM, and is bit-exact!
 
     // Shard 0 raw file + mmap
@@ -486,9 +486,9 @@ private:
     int df2_pend_taps_ = 0;        // pending un-fed DFlash2 tap rows in buf_taps_[0..n-1]
     int df2_pend_pos0_ = 0;        // starting position of df2_pend_taps_
     id residency_set_ = nil;       // optional macOS 15+ id<MTLResidencySet> for zero-copy mmap & runtime buffers
-    float df2_conf_ = 0.50f;       // cumulative probability cutoff when MOMETAL_FNX_DF2_CONF is explicitly set
+    float df2_conf_ = 0.50f;       // cumulative probability cutoff when RAWMETAL_FNX_DF2_CONF is explicitly set
     bool df2_conf_override_ = false;
-    bool tree_enabled_ = true;     // BTV tree DFlash2 & multi-branch PLD verify (opt-out MOMETAL_FNX_NO_TREE=1)
+    bool tree_enabled_ = true;     // BTV tree DFlash2 & multi-branch PLD verify (opt-out RAWMETAL_FNX_NO_TREE=1)
     double verify_ema_ms_[9] = {0.0, 28.6, 44.5, 54.0, 61.5, 68.5, 74.0, 85.0, 89.0};
     double draft_ema_ms_ = 4.5;
     double df2_cal_scale_ = 1.00;  // online empirical acceptance/predicted calibration around positional curve

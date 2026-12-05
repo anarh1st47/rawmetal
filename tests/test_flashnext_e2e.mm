@@ -5,7 +5,7 @@
 // in a temporary directory (deleted on exit), and verifies on Apple Metal GPU:
 //   1. Resident zero-copy mmap vs Wired 12-thread NVMe streaming arena (64 MiB forced-eviction cache):
 //      identical tokens + logits (< 1e-4 max diff) across batched prefill (M=8+1) + 16 decode steps.
-//   2. M=1 forward_greedy vs M=7 native DF2P DFlash2 speculative decoding (MOMETAL_FNX_DF2_CONF=0 forcing full
+//   2. M=1 forward_greedy vs M=7 native DF2P DFlash2 speculative decoding (RAWMETAL_FNX_DF2_CONF=0 forcing full
 //      T=7 verification every round, exercising deferred GDN prefix-fold, QSA tail snapshot/replay across
 //      4-token block boundaries, PLE partial history commit, and DFlash2 context ring updates):
 //      100% token-for-token exact agreement across 20 decode steps!
@@ -517,7 +517,7 @@ static void generate_synthetic_qwen4exp(const std::string& dir, std::string& out
 
 int main() {
     namespace fs = std::filesystem;
-    const std::string tmp_dir = "/tmp/mometal_fnx_e2e_" + std::to_string(::getpid());
+    const std::string tmp_dir = "/tmp/rawmetal_fnx_e2e_" + std::to_string(::getpid());
     int rc = 0;
     try {
         @autoreleasepool {
@@ -526,8 +526,8 @@ int main() {
             std::printf("[E2E] Generated 4-layer 2-shard qwen4exp + DF2P pack in %s\n", tmp_dir.c_str());
 
             // Force full T=7 DFlash2 verification every round (even on random drafter!) to stress fold/rollback paths
-            ::setenv("MOMETAL_FNX_DF2_CONF", "0.0", 1);
-            ::setenv("MOMETAL_FNX_DF2_SPEC", "6", 1);
+            ::setenv("RAWMETAL_FNX_DF2_CONF", "0.0", 1);
+            ::setenv("RAWMETAL_FNX_DF2_SPEC", "6", 1);
 
             MetalContext ctx;
             const std::vector<int> prompt = {5, 17, 42, 103, 250, 7, 19, 88, 311}; // 9 tokens (M=8 + M=1, includes EOS cut!)
@@ -610,9 +610,9 @@ int main() {
                     std::fwrite(pairs.data(), 2, pairs.size(), pf);
                     std::fclose(pf);
 
-                    ::setenv("MOMETAL_FNX_EXPERT_PROFILE", prof_path.c_str(), 1);
+                    ::setenv("RAWMETAL_FNX_EXPERT_PROFILE", prof_path.c_str(), 1);
                     FlashNextModel m_prof(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off", /*expert_cache_gb=*/0.0625);
-                    ::unsetenv("MOMETAL_FNX_EXPERT_PROFILE");
+                    ::unsetenv("RAWMETAL_FNX_EXPERT_PROFILE");
 
                     int ptok = 0;
                     (void)m_prof.forward(prompt.data(), static_cast<int>(prompt.size()), &ptok);
@@ -925,7 +925,7 @@ int main() {
             // ---- 9. Tree Verification (Forced Non-Contiguous Branch 1 + Lossless Tree Sampling + Multi-Branch PLD + Adaptive BTV) ----
             {
                 // 9a. Forced Non-Contiguous DFlash2 Tree (Branch 0 = 2 decoys, Branch 1 = real DFlash2 chain) == M=1 Resident
-                ::setenv("MOMETAL_FNX_TREE_FORCE", "1", 1);
+                ::setenv("RAWMETAL_FNX_TREE_FORCE", "1", 1);
                 {
                     FlashNextModel m_tree(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/df2_path, /*expert_cache_gb=*/0.0);
                     int tok = 0;
@@ -994,7 +994,7 @@ int main() {
                     }
                     std::printf("[PASS] Tree forward_mtp_sampled lossless branching (%d valid tokens)\n", n_samp);
                 }
-                ::unsetenv("MOMETAL_FNX_TREE_FORCE");
+                ::unsetenv("RAWMETAL_FNX_TREE_FORCE");
 
                 // 9c. Multi-Branch SuffixCache (PLD) 2-Branch Tree == M=1 Resident
                 {
@@ -1041,8 +1041,8 @@ int main() {
                 }
 
                 // 9d. Default Adaptive tok/ms + BTV Optimal Tree Planner (no legacy DF2_CONF override) == M=1 Resident
-                ::unsetenv("MOMETAL_FNX_DF2_CONF");
-                ::unsetenv("MOMETAL_FNX_DF2_SPEC");
+                ::unsetenv("RAWMETAL_FNX_DF2_CONF");
+                ::unsetenv("RAWMETAL_FNX_DF2_SPEC");
                 {
                     FlashNextModel m_adp(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/df2_path, /*expert_cache_gb=*/0.0);
                     int tok = 0;
@@ -1132,11 +1132,11 @@ int main() {
                     wm.write(mtp_path);
                 }
 
-                ::setenv("MOMETAL_FNX_MTP_CONF", "0.0", 1);
+                ::setenv("RAWMETAL_FNX_MTP_CONF", "0.0", 1);
                 FlashNextModel m_mtp(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off",
                                      /*expert_cache_gb=*/0.0, /*enable_pld=*/false,
                                      /*mtp_path=*/mtp_path, /*mtp_depth=*/4);
-                ::unsetenv("MOMETAL_FNX_MTP_CONF");
+                ::unsetenv("RAWMETAL_FNX_MTP_CONF");
                 if (!m_mtp.has_native_mtp() || m_mtp.has_dflash() || !m_mtp.has_mtp() || m_mtp.mtp_depth() != 4) {
                     throw std::runtime_error("Native GGUF MTP sidecar failed to load!");
                 }
@@ -1189,11 +1189,11 @@ int main() {
 
                 // 10c. Combined PLD + Native GGUF MTP handoff (exercises multi-token n_keep >= 2 mtp_catchup!)
                 {
-                    ::setenv("MOMETAL_FNX_MTP_CONF", "0.0", 1);
+                    ::setenv("RAWMETAL_FNX_MTP_CONF", "0.0", 1);
                     FlashNextModel m_pld_mtp(ctx, shard1, /*max_seq_len=*/256, /*dflash_path=*/"off",
                                              /*expert_cache_gb=*/0.0, /*enable_pld=*/true,
                                              /*mtp_path=*/mtp_path, /*mtp_depth=*/4);
-                    ::unsetenv("MOMETAL_FNX_MTP_CONF");
+                    ::unsetenv("RAWMETAL_FNX_MTP_CONF");
                     std::vector<int> half_c = prompt;
                     half_c.insert(half_c.end(), base_tokens.begin(), base_tokens.begin() + 10);
                     m_pld_mtp.add_suffix_corpus(half_c.data(), static_cast<int>(half_c.size()));

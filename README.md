@@ -1,22 +1,22 @@
-# mometal
+# RawMetal
 
 A native C++20 / Objective-C++ / Metal LLM inference engine for **Apple Silicon (M1–M5)** with **zero runtime dependencies** (no Python, no MLX runtime, no `sudo sysctl`, works with **SIP ON**).
 
 Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** models zero-copy straight from disk (`20 ms – 1.4 s` startup) across **GPU (Metal 3 + Metal 4 MPP/NAX)**, **Apple Neural Engine (`h13g`–`h17g`)**, and a **wired NVMe SSD MoE streaming arena** capable of running 125B-parameter models at 40+ tok/s on a 48 GB MacBook Pro.
 
-> **Upstream attribution:** Built on top of the MIT-licensed [`mometal` v1.5](https://github.com/tinjakr/mometal) by Rijad Tinjak (starmo.ai), adding native GGUF (`17` GGML quant formats), `Gemma 4` (GGUF + MLX), `Qwen4-35B-A3B` & `Qwen3.8-Flash-Next` (`qwen4exp`), `Qwen3.5/3.8` MoE + Ollama NVFP4, wired SSD expert streaming + PLE offload, DFlash2/MTP/PLD speculative decoding, and `Apple10` (M5 Max NAX) Metal 4 kernels.
+> **Upstream attribution:** Originally forked from the MIT-licensed [`mometal`](https://github.com/tinjakr/mometal) (`f5ff330`) by Rijad Tinjak (starmo.ai), adding native GGUF (`17` GGML quant formats), `Gemma 4` (GGUF + MLX), `Qwen4-35B-A3B` & `Qwen3.8-Flash-Next` (`qwen4exp`), `Qwen3.5/3.8` MoE + Ollama NVFP4, wired SSD expert streaming + PLE offload, DFlash2/MTP/PLD speculative decoding, and `Apple10` (M5 Max NAX) Metal 4 kernels. See [NOTICE](NOTICE).
 
 ---
 
 ## Highlights
 
-- **125B `Qwen3.8-Flash-Next` (`70.6 GiB`) on a 48 GB MacBook Pro (M5 Max):** `llama.cpp` crashes with `kIOGPU...OutOfMemory`; `mometal` boots in **`~1.4 s`** and streams at **`402 tok/s` prefill (`pp2048`)** and **`36.3 tok/s` (`M=1`) / `40.7–47.3 tok/s` (`+ DFlash2`)**.
+- **125B `Qwen3.8-Flash-Next` (`70.6 GiB`) on a 48 GB MacBook Pro (M5 Max):** `llama.cpp` crashes with `kIOGPU...OutOfMemory`; `rawmetal` boots in **`~1.4 s`** and streams at **`402 tok/s` prefill (`pp2048`)** and **`36.3 tok/s` (`M=1`) / `40.7–47.3 tok/s` (`+ DFlash2`)**.
 - **Faster than official LM Studio MLX-NAX (`1.13.1`) on M5 Max:**
   - `gemma-4-26B-A4B-it-MLX-4bit`: **`3,282 / 3,077 tok/s`** prefill (**+55.5%** at `pp2048`), **`121.6–127.6 tok/s`** decode (**+18%..+26%**), **`0.94 s`** warm load (**6.7× faster**).
   - `Qwen3.8-27B-MLX-4bit`: **`753.8 / 790.2 tok/s`** prefill with Metal 4 NAX + M5 ANE (**+35.4%**), **`26.6–27.7 tok/s`** decode (**+10%..+17%**), **`0.17–0.73 s`** load (**11–50× faster**).
 - **Faster decode than native `llama.cpp` (Metal 4 NAX, `-ngl 99 -fa 1`) on every tested GGUF model** across both **M1 Max (64 GB)** and **M5 Max (48 GB)** — including **`Qwen4-35B-A3B`** at **`96.5 tok/s` (`M=1`) / `146.3 tok/s` (built-in MTP, ~2× `llama.cpp`)** using only **`23 GiB` RAM** via `PLE(SSD+LRU)`.
-- **Zero-copy model discovery (`mometal models`):** Instantly scans your existing Ollama, LM Studio, HuggingFace Hub, and local `.gguf` directories and prints ready-to-run commands with zero weight duplication.
-- **OpenAI- and Anthropic-compatible HTTP server** (`mometal serve`) with SSE streaming, reasoning-channel splitting (`<channel|>` / `<think>`), RAM snapshot prefix caching, and disk-backed `MICACHE3` checkpoints.
+- **Zero-copy model discovery (`rawmetal models`):** Instantly scans your existing Ollama, LM Studio, HuggingFace Hub, and local `.gguf` directories and prints ready-to-run commands with zero weight duplication.
+- **OpenAI- and Anthropic-compatible HTTP server** (`rawmetal serve`) with SSE streaming, reasoning-channel splitting (`<channel|>` / `<think>`), RAM snapshot prefix caching, and disk-backed `MICACHE3` checkpoints.
 
 ---
 
@@ -46,8 +46,8 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
 ### Build from Source
 
 ```bash
-git clone https://github.com/YOUR_ORG/mometal.git
-cd mometal
+git clone https://github.com/anarh1st47/rawmetal.git
+cd rawmetal
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure   # 5/5 synthetic Metal E2E suites (~20–35 s)
@@ -56,36 +56,36 @@ ctest --test-dir build --output-on-failure   # 5/5 synthetic Metal E2E suites (~
 ### Install via Homebrew (or Release Archive)
 
 ```bash
-# Build a self-contained relocatable macOS arm64 tarball (bin/mometal + share/mometal/shaders/):
+# Build a self-contained relocatable macOS arm64 tarball (bin/rawmetal + share/rawmetal/shaders/):
 ./scripts/package_release.sh v0.9.0-beta
 
-# Or install via Homebrew tap (update URL/sha256 in Formula/mometal.rb):
-brew install --HEAD ./Formula/mometal.rb
+# Or install via Homebrew formula (update URL/sha256 in Formula/rawmetal.rb after tagging a release):
+brew install --HEAD ./Formula/rawmetal.rb
 ```
 
 ### Run Models Already on Your Mac
 
 ```bash
 # 1. Discover local Ollama, LM Studio, HF, and GGUF models with RAM-fit diagnostics
-./build/mometal models
+./build/rawmetal models
 
 # 2. Interactive chat with Gemma 4 (GGUF or MLX directory)
-./build/mometal chat --model /path/to/gemma-4-26B-A4B-it-MLX-4bit
-./build/mometal chat --model ollama://gemma4-uncensored:latest
+./build/rawmetal chat --model /path/to/gemma-4-26B-A4B-it-MLX-4bit
+./build/rawmetal chat --model ollama://gemma4-uncensored:latest
 
 # 3. Qwen4-35B-A3B with built-in MTP (146 tok/s on M5 Max, 23 GiB RAM)
-./build/mometal chat --model /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mtp auto
+./build/rawmetal chat --model /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mtp auto
 
 # 4. 125B Qwen3.8-Flash-Next on 48 GB Mac via automatic SSD streaming + DFlash2
-./build/mometal chat \
+./build/rawmetal chat \
   --model /path/to/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
   --dflash /path/to/dflash2
 
 # 5. OpenAI / Anthropic compatible server (default http://127.0.0.1:8080)
-./build/mometal serve --model ollama://ornith-1.5:35b --port 8080
+./build/rawmetal serve --model ollama://ornith-1.5:35b --port 8080
 
 # 6. Pre-build CoreML ANE weights for dense Qwen3.5/3.8 prefill acceleration (SIP ON)
-./build/mometal build-ane --model /path/to/Qwen3.8-27B-MLX-4bit
+./build/rawmetal build-ane --model /path/to/Qwen3.8-27B-MLX-4bit
 ```
 
 ---
@@ -98,7 +98,7 @@ All numbers below are measured directly on hardware with **SIP enabled**, **no `
 
 #### MLX Models vs Official LM Studio MLX-NAX (`1.13.1`)
 
-| Model / Metric (`--no-pld`) | LM Studio MLX-NAX `1.13.1` | `mometal` GPU-only NAX | `mometal` GPU NAX + ANE (`h17g`) | vs LM Studio |
+| Model / Metric (`--no-pld`) | LM Studio MLX-NAX `1.13.1` | `rawmetal` GPU-only NAX | `rawmetal` GPU NAX + ANE (`h17g`) | vs LM Studio |
 |---|---:|---:|---:|---:|
 | **`gemma-4-26B-A4B-it-MLX-4bit`** (15.65 GiB) | | | | |
 | Warm Load | `6.32 s` | **`0.94 s`** | — | **6.7× faster** |
@@ -111,7 +111,7 @@ All numbers below are measured directly on hardware with **SIP enabled**, **no `
 
 #### GGUF Models vs Native `llama.cpp` (`MTLGPUFamilyMetal4`, `has tensor = true` NAX, `-ngl 99 -fa 1`)
 
-| Model (GGUF, M5 Max 48 GB) | `llama.cpp` `pp48 / pp512 / pp2048` | `mometal` `pp48 / pp512 / pp2048` | `llama.cpp` `tg` | `mometal` `tg` (`M=1` / Spec) | vs `llama.cpp` (`pp` / `tg`) |
+| Model (GGUF, M5 Max 48 GB) | `llama.cpp` `pp48 / pp512 / pp2048` | `rawmetal` `pp48 / pp512 / pp2048` | `llama.cpp` `tg` | `rawmetal` `tg` (`M=1` / Spec) | vs `llama.cpp` (`pp` / `tg`) |
 |---|---:|---:|---:|---:|---:|
 | **`omnicoder-9b-Q4_K_M`** (5.34 GiB) | `702.8` / `2,254.5` / `2,226.1` | **`762.0`** / **`2,584.6`** / **`2,561.0`** | `73.47` | **`86.96 tok/s`** | **+8..+15%** / **+18.4%** |
 | **`ornith-1.5-35b`** (20.22 GiB MoE) | `700.2` / **`2,766.2`** / `2,754.4` | **`910.9`** / `2,702.2` / **`3,058.0`** | `120.21` | **`149.90 tok/s`** | **+11..+30%** (`98%` @512) / **+24.7%** |
@@ -122,7 +122,7 @@ All numbers below are measured directly on hardware with **SIP enabled**, **no `
 
 ### 2. Apple M1 Max (32 GPU cores, 64 GB RAM, 400 GB/s, macOS 26.4.1, SIP ON)
 
-| Model | `llama.cpp` `pp512` | `mometal` `pp512` | `llama.cpp` `tg128` | `mometal` `tg` (`M=1` / Spec) | vs `llama.cpp` |
+| Model | `llama.cpp` `pp512` | `rawmetal` `pp512` | `llama.cpp` `tg128` | `rawmetal` `tg` (`M=1` / Spec) | vs `llama.cpp` |
 |---|---:|---:|---:|---:|---:|
 | **`Qwen3.8-Flash-Next 125B IQ3_XXS`** (Resident 64 GB) | `311.1` | **`329.1`** (`pp2048`: `319.2`) | `25.7–26.1` | **`34.9`** (`M=1`) / **`42.3–58.9`** (`+DF2+PLD+Tree`) | **+6%** / **1.35×–2.28×** |
 | **`Qwen4-35B-A3B UD-Q4_K_XL`** | `354.8` | **`604.8–617.2`** | `43.96` | **`63.9–67.6`** (`M=1`) / **`72.0–86.0`** (MTP) | **1.74×** / **1.45×–1.96×** |
@@ -135,7 +135,7 @@ All numbers below are measured directly on hardware with **SIP enabled**, **no `
 
 ## Accuracy & Verification
 
-Every fast path (Metal 4 NAX/MPP prefill, `HC-Q8`, BF16 GDN, speculative verify) is validated against FP32 / `M=1` reference logits via `mometal eval-ppl` and automated synthetic Metal tests (`ctest`):
+Every fast path (Metal 4 NAX/MPP prefill, `HC-Q8`, BF16 GDN, speculative verify) is validated against FP32 / `M=1` reference logits via `rawmetal eval-ppl` and automated synthetic Metal tests (`ctest`):
 
 - **`ctest --test-dir build --output-on-failure`:** **5/5 PASS** on both M1 Max and M5 Max (`wave0_regression`, `e2e_synthetic`, `flashnext_kernels`, `flashnext_e2e`, `gemma4_e2e` including Dense Q5K/Q6K, MoE Q8_0, Shared-KV+PLE, and MLX Q4/Q8 safetensors).
 - **`gemma-4-26B-A4B-it-MLX-4bit` (`BM=64` NAX-PF vs FP32 `NO_PF` on M5 Max):** `mean_kl = 0.001257`, `median_kl = 0.000000`, `top1_agree = 100.00%` (155 scored tokens), bit-exact `PLD == M=1`.
@@ -147,13 +147,13 @@ Every fast path (Metal 4 NAX/MPP prefill, `HC-Q8`, BF16 GDN, speculative verify)
 ## CLI Reference
 
 ```bash
-mometal models                                     # Scan local Ollama/LM Studio/HF/GGUF models
-mometal chat   --model <path-or-ollama://...>      # Interactive chat
-mometal run    --model <path> --prompt "..."       # Single-turn generation (--temp 0 --max-tokens 256)
-mometal serve  --model <path> --port 8080          # OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) API
-mometal bench  --model <path> --prompt-tokens 512  # Prefill & decode throughput benchmark
-mometal eval-ppl --model <path> --tokens-file ...  # Perplexity & KL divergence verification
-mometal build-ane --model <path>                   # Build CoreML ANE prefill cache (SIP ON)
+rawmetal models                                     # Scan local Ollama/LM Studio/HF/GGUF models
+rawmetal chat   --model <path-or-ollama://...>      # Interactive chat
+rawmetal run    --model <path> --prompt "..."       # Single-turn generation (--temp 0 --max-tokens 256)
+rawmetal serve  --model <path> --port 8080          # OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) API
+rawmetal bench  --model <path> --prompt-tokens 512  # Prefill & decode throughput benchmark
+rawmetal eval-ppl --model <path> --tokens-file ...  # Perplexity & KL divergence verification
+rawmetal build-ane --model <path>                   # Build CoreML ANE prefill cache (SIP ON)
 ```
 
 Key tuning flags:
@@ -168,4 +168,6 @@ Key tuning flags:
 
 ## License
 
-MIT License — see [LICENSE](LICENSE). Originally forked from [tinjakr/mometal](https://github.com/tinjakr/mometal) (`Copyright (c) 2026 Rijad Tinjak (starmo.ai)`).
+Copyright 2026 Dmitrii Nikolaev. Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Originally forked from [tinjakr/mometal](https://github.com/tinjakr/mometal) (`f5ff330`, `Copyright (c) 2026 Rijad Tinjak (starmo.ai)`, MIT License — notice preserved in [NOTICE](NOTICE)).

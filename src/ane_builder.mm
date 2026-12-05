@@ -2708,15 +2708,15 @@ std::string default_ane_cache_dir(const std::string& model_dir, const std::strin
     const char* home = std::getenv("HOME");
     std::string root;
     if (home && home[0] != '\0') {
-        root = std::string(home) + "/.cache/mometal/ane";
+        root = std::string(home) + "/.cache/rawmetal/ane";
     } else {
         const char* tmpdir = std::getenv("TMPDIR");
         if (tmpdir && tmpdir[0] != '\0') {
             std::string t(tmpdir);
             while (t.size() > 1 && t.back() == '/') t.pop_back();
-            root = t + "/mometal-ane";
+            root = t + "/rawmetal-ane";
         } else {
-            root = "/tmp/mometal-" + std::to_string(static_cast<unsigned long>(::geteuid())) + "-ane";
+            root = "/tmp/rawmetal-" + std::to_string(static_cast<unsigned long>(::geteuid())) + "-ane";
             ::mkdir(root.c_str(), 0700);
         }
     }

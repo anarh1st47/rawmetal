@@ -975,7 +975,7 @@ static bool test_http_server_protocol_and_sse(MetalContext& ctx, const std::stri
 int main() {
     std::printf("=== End-to-End Synthetic Qwen3.8 Engine Suite ===\n");
     TempDirGuard tmp;
-    char tmpl[] = "/tmp/mometal_e2e_XXXXXX";
+    char tmpl[] = "/tmp/rawmetal_e2e_XXXXXX";
     char* created = ::mkdtemp(tmpl);
     if (!created) {
         std::fprintf(stderr, "mkdtemp failed\n");

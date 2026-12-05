@@ -628,7 +628,7 @@ AneMlpEngine::AneMlpEngine(MetalContext& ctx, const std::string& models_dir, int
 
     dispatch_queue_attr_t qattr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INTERACTIVE, 0);
-    event_queue_ = dispatch_queue_create("com.mometal.ane.event", qattr);
+    event_queue_ = dispatch_queue_create("com.rawmetal.ane.event", qattr);
     event_listener_ = [[MTLSharedEventListener alloc] initWithDispatchQueue:(dispatch_queue_t)event_queue_];
 
     for (int s = 0; s < MAX_SLOTS; ++s) {

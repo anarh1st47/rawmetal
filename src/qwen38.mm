@@ -2,7 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "qwen38.hpp"
-#include "mometal_abi.h"
+#include "rawmetal_abi.h"
 #include "ane_builder.hpp"
 #include "gguf_loader.hpp"
 #include "json.hpp"
@@ -35,9 +35,9 @@ namespace mi {
 
 namespace {
 
-static inline bool mometal_profile_enabled() {
+static inline bool rawmetal_profile_enabled() {
     static const bool enabled = []() {
-        const char* v = std::getenv("MOMETAL_PROFILE");
+        const char* v = std::getenv("RAWMETAL_PROFILE");
         return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
     }();
     return enabled;
@@ -49,7 +49,7 @@ static inline uint32_t clamp_tg_width(id pso_id, uint32_t desired) {
 }
 
 static inline uint64_t query_physical_ram_bytes() {
-    if (const char* sim = std::getenv("MOMETAL_SIMULATE_RAM_GB"); sim && sim[0] != '\0') {
+    if (const char* sim = std::getenv("RAWMETAL_SIMULATE_RAM_GB"); sim && sim[0] != '\0') {
         char* endp = nullptr;
         const double gb = std::strtod(sim, &endp);
         if (endp != sim && gb > 0.0 && std::isfinite(gb)) {
@@ -94,7 +94,7 @@ static inline uint64_t estimate_model_safetensors_bytes(const std::string& model
 }
 
 static inline bool can_access_aned_cache(int* out_errno = nullptr) {
-    if (const char* sim = std::getenv("MOMETAL_SIMULATE_SIP"); sim && std::strcmp(sim, "1") == 0) {
+    if (const char* sim = std::getenv("RAWMETAL_SIMULATE_SIP"); sim && std::strcmp(sim, "1") == 0) {
         if (out_errno) *out_errno = EPERM;
         return false;
     }
@@ -109,7 +109,7 @@ static inline bool can_access_aned_cache(int* out_errno = nullptr) {
 // Core cross-shader ABI structs (QmmParams, QmmSkParams, QmmSkNormParams, EmbedParams, NormParams,
 // FullAttnParams, QuestParams, KvCopyPageParams, KvPagedTransferParams, VerifyCompactParams,
 // DraftSampleParams, DraftBatchParams, UnifiedAttnParams, AneShareParams, BitScreenParams)
-// live in shaders/mometal_abi.h (shared between C++20 host and Metal shaders).
+// live in shaders/rawmetal_abi.h (shared between C++20 host and Metal shaders).
 struct GdnConvParams { uint32_t M, C; };
 struct GdnPrepParams { uint32_t M, Hk, Dk, Hv, C; float eps; };
 struct GdnRecParams { uint32_t M, Hk, Hv, Dk, Dv, C; };
@@ -473,7 +473,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
     }
     auto t0 = std::chrono::steady_clock::now();
 
-    std::string shader_dir = MOMETAL_SHADER_DIR;
+    std::string shader_dir = RAWMETAL_SHADER_DIR;
     ctx_.load_shader_file("common", shader_dir + "/common.metal");
     ctx_.load_shader_file("unified_attn", shader_dir + "/unified_attn.metal");
     ctx_.load_shader_file("qwen38", shader_dir + "/qwen38.metal");
@@ -667,17 +667,17 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         const uint32_t qm  = kv_bits_to_quant_mode(kv_bits_);
         const std::string key = "d" + std::to_string(head_dim_) + "_g" + std::to_string(gqa) + "_q" + std::to_string(qm);
         pso_unified_attn_p1_ = ctx_.pipeline_u32_constants(
-            "unified_attn", "mometal_unified_attn_p1", key,
+            "unified_attn", "rawmetal_unified_attn_p1", key,
             {{20u, static_cast<uint32_t>(head_dim_)}, {21u, gqa}, {22u, qm}});
         if (head_dim_ == 256) {
             pso_unified_attn_p1_2d_ = ctx_.pipeline_u32_constants(
-                "unified_attn", "mometal_unified_attn_p1_2d", key,
+                "unified_attn", "rawmetal_unified_attn_p1_2d", key,
                 {{20u, 256u}, {21u, gqa}, {22u, qm}});
             pso_unified_attn_p1_2d_bq48_ = ctx_.pipeline_u32_constants(
-                "unified_attn", "mometal_unified_attn_p1_2d_bq48", key,
+                "unified_attn", "rawmetal_unified_attn_p1_2d_bq48", key,
                 {{20u, 256u}, {21u, gqa}, {22u, qm}});
             pso_unified_attn_p1_m1_reg_ = ctx_.pipeline_u32_constants(
-                "unified_attn", "mometal_unified_attn_p1_m1_reg", key,
+                "unified_attn", "rawmetal_unified_attn_p1_m1_reg", key,
                 {{20u, 256u}, {21u, gqa}, {22u, qm}});
             // Register-direct 1Q x 4D paged FlashDecoding PSOs (128 thr, 0 sKV, 1.3-3.9 KiB SRAM -> 4 TGs/core, 100% FP32 O_acc!)
             const PipelineHints reg4d_h{true, 128u, 0u};
@@ -690,32 +690,32 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 const uint32_t nq8 = reg4d_nq8[ri];
                 const std::string rkey = key + "_nq" + std::to_string(nq8);
                 pso_unified_attn_p1_reg4d_[ri] = ctx_.pipeline_u32_constants(
-                    "unified_attn", "mometal_unified_attn_p1_reg4d", rkey,
+                    "unified_attn", "rawmetal_unified_attn_p1_reg4d", rkey,
                     {{20u, 256u}, {21u, gqa}, {22u, qm}, {23u, nq8}},
                     {}, reg4d_h);
             }
         }
         pso_unified_attn_p2_ = ctx_.pipeline_u32_constants(
-            "unified_attn", "mometal_unified_attn_combine_p2", "d" + std::to_string(head_dim_),
+            "unified_attn", "rawmetal_unified_attn_combine_p2", "d" + std::to_string(head_dim_),
             {{20u, static_cast<uint32_t>(head_dim_)}});
     }
 
     // Metal 4 (mpp::tensor_ops::matmul2d) backend:
-    //   - Apple10 / M5 NAX: 1-pass fused Q4 matmul2d (auto-enabled on Apple10; override via MOMETAL_FORCE_METAL4=1)
+    //   - Apple10 / M5 NAX: 1-pass fused Q4 matmul2d (auto-enabled on Apple10; override via RAWMETAL_FORCE_METAL4=1)
     //   - Apple7-9 (macOS 26+): 2-pass Q4->FP16 + SLC-swizzled MPP GEMM (8.5-9.2 TFLOPS vs 6.3 TFLOPS fused Q4!)
     {
-        const char* f_m4 = std::getenv("MOMETAL_FORCE_METAL4");
-        const char* d_m4 = std::getenv("MOMETAL_DISABLE_METAL4");
+        const char* f_m4 = std::getenv("RAWMETAL_FORCE_METAL4");
+        const char* d_m4 = std::getenv("RAWMETAL_DISABLE_METAL4");
         const bool force_m4   = (f_m4 && std::string(f_m4) == "1");
         const bool disable_m4 = (d_m4 && std::string(d_m4) == "1");
         if (!disable_m4) {
             const bool want_nax = ctx_.supports_metal4() && (ctx_.supports_apple10() || force_m4);
-            const bool m4_lib_ok = ctx_.load_library_metal4("m4_matmul", std::string(MOMETAL_SHADER_DIR) + "/m4_matmul.metal",
+            const bool m4_lib_ok = ctx_.load_library_metal4("m4_matmul", std::string(RAWMETAL_SHADER_DIR) + "/m4_matmul.metal",
                                                             /*allow_all_apple_gpus=*/true);
             if (m4_lib_ok) {
                 if (want_nax) {
                     metal4_nax_active_ = true;
-                    const char* no_2p = std::getenv("MOMETAL_Q38_NO_2PASS_NAX");
+                    const char* no_2p = std::getenv("RAWMETAL_Q38_NO_2PASS_NAX");
                     if (!no_2p || std::atoi(no_2p) == 0) {
                         metal4_mpp_2pass_active_ = true;
                     }
@@ -820,7 +820,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             else resolved_ane.clear();
         }
         if (resolved_ane.empty()) {
-            // Zero-Python on-demand native C++ ANE MLP build into ~/.cache/mometal/ane/!
+            // Zero-Python on-demand native C++ ANE MLP build into ~/.cache/rawmetal/ane/!
             AneBuildOptions bopt;
             bopt.model_dir = model_dir;
             bopt.out_dir = c3_pref;
@@ -1013,14 +1013,14 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
 
     // Strata-style SSD Expert Streaming Arena policy (--expert-cache-gb auto|0|N, --expert-pack)
     double expert_cache_gb = -1.0; // -1 = auto, 0 = force 100% RAM resident, >0 = cap arena to N GiB
-    if (const char* ec_env = std::getenv("MOMETAL_EXPERT_CACHE_GB"); ec_env && ec_env[0] != '\0') {
+    if (const char* ec_env = std::getenv("RAWMETAL_EXPERT_CACHE_GB"); ec_env && ec_env[0] != '\0') {
         std::string s(ec_env);
         if (s == "auto") expert_cache_gb = -1.0;
         else if (s == "0" || s == "off" || s == "none") expert_cache_gb = 0.0;
         else expert_cache_gb = std::max(0.0, std::strtod(s.c_str(), nullptr));
     }
     bool expert_pack = false;
-    if (const char* ep_env = std::getenv("MOMETAL_EXPERT_PACK"); ep_env && std::strcmp(ep_env, "1") == 0) {
+    if (const char* ep_env = std::getenv("RAWMETAL_EXPERT_PACK"); ep_env && std::strcmp(ep_env, "1") == 0) {
         expert_pack = true;
     }
 
@@ -1305,10 +1305,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 const uint32_t df_gqa = static_cast<uint32_t>(dcfg.num_heads / std::max(1, dcfg.num_kv_heads));
                 const std::string df_key = "d" + std::to_string(dcfg.head_dim) + "_g" + std::to_string(df_gqa) + "_q0";
                 pso_df_unified_attn_p1_ = ctx_.pipeline_u32_constants(
-                    "unified_attn", "mometal_unified_attn_p1", df_key,
+                    "unified_attn", "rawmetal_unified_attn_p1", df_key,
                     {{20u, static_cast<uint32_t>(dcfg.head_dim)}, {21u, df_gqa}, {22u, 0u}});
                 pso_df_unified_attn_p2_ = ctx_.pipeline_u32_constants(
-                    "unified_attn", "mometal_unified_attn_combine_p2", "d" + std::to_string(dcfg.head_dim),
+                    "unified_attn", "rawmetal_unified_attn_combine_p2", "d" + std::to_string(dcfg.head_dim),
                     {{20u, static_cast<uint32_t>(dcfg.head_dim)}});
             }
             pso_df_topk16_p2_          = ctx_.pipeline("dflash", "dflash_lmhead_topk16_p2");
@@ -1461,17 +1461,17 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
                 const uint32_t mqm = kv_bits_to_quant_mode(mtp_kv_bits_);
                 const std::string mkey = "d" + std::to_string(head_dim_) + "_g" + std::to_string(gqa) + "_q" + std::to_string(mqm);
                 pso_mtp_unified_attn_p1_ = ctx_.pipeline_u32_constants(
-                    "unified_attn", "mometal_unified_attn_p1", mkey,
+                    "unified_attn", "rawmetal_unified_attn_p1", mkey,
                     {{20u, static_cast<uint32_t>(head_dim_)}, {21u, gqa}, {22u, mqm}});
                 if (head_dim_ == 256 && pso_unified_attn_p1_2d_ != nil) {
                     pso_mtp_unified_attn_p1_2d_ = ctx_.pipeline_u32_constants(
-                        "unified_attn", "mometal_unified_attn_p1_2d", mkey,
+                        "unified_attn", "rawmetal_unified_attn_p1_2d", mkey,
                         {{20u, 256u}, {21u, gqa}, {22u, mqm}});
                     pso_mtp_unified_attn_p1_2d_bq48_ = ctx_.pipeline_u32_constants(
-                        "unified_attn", "mometal_unified_attn_p1_2d_bq48", mkey,
+                        "unified_attn", "rawmetal_unified_attn_p1_2d_bq48", mkey,
                         {{20u, 256u}, {21u, gqa}, {22u, mqm}});
                     pso_mtp_unified_attn_p1_m1_reg_ = ctx_.pipeline_u32_constants(
-                        "unified_attn", "mometal_unified_attn_p1_m1_reg", mkey,
+                        "unified_attn", "rawmetal_unified_attn_p1_m1_reg", mkey,
                         {{20u, 256u}, {21u, gqa}, {22u, mqm}});
                 }
                 pso_mtp_unified_attn_p2_ = pso_unified_attn_p2_;
@@ -5771,7 +5771,7 @@ void Qwen38Model::forward_ane_chunk(const int* tokens, int n_chunk, bool is_last
         }
     };
 
-    const bool prof = mometal_profile_enabled();
+    const bool prof = rawmetal_profile_enabled();
     double gpu_wait_ms = 0.0, ane_wait_ms = 0.0;
     double gdn_gpu_ms = 0.0, fa_gpu_ms = 0.0, gdn_ane_ms = 0.0, fa_ane_ms = 0.0;
     bool slot_inflight[2] = { false, false };
@@ -9643,7 +9643,7 @@ void Qwen38Model::forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std:
                 ema_cb2_ms_ = 0.85f * cur + 0.15f * obs;
             }
 
-            if (mometal_profile_enabled()) {
+            if (rawmetal_profile_enabled()) {
                 const double prof_cb1_gpu = (cb1.GPUEndTime - cb1.GPUStartTime) * 1000.0;
                 if (cb2a) prof_cb2a_gpu = (cb2a.GPUEndTime - cb2a.GPUStartTime) * 1000.0;
                 prof_cb2b_gpu = cb2_ms;
@@ -11395,7 +11395,7 @@ void Qwen38Model::begin_decode_turn_if_needed() {
 
 bool Qwen38Model::try_forward_wide_dag(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens,
                                        StepStats* stats, SuffixResult* out_sr) {
-    const bool kWideProf = mometal_profile_enabled();
+    const bool kWideProf = rawmetal_profile_enabled();
     if (!pld_enabled_) return false;
     if (pos_ + 16 > max_seq_len_) return false;
     if (max_spec_tokens_ > 0 && max_spec_tokens_ < 16) return false;
@@ -13177,7 +13177,7 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
     int m8_d0_mode1_id = -1;
     SuffixResult dflash_sr{};
 
-    const bool kDfProf = mometal_profile_enabled();
+    const bool kDfProf = rawmetal_profile_enabled();
     auto compute_dist_entropy = [](const double* probs, size_t n) -> float {
         double h = 0.0;
         for (size_t i = 0; i < n; ++i) {

@@ -330,11 +330,11 @@ bool resolve_gguf_shards(const std::string& spec,
 
 std::string default_gguf_meta_root() {
     const char* home = std::getenv("HOME");
-    if (home && home[0] != '\0') return std::string(home) + "/.cache/mometal/gguf-meta";
-    return "/tmp/mometal-gguf-meta";
+    if (home && home[0] != '\0') return std::string(home) + "/.cache/rawmetal/gguf-meta";
+    return "/tmp/rawmetal-gguf-meta";
 }
 
-// Map a GGUF tensor name to canonical mometal key + flags for qwen35 / qwen35moe
+// Map a GGUF tensor name to canonical rawmetal key + flags for qwen35 / qwen35moe
 bool map_qwen35_gguf_tensor(const std::string& gname,
                             int num_layers,
                             int nextn_layers,
@@ -403,7 +403,7 @@ bool map_qwen35_gguf_tensor(const std::string& gname,
     if (suf == "attn_norm.weight")           { out_canon = lp + "input_layernorm.weight"; return true; }
     if (suf == "post_attention_norm.weight") { out_canon = lp + "post_attention_layernorm.weight"; return true; }
 
-    // Linear attention (GatedDeltaNet) — GGUF stores V heads in modulo order (kh = hv % Hk) while HF/mometal uses grouped order (kh = hv / (Hv/Hk))
+    // Linear attention (GatedDeltaNet) — GGUF stores V heads in modulo order (kh = hv % Hk) while HF/rawmetal uses grouped order (kh = hv / (Hv/Hk))
     if (suf == "attn_qkv.weight")   { out_canon = lp + "linear_attn.in_proj_qkv"; out_q4 = true; out_vperm = GgufVHeadPerm::QKV_V_ROWS; return true; }
     if (suf == "attn_gate.weight")  { out_canon = lp + "linear_attn.in_proj_z";   out_q4 = true; out_vperm = GgufVHeadPerm::Z_V_ROWS;   return true; }
     if (suf == "ssm_beta.weight")   { out_canon = lp + "linear_attn.in_proj_b";   out_q4 = true; out_vperm = GgufVHeadPerm::AB_ROWS;    return true; }
@@ -1373,7 +1373,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     }
     meta.tie_word_embeddings = !has_output_weight;
 
-    // Map all tensors to canonical mometal names
+    // Map all tensors to canonical rawmetal names
     for (const auto& rt : raw_tensors) {
         std::string canon;
         bool q4 = false, moe3d = false, router = false, ssm_a = false;
@@ -1498,7 +1498,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
             fs::rename(tmp, mdir + "/tokenizer_config.json", ec);
         }
 
-        // 3. tokenizer.json (compatible with mometal's zero-DOM streaming scanner)
+        // 3. tokenizer.json (compatible with rawmetal's zero-DOM streaming scanner)
         if (!vocab_tokens.empty()) {
             const std::string tmp = mdir + "/tokenizer.json.tmp." + std::to_string(::getpid());
             std::ofstream os(tmp, std::ios::binary | std::ios::trunc);

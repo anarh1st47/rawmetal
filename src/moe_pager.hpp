@@ -42,7 +42,7 @@ struct MoePagerStats {
 // Maintains a single pinned StorageModeShared Metal arena of contiguous 4 KiB-aligned Q4_AFFINE_G64
 // expert slots with Clock-LFU eviction, parallel pread() I/O pool, background next-layer prefetch,
 // and exact multi-wave prefill support. Supports zero-extra-disk direct GGUF/safetensors streaming
-// AND optional packed 4 KiB-aligned .mometal_experts store for single-pread() NVMe line rate.
+// AND optional packed 4 KiB-aligned .rawmetal_experts store for single-pread() NVMe line rate.
 class MoeExpertPager {
 public:
     MoeExpertPager(MetalContext& ctx,

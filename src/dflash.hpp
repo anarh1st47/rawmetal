@@ -404,7 +404,7 @@ private:
     // RAII mmap owners (shared with Metal newBufferWithBytesNoCopy deallocator blocks so ::munmap
     // never runs while any MTLBuffer / in-flight command buffer still references backing pages).
     std::vector<std::shared_ptr<DFlashMmapOwner>> shard_mmaps_;
-    // Optional read-only MAP_SHARED mmap of disk-cached 256B-aligned Q4 arena (~/.cache/mometal/dflash/*.q4bin)
+    // Optional read-only MAP_SHARED mmap of disk-cached 256B-aligned Q4 arena (~/.cache/rawmetal/dflash/*.q4bin)
     std::shared_ptr<DFlashMmapOwner> q4_mmap_;
     const uint8_t* pred_cb_bytes_ = nullptr; // [vocab_size, selector_rank] BF16 (unaligned-safe byte ptr)
     const uint8_t* succ_cb_bytes_ = nullptr; // [vocab_size, selector_rank] BF16 (unaligned-safe byte ptr)

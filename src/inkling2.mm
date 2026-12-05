@@ -2,7 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "inkling2.hpp"
-#include "mometal_abi.h"
+#include "rawmetal_abi.h"
 #include "json.hpp"
 #include "prefix_cache.hpp"
 
@@ -149,7 +149,7 @@ Inkling2Model::Inkling2Model(
     }
     auto t0 = std::chrono::steady_clock::now();
 
-    std::string shader_dir = MOMETAL_SHADER_DIR;
+    std::string shader_dir = RAWMETAL_SHADER_DIR;
     ctx_.load_shader_file("common", shader_dir + "/common.metal");
     ctx_.load_shader_file("inkling2", shader_dir + "/inkling2.metal");
 

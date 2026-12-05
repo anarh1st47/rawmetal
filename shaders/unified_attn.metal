@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#include "mometal_math.h"
-#include "mometal_abi.h"
+#include "rawmetal_math.h"
+#include "rawmetal_abi.h"
 using namespace metal;
 
 // ============================================================================
@@ -42,7 +42,7 @@ struct KvSlabTableRO {
     const device half2* vs_slab[16];
 };
 
-// UnifiedAttnParams is defined in mometal_abi.h
+// UnifiedAttnParams is defined in rawmetal_abi.h
 
 inline bool eval_unified_mask(
     uint qt,
@@ -1095,7 +1095,7 @@ inline void unified_attn_p1_impl(
     }
 }
 
-kernel void mometal_unified_attn_p1(
+kernel void rawmetal_unified_attn_p1(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
     const device uchar*         V_cache      [[buffer(2)]],
@@ -1146,7 +1146,7 @@ kernel void mometal_unified_attn_p1(
 // 2D-Tiled D=256 BQ=24 BK=16 Unified Attention Pass 1 (6 SGs = 192 thr, 3Q x 2D, N_Q8=1, N_D8=16, 11,040 B <= 16 KiB)
 // Halves per-SG register footprint (32 vs 48 simdgroup matrices), parallelizes softmax 3x with 1-partner reduction,
 // and keeps >= 2 TGs/core across M1-M4 (+7.2%..+9.3% decode M=4/8, +10.1%..+10.7% prefill M=256/512 vs 4-SG D-par!).
-kernel void mometal_unified_attn_p1_2d(
+kernel void rawmetal_unified_attn_p1_2d(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
     const device uchar*         V_cache      [[buffer(2)]],
@@ -1814,7 +1814,7 @@ inline void unified_load_kv16_dispatch(
 // - Fits M=8 x GQA-6 = 48 Q-rows in a SINGLE KV pass (grid.x = ceil_div(M * gqa, 48) -> 1 for M=8!)
 // - Zero-spill 48-reg footprint (Q_reg[2][8] half8x8 + O_acc[2][8] float8x8 -> err < 1e-4, 0 FP16 overflow!)
 // - Overlapped 256-thread V-load (SGs 0..7) with 3x-parallel lazy online softmax (SGs 9..11, rmax > m_prev + 4.0f)
-// - Full ABI parity with mometal_unified_attn_p1_2d (buffers [0..13], FC 20..22, FP16/KV8/KV4, causal/DAG/Quest/ring)
+// - Full ABI parity with rawmetal_unified_attn_p1_2d (buffers [0..13], FC 20..22, FP16/KV8/KV4, causal/DAG/Quest/ring)
 template<uint D, uint KV_STRIDE, uint P_STRIDE>
 inline void unified_attn_p1_2d_bq48_impl(
     const device void*          Q_raw,
@@ -2592,7 +2592,7 @@ inline void unified_attn_p1_2d_bq48_impl(
 }
 
 // Entrypoint: Grid: (ceil_div(M * gqa, 48), Hkv, num_splits), TG: (384, 1, 1), SRAM: 14,528 B (<= 16 KiB = 2 TG/core!)
-kernel void mometal_unified_attn_p1_2d_bq48(
+kernel void rawmetal_unified_attn_p1_2d_bq48(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
     const device uchar*         V_cache      [[buffer(2)]],
@@ -2633,9 +2633,9 @@ kernel void mometal_unified_attn_p1_2d_bq48(
 
 // High-Occupancy M=1 GQA-6/8 FlashDecoding Pass 1 (4 SGs = 128 thr = 1Q x 4D, BQ=8, BK=16, 9,568 B -> 3 TGs/core!)
 // - Empirically optimal on Apple9 AGX M4 Max (~430 GB/s DRAM ceiling, 2.1x-8.4x faster than scalar M=1 register loops,
-//   +10-13% vs mometal_unified_attn_p1 on 4k & KV4 via 3 TG/core SRAM, overlapped 96-thr V-load, lazy softmax & 100%-active KV4!)
+//   +10-13% vs rawmetal_unified_attn_p1 on 4k & KV4 via 3 TG/core SRAM, overlapped 96-thr V-load, lazy softmax & 100%-active KV4!)
 // - Zero-spill 24-reg footprint (Q_reg[8] half8x8 + O_acc[8] float8x8 -> err ~ 3e-5, 0 FP16 overflow!)
-// - Full ABI parity with mometal_unified_attn_p1 (buffers [0..13], FC 20..22, arbitrary GQA & M>=1!)
+// - Full ABI parity with rawmetal_unified_attn_p1 (buffers [0..13], FC 20..22, arbitrary GQA & M>=1!)
 template<uint D, uint KV_STRIDE, uint P_STRIDE>
 inline void unified_attn_p1_m1_reg_impl(
     const device void*          Q_raw,
@@ -3176,7 +3176,7 @@ inline void unified_attn_p1_m1_reg_impl(
 }
 
 // Entrypoint: Grid: (ceil_div(M * gqa, 8), Hkv, num_splits) [grid.x=1 for M=1 GQA<=8], TG: (128, 1, 1), SRAM: 9,568 B!
-kernel void mometal_unified_attn_p1_m1_reg(
+kernel void rawmetal_unified_attn_p1_m1_reg(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
     const device uchar*         V_cache      [[buffer(2)]],
@@ -3685,7 +3685,7 @@ inline void unified_attn_p1_reg4d_impl(
 }
 
 // Entrypoint: Grid: (ceil_div(M * gqa, 8*NQ8), Hkv, num_splits), TG: (128, 1, 1), SRAM: 1.3-3.9 KiB (4 TGs/core!)
-kernel void mometal_unified_attn_p1_reg4d(
+kernel void rawmetal_unified_attn_p1_reg4d(
     const device void*          Q_raw        [[buffer(0)]],
     const device uchar*         K_cache      [[buffer(1)]],
     const device uchar*         V_cache      [[buffer(2)]],
@@ -3720,7 +3720,7 @@ kernel void mometal_unified_attn_p1_reg4d(
 }
 
 // Pass 2 LSE Combine (dispatched ONLY when num_splits > 1; Grid: (num_q_heads, Q_batch, 1), TG: (128, 1, 1))
-kernel void mometal_unified_attn_combine_p2(
+kernel void rawmetal_unified_attn_combine_p2(
     const device half*          Part_O   [[buffer(0)]],
     const device float*         Part_LSE [[buffer(1)]],
     const device float*         Z_gate   [[buffer(2)]],

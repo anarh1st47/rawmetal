@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#include "mometal_math.h"
-#include "mometal_abi.h"
+#include "rawmetal_math.h"
+#include "rawmetal_abi.h"
 using namespace metal;
 
 inline uint q4_load_u32(const device uchar* base, ulong word_idx) {
@@ -583,7 +583,7 @@ kernel void qwen_gdn_rmsnorm_gated_f16_unified(
 //    - Apply k_norm + partial NeoX RoPE (rotary_dim=64) to K, write K & V (half) to KV cache
 // ============================================================================
 
-// FullAttnParams is defined in mometal_abi.h
+// FullAttnParams is defined in rawmetal_abi.h
 
 // General NeoX split-half RoPE over register array v[0..7] (32 lanes x up to 8 = 256 dims).
 // Exact for ANY even rotary_dim <= D <= 256 (0 shuffles for rotary_dim in {64, 128, 192, 256}).
@@ -2975,7 +2975,7 @@ kernel void qwen_gqa_prefill_flash_hier_unified(
 //   normalized in log-softmax space (score_h - max_h) so every retrieval head is scale-invariant!
 // - Always keeps sinks [0..127] + recent [kv_len-2048..kv_len-1] + exact top-K middle pages!
 // ============================================================================
-// QuestParams is defined in mometal_abi.h
+// QuestParams is defined in rawmetal_abi.h
 
 // Unified Quest Bounds Builder (KV16/KV8/KV4 x flat/paged).
 // Replaces 6 entry points; specialized via FC_QWEN_KV_BITS (0) and FC_QWEN_KV_PAGED (2).
@@ -3452,7 +3452,7 @@ kernel void qwen_quest_select_topk_unified(
 // ============================================================================
 
 // (KvSlabTableRO/RW are forward-declared near top of file; paged KV prep is unified in qwen_full_attn_kv_prep_unified.)
-// KvCopyPageParams & KvPagedTransferParams are defined in mometal_abi.h
+// KvCopyPageParams & KvPagedTransferParams are defined in rawmetal_abi.h
 
 // ----------------------------------------------------------------------------
 // 12b. COW Partial/Full Page Copy (across any two (slab, page_in_slab) entries)

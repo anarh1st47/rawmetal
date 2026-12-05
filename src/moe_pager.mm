@@ -77,14 +77,14 @@ constexpr uint64_t kPackHeaderBytes = 4096ull;
 
 std::string default_pack_path(const std::string& display_name, const std::string& fingerprint) {
     std::string root;
-    if (const char* cd = std::getenv("MOMETAL_CACHE_DIR"); cd && cd[0] != '\0') {
+    if (const char* cd = std::getenv("RAWMETAL_CACHE_DIR"); cd && cd[0] != '\0') {
         root = std::string(cd) + "/moe-experts";
     } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-        root = std::string(home) + "/.cache/mometal/moe-experts";
+        root = std::string(home) + "/.cache/rawmetal/moe-experts";
     } else {
         return "";
     }
-    return root + "/" + display_name + "-" + fingerprint + ".mometal_experts";
+    return root + "/" + display_name + "-" + fingerprint + ".rawmetal_experts";
 }
 
 bool read_st_header(const std::string& path, Json& out_hdr, uint64_t& out_data_base) {
@@ -165,7 +165,7 @@ MoeExpertPager::MoeExpertPager(MetalContext& ctx,
         init_safetensors_sources(model_spec);
     }
 
-    // Check / optionally build packed contiguous 4 KiB-aligned .mometal_experts file
+    // Check / optionally build packed contiguous 4 KiB-aligned .rawmetal_experts file
     const std::string pack_path = default_pack_path(display_name_, fingerprint_);
     if (!pack_path.empty()) {
         if (try_open_pack_file(pack_path)) {

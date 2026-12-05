@@ -1,6 +1,6 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
-#include "mometal_math.h"
+#include "rawmetal_math.h"
 using namespace metal;
 
 constant bool FC_INK_NORM1 [[function_constant(0)]];

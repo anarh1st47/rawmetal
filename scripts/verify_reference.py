@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare mometal top logits & argmax directly against MLX (Qwen3.8) or MTPLX (Inkling 2 Mini)."""
+"""Compare rawmetal top logits & argmax directly against MLX (Qwen3.8) or MTPLX (Inkling 2 Mini)."""
 import argparse
 import json
 import math
@@ -30,14 +30,14 @@ def resolve_tokens(model_dir, tokens_csv, prompt):
     return ids
 
 
-def run_mometal(binary, model_dir, tokens, top=10, extra_args=None):
+def run_rawmetal(binary, model_dir, tokens, top=10, extra_args=None):
     cmd = [binary, "verify", "--model", model_dir, "--tokens", ",".join(map(str, tokens)), "--top", str(top)]
     if extra_args:
         cmd.extend(extra_args)
     out = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
     json_lines = [l for l in out.splitlines() if l.strip().startswith("{")]
     if not json_lines:
-        raise RuntimeError(f"No JSON payload in mometal verify output:\n{out}")
+        raise RuntimeError(f"No JSON payload in rawmetal verify output:\n{out}")
     return json.loads(json_lines[-1])
 
 
@@ -72,21 +72,21 @@ def run_inkling_ref(model_dir, tokens, top_k=10):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Verify mometal logits against MLX/MTPLX reference.")
-    ap.add_argument("--binary", default="./build/mometal")
+    ap = argparse.ArgumentParser(description="Verify rawmetal logits against MLX/MTPLX reference.")
+    ap.add_argument("--binary", default="./build/rawmetal")
     ap.add_argument("--model", required=True)
     ap.add_argument("--arch", choices=["qwen38", "inkling2"], required=True)
     ap.add_argument("--prompt", default="Hello, how are you?", help="Prompt tokenized with target model's tokenizer when --tokens is omitted")
     ap.add_argument("--tokens", default=None, help="Optional comma-separated token IDs overriding --prompt")
     ap.add_argument("--top", type=int, default=10, help="Number of top logits to compare")
-    ap.add_argument("--kv-bits", type=int, default=16, choices=[4, 8, 16], help="KV cache precision for mometal (default: 16 for exact FP16 parity)")
+    ap.add_argument("--kv-bits", type=int, default=16, choices=[4, 8, 16], help="KV cache precision for rawmetal (default: 16 for exact FP16 parity)")
     ane_grp = ap.add_mutually_exclusive_group()
     ane_grp.add_argument("--no-ane-share", dest="ane_share", action="store_false", help="Disable ANE-Share for exact GPU parity (default)")
     ane_grp.add_argument("--ane-share", dest="ane_share", action="store_true", help="Enable ANE-Share when comparing against reference")
     ap.set_defaults(ane_share=False)
-    ap.add_argument("--ane-tag", default=None, help="Optional --ane-tag forwarded to mometal when --ane-share is set")
+    ap.add_argument("--ane-tag", default=None, help="Optional --ane-tag forwarded to rawmetal when --ane-share is set")
     ap.add_argument("--max-diff", type=float, default=None, help="Max allowed abs logit diff on shared top-5 (default: 0.25 GPU / 1.5 ANE-Share)")
-    ap.add_argument("--extra-arg", action="append", default=[], help="Extra flag forwarded to mometal verify (repeatable)")
+    ap.add_argument("--extra-arg", action="append", default=[], help="Extra flag forwarded to rawmetal verify (repeatable)")
     args = ap.parse_args()
 
     toks = resolve_tokens(args.model, args.tokens, args.prompt)
@@ -101,11 +101,11 @@ def main():
 
     max_diff_limit = args.max_diff if args.max_diff is not None else (1.5 if args.ane_share else 0.25)
 
-    mi = run_mometal(args.binary, args.model, toks, top=args.top, extra_args=extra)
+    mi = run_rawmetal(args.binary, args.model, toks, top=args.top, extra_args=extra)
     ref = run_qwen_ref(args.model, toks, top_k=args.top) if args.arch == "qwen38" else run_inkling_ref(args.model, toks, top_k=args.top)
 
     print("tokens:", toks)
-    print("mometal   argmax:", mi["gpu_argmax"], "top5:", mi["top"][:5])
+    print("rawmetal   argmax:", mi["gpu_argmax"], "top5:", mi["top"][:5])
     print("reference argmax:", ref["argmax"], "top5:", ref["top"][:5])
     mi_map = dict(mi["top"])
     ref_top5 = ref["top"][:5]

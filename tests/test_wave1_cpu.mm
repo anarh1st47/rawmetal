@@ -1400,7 +1400,7 @@ bool test_prefix_cache_true_lru() {
     public:
         LruStubModel() {
             info_.arch = "qwen38_test_lru";
-            info_.model_dir = "/tmp/mometal_lru_stub_model";
+            info_.model_dir = "/tmp/rawmetal_lru_stub_model";
             info_.quant_desc = "Q4 + KV4";
             info_.vocab_size = 1024;
             info_.hidden_size = 256;
@@ -1465,7 +1465,7 @@ bool test_prefix_cache_true_lru() {
         int pos_ = 0;
     };
 
-    const fs::path base_tmp = fs::path("/tmp") / ("mometal_test_lru_" + std::to_string(static_cast<long>(getpid())));
+    const fs::path base_tmp = fs::path("/tmp") / ("rawmetal_test_lru_" + std::to_string(static_cast<long>(getpid())));
     TempDirGuard tmp_guard(base_tmp);
 
     LruStubModel model;

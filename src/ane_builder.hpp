@@ -7,7 +7,7 @@ namespace mi {
 
 struct AneBuildOptions {
     std::string model_dir;
-    std::string out_dir;            // empty -> auto (~/.cache/mometal/ane/<name>-<fmt>)
+    std::string out_dir;            // empty -> auto (~/.cache/rawmetal/ane/<name>-<fmt>)
     std::string format = "auto";    // "auto" (nf4 on M1-M3, hf4 on M4/M5+), "hf4", "lut4", or "nf4"
     std::string tag = "auto";       // "auto" -> resolved format ("hf4", "lut4", or "nf4")
     std::string layers_spec = "all";// "all" or e.g. "0-63" or "0,1,2"
@@ -37,7 +37,7 @@ struct AneBuildResult {
 // targeting iOS18 (macOS 15+, M1-M5 compatible).
 AneBuildResult build_ane_mlps_native(const AneBuildOptions& opts);
 
-// Resolve default cache directory for auto-built ANE packs (~/.cache/mometal/ane/<basename>-<fmt>[-r<rows>[-c4d]]).
+// Resolve default cache directory for auto-built ANE packs (~/.cache/rawmetal/ane/<basename>-<fmt>[-r<rows>[-c4d]]).
 std::string default_ane_cache_dir(const std::string& model_dir, const std::string& fmt, int rows = 256, bool conv4d = false);
 
 // Resolve "auto" format -> "nf4" on M1/M2/M3 (h13-h15), "hf4" on M4/M5+ (h16+); passes through "hf4"/"lut4"/"nf4".

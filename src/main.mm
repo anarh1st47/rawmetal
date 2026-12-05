@@ -39,16 +39,16 @@ using namespace mi;
 
 static void print_usage() {
     std::fprintf(stderr,
-        "mometal - Zero-overhead C++20/Metal/ANE inference engine for Apple Silicon\n\n"
+        "rawmetal - Zero-overhead C++20/Metal/ANE inference engine for Apple Silicon\n\n"
         "Usage:\n"
-        "  mometal run       --model <dir> --prompt <text> [options]\n"
-        "  mometal chat      --model <dir> [options]\n"
-        "  mometal bench     --model <dir> [--prompt-tokens N] [--gen-tokens N] [--prompt <text> | --synthetic] [options]\n"
-        "  mometal verify    --model <dir> --tokens 1,2,3 [--top 10]\n"
-        "  mometal eval-ppl  --model <dir> --tokens-file <path> [--prefix-len 256] [--save-ref <file> | --eval-ref <file>]\n"
-        "  mometal serve     --model <dir> [--host 127.0.0.1] [--port 8089] [options]\n"
-        "  mometal models    [--scan <dir>]\n"
-        "  mometal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows 64|256|32] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n\n"
+        "  rawmetal run       --model <dir> --prompt <text> [options]\n"
+        "  rawmetal chat      --model <dir> [options]\n"
+        "  rawmetal bench     --model <dir> [--prompt-tokens N] [--gen-tokens N] [--prompt <text> | --synthetic] [options]\n"
+        "  rawmetal verify    --model <dir> --tokens 1,2,3 [--top 10]\n"
+        "  rawmetal eval-ppl  --model <dir> --tokens-file <path> [--prefix-len 256] [--save-ref <file> | --eval-ref <file>]\n"
+        "  rawmetal serve     --model <dir> [--host 127.0.0.1] [--port 8089] [options]\n"
+        "  rawmetal models    [--scan <dir>]\n"
+        "  rawmetal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows 64|256|32] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n\n"
         "Options:\n"
         "  --max-tokens N         Max tokens to generate (default: 256 for run, 2048 for chat)\n"
         "  --max-seq N            KV cache capacity for full-attention layers (default: 8192)\n"
@@ -68,10 +68,10 @@ static void print_usage() {
         "  --dflash [DIR]         DFlash 2 speculative drafter: auto|off|<dir> (default: auto; falls back to MTP)\n"
         "  --no-dflash            Disable DFlash 2 speculative drafter (use built-in MTP)\n"
         "  --no-pld               Disable suffix-cache & Wide-DAG prompt-lookup speculative drafting\n"
-        "  --ollama-cache         Build/use persistent zero-copy mmap Q4 cache (~/.cache/mometal/ollama-q4) for ollama:// models\n"
+        "  --ollama-cache         Build/use persistent zero-copy mmap Q4 cache (~/.cache/rawmetal/ollama-q4) for ollama:// models\n"
         "  --no-ollama-cache      Disable reading or writing the Ollama mmap Q4 cache\n"
         "  --expert-cache-gb X    Strata-style SSD MoE expert cache budget in GiB: auto|0|N (default: auto)\n"
-        "  --expert-pack          Build/use contiguous 4KiB-aligned .mometal_experts file for single-pread NVMe streaming\n"
+        "  --expert-pack          Build/use contiguous 4KiB-aligned .rawmetal_experts file for single-pread NVMe streaming\n"
         "  --suffix-dir DIR       Index source/text directory into suffix cache for speculative drafting (repeatable)\n"
         "  --ane-models DIR       ANE MLP directory: auto|off|<dir> (default: auto; falls back to GPU-only)\n"
         "  --ane-tag TAG          ANE model tag (e.g. hf4, lut4, nf4; default: auto per chip gen)\n"
@@ -129,7 +129,7 @@ static std::unique_ptr<Model> load_model(
         if (ane_models_dir != "auto" && ane_models_dir != "off" && ane_models_dir != "none") ignored.push_back("--ane-models");
         if (sparse_kv_budget > 0) ignored.push_back("--sparse-kv-budget");
         if (!ignored.empty()) {
-            std::fprintf(stderr, "[mometal] Warning: Inkling2 ignores Qwen-only options:");
+            std::fprintf(stderr, "[rawmetal] Warning: Inkling2 ignores Qwen-only options:");
             for (const auto& f : ignored) std::fprintf(stderr, " %s", f.c_str());
             std::fprintf(stderr, "\n");
         }
@@ -296,10 +296,10 @@ int main(int argc, char** argv) {
             }
             else if (a == "--no-dflash") { dflash_dir = "off"; dflash_explicit = true; }
             else if (a == "--no-pld") enable_pld = false;
-            else if (a == "--ollama-cache") ::setenv("MOMETAL_OLLAMA_CACHE", "1", 1);
-            else if (a == "--no-ollama-cache") ::setenv("MOMETAL_OLLAMA_CACHE", "0", 1);
-            else if (a == "--expert-cache-gb") ::setenv("MOMETAL_EXPERT_CACHE_GB", next().c_str(), 1);
-            else if (a == "--expert-pack") ::setenv("MOMETAL_EXPERT_PACK", "1", 1);
+            else if (a == "--ollama-cache") ::setenv("RAWMETAL_OLLAMA_CACHE", "1", 1);
+            else if (a == "--no-ollama-cache") ::setenv("RAWMETAL_OLLAMA_CACHE", "0", 1);
+            else if (a == "--expert-cache-gb") ::setenv("RAWMETAL_EXPERT_CACHE_GB", next().c_str(), 1);
+            else if (a == "--expert-pack") ::setenv("RAWMETAL_EXPERT_PACK", "1", 1);
             else if (a == "--ane-models") ane_models_dir = next();
             else if (a == "--ane-tag") ane_tag = next();
             else if (a == "--ane-rows") { ane_rows = parse_strict_int(next(), a); ane_rows_explicit = true; }
@@ -355,7 +355,7 @@ int main(int argc, char** argv) {
             const size_t max_ws = ctx.recommended_max_working_set_size();
             const double ws_gb = (max_ws > 0) ? (static_cast<double>(max_ws) / (1024.0 * 1024.0 * 1024.0)) : 32.0;
             const double safe_gb = (max_ws > 0) ? (ws_gb * 0.78) : 24.0;
-            std::printf("[mometal] Hardware: %s | max working set %.1f GiB | safe RAM budget %.1f GiB\n\n",
+            std::printf("[rawmetal] Hardware: %s | max working set %.1f GiB | safe RAM budget %.1f GiB\n\n",
                         ctx.device_name().c_str(),
                         static_cast<double>(max_ws) / (1024.0 * 1024.0 * 1024.0),
                         safe_gb);
@@ -379,8 +379,8 @@ int main(int argc, char** argv) {
             std::vector<DiscoveredModel> found;
 
             std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
-            std::string cache_root = std::getenv("MOMETAL_CACHE_DIR") ? std::getenv("MOMETAL_CACHE_DIR")
-                                                                      : (home.empty() ? "" : (home + "/.cache/mometal"));
+            std::string cache_root = std::getenv("RAWMETAL_CACHE_DIR") ? std::getenv("RAWMETAL_CACHE_DIR")
+                                                                      : (home.empty() ? "" : (home + "/.cache/rawmetal"));
             auto has_ane_cache = [&](const std::string& disp) -> bool {
                 if (cache_root.empty()) return false;
                 std::error_code ec;
@@ -406,7 +406,7 @@ int main(int argc, char** argv) {
                 if (dm.arch == "gemma4") {
                     if (dm.size_gb + 2.0 <= ws_gb) {
                         dm.status = dm.is_moe ? "READY (Gemma4 MoE ZeroCopy-mmap)" : "READY (Gemma4 Dense ZeroCopy-mmap)";
-                        dm.launch_cmd = "mometal chat --model " + dm.spec;
+                        dm.launch_cmd = "rawmetal chat --model " + dm.spec;
                     } else {
                         dm.status = "TOO LARGE (> GPU working set)";
                     }
@@ -414,30 +414,30 @@ int main(int argc, char** argv) {
                     const double w_gb = (dm.shard0_gb > 0.0) ? dm.shard0_gb : dm.size_gb;
                     if (w_gb + 2.0 <= ws_gb) {
                         dm.status = "READY (FlashNext ZeroCopy-mmap + DFlash2)";
-                        dm.launch_cmd = "mometal chat --model " + dm.spec + " --dflash auto";
+                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --dflash auto";
                     } else {
                         double arena_gb = std::max(2.0, safe_gb - 6.0);
                         char sb[96];
                         std::snprintf(sb, sizeof(sb), "READY (FlashNext SSD-Stream, %.0f GiB arena)", arena_gb);
                         dm.status = sb;
-                        dm.launch_cmd = "mometal chat --model " + dm.spec + " --expert-cache-gb auto --dflash auto";
+                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto --dflash auto";
                     }
                 } else if (dm.is_moe) {
                     if (dm.size_gb + 3.5 <= safe_gb) {
                         dm.status = dm.has_mtp ? "READY (MoE RAM + MTP)" : "READY (MoE RAM)";
-                        dm.launch_cmd = "mometal chat --model " + dm.spec;
+                        dm.launch_cmd = "rawmetal chat --model " + dm.spec;
                     } else {
                         double arena_gb = std::max(2.0, safe_gb - 4.0);
                         char sb[64];
                         std::snprintf(sb, sizeof(sb), "READY (MoE SSD-Stream, %.0f GiB arena)", arena_gb);
                         dm.status = sb;
-                        dm.launch_cmd = "mometal chat --model " + dm.spec + " --expert-cache-gb auto";
+                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto";
                     }
                 } else {
                     if (dm.size_gb + 2.5 <= safe_gb) {
                         dm.status = dm.ane_cached ? "READY (GPU+ANE cached)" : "READY (GPU+ANE)";
                         if (dm.has_mtp) dm.status += " + MTP";
-                        dm.launch_cmd = "mometal chat --model " + dm.spec + " --no-ane-share";
+                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --no-ane-share";
                         if (is_ollama_mlx) dm.launch_cmd += " --ollama-cache";
                     } else {
                         dm.status = "TOO LARGE (dense > RAM)";
@@ -805,7 +805,7 @@ int main(int argc, char** argv) {
                 }
             } catch (...) {}
 
-            const char* sim_sip_env = std::getenv("MOMETAL_SIMULATE_SIP");
+            const char* sim_sip_env = std::getenv("RAWMETAL_SIMULATE_SIP");
             const bool aned_accessible = (sim_sip_env == nullptr || std::string(sim_sip_env) != "1") &&
                                          (access("/Library/Caches/com.apple.aned", R_OK | X_OK) == 0);
             const int pref_rows = default_ane_build_rows();
@@ -858,7 +858,7 @@ int main(int argc, char** argv) {
                     if (br.ok) {
                         ane_models_dir = br.out_dir;
                     } else {
-                        std::fprintf(stderr, "[mometal] Warning: ANE conv4d auto-build failed: %s (continuing with fallback)\n",
+                        std::fprintf(stderr, "[rawmetal] Warning: ANE conv4d auto-build failed: %s (continuing with fallback)\n",
                                      br.error.c_str());
                     }
                 } else {
@@ -924,8 +924,8 @@ int main(int argc, char** argv) {
         const ModelInfo& info = model->info();
 
         std::fprintf(stderr,
-            "[mometal] GPU: %s (Apple%d | ~%d cores | ~%.0f GB/s | max working set %.1f GB)\n"
-            "[mometal] Model: %s | %s | layers=%d visits=%d | weights=%.2f GB (mmap) | cache=%.2f GB | load=%.1f ms\n",
+            "[rawmetal] GPU: %s (Apple%d | ~%d cores | ~%.0f GB/s | max working set %.1f GB)\n"
+            "[rawmetal] Model: %s | %s | layers=%d visits=%d | weights=%.2f GB (mmap) | cache=%.2f GB | load=%.1f ms\n",
             ctx.device_name().c_str(),
             static_cast<int>(ctx.gpu_tier()),
             ctx.estimated_gpu_cores(),
@@ -1190,7 +1190,7 @@ int main(int argc, char** argv) {
                             tok_ok = true;
                         }
                     } catch (const std::exception& ex) {
-                        std::fprintf(stderr, "[mometal] Warning: tokenizer unavailable for bench (%s); falling back to synthetic prompt.\n",
+                        std::fprintf(stderr, "[rawmetal] Warning: tokenizer unavailable for bench (%s); falling back to synthetic prompt.\n",
                                      ex.what());
                     }
                 }
@@ -1205,7 +1205,7 @@ int main(int argc, char** argv) {
                         m_probe.push_back(ChatMessage{"system", system_prompt, {}, {}, {}, {}, {}});
                     }
                     m_empty.push_back(ChatMessage{"user", "", {}, {}, {}, {}, {}});
-                    m_probe.push_back(ChatMessage{"user", "MOMETAL_BENCH_FRAME_SPLIT_99173", {}, {}, {}, {}, {}});
+                    m_probe.push_back(ChatMessage{"user", "RAWMETAL_BENCH_FRAME_SPLIT_99173", {}, {}, {}, {}, {}});
                     std::vector<int> e_ids = tok.encode_chat_template(m_empty, true, effort);
                     std::vector<int> p_ids = tok.encode_chat_template(m_probe, true, effort);
                     size_t lcp = 0;
@@ -1558,7 +1558,7 @@ int main(int argc, char** argv) {
             model->init_suffix_delimiters(tok);
             double wait_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tok_t0).count();
-            std::fprintf(stderr, "[mometal] Tokenizer loaded (%d tokens) in %.1f ms%s\n",
+            std::fprintf(stderr, "[rawmetal] Tokenizer loaded (%d tokens) in %.1f ms%s\n",
                          tok.vocab_size(), tok_started ? wait_ms : tok_load_ms,
                          tok_started ? " (overlapped)" : "");
 
@@ -1651,7 +1651,7 @@ int main(int argc, char** argv) {
                     if (n_toks >= kMaxSuffixTokens) break;
                 }
                 double s_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st0).count();
-                std::fprintf(stderr, "[mometal] Indexed suffix corpus: %zu files, %zu tokens in %.1f ms\n",
+                std::fprintf(stderr, "[rawmetal] Indexed suffix corpus: %zu files, %zu tokens in %.1f ms\n",
                              n_files, n_toks, s_ms);
             }
         }

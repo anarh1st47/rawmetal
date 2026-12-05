@@ -1,6 +1,6 @@
 # Benchmarks
 
-`h2h.py` compares mometal with other local runtimes through their OpenAI-compatible HTTP APIs. Results live in `results/<date>/`.
+`h2h.py` compares rawmetal with other local runtimes through their OpenAI-compatible HTTP APIs. Results live in `results/<date>/`.
 
 ## Method
 
@@ -21,11 +21,11 @@ The same rules apply to every engine.
 - **Tier A, same math.** Exact weights, GPU only, no drafter, 16-bit KV. This isolates the kernels.
 - **Tier B, as shipped.** Each engine with its own accelerations on: Neural Engine prefill, speculative decoding, 8-bit KV.
 
-Tier B numbers are not kernel speed. They include options that change the arithmetic. `results/<date>/summary.json` carries the measured quality cost of mometal's options under `quality_wikitext2`.
+Tier B numbers are not kernel speed. They include options that change the arithmetic. `results/<date>/summary.json` carries the measured quality cost of rawmetal's options under `quality_wikitext2`.
 
 ## Why decode needs a fresh server per request
 
-mometal keeps a suffix cache of earlier output and drafts from it. On one server, the second and third run of the same task decode much faster than the first. `--cells decode_session` records that effect. It is a real feature for agent loops that re-emit code, but it is not first-exposure speed, so the headline decode cell does not use it.
+rawmetal keeps a suffix cache of earlier output and drafts from it. On one server, the second and third run of the same task decode much faster than the first. `--cells decode_session` records that effect. It is a real feature for agent loops that re-emit code, but it is not first-exposure speed, so the headline decode cell does not use it.
 
 ## Reproduce
 
@@ -48,5 +48,5 @@ python3 benchmarks/h2h.py report --out $OUT --check README.md          # exit 1 
 
 ## Other scripts
 
-- `harden_suite.py`: mometal-only quality and reliability checks (WikiText-2 perplexity and KL, HumanEval, long-context sweep).
+- `harden_suite.py`: rawmetal-only quality and reliability checks (WikiText-2 perplexity and KL, HumanEval, long-context sweep).
 - `eval_quest.py`: block-sparse KV quality and speed.

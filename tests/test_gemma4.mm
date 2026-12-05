@@ -17,7 +17,7 @@
 //      down_exps.scale + F32->BF16 router):
 //      - Bit-exact determinism across reset() (max_diff == 0.0f)
 //      - Batched prefill (T=40, exercising Metal 4 MPP g4_m4_moe_{gu,down}_pf_q8_0 + 2D tile-split) vs M=1
-//      - MMA fallback prefill (MOMETAL_G4_NO_M4=1) vs M=1
+//      - MMA fallback prefill (RAWMETAL_G4_NO_M4=1) vs M=1
 //      - PLD speculative decode == M=1 100% token-for-token
 //      - FP16 KV and Q8_0 KV parity
 //   4. Synthetic Gemma 4 Shared-KV + PLE (4L: 2 owned KV + 2 shared KV, ple_dim=64, Q8_0 + Q4_K):
@@ -690,14 +690,14 @@ static void run_model_parity_suite(MetalContext& ctx, const std::string& gguf_pa
             }
         }
 
-        // 3. Optional MMA-PF fallback parity (MOMETAL_G4_NO_M4=1)
+        // 3. Optional MMA-PF fallback parity (RAWMETAL_G4_NO_M4=1)
         if (test_m4_fallback) {
-            const char* prev_env = std::getenv("MOMETAL_G4_NO_M4");
+            const char* prev_env = std::getenv("RAWMETAL_G4_NO_M4");
             std::string saved_env = prev_env ? std::string(prev_env) : std::string();
-            ::setenv("MOMETAL_G4_NO_M4", "1", 1);
+            ::setenv("RAWMETAL_G4_NO_M4", "1", 1);
             Gemma4Model m_nom4(ctx, gguf_path, 512, /*kv_bits=*/16, /*enable_pld=*/false);
-            if (prev_env) ::setenv("MOMETAL_G4_NO_M4", saved_env.c_str(), 1);
-            else ::unsetenv("MOMETAL_G4_NO_M4");
+            if (prev_env) ::setenv("RAWMETAL_G4_NO_M4", saved_env.c_str(), 1);
+            else ::unsetenv("RAWMETAL_G4_NO_M4");
             m_nom4.reset();
             int am_nom4 = -1;
             const float* lnm_ptr = m_nom4.forward(prompt.data(), static_cast<int>(prompt.size()), &am_nom4);
@@ -936,7 +936,7 @@ static void test_gemma4_tokenizer(const std::string& gguf_path) {
 int main() {
     @autoreleasepool {
         namespace fs = std::filesystem;
-        const std::string tmp_dir = "/tmp/mometal_test_gemma4_" + std::to_string(::getpid());
+        const std::string tmp_dir = "/tmp/rawmetal_test_gemma4_" + std::to_string(::getpid());
         fs::create_directories(tmp_dir);
         struct Cleanup {
             std::string dir;

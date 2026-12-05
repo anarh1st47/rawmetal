@@ -668,8 +668,8 @@ bool test_compile_all_and_binary_archive(
           err ? [[err localizedDescription] UTF8String] : "nil");
 
     id<MTLFunction> fns[3] = {
-        make_fn(lib_uattn,  "mometal_unified_attn_p1_2d_bq48", make_uattn_fcv(256u, 6u, 0u)),
-        make_fn(lib_uattn,  "mometal_unified_attn_p1_m1_reg",  make_uattn_fcv(256u, 6u, 0u)),
+        make_fn(lib_uattn,  "rawmetal_unified_attn_p1_2d_bq48", make_uattn_fcv(256u, 6u, 0u)),
+        make_fn(lib_uattn,  "rawmetal_unified_attn_p1_m1_reg",  make_uattn_fcv(256u, 6u, 0u)),
         make_fn(lib_qwen38, "qwen_gdn_tree_wy_verify_m8",      nil),
     };
     for (int i = 0; i < 3; ++i) {
@@ -712,7 +712,7 @@ bool test_compile_all_and_binary_archive(
 }
 
 // ============================================================================
-// Test 2: mometal_unified_attn_p1_2d_bq48 (M=4, 8; KV16/KV8/KV4; causal/tree/Quest; sharp logits)
+// Test 2: rawmetal_unified_attn_p1_2d_bq48 (M=4, 8; KV16/KV8/KV4; causal/tree/Quest; sharp logits)
 // ============================================================================
 bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common) {
     constexpr uint32_t D = 256u;
@@ -722,9 +722,9 @@ bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<M
     constexpr uint32_t KV_LEN = 128u; // 4 pages x 32 tokens (8 BK=16 tiles)
     const float scale_log2 = (1.0f / std::sqrt(static_cast<float>(D))) * 1.4426950408889634f;
 
-    id<MTLComputePipelineState> pso_p2 = make_pso(dev, lib_common, "mometal_unified_attn_combine_p2",
+    id<MTLComputePipelineState> pso_p2 = make_pso(dev, lib_common, "rawmetal_unified_attn_combine_p2",
                                                   make_uattn_p2_fcv(D));
-    CHECK(pso_p2 != nil, "Failed to build mometal_unified_attn_combine_p2");
+    CHECK(pso_p2 != nil, "Failed to build rawmetal_unified_attn_combine_p2");
 
     std::mt19937 rng(202601u);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -772,7 +772,7 @@ bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<M
 
     for (uint32_t kvq = 0u; kvq < 3u; ++kvq) {
         id<MTLComputePipelineState> pso_p1 = make_pso(
-            dev, lib_common, "mometal_unified_attn_p1_2d_bq48", make_uattn_fcv(D, GQA, kvq));
+            dev, lib_common, "rawmetal_unified_attn_p1_2d_bq48", make_uattn_fcv(D, GQA, kvq));
         CHECK(pso_p1 != nil, "Failed to specialize p1_2d_bq48 for kv_quant=%u", kvq);
         const NSUInteger sram = pso_p1.staticThreadgroupMemoryLength;
         max_sram = std::max(max_sram, sram);
@@ -896,13 +896,13 @@ bool test_unified_attn_p1_2d_bq48(id<MTLDevice> dev, id<MTLCommandQueue> q, id<M
         }
     }
 
-    std::printf("    mometal_unified_attn_p1_2d_bq48 (12 configs: KV16/8/4 x M4/8 x causal/tree/Quest/sharp): worst_max_err=%.3e (<2e-3), SRAM=%lu B (<=16384 B), 0 NaNs\n",
+    std::printf("    rawmetal_unified_attn_p1_2d_bq48 (12 configs: KV16/8/4 x M4/8 x causal/tree/Quest/sharp): worst_max_err=%.3e (<2e-3), SRAM=%lu B (<=16384 B), 0 NaNs\n",
                 worst_err, static_cast<unsigned long>(max_sram));
     return true;
 }
 
 // ============================================================================
-// Test 3: mometal_unified_attn_p1_m1_reg (M=1, KV16/KV8/KV4) vs FP64 CPU ref
+// Test 3: rawmetal_unified_attn_p1_m1_reg (M=1, KV16/KV8/KV4) vs FP64 CPU ref
 // ============================================================================
 bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary> lib_common) {
     constexpr uint32_t D = 256u;
@@ -912,7 +912,7 @@ bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
     constexpr uint32_t KV_LEN = 144u; // 9 BK=16 tiles
     const float scale_log2 = (1.0f / std::sqrt(static_cast<float>(D))) * 1.4426950408889634f;
 
-    id<MTLComputePipelineState> pso_p2 = make_pso(dev, lib_common, "mometal_unified_attn_combine_p2",
+    id<MTLComputePipelineState> pso_p2 = make_pso(dev, lib_common, "rawmetal_unified_attn_combine_p2",
                                                   make_uattn_p2_fcv(D));
     CHECK(pso_p2 != nil, "Failed to build combine_p2");
 
@@ -933,7 +933,7 @@ bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
 
     for (uint32_t kvq = 0u; kvq < 3u; ++kvq) {
         id<MTLComputePipelineState> pso_m1 = make_pso(
-            dev, lib_common, "mometal_unified_attn_p1_m1_reg", make_uattn_fcv(D, GQA, kvq));
+            dev, lib_common, "rawmetal_unified_attn_p1_m1_reg", make_uattn_fcv(D, GQA, kvq));
         CHECK(pso_m1 != nil, "Failed to specialize p1_m1_reg for kvq=%u", kvq);
         max_sram = std::max(max_sram, pso_m1.staticThreadgroupMemoryLength);
         CHECK(pso_m1.staticThreadgroupMemoryLength <= 10240u,
@@ -1028,7 +1028,7 @@ bool test_unified_attn_p1_m1_reg(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MT
         }
     }
 
-    std::printf("    mometal_unified_attn_p1_m1_reg (KV16/8/4 x splits={1,4} + gate + sharp): worst_max_err=%.3e (<1e-3), SRAM=%lu B, 0 NaNs\n",
+    std::printf("    rawmetal_unified_attn_p1_m1_reg (KV16/8/4 x splits={1,4} + gate + sharp): worst_max_err=%.3e (<1e-3), SRAM=%lu B, 0 NaNs\n",
                 worst_err, static_cast<unsigned long>(max_sram));
     return true;
 }
@@ -2342,7 +2342,7 @@ bool test_metal4_matmul2d_q4_parity(
 }
 
 // ============================================================================
-// Test 9: mometal_unified_attn_p1_reg4d (1Q x 4D, M=1..8, KV16/8/4, causal/DAG/Quest/overflow-guard)
+// Test 9: rawmetal_unified_attn_p1_reg4d (1Q x 4D, M=1..8, KV16/8/4, causal/DAG/Quest/overflow-guard)
 //       + Multi-Row QMV (FC_COMMON_MR = 2, 3 linear/Split-K; 2, 3, 4 SwiGLU) vs FP64 CPU ref
 // ============================================================================
 bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
@@ -2354,13 +2354,13 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         uint64_t vs_slab[16] = {};
     };
 
-    // Part A: mometal_unified_attn_p1_reg4d across KV16/KV8/KV4, M={1,2,4,5,6,8}, causal/DAG/Quest + S=1 overflow guard
+    // Part A: rawmetal_unified_attn_p1_reg4d across KV16/KV8/KV4, M={1,2,4,5,6,8}, causal/DAG/Quest + S=1 overflow guard
     constexpr uint32_t D = 256u, Hkv = 2u, GQA = 6u, Hq = Hkv * GQA;
     constexpr uint32_t KV_LEN = 160u; // 5 pages of 32 tokens = 10 BK=16 tiles
     constexpr uint32_t PAGES  = KV_LEN / 32u;
     const float scale_log2 = (1.0f / std::sqrt(static_cast<float>(D))) * 1.4426950408889634f;
 
-    id<MTLComputePipelineState> pso_p2 = make_pso(dev, lib_uattn, "mometal_unified_attn_combine_p2", make_uattn_p2_fcv(D));
+    id<MTLComputePipelineState> pso_p2 = make_pso(dev, lib_uattn, "rawmetal_unified_attn_combine_p2", make_uattn_p2_fcv(D));
     CHECK(pso_p2 != nil, "Failed to build combine_p2 for reg4d test");
 
     std::mt19937 rng(904411u);
@@ -2456,7 +2456,7 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
             MTLFunctionConstantValues* fcv = make_uattn_fcv(D, GQA, kvq);
             uint32_t nq = c.nq8;
             [fcv setConstantValue:&nq type:MTLDataTypeUInt atIndex:23];
-            id<MTLComputePipelineState> pso = make_pso(dev, lib_uattn, "mometal_unified_attn_p1_reg4d", fcv);
+            id<MTLComputePipelineState> pso = make_pso(dev, lib_uattn, "rawmetal_unified_attn_p1_reg4d", fcv);
             CHECK(pso != nil, "Failed to specialize p1_reg4d (%s kvq=%u)", c.tag, kvq);
             max_reg4d_sram = std::max(max_reg4d_sram, pso.staticThreadgroupMemoryLength);
             CHECK(pso.staticThreadgroupMemoryLength <= 8192u,
@@ -2547,7 +2547,7 @@ bool test_reg4d_and_qmv_mr_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         MTLFunctionConstantValues* fcv = make_uattn_fcv(D, GQA, 0u);
         uint32_t nq = 1u;
         [fcv setConstantValue:&nq type:MTLDataTypeUInt atIndex:23];
-        id<MTLComputePipelineState> pso = make_pso(dev, lib_uattn, "mometal_unified_attn_p1_reg4d", fcv);
+        id<MTLComputePipelineState> pso = make_pso(dev, lib_uattn, "rawmetal_unified_attn_p1_reg4d", fcv);
         UnifiedAttnParams p{}; p.Q_batch = 1u; p.kv_len = KV_OVF; p.q_start_pos = KV_OVF - 1u; p.num_splits = 1u;
         p.scale_log2 = scale_log2; p.use_page_table = 2u; p.num_q_heads = Hq; p.num_kv_heads = Hkv; p.head_dim = D;
         id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -2730,10 +2730,10 @@ int main(int argc, char** argv) {
         });
 
         if (lib_common && lib_ane_mlp && lib_uattn && lib_qwen38 && lib_dflash) {
-            run_test("2. mometal_unified_attn_p1_2d_bq48 (M=4/8, KV16/8/4, causal/tree/Quest, sharp, SRAM<=16KiB)", [&]() {
+            run_test("2. rawmetal_unified_attn_p1_2d_bq48 (M=4/8, KV16/8/4, causal/tree/Quest, sharp, SRAM<=16KiB)", [&]() {
                 return test_unified_attn_p1_2d_bq48(dev, q, lib_uattn);
             });
-            run_test("3. mometal_unified_attn_p1_m1_reg (M=1, KV16/8/4, splits=1/4, gate, sharp)", [&]() {
+            run_test("3. rawmetal_unified_attn_p1_m1_reg (M=1, KV16/8/4, splits=1/4, gate, sharp)", [&]() {
                 return test_unified_attn_p1_m1_reg(dev, q, lib_uattn);
             });
             run_test("4. qwen_gdn_wy_chunk_factor + recurrence (M=128, colinear beta=1.9, g=0)", [&]() {
@@ -2751,7 +2751,7 @@ int main(int argc, char** argv) {
             run_test("8. Metal 4 mpp::tensor_ops::matmul2d Q4 GEMM parity (tiled, swiglu, lmhead_max)", [&]() {
                 return test_metal4_matmul2d_q4_parity(dev, q, shader_dir);
             });
-            run_test("9. mometal_unified_attn_p1_reg4d (M=1..8, KV16/8/4, causal/DAG/Quest/overflow) + qmv_mr (M=2..4)", [&]() {
+            run_test("9. rawmetal_unified_attn_p1_reg4d (M=1..8, KV16/8/4, causal/DAG/Quest/overflow) + qmv_mr (M=2..4)", [&]() {
                 return test_reg4d_and_qmv_mr_parity(dev, q, lib_uattn, lib_common);
             });
         } else {

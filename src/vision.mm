@@ -622,7 +622,7 @@ void QwenVisionTower::validate_vision_config() const {
 void QwenVisionTower::init_pipelines_and_weights(const SafetensorsStore& store, const std::string& pfx) {
     validate_vision_config();
 
-    std::string shader_dir = MOMETAL_SHADER_DIR;
+    std::string shader_dir = RAWMETAL_SHADER_DIR;
     ctx_.load_shader_file("vision", shader_dir + "/vision.metal");
     pso_gemm_             = ctx_.pipeline_u32_constants("vision", "vis_bf16_gemm_f16x", "act0", {{0u, 0u}});
     pso_gemm_gelu_tanh_   = ctx_.pipeline_u32_constants("vision", "vis_bf16_gemm_f16x", "act1", {{0u, 1u}});

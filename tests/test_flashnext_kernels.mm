@@ -1193,7 +1193,7 @@ bool test_argmax_and_tap_parity(MetalContext& ctx) {
 
 bool test_dflash2_kernels_and_ngram(MetalContext& ctx) {
     // 1. Compile shaders/flashnext_dflash2.metal cleanly
-    ctx.load_shader_file("fnx_df2", std::string(MOMETAL_SHADER_DIR) + "/flashnext_dflash2.metal");
+    ctx.load_shader_file("fnx_df2", std::string(RAWMETAL_SHADER_DIR) + "/flashnext_dflash2.metal");
 
     // 2. Test Q4_0 fragment-order repacking + fnx_df2_mma4s (Apple7 simdgroup_matrix MMA!)
     std::mt19937 rng(2026);
@@ -1735,7 +1735,7 @@ void run_kernel_microbench(MetalContext& ctx) {
         id<MTLBuffer> bwh = ctx.alloc_shared(size_t(c.nout) * size_t(c.nin) * 2);
         id<MTLBuffer> by = ctx.alloc_shared(256 * c.nout * 4);
         std::memset([bw contents], 0x3c, std::min<size_t>(wbytes, 16 * 1024 * 1024));
-        const bool has_m4 = ctx.load_library_metal4("fnx_m4", std::string(MOMETAL_SHADER_DIR) + "/flashnext_m4.metal", true);
+        const bool has_m4 = ctx.load_library_metal4("fnx_m4", std::string(RAWMETAL_SHADER_DIR) + "/flashnext_m4.metal", true);
         for (const uint32_t m : {1u, 4u, 7u, 256u}) {
             if (m == 256u && c.nout > 32768u) continue; // lm_head only runs M=1 in prefill
             FnxGemvArgs a{c.nin, c.nout, uint32_t(rb), c.nin, c.nout, m, 4u, 1e-6f};
@@ -2038,7 +2038,7 @@ int main(int argc, char** argv) {
     }
     @autoreleasepool {
         MetalContext ctx;
-        const std::string shader_path = std::string(MOMETAL_SHADER_DIR) + "/flashnext.metal";
+        const std::string shader_path = std::string(RAWMETAL_SHADER_DIR) + "/flashnext.metal";
         ctx.load_shader_file("flashnext", shader_path);
         std::printf("[PASS] Compiled shaders/flashnext.metal cleanly on %s\n", ctx.device_name().c_str());
 

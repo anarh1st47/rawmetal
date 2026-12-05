@@ -122,8 +122,8 @@ def run_single_ctx(label, n_tok, corpus_ids, tok, sparse_budget, mid_needle=True
 
 def main():
     ap = argparse.ArgumentParser(description="Evaluate Quest block-sparse attention quality & long-context scaling.")
-    ap.add_argument("--model", default=hs.MODEL, help="Path to local model directory (or set MOMETAL_MODEL)")
-    ap.add_argument("--binary", default=hs.BIN, help="Path to mometal binary")
+    ap.add_argument("--model", default=hs.MODEL, help="Path to local model directory (or set RAWMETAL_MODEL)")
+    ap.add_argument("--binary", default=hs.BIN, help="Path to rawmetal binary")
     ap.add_argument("--port", type=int, default=hs.PORT, help="Local HTTP server port")
     ap.add_argument("--out-dir", default=hs.OUT_DIR, help="Output directory for logs and JSON results")
     ap.add_argument("--kv-bits", type=int, default=8, choices=[4, 8, 16], help="KV cache precision (default: 8)")

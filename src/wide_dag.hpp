@@ -20,7 +20,7 @@ namespace mi {
 //   1. Exact Metal-ABI structs (`HlDfsStep`, `TreeGdnHlParams`, `WideTreePreworkParams`,
 //      `WidePathReplayParams`) matching `shaders/qwen38.metal`.
 //   2. `WideDag`: general rooted speculative tree/DAG up to M <= 192 nodes with 192-bit
-//      ancestor causal bitmasks matching `mometal_unified_attn_p1` (`mask_mode == 1`).
+//      ancestor causal bitmasks matching `rawmetal_unified_attn_p1` (`mask_mode == 1`).
 //   3. `compile_heavy_light_dfs`: Heavy-Light DFS GDN state scheduler mathematically
 //      guaranteeing <= 7 saved SRAM stack slots (<= 6 for all M <= 192, <= 16 KiB TG SRAM).
 //   4. `split_two_subdags`: Causal 2-Sub-DAG splitter (`SubDAG-A` || `SubDAG-B`, e.g.
@@ -252,7 +252,7 @@ struct WideDag {
         return cur;
     }
 
-    // Populate `[count, 8] uint32_t` unified attention DAG mask table matching `mometal_unified_attn_p1`
+    // Populate `[count, 8] uint32_t` unified attention DAG mask table matching `rawmetal_unified_attn_p1`
     // (`mask_mode == 1u`, shaders/common.metal:8425-8437).
     // Supports full DAG (`start_node=0, count=0 -> n_nodes`), SubDAG-A (`0, mA`), and SubDAG-B (`mA, mB`).
     void fill_unified_dag_masks(

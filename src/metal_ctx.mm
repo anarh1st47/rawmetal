@@ -209,7 +209,7 @@ std::string resolve_pso_cache_dir() {
     if (sv && sv[0] != '\0' && std::string(sv) != "0") {
         return "";
     }
-    const char* env_dir = std::getenv("MOMETAL_PSO_CACHE_DIR");
+    const char* env_dir = std::getenv("RAWMETAL_PSO_CACHE_DIR");
     if (env_dir) {
         std::string v(env_dir);
         if (v.empty() || v == "0" || v == "none" || v == "off" || v == "NONE" || v == "OFF") {
@@ -219,7 +219,7 @@ std::string resolve_pso_cache_dir() {
     }
     const char* home = std::getenv("HOME");
     if (!home || !*home) return "";
-    return std::string(home) + "/.cache/mometal";
+    return std::string(home) + "/.cache/rawmetal";
 }
 
 std::string sha256_hex16(const void* data, size_t len, const std::string& salt) {
@@ -284,7 +284,7 @@ MetalContext::MetalContext() {
     if (!apple7) {
         std::string name = device_name();
         throw std::runtime_error(
-            "Unsupported Metal GPU '" + name + "': mometal requires Apple Silicon (MTLGPUFamilyApple7 / M1 or newer) "
+            "Unsupported Metal GPU '" + name + "': rawmetal requires Apple Silicon (MTLGPUFamilyApple7 / M1 or newer) "
             "with Metal 3.0 simdgroup_matrix support.");
     }
     supports_apple9_  = apple9;
@@ -307,7 +307,7 @@ MetalContext::MetalContext() {
     if (@available(macOS 15.0, *)) {
         @autoreleasepool {
             MTLResidencySetDescriptor* rdesc = [MTLResidencySetDescriptor new];
-            rdesc.label = @"mometal.queue_residency";
+            rdesc.label = @"rawmetal.queue_residency";
             rdesc.initialCapacity = 256;
             NSError* rerr = nil;
             id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
@@ -560,18 +560,18 @@ struct ShaderTreePair {
 
 std::vector<ShaderTreePair> build_shader_tree_pairs(const std::string& path, const std::string& lib_name) {
     // Build ordered list of COHERENT (source .metal, precompiled .metallib) directory pairs so we NEVER
-    // mix a .metallib from one tree (e.g. installed share/mometal/shaders) with a .metal from another
-    // (e.g. compile-time MOMETAL_SHADER_DIR git checkout).
+    // mix a .metallib from one tree (e.g. installed share/rawmetal/shaders) with a .metal from another
+    // (e.g. compile-time RAWMETAL_SHADER_DIR git checkout).
     const std::string exe_d = executable_dir();
     const std::string base_name = fs::path(path).filename().string();
 
     std::string build_d;
-#ifdef MOMETAL_METALLIB_DIR
-    build_d = MOMETAL_METALLIB_DIR;
+#ifdef RAWMETAL_METALLIB_DIR
+    build_d = RAWMETAL_METALLIB_DIR;
 #endif
     std::string compile_shader_d;
-#ifdef MOMETAL_SHADER_DIR
-    compile_shader_d = MOMETAL_SHADER_DIR;
+#ifdef RAWMETAL_SHADER_DIR
+    compile_shader_d = RAWMETAL_SHADER_DIR;
 #endif
 
     const bool is_dev_build_exe = paths_refer_to_same_dir(exe_d, build_d);
@@ -595,19 +595,19 @@ std::vector<ShaderTreePair> build_shader_tree_pairs(const std::string& path, con
     }
 
     if (is_dev_build_exe) {
-        // Running directly out of CMake build directory: pair MOMETAL_SHADER_DIR with MOMETAL_METALLIB_DIR first
+        // Running directly out of CMake build directory: pair RAWMETAL_SHADER_DIR with RAWMETAL_METALLIB_DIR first
         push_pair(path, build_d.empty() ? "" : (build_d + "/" + lib_name));
         if (!exe_d.empty() && !base_name.empty()) {
             push_pair(exe_d + "/shaders/" + base_name, exe_d + "/shaders/" + lib_name);
             push_pair(exe_d + "/" + base_name, exe_d + "/" + lib_name);
-            push_pair(exe_d + "/../share/mometal/shaders/" + base_name,
-                      exe_d + "/../share/mometal/shaders/" + lib_name);
+            push_pair(exe_d + "/../share/rawmetal/shaders/" + base_name,
+                      exe_d + "/../share/rawmetal/shaders/" + lib_name);
         }
     } else {
         // Installed or relocated binary: prefer executable-relative installed trees BEFORE hardcoded build dirs
         if (!exe_d.empty() && !base_name.empty()) {
-            push_pair(exe_d + "/../share/mometal/shaders/" + base_name,
-                      exe_d + "/../share/mometal/shaders/" + lib_name);
+            push_pair(exe_d + "/../share/rawmetal/shaders/" + base_name,
+                      exe_d + "/../share/rawmetal/shaders/" + lib_name);
             push_pair(exe_d + "/shaders/" + base_name, exe_d + "/shaders/" + lib_name);
             push_pair(exe_d + "/" + base_name, exe_d + "/" + lib_name);
         }

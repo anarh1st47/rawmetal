@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Reproducible head-to-head benchmark: mometal vs llama-bench (optional) on any GGUF or MLX model.
+# Reproducible head-to-head benchmark: rawmetal vs llama-bench (optional) on any GGUF or MLX model.
 #
 # Usage:
 #   ./benchmarks/repro_h2h.sh --model <path-or-ollama://...> [--llama-bench /path/to/llama-bench] \
-#                             [--mometal ./build/mometal] [--prompts "48 512 2048"] [--extra "..."]
+#                             [--rawmetal ./build/rawmetal] [--prompts "48 512 2048"] [--extra "..."]
 set -euo pipefail
 
 MODEL=""
-MOMETAL_BIN="$(cd "$(dirname "$0")/.." && pwd)/build/mometal"
+RAWMETAL_BIN="$(cd "$(dirname "$0")/.." && pwd)/build/rawmetal"
 LLAMA_BENCH="$(command -v llama-bench || true)"
 PROMPTS="48 512 2048"
 EXTRA_ARGS=""
@@ -15,7 +15,7 @@ EXTRA_ARGS=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model)       MODEL="$2"; shift 2 ;;
-        --mometal)     MOMETAL_BIN="$2"; shift 2 ;;
+        --rawmetal)     RAWMETAL_BIN="$2"; shift 2 ;;
         --llama-bench) LLAMA_BENCH="$2"; shift 2 ;;
         --prompts)     PROMPTS="$2"; shift 2 ;;
         --extra)       EXTRA_ARGS="$2"; shift 2 ;;
@@ -30,8 +30,8 @@ if [[ -z "$MODEL" ]]; then
     echo "Error: --model is required" >&2
     exit 1
 fi
-if [[ ! -x "$MOMETAL_BIN" ]]; then
-    echo "Error: mometal binary not found at $MOMETAL_BIN (run cmake --build build -j)" >&2
+if [[ ! -x "$RAWMETAL_BIN" ]]; then
+    echo "Error: rawmetal binary not found at $RAWMETAL_BIN (run cmake --build build -j)" >&2
     exit 1
 fi
 
@@ -49,23 +49,23 @@ if [[ -n "$LLAMA_BENCH" && -x "$LLAMA_BENCH" && -f "$MODEL" ]]; then
 fi
 
 echo ""
-echo "--- [mometal] warm bench (pure GPU baseline: --no-pld --mtp off --no-dflash --ane-models off ${EXTRA_ARGS}) ---"
+echo "--- [rawmetal] warm bench (pure GPU baseline: --no-pld --mtp off --no-dflash --ane-models off ${EXTRA_ARGS}) ---"
 # Warm page cache & shader cache once
 # shellcheck disable=SC2086
-"$MOMETAL_BIN" bench --model "$MODEL" --prompt-tokens 48 --max-tokens 16 --no-pld --mtp off --no-dflash --ane-models off $EXTRA_ARGS >/dev/null 2>&1 || true
+"$RAWMETAL_BIN" bench --model "$MODEL" --prompt-tokens 48 --max-tokens 16 --no-pld --mtp off --no-dflash --ane-models off $EXTRA_ARGS >/dev/null 2>&1 || true
 
 for P in $PROMPTS; do
     TG=128
     [[ "$P" -ge 2048 ]] && TG=64
     echo ""
-    echo "[mometal pp${P} tg${TG}]"
+    echo "[rawmetal pp${P} tg${TG}]"
     # shellcheck disable=SC2086
-    "$MOMETAL_BIN" bench --model "$MODEL" --prompt-tokens "$P" --max-tokens "$TG" --no-pld --mtp off --no-dflash --ane-models off $EXTRA_ARGS 2>&1 \
+    "$RAWMETAL_BIN" bench --model "$MODEL" --prompt-tokens "$P" --max-tokens "$TG" --no-pld --mtp off --no-dflash --ane-models off $EXTRA_ARGS 2>&1 \
         | grep -E "Model:|Load:|Prefill:|Decode:|Wired streaming arena|Streaming arena stats"
     sleep 1
 done
 
 echo ""
-echo "--- [mometal] greedy sanity check (17 * 23) ---"
+echo "--- [rawmetal] greedy sanity check (17 * 23) ---"
 # shellcheck disable=SC2086
-"$MOMETAL_BIN" run --model "$MODEL" --prompt "What is 17 * 23? Answer with just the number." --max-tokens 16 --temp 0 --no-pld --mtp off --no-dflash --ane-models off $EXTRA_ARGS 2>&1 | tail -n 5
+"$RAWMETAL_BIN" run --model "$MODEL" --prompt "What is 17 * 23? Answer with just the number." --max-tokens 16 --temp 0 --no-pld --mtp off --no-dflash --ane-models off $EXTRA_ARGS 2>&1 | tail -n 5

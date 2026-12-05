@@ -847,18 +847,18 @@ static_assert(sizeof(DFlashQ4CacheHeader) == kDFlashQ4CacheHeaderBytes,
               "DFlashQ4CacheHeader must be 256 bytes");
 
 std::string dflash_q4_cache_dir() {
-    const char* env_dir = std::getenv("MOMETAL_DFLASH_CACHE_DIR");
+    const char* env_dir = std::getenv("RAWMETAL_DFLASH_CACHE_DIR");
     if (env_dir && env_dir[0] != '\0') return std::string(env_dir);
     const char* home = std::getenv("HOME");
-    if (home && home[0] != '\0') return std::string(home) + "/.cache/mometal/dflash";
+    if (home && home[0] != '\0') return std::string(home) + "/.cache/rawmetal/dflash";
     const char* tmpdir = std::getenv("TMPDIR");
     if (tmpdir && tmpdir[0] != '\0') {
         std::string t(tmpdir);
         while (t.size() > 1 && t.back() == '/') t.pop_back();
-        return t + "/mometal-dflash";
+        return t + "/rawmetal-dflash";
     }
     const uid_t my_uid = ::geteuid();
-    std::string fallback = "/tmp/mometal-" + std::to_string(static_cast<unsigned long>(my_uid)) + "-dflash";
+    std::string fallback = "/tmp/rawmetal-" + std::to_string(static_cast<unsigned long>(my_uid)) + "-dflash";
     ::mkdir(fallback.c_str(), 0700);
     struct stat dst{};
     if (::lstat(fallback.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != my_uid) {
@@ -1703,7 +1703,7 @@ DFlashEngine::DFlashEngine(MetalContext& ctx, const std::string& dflash_dir) {
             q4_mode_label = "native-Q4 MAP_SHARED";
         } else {
             // BF16 / F16 / F32 checkpoint -> 256-byte aligned Q4_AFFINE_G64 arena (guaranteed sh==0 fast path!)
-            // Cached atomically to ~/.cache/mometal/dflash/<fp>.q4bin and MAP_SHARED zero-copy bound!
+            // Cached atomically to ~/.cache/rawmetal/dflash/<fp>.q4bin and MAP_SHARED zero-copy bound!
             struct Q4Job {
                 const RawTensorMeta* src;
                 DFlashQ4Weight* dst;

@@ -208,11 +208,11 @@ Gemma4Model::Gemma4Model(MetalContext& ctx,
     const double t0 = now_ms();
 
     // 1. Load Metal shader libraries (reuse flashnext GEMV/GEMM + flashnext_m4 MPP + dedicated gemma4 shaders)
-    ctx_.load_shader_file("flashnext", std::string(MOMETAL_SHADER_DIR) + "/flashnext.metal");
-    ctx_.load_shader_file("gemma4",    std::string(MOMETAL_SHADER_DIR) + "/gemma4.metal");
-    const char* no_m4 = std::getenv("MOMETAL_G4_NO_M4");
+    ctx_.load_shader_file("flashnext", std::string(RAWMETAL_SHADER_DIR) + "/flashnext.metal");
+    ctx_.load_shader_file("gemma4",    std::string(RAWMETAL_SHADER_DIR) + "/gemma4.metal");
+    const char* no_m4 = std::getenv("RAWMETAL_G4_NO_M4");
     if (!no_m4 || std::atoi(no_m4) == 0) {
-        m4_loaded_ = ctx_.load_library_metal4("fnx_m4", std::string(MOMETAL_SHADER_DIR) + "/flashnext_m4.metal",
+        m4_loaded_ = ctx_.load_library_metal4("fnx_m4", std::string(RAWMETAL_SHADER_DIR) + "/flashnext_m4.metal",
                                               /*allow_all_apple_gpus=*/true);
     }
 
@@ -777,8 +777,8 @@ void Gemma4Model::build_routers_and_rope() {
         p_full[j] = (fac >= 1e20f || fac == 0.0f) ? 0.0f : static_cast<float>(base_f / static_cast<double>(fac));
     }
 
-    // B. Compress F32 MoE routers -> BF16 (2x less BW & RAM, lossless RNE; opt-out via MOMETAL_G4_F32_ROUTER=1)
-    const char* keep_f32 = std::getenv("MOMETAL_G4_F32_ROUTER");
+    // B. Compress F32 MoE routers -> BF16 (2x less BW & RAM, lossless RNE; opt-out via RAWMETAL_G4_F32_ROUTER=1)
+    const char* keep_f32 = std::getenv("RAWMETAL_G4_F32_ROUTER");
     if (is_moe_ && !(keep_f32 && std::atoi(keep_f32) != 0)) {
         uint64_t total_b = 0;
         std::vector<int> r_layers;
@@ -1162,7 +1162,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         [enc dispatchThreadgroups:MTLSizeMake((tot_u16 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         static const int kMpp128 = []() {
-            const char* e = std::getenv("MOMETAL_G4_MPP_128");
+            const char* e = std::getenv("RAWMETAL_G4_MPP_128");
             return e ? std::atoi(e) : -1;
         }();
         const bool prefer_128 = (kMpp128 >= 0) ? (kMpp128 != 0) : ctx_.is_apple10_m5();
@@ -1218,7 +1218,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
     // 2SG (BN=32, 64 thr) for N<=4096 (4x faster than MPP!), 4SG (BN=64, 128 thr) for wide N>4096 (1.55x faster!).
     // For ntok > 64 (multi M-tiles), 1x flat dequant + SLC-swizzled fnx_mpp_64_64_4 avoids re-dequantizing W!
     static const bool use_sg_gemm = []() {
-        const char* e = std::getenv("MOMETAL_G4_FUSED_GEMM");
+        const char* e = std::getenv("RAWMETAL_G4_FUSED_GEMM");
         return !e || std::atoi(e) != 0;
     }();
     const bool can_sg_gemm = use_sg_gemm && (ntok >= 16) && (ntok <= 64) && ((w.cols & 31u) == 0u) &&
@@ -1313,7 +1313,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
         static const int kMpp128Gguf = []() {
-            const char* e = std::getenv("MOMETAL_G4_MPP_128");
+            const char* e = std::getenv("RAWMETAL_G4_MPP_128");
             return e ? std::atoi(e) : -1;
         }();
         const bool prefer_128 = (kMpp128Gguf >= 0) ? (kMpp128Gguf != 0) : ctx_.is_apple10_m5();
@@ -1493,7 +1493,7 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
                              bool head_last_only, int commit_n, StepStats* stats) {
     const double t0 = now_ms();
     static const bool kG4Prof = [] {
-        const char* e = std::getenv("MOMETAL_G4_PROFILE");
+        const char* e = std::getenv("RAWMETAL_G4_PROFILE");
         return e && std::atoi(e) != 0;
     }();
     static int prof_cnt = 0;
@@ -1908,7 +1908,7 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
             ctx_.commit_and_wait(cb, "g4_win");
         }
     } else {
-        // Fine-grained per-phase GPU profiler (MOMETAL_G4_PROFILE=1)
+        // Fine-grained per-phase GPU profiler (RAWMETAL_G4_PROFILE=1)
         double ms_qkv = 0, ms_prep = 0, ms_attn = 0, ms_ao = 0, ms_norm = 0;
         double ms_ffn_gu = 0, ms_ffn_dn = 0, ms_rt = 0, ms_moe_gu = 0, ms_moe_dn = 0, ms_head = 0;
         auto run_timed = [&](double& acc, auto&& fn) {
@@ -2231,7 +2231,7 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
     };
 
     static const bool kPfProf = [] {
-        const char* e = std::getenv("MOMETAL_G4_PF_PROFILE");
+        const char* e = std::getenv("RAWMETAL_G4_PF_PROFILE");
         return e && std::atoi(e) != 0;
     }();
     double ms_qkv = 0, ms_prep = 0, ms_attn = 0, ms_ao = 0, ms_norm = 0;
@@ -2467,7 +2467,7 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 const bool use_m4_mlx = is_mlx_moe && m4_loaded_ && (ntok >= 16) &&
                                         ((H & 31u) == 0u) && ((static_cast<uint32_t>(n_ff_exp_) & 31u) == 0u);
                 static const int kSgMoeEnv = []() {
-                    const char* e = std::getenv("MOMETAL_G4_SG_MOE");
+                    const char* e = std::getenv("RAWMETAL_G4_SG_MOE");
                     return e ? std::atoi(e) : -1;
                 }();
                 const bool allow_sg_moe = (kSgMoeEnv >= 0) ? (kSgMoeEnv != 0) : !ctx_.is_apple10_m5();
@@ -2677,7 +2677,7 @@ const float* Gemma4Model::forward(const int* tokens, int n_tokens, int* out_argm
         throw std::runtime_error("Gemma4: sequence length exceeds max_seq_len (" + std::to_string(max_seq_len_) + ")");
     }
     static const bool kNoPf = [] {
-        const char* e = std::getenv("MOMETAL_G4_NO_PF");
+        const char* e = std::getenv("RAWMETAL_G4_NO_PF");
         return e && std::atoi(e) != 0;
     }();
 

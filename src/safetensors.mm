@@ -1079,11 +1079,11 @@ inline uint64_t ollama_fnv1a(uint64_t h, const void* data, size_t n) {
     return h;
 }
 
-// -1 = disabled (--no-ollama-cache / MOMETAL_OLLAMA_CACHE=0),
+// -1 = disabled (--no-ollama-cache / RAWMETAL_OLLAMA_CACHE=0),
 //  0 = auto-read if cache exists, else 0-SSD RAM repack (default),
-// +1 = read or build persistent zero-copy mmap cache (--ollama-cache / MOMETAL_OLLAMA_CACHE=1)
+// +1 = read or build persistent zero-copy mmap cache (--ollama-cache / RAWMETAL_OLLAMA_CACHE=1)
 int ollama_cache_mode() {
-    const char* env = std::getenv("MOMETAL_OLLAMA_CACHE");
+    const char* env = std::getenv("RAWMETAL_OLLAMA_CACHE");
     if (!env || env[0] == '\0') return 0;
     if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return -1;
     if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) return 1;
@@ -1095,10 +1095,10 @@ std::string q4_cache_path_for(const std::string& display_name,
                               const std::vector<std::string>& skip_prefixes,
                               const std::vector<std::string>& include_prefixes) {
     std::string root;
-    if (const char* cd = std::getenv("MOMETAL_CACHE_DIR"); cd && cd[0] != '\0') {
+    if (const char* cd = std::getenv("RAWMETAL_CACHE_DIR"); cd && cd[0] != '\0') {
         root = std::string(cd) + "/ollama-q4";
     } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-        root = std::string(home) + "/.cache/mometal/ollama-q4";
+        root = std::string(home) + "/.cache/rawmetal/ollama-q4";
     } else {
         return "";
     }
@@ -1680,7 +1680,7 @@ void SafetensorsStore::load_ollama(id device_id, const std::string& model_spec,
         }
     }
 
-    // If --ollama-cache (MOMETAL_OLLAMA_CACHE=1) is enabled, repack directly into a page-aligned temp
+    // If --ollama-cache (RAWMETAL_OLLAMA_CACHE=1) is enabled, repack directly into a page-aligned temp
     // file (0 B extra RAM copy!), atomically rename it, and zero-copy MAP_SHARED it via Metal!
     const bool build_cache = (cache_mode > 0 && !cache_path.empty());
     std::string tmp_cache_path;
@@ -2298,7 +2298,7 @@ void SafetensorsStore::load_gguf(id device_id, const std::string& model_spec,
     }
     if (plan.empty()) return;
 
-    // 3. Allocate either disk-backed mmap temp cache (when --ollama-cache / MOMETAL_OLLAMA_CACHE=1) or in-RAM Metal arenas
+    // 3. Allocate either disk-backed mmap temp cache (when --ollama-cache / RAWMETAL_OLLAMA_CACHE=1) or in-RAM Metal arenas
     const bool build_cache = (cache_mode == 1 && !cache_path.empty());
     std::vector<id<MTLBuffer>> arenas;
     std::vector<uint8_t*> arena_ptrs;

@@ -552,18 +552,18 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
         }
     }
 
-    // Default-ON NEON BF16 -> Q8_0 mHC compression (~600 MB/token saved, -596 MB physical RSS; opt-out MOMETAL_FNX_HC_Q8=0)
+    // Default-ON NEON BF16 -> Q8_0 mHC compression (~600 MB/token saved, -596 MB physical RSS; opt-out RAWMETAL_FNX_HC_Q8=0)
     hc_q8_ = true;
-    if (const char* e = std::getenv("MOMETAL_FNX_HC_Q8"); e && std::atoi(e) == 0) {
+    if (const char* e = std::getenv("RAWMETAL_FNX_HC_Q8"); e && std::atoi(e) == 0) {
         hc_q8_ = false;
     }
 
     // 2. Load Metal shader library (cached in persistent MTLBinaryArchive) + optional Metal 4 MPP matmul2d
-    const std::string shader_path = std::string(MOMETAL_SHADER_DIR) + "/flashnext.metal";
+    const std::string shader_path = std::string(RAWMETAL_SHADER_DIR) + "/flashnext.metal";
     ctx_.load_shader_file("flashnext", shader_path);
-    const char* no_m4 = std::getenv("MOMETAL_FNX_NO_M4");
+    const char* no_m4 = std::getenv("RAWMETAL_FNX_NO_M4");
     if (!no_m4 || std::atoi(no_m4) == 0) {
-        m4_loaded_ = ctx_.load_library_metal4("fnx_m4", std::string(MOMETAL_SHADER_DIR) + "/flashnext_m4.metal",
+        m4_loaded_ = ctx_.load_library_metal4("fnx_m4", std::string(RAWMETAL_SHADER_DIR) + "/flashnext_m4.metal",
                                               /*allow_all_apple_gpus=*/true);
     }
 
@@ -583,7 +583,7 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
     // Resolve --expert-cache-gb (auto | 0 | N)
     double req_cache_gb = expert_cache_gb;
     if (req_cache_gb < 0.0) {
-        if (const char* ec = std::getenv("MOMETAL_EXPERT_CACHE_GB"); ec && ec[0] != '\0') {
+        if (const char* ec = std::getenv("RAWMETAL_EXPERT_CACHE_GB"); ec && ec[0] != '\0') {
             std::string s(ec);
             if (s != "auto") req_cache_gb = std::atof(s.c_str());
         }
@@ -604,13 +604,13 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
         streaming_ = !fits_resident;
     }
 
-    if (const char* g32 = std::getenv("MOMETAL_FNX_GDN_FP32"); g32 && std::atoi(g32) != 0) {
+    if (const char* g32 = std::getenv("RAWMETAL_FNX_GDN_FP32"); g32 && std::atoi(g32) != 0) {
         gdn_bf16_ = false;
     }
 
     // Start 24-thread parallel NVMe I/O pool (saturates Apple Silicon NVMe random-read QD for PLE & expert streaming)
     int io_threads = 24;
-    if (const char* e = std::getenv("MOMETAL_FNX_IO_THREADS"); e && *e) {
+    if (const char* e = std::getenv("RAWMETAL_FNX_IO_THREADS"); e && *e) {
         io_threads = std::clamp(std::atoi(e), 1, 64);
     }
     init_io_pool(io_threads);
@@ -911,15 +911,15 @@ void FlashNextModel::load_weights_resident(const GgufModelMeta& meta) {
     }
 
     // Zero-copy mmap chunks stay clean and demand-paged by default so cold startup takes <1s
-    // without forcing macOS to synchronously wire all 44 GiB on load (opt-in: MOMETAL_FNX_WIRE_ALL=1).
+    // without forcing macOS to synchronously wire all 44 GiB on load (opt-in: RAWMETAL_FNX_WIRE_ALL=1).
     const bool wire_all = [] {
-        const char* e = std::getenv("MOMETAL_FNX_WIRE_ALL");
+        const char* e = std::getenv("RAWMETAL_FNX_WIRE_ALL");
         return e && std::atoi(e) != 0;
     }();
     if (wire_all) {
         if (@available(macOS 15.0, *)) {
             MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
-            rdesc.label = @"mometal.flashnext";
+            rdesc.label = @"rawmetal.flashnext";
             rdesc.initialCapacity = static_cast<NSUInteger>(mmap_chunks_.size() + 8);
             NSError* rerr = nil;
             id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rdesc error:&rerr];
@@ -1290,7 +1290,7 @@ void FlashNextModel::load_weights_streaming(const GgufModelMeta& meta, double ca
                  100.0 * double(tot_slots) / double(n_layers_ * n_expert_), n_layers_ * n_expert_);
 
     // 4. Pre-warm hottest (layer, expert) pairs from Strata expert-profile.bin (STRP v1) in sorted offset order!
-    const char* no_prof = std::getenv("MOMETAL_FNX_NO_PROFILE_WARM");
+    const char* no_prof = std::getenv("RAWMETAL_FNX_NO_PROFILE_WARM");
     if (!no_prof || std::atoi(no_prof) == 0) {
         (void)warm_profile_experts(model_spec);
     }
@@ -1299,7 +1299,7 @@ void FlashNextModel::load_weights_streaming(const GgufModelMeta& meta, double ca
 size_t FlashNextModel::warm_profile_experts(const std::string& model_spec) {
     namespace fs = std::filesystem;
     std::vector<std::string> cands;
-    if (const char* envp = std::getenv("MOMETAL_FNX_EXPERT_PROFILE"); envp && *envp) {
+    if (const char* envp = std::getenv("RAWMETAL_FNX_EXPERT_PROFILE"); envp && *envp) {
         cands.emplace_back(envp);
     }
     std::error_code ec;
@@ -1311,7 +1311,7 @@ size_t FlashNextModel::warm_profile_experts(const std::string& model_spec) {
         cands.push_back((mp.parent_path().parent_path() / "expert-profile.bin").string());
     }
     if (const char* home = std::getenv("HOME"); home && *home) {
-        cands.push_back((fs::path(home) / ".cache" / "mometal" / "expert-profile.bin").string());
+        cands.push_back((fs::path(home) / ".cache" / "rawmetal" / "expert-profile.bin").string());
     }
 
     std::string chosen;
@@ -1565,7 +1565,7 @@ void FlashNextModel::init_ple_reader(const GgufModelMeta& meta) {
 
     // 4-way set-associative raw row cache (default 1M entries / ~194 MB on full models; 131K / 24 MB on tiny synthetic tests)
     size_t n_sets = (n_layers_ > 8) ? 262144u : 32768u;
-    if (const char* mb_env = std::getenv("MOMETAL_FNX_PLE_CACHE_MB"); mb_env && *mb_env) {
+    if (const char* mb_env = std::getenv("RAWMETAL_FNX_PLE_CACHE_MB"); mb_env && *mb_env) {
         const size_t mb = static_cast<size_t>(std::max(1, std::atoi(mb_env)));
         size_t want = (mb * 1024u * 1024u) / sizeof(PleCacheSet);
         n_sets = 1024u;
@@ -2578,7 +2578,7 @@ std::string df2_resolve_pack_path(const std::string& req, const std::string& mod
         if (fs::is_directory(req, ec)) return df2_find_pack_in_dir(req);
         return "";
     }
-    // Auto-discover DF2P pack beside model or inside ~/.cache/mometal/dflash2
+    // Auto-discover DF2P pack beside model or inside ~/.cache/rawmetal/dflash2
     std::vector<std::string> dirs;
     std::error_code ec;
     fs::path mp(model_spec);
@@ -2589,7 +2589,7 @@ std::string df2_resolve_pack_path(const std::string& req, const std::string& mod
         dirs.push_back((mp.parent_path().parent_path() / "dflash2").string());
     }
     if (const char* home = std::getenv("HOME"); home && *home) {
-        dirs.push_back((fs::path(home) / ".cache" / "mometal" / "dflash2").string());
+        dirs.push_back((fs::path(home) / ".cache" / "rawmetal" / "dflash2").string());
     }
     for (const auto& d : dirs) {
         std::string found = df2_find_pack_in_dir(d);
@@ -2601,7 +2601,7 @@ std::string df2_resolve_pack_path(const std::string& req, const std::string& mod
 std::string df2_find_draft_vocab(const std::string& pack_path, const std::string& model_spec) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (const char* env = std::getenv("MOMETAL_FNX_DRAFT_VOCAB")) {
+    if (const char* env = std::getenv("RAWMETAL_FNX_DRAFT_VOCAB")) {
         if (std::string(env) == "full" || std::string(env) == "off") return "";
         if (fs::is_regular_file(env, ec)) return env;
     }
@@ -2619,8 +2619,8 @@ std::string df2_find_draft_vocab(const std::string& pack_path, const std::string
     cands.push_back(mp.parent_path().parent_path() / "draft_vocab_cyrillic.bin");
     cands.push_back(mp.parent_path().parent_path() / "draft_vocab.bin");
     if (const char* home = std::getenv("HOME"); home && *home) {
-        cands.push_back(fs::path(home) / ".cache" / "mometal" / "dflash2" / "draft_vocab_cyrillic.bin");
-        cands.push_back(fs::path(home) / ".cache" / "mometal" / "dflash2" / "draft_vocab.bin");
+        cands.push_back(fs::path(home) / ".cache" / "rawmetal" / "dflash2" / "draft_vocab_cyrillic.bin");
+        cands.push_back(fs::path(home) / ".cache" / "rawmetal" / "dflash2" / "draft_vocab.bin");
     }
     for (const auto& c : cands) {
         if (!c.empty() && fs::is_regular_file(c, ec)) return c.string();
@@ -2671,20 +2671,20 @@ void FlashNextModel::init_dflash2(const std::string& dflash_path, const std::str
     if (pack_path.empty()) return;
 
     // Adaptive tok/ms + BTV tree drafting up to DF2_DRAFTS (7) by default;
-    // explicit MOMETAL_FNX_DF2_CONF / MOMETAL_FNX_DF2_SPEC / MOMETAL_FNX_NO_TREE overrides are honored!
+    // explicit RAWMETAL_FNX_DF2_CONF / RAWMETAL_FNX_DF2_SPEC / RAWMETAL_FNX_NO_TREE overrides are honored!
     const bool is_tuned_pack = (pack_path.find("strata1") != std::string::npos);
     df2_conf_ = is_tuned_pack ? 0.70f : 0.50f;
     df2_conf_override_ = false;
     df2_spec_len_ = DF2_DRAFTS;
-    if (const char* e = std::getenv("MOMETAL_FNX_NO_TREE"); e && std::atoi(e) != 0) {
+    if (const char* e = std::getenv("RAWMETAL_FNX_NO_TREE"); e && std::atoi(e) != 0) {
         tree_enabled_ = false;
     }
-    if (const char* e = std::getenv("MOMETAL_FNX_DF2_CONF")) {
+    if (const char* e = std::getenv("RAWMETAL_FNX_DF2_CONF")) {
         df2_conf_ = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 0.99f);
         df2_conf_override_ = true;
-        if (!std::getenv("MOMETAL_FNX_DF2_SPEC")) df2_spec_len_ = is_tuned_pack ? 4 : 3;
+        if (!std::getenv("RAWMETAL_FNX_DF2_SPEC")) df2_spec_len_ = is_tuned_pack ? 4 : 3;
     }
-    if (const char* e = std::getenv("MOMETAL_FNX_DF2_SPEC")) {
+    if (const char* e = std::getenv("RAWMETAL_FNX_DF2_SPEC")) {
         df2_spec_len_ = std::clamp(std::atoi(e), 1, DF2_DRAFTS);
     }
 
@@ -2766,7 +2766,7 @@ void FlashNextModel::init_dflash2(const std::string& dflash_path, const std::str
     }
 
     // Compile DFlash2 Metal shader library
-    ctx_.load_shader_file("fnx_df2", std::string(MOMETAL_SHADER_DIR) + "/flashnext_dflash2.metal");
+    ctx_.load_shader_file("fnx_df2", std::string(RAWMETAL_SHADER_DIR) + "/flashnext_dflash2.metal");
 
     // Layout repacked matrices (Q4_0 fragment-order for MMA or Q8_0 separated) and misc tensors
     auto is_codebook = [](const std::string& n) { return n.find("codebook") != std::string::npos; };
@@ -3480,7 +3480,7 @@ static std::string find_mtp_sidecar_gguf(const std::string& req_path, const std:
         }
         return "";
     }
-    if (const char* env = std::getenv("MOMETAL_FNX_MTP"); env && *env) {
+    if (const char* env = std::getenv("RAWMETAL_FNX_MTP"); env && *env) {
         std::string s(env);
         if (s == "off" || s == "none") return "";
         if (fs::is_regular_file(s)) return s;
@@ -3515,7 +3515,7 @@ static std::string find_mtp_sidecar_gguf(const std::string& req_path, const std:
 void FlashNextModel::init_mtp(const GgufModelMeta& meta, const std::string& mtp_path,
                               const std::string& model_spec, int req_depth) {
     if (mtp_path == "off" || mtp_path == "none") return;
-    if (const char* e = std::getenv("MOMETAL_FNX_MTP"); e && (std::string(e) == "off" || std::string(e) == "none")) {
+    if (const char* e = std::getenv("RAWMETAL_FNX_MTP"); e && (std::string(e) == "off" || std::string(e) == "none")) {
         return;
     }
 
@@ -3730,9 +3730,9 @@ void FlashNextModel::init_mtp(const GgufModelMeta& meta, const std::string& mtp_
     m->buf_prob_out   = ctx_.alloc_shared(16u * 4u);
     m->qsa_tail_snap  = ctx_.alloc_shared(4u * 128u * 4u);
 
-    // Optional GPU-repacked Q4_0 shadow lm_head for MTP drafting (opt-in MOMETAL_FNX_MTP_Q4_HEAD=1; saves 286 MB RAM when off)
+    // Optional GPU-repacked Q4_0 shadow lm_head for MTP drafting (opt-in RAWMETAL_FNX_MTP_Q4_HEAD=1; saves 286 MB RAM when off)
     const bool want_q4_head = [] {
-        const char* e = std::getenv("MOMETAL_FNX_MTP_Q4_HEAD");
+        const char* e = std::getenv("RAWMETAL_FNX_MTP_Q4_HEAD");
         return e && std::atoi(e) != 0;
     }();
     if (want_q4_head && m->lm_head_override.buf == nil &&
@@ -3768,12 +3768,12 @@ void FlashNextModel::init_mtp(const GgufModelMeta& meta, const std::string& mtp_
     }
 
     m->depth = (req_depth > 0) ? std::clamp(req_depth, 1, MAX_WIN - 1) : ((n_embd_ <= 2048) ? 2 : 5);
-    if (const char* e = std::getenv("MOMETAL_FNX_MTP_DEPTH"); e && std::atoi(e) > 0) {
+    if (const char* e = std::getenv("RAWMETAL_FNX_MTP_DEPTH"); e && std::atoi(e) > 0) {
         m->depth = std::clamp(std::atoi(e), 1, MAX_WIN - 1);
     }
     m->conf = 0.0f;
     m->conf_override = false;
-    if (const char* e = std::getenv("MOMETAL_FNX_MTP_CONF"); e && *e) {
+    if (const char* e = std::getenv("RAWMETAL_FNX_MTP_CONF"); e && *e) {
         m->conf = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 0.99f);
         m->conf_override = true;
     }
@@ -4261,10 +4261,10 @@ void FlashNextModel::mtp_draft(int anchor_tok, int cap, int* out_toks, float* ou
 // =================================================================================================
 void FlashNextModel::init_ane(const std::string& ane_models_dir, const std::string& model_spec) {
     if (ane_models_dir == "off" || ane_models_dir == "none") return;
-    if (const char* e = std::getenv("MOMETAL_FNX_NO_ANE"); e && std::atoi(e) != 0) return;
+    if (const char* e = std::getenv("RAWMETAL_FNX_NO_ANE"); e && std::atoi(e) != 0) return;
 
     const bool force_ane = [] {
-        const char* e = std::getenv("MOMETAL_FNX_ANE");
+        const char* e = std::getenv("RAWMETAL_FNX_ANE");
         return e && std::atoi(e) != 0;
     }();
     const bool is_auto = (ane_models_dir.empty() || ane_models_dir == "auto");
@@ -4272,7 +4272,7 @@ void FlashNextModel::init_ane(const std::string& ane_models_dir, const std::stri
         // Empirical chip-aware policy: on 32+ core Max/Ultra (h13-h15), Flash-Next's tiny 2560->640 shexp
         // takes only ~41 ms on GPU MPP, which is smaller than 96 CB-handoff gaps (~127 ms) + MoE fabric contention.
         // Auto-enable on <=16 GPU core chips where GPU shexp exceeds handoff cost; explicit --ane-models <dir>
-        // or MOMETAL_FNX_ANE=1 always enables ANE co-execution on any Apple Silicon chip.
+        // or RAWMETAL_FNX_ANE=1 always enables ANE co-execution on any Apple Silicon chip.
         const AneChipProfile prof = AneMlpEngine::detect_chip_profile(ctx_);
         if (prof.gpu_cores > 16) return;
     }
@@ -4428,7 +4428,7 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
     }
     const double t0 = now_ms();
     static const bool kFnxProfile = [] {
-        const char* e = std::getenv("MOMETAL_FNX_PROFILE");
+        const char* e = std::getenv("RAWMETAL_FNX_PROFILE");
         return e && std::atoi(e) != 0;
     }();
     double t_emb_ple = 0.0, t_fold = 0.0, t_mhc = 0.0, t_gdn_gemv = 0.0, t_gdn_rec = 0.0;
@@ -5190,7 +5190,7 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
     alloc_prefill_scratch(std::max(ntok, next_ple_ntok));
     const double t0 = now_ms();
     static const bool kFnxProfile = [] {
-        const char* e = std::getenv("MOMETAL_FNX_PROFILE");
+        const char* e = std::getenv("RAWMETAL_FNX_PROFILE");
         return e && std::atoi(e) != 0;
     }();
     double t_emb = 0.0, t_mhc = 0.0, t_gdn = 0.0, t_qsa = 0.0, t_sh = 0.0, t_moe_gu = 0.0, t_moe_dn = 0.0;
@@ -5289,7 +5289,7 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
         // Bounded 8-deep CB ring for GPU<->ANE overlap (matches qwen38.mm: never exceeds Metal's 64-CB limit,
         // and places encodeSignalEvent at CB end / encodeWaitForEvent at CB start for zero intra-CB stall!)
         static const bool kAneProf = [] {
-            const char* e = std::getenv("MOMETAL_FNX_ANE_PROF");
+            const char* e = std::getenv("RAWMETAL_FNX_ANE_PROF");
             return e && std::atoi(e) != 0;
         }();
         double ane_gpu_pre_ms = 0.0, ane_gpu_moe_ms = 0.0, ane_wall_gap_ms = 0.0;
@@ -5568,11 +5568,11 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
             ma.topk      = static_cast<uint32_t>(topk_);
             ma.n_expert  = static_cast<uint32_t>(n_expert_);
             static const bool kDisableM4Moe = [] {
-                const char* e = std::getenv("MOMETAL_FNX_M4_MOE");
+                const char* e = std::getenv("RAWMETAL_FNX_M4_MOE");
                 return e && std::atoi(e) == 0;
             }();
             static const bool kUseM4Gu = [] {
-                const char* e = std::getenv("MOMETAL_FNX_M4_GU");
+                const char* e = std::getenv("RAWMETAL_FNX_M4_GU");
                 return !e || std::atoi(e) != 0;
             }();
             const bool use_m4_gu = m4_loaded_ && !kDisableM4Moe && kUseM4Gu &&
@@ -5954,7 +5954,7 @@ const float* FlashNextModel::forward(const int* tokens, int n_tokens, int* out_a
         mtp_->pend_n = 0;
     }
     static const bool kDisablePf = [] {
-        const char* e = std::getenv("MOMETAL_FNX_NO_PF");
+        const char* e = std::getenv("RAWMETAL_FNX_NO_PF");
         return e && std::atoi(e) != 0;
     }();
     int max_pf_chunk = kDisablePf ? MAX_WIN : MAX_PF;
@@ -6028,7 +6028,7 @@ void FlashNextModel::plan_spec_window(int anchor_token, int cap, int* out_toks, 
     if (cap <= 0) return;
 
     const bool allow_tree = tree_enabled_ && (pos_ >= 1);
-    const char* force_env = std::getenv("MOMETAL_FNX_TREE_FORCE");
+    const char* force_env = std::getenv("RAWMETAL_FNX_TREE_FORCE");
     const bool force_tree = (force_env != nullptr && std::atoi(force_env) != 0 && allow_tree);
 
     // 1. Zero-cost SuffixCache (Prompt-Lookup) check (linear or 2-branch tree when runner-up is competitive!)
@@ -6123,7 +6123,7 @@ void FlashNextModel::plan_spec_window(int anchor_token, int cap, int* out_toks, 
         }
     }
 
-    // Legacy explicit MOMETAL_FNX_DF2_CONF cutoff override
+    // Legacy explicit RAWMETAL_FNX_DF2_CONF cutoff override
     if (df2_conf_override_) {
         double prod = 1.0;
         int T = 1;

@@ -1,8 +1,8 @@
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-#include "mometal_math.h"
-#include "mometal_abi.h"
+#include "rawmetal_math.h"
+#include "rawmetal_abi.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 

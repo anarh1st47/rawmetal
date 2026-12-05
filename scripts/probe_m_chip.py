@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-30-second M1-M5 hardware & OS compatibility probe for mometal single-copy ANE-Share.
+30-second M1-M5 hardware & OS compatibility probe for rawmetal single-copy ANE-Share.
 
 Checks on the local Apple Silicon Mac:
   1. SoC, macOS version, Metal GPU family, and ANE architecture (h13g M1 .. h17g M5)
-  2. Metal 3.0 compilation of all 5 mometal shaders (common, qwen38, dflash, inkling2, vision)
+  2. Metal 3.0 compilation of all 5 rawmetal shaders (common, qwen38, dflash, inkling2, vision)
   3. /Library/Caches/com.apple.aned readability & MAP_SHARED mmap permissions
   4. (If coremltools is installed) Compiles & executes universal `lut4` (M1-M5) and
      native `hf4` (M4/M5+) 4-bit linears on ANE, reports NeuralEngine placement,
@@ -58,7 +58,7 @@ def detect_ane_info():
 
 
 def check_metal_shaders():
-    tmp = tempfile.mkdtemp(prefix="mometal_metal_probe_")
+    tmp = tempfile.mkdtemp(prefix="rawmetal_metal_probe_")
     src = r'''
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -286,7 +286,7 @@ def check_ane_4bit_share():
     idx_u4 = (q.astype(np.int16) & 0xF).astype(types.np_uint4_dtype)
     LUT_I4 = np.array([0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1], dtype=np.float16).reshape(1, 1, 16, 1)
 
-    # Standard 16-entry NormalFloat4 (NF4) non-uniform LUT (matches mometal --format nf4)
+    # Standard 16-entry NormalFloat4 (NF4) non-uniform LUT (matches rawmetal --format nf4)
     NF4_VALS = np.array(
         [-1.0, -0.6961928, -0.52507305, -0.3949175, -0.28444138, -0.18477343, -0.09105004, 0.0,
          0.0795803, 0.1609302, 0.2461123, 0.33791524, 0.44070983, 0.562617, 0.72295684, 1.0],
@@ -306,7 +306,7 @@ def check_ane_4bit_share():
             scale=np.float16(1.0 / 127.0), zero_point=np.int8(0),
         )
 
-    tmp = tempfile.mkdtemp(prefix="mometal_ane_probe_")
+    tmp = tempfile.mkdtemp(prefix="rawmetal_ane_probe_")
     compiled_mlcs = []
     aned_readable = os.access("/Library/Caches/com.apple.aned", os.R_OK | os.X_OK)
     any_universal_passed = False
@@ -461,7 +461,7 @@ def main():
     print(f"  ANE:  arch={ane['arch']} | numANEs={ane['num_anes']} | cores={ane['cores']}")
     m_gen = re.match(r"^h(\d+)", ane["arch"])
     rec = "hf4" if (m_gen and int(m_gen.group(1)) >= 16) else "nf4"
-    print(f"  Recommended mometal single-copy format: --format {rec}")
+    print(f"  Recommended rawmetal single-copy format: --format {rec}")
 
     print("\n=== 2. Metal 3.0 Shader Compilation ===")
     shaders_ok = check_metal_shaders()

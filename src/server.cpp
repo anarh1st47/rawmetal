@@ -2589,7 +2589,7 @@ void handle_connection(ServerState& st, int fd) {
         Json::Object m;
         m["id"] = st.model_id;
         m["object"] = "model";
-        m["owned_by"] = "mometal";
+        m["owned_by"] = "rawmetal";
         Json::Array data;
         data.push_back(Json(std::move(m)));
         Json::Object resp;
@@ -3429,7 +3429,7 @@ void handle_connection(ServerState& st, int fd) {
                                 if (anth_open == AnthBlock::THINKING) {
                                     Json::Object sd;
                                     sd["type"] = "signature_delta";
-                                    sd["signature"] = "mometal";
+                                    sd["signature"] = "rawmetal";
                                     Json::Object ev;
                                     ev["type"] = "content_block_delta";
                                     ev["index"] = anth_block_idx;
@@ -4144,7 +4144,7 @@ void handle_connection(ServerState& st, int fd) {
                     if (anth_open_out == AnthBlock::THINKING) {
                         Json::Object sd;
                         sd["type"] = "signature_delta";
-                        sd["signature"] = "mometal";
+                        sd["signature"] = "rawmetal";
                         Json::Object ev;
                         ev["type"] = "content_block_delta";
                         ev["index"] = anth_block_idx_out;
@@ -4195,7 +4195,7 @@ void handle_connection(ServerState& st, int fd) {
                     Json::Object tb;
                     tb["type"] = "thinking";
                     tb["thinking"] = blk.text;
-                    tb["signature"] = "mometal";
+                    tb["signature"] = "rawmetal";
                     content_blocks.push_back(Json(std::move(tb)));
                 } else if (blk.kind == AnthOutBlock::Kind::TEXT) {
                     if (blk.text.empty()) continue;
@@ -4348,7 +4348,7 @@ void handle_connection(ServerState& st, int fd) {
                 st.disk_cache.save(st.model, st.state_tokens, st.state_image_hashes,
                                    /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
             } catch (const std::exception& ex) {
-                std::fprintf(stderr, "[mometal] disk cache save failed: %s\n", ex.what());
+                std::fprintf(stderr, "[rawmetal] disk cache save failed: %s\n", ex.what());
             } catch (...) {}
         }
     }
@@ -4397,11 +4397,11 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
         model.forward_greedy(100);
         model.reset();
         double w_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
-        std::fprintf(stderr, "[mometal] GPU warmup complete in %.1f ms\n", w_ms);
+        std::fprintf(stderr, "[rawmetal] GPU warmup complete in %.1f ms\n", w_ms);
     }
 
     std::string model_id = cfg.model_id.empty() ? model.info().model_dir : cfg.model_id;
-    std::fprintf(stderr, "[mometal] Serving %s (%s) on http://%s:%d\n",
+    std::fprintf(stderr, "[rawmetal] Serving %s (%s) on http://%s:%d\n",
                  model_id.c_str(), model.info().arch.c_str(), cfg.host.c_str(), cfg.port);
 
     struct WorkerGate {
@@ -4412,7 +4412,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     auto worker_gate = std::make_shared<WorkerGate>();
     auto st = std::make_shared<ServerState>(model, tok, cfg, model_id);
     if (st->disk_cache.enabled()) {
-        std::fprintf(stderr, "[mometal] Disk prefix cache enabled: %s (min %d tokens)\n",
+        std::fprintf(stderr, "[rawmetal] Disk prefix cache enabled: %s (min %d tokens)\n",
                      cfg.cache_dir.c_str(), cfg.min_disk_cache_tokens);
     }
 
@@ -4488,9 +4488,9 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
                                 try {
                                     st->model.keep_warm();
                                 } catch (const std::exception& ex) {
-                                    std::fprintf(stderr, "[mometal] keep_warm failed: %s\n", ex.what());
+                                    std::fprintf(stderr, "[rawmetal] keep_warm failed: %s\n", ex.what());
                                 } catch (...) {
-                                    std::fprintf(stderr, "[mometal] keep_warm failed with unknown error\n");
+                                    std::fprintf(stderr, "[rawmetal] keep_warm failed with unknown error\n");
                                 }
                             }
                         }
@@ -4559,9 +4559,9 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
                 try {
                     handle_connection(*st, fd);
                 } catch (const std::exception& ex) {
-                    std::fprintf(stderr, "[mometal] Unhandled connection exception: %s\n", ex.what());
+                    std::fprintf(stderr, "[rawmetal] Unhandled connection exception: %s\n", ex.what());
                 } catch (...) {
-                    std::fprintf(stderr, "[mometal] Unhandled unknown connection exception\n");
+                    std::fprintf(stderr, "[rawmetal] Unhandled unknown connection exception\n");
                 }
             }).detach();
         } catch (...) {
@@ -4583,7 +4583,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     kw_ctrl->cv.notify_all();
     if (keep_warm_thread.joinable()) keep_warm_thread.join();
     int pending = st->active_conns.load(std::memory_order_acquire);
-    std::fprintf(stderr, "\n[mometal] Shutting down gracefully (%d active connection(s))...\n", pending);
+    std::fprintf(stderr, "\n[rawmetal] Shutting down gracefully (%d active connection(s))...\n", pending);
     {
         std::unique_lock<std::mutex> lk(worker_gate->mtx);
         worker_gate->cv.wait(lk, [&]() { return worker_gate->live_threads == 0; });
@@ -4591,7 +4591,7 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     st.reset();
     model.wait_pending_save();
     shutdown_guard.completed = true;
-    std::fprintf(stderr, "[mometal] Shutdown complete.\n");
+    std::fprintf(stderr, "[rawmetal] Shutdown complete.\n");
 }
 
 void serve_single_http_connection(Model& model, const Tokenizer& tok, const ServerConfig& cfg, int client_fd) {
@@ -4600,7 +4600,7 @@ void serve_single_http_connection(Model& model, const Tokenizer& tok, const Serv
     int nosig = 1;
     setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
-    std::string model_id = cfg.model_id.empty() ? "mometal" : cfg.model_id;
+    std::string model_id = cfg.model_id.empty() ? "rawmetal" : cfg.model_id;
     ServerState st(model, tok, cfg, model_id);
     st.active_conns.fetch_add(1, std::memory_order_acq_rel);
     handle_connection(st, client_fd);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Quality & Reliability Verification Suite for mometal (Single-Copy ANE-Share + KV8).
+Quality & Reliability Verification Suite for rawmetal (Single-Copy ANE-Share + KV8).
 Covers:
   1. WikiText-2 Perplexity, Full-Vocab KL Divergence, Top-1 & Top-5 Agreement
      (Exact g64 FP16-KV vs Single-Copy ANE-Share FP16-KV vs Single-Copy ANE-Share KV8)
@@ -27,11 +27,11 @@ from datasets import load_dataset
 from transformers import AutoTokenizer
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL = os.environ.get("MOMETAL_MODEL", "")
-BIN = os.environ.get("MOMETAL_BIN", os.path.join(REPO_DIR, "build", "mometal"))
-OUT_DIR = os.environ.get("MOMETAL_OUT_DIR", os.path.join(REPO_DIR, "benchmarks", "out"))
+MODEL = os.environ.get("RAWMETAL_MODEL", "")
+BIN = os.environ.get("RAWMETAL_BIN", os.path.join(REPO_DIR, "build", "rawmetal"))
+OUT_DIR = os.environ.get("RAWMETAL_OUT_DIR", os.path.join(REPO_DIR, "benchmarks", "out"))
 os.makedirs(OUT_DIR, exist_ok=True)
-PORT = int(os.environ.get("MOMETAL_PORT", "8098"))
+PORT = int(os.environ.get("RAWMETAL_PORT", "8098"))
 URL = f"http://127.0.0.1:{PORT}"
 ALLOW_GPU_FALLBACK = False
 GIB = float(1024 ** 3)
@@ -39,7 +39,7 @@ GIB = float(1024 ** 3)
 
 def require_model():
     if not MODEL:
-        raise SystemExit("Error: pass --model <dir> or set MOMETAL_MODEL=<dir>.")
+        raise SystemExit("Error: pass --model <dir> or set RAWMETAL_MODEL=<dir>.")
     return MODEL
 
 
@@ -290,7 +290,7 @@ def _run_verify_full_logits(tokens, extra_args, label, require_ane_share=False):
         assert_ane_share_active(out, label, require_ane_share=True)
     json_lines = [l for l in out.splitlines() if l.strip().startswith("{")]
     if not json_lines:
-        raise RuntimeError(f"[{label}] No JSON output from mometal verify")
+        raise RuntimeError(f"[{label}] No JSON output from rawmetal verify")
     d = json.loads(json_lines[-1])
     top = d["top"]
     # Dense array indexed by token ID over the full vocabulary
@@ -857,9 +857,9 @@ VALID_STEPS = {"ppl", "kv3x", "cold3x", "longctx", "humaneval"}
 
 def main():
     global MODEL, BIN, PORT, URL, OUT_DIR, ALLOW_GPU_FALLBACK
-    ap = argparse.ArgumentParser(description="mometal quality & long-context verification suite.")
-    ap.add_argument("--model", default=MODEL, help="Path to local model directory (or set MOMETAL_MODEL)")
-    ap.add_argument("--binary", default=BIN, help="Path to mometal binary")
+    ap = argparse.ArgumentParser(description="rawmetal quality & long-context verification suite.")
+    ap.add_argument("--model", default=MODEL, help="Path to local model directory (or set RAWMETAL_MODEL)")
+    ap.add_argument("--binary", default=BIN, help="Path to rawmetal binary")
     ap.add_argument("--port", type=int, default=PORT, help="Local HTTP server port")
     ap.add_argument("--out-dir", default=OUT_DIR, help="Output directory for logs and JSON results")
     ap.add_argument("--allow-gpu-fallback", action="store_true", help="Do not fail if --ane-share falls back to GPU-only")
