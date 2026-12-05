@@ -19,7 +19,8 @@ Initial public beta release of **RawMetal** (Apache-2.0, forked from `tinjakr/mo
 - **Qwen 3.5 / 3.6 / 3.8 MoE, GGUF, Ollama & Apple10 (`M5 Max`) Acceleration:**
   - Native GGUF & zero-copy Ollama NVFP4 / Ollama GGUF loaders + NEON repack and optional persistent mmap Q4 cache (`--ollama-cache`).
   - 2-pass `50.6 TFLOPS` Metal 4 NAX `128×64` kernels for `Apple10` (`M5 Max`) and `h17g` Apple Neural Engine pack-tag support (`+35.4%` prefill over LM Studio MLX-NAX on `Qwen3.8-27B`).
-- **Developer UX & Packaging:**
+- **Developer UX, Agentic APIs & Packaging:**
+  - Full OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`, Claude Code compatible) agentic tool calling & streaming reasoning across all architectures — including native Gemma 4 `<|tool>` / `<|tool_call>` / `<|tool_response>` + `<|channel>thought` and Qwen 4 `<|im_start|>tool` protocols with live multi-turn KV prefix cache hits.
   - `rawmetal models` local scanner for Ollama, LM Studio, HuggingFace Hub, and `.gguf` directories with hardware RAM-fit diagnostics.
   - `rawmetal --version` / `-V` and actionable diagnostics for unsupported architectures.
   - Relocatable macOS arm64 release packaging (`scripts/package_release.sh`), Homebrew formula (`Formula/rawmetal.rb`), reproducible head-to-head benchmark script (`benchmarks/repro_h2h.sh`), and GitHub Actions CI/Release workflows.

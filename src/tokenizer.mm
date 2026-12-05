@@ -2714,6 +2714,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         if (!tpl.empty()) {
             qwen_has_reasoning_effort_ = (tpl.find("Reasoning effort is set to") != std::string::npos);
             qwen_preserve_thinking_ = (tpl.find("preserve_thinking") != std::string::npos);
+            qwen4_tool_role_ = (tpl.find("<|im_start|>tool") != std::string::npos);
         }
     }
 
@@ -4111,6 +4112,293 @@ static size_t compute_qwen_last_query_index(const std::vector<ChatMessage>& mess
     return last_query_index;
 }
 
+// Official Gemma 4 native tool-declaration, tool-call, and tool-response formatting helpers.
+// Emits Gemma 4 control tokens (<|tool>, <tool|>, <|tool_call>, <tool_call|>, <|tool_response>,
+// <tool_response|>, <|"|>) through `emit_added` so they always map to single special token IDs.
+static std::string gemma4_upper_ascii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    }
+    return s;
+}
+
+static std::string gemma4_trim_ws(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+template <typename EmitOrd, typename EmitAdded>
+static void gemma4_emit_quoted(const std::string& s, const EmitOrd& emit_ord, const EmitAdded& emit_added) {
+    emit_added("<|\"|>");
+    emit_ord(s);
+    emit_added("<|\"|>");
+}
+
+template <typename EmitOrd, typename EmitAdded>
+static void gemma4_emit_arg(const Json& val, bool escape_keys, const EmitOrd& emit_ord, const EmitAdded& emit_added) {
+    if (val.is_string()) {
+        gemma4_emit_quoted(val.as_string(), emit_ord, emit_added);
+    } else if (val.is_bool()) {
+        emit_ord(val.as_bool() ? "true" : "false");
+    } else if (val.is_null()) {
+        emit_ord("null");
+    } else if (val.is_object()) {
+        emit_ord("{");
+        std::vector<std::string> keys;
+        keys.reserve(val.as_object().size());
+        for (const auto& [k, _] : val.as_object()) keys.push_back(k);
+        std::sort(keys.begin(), keys.end());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i > 0) emit_ord(",");
+            if (escape_keys) gemma4_emit_quoted(keys[i], emit_ord, emit_added);
+            else emit_ord(keys[i]);
+            emit_ord(":");
+            gemma4_emit_arg(val.as_object().at(keys[i]), escape_keys, emit_ord, emit_added);
+        }
+        emit_ord("}");
+    } else if (val.is_array()) {
+        emit_ord("[");
+        const auto& arr = val.as_array();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) emit_ord(",");
+            gemma4_emit_arg(arr[i], escape_keys, emit_ord, emit_added);
+        }
+        emit_ord("]");
+    } else {
+        emit_ord(val.dump());
+    }
+}
+
+template <typename EmitOrd, typename EmitAdded>
+static void gemma4_emit_type_val(const Json& tv, const EmitOrd& emit_ord, const EmitAdded& emit_added) {
+    if (tv.is_string()) {
+        gemma4_emit_quoted(gemma4_upper_ascii(tv.as_string()), emit_ord, emit_added);
+    } else if (tv.is_array()) {
+        emit_ord("[");
+        const auto& arr = tv.as_array();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) emit_ord(",");
+            if (arr[i].is_string()) gemma4_emit_quoted(gemma4_upper_ascii(arr[i].as_string()), emit_ord, emit_added);
+            else gemma4_emit_arg(arr[i], true, emit_ord, emit_added);
+        }
+        emit_ord("]");
+    } else {
+        gemma4_emit_arg(tv, true, emit_ord, emit_added);
+    }
+}
+
+template <typename EmitOrd, typename EmitAdded>
+static void gemma4_emit_params(const Json& props, const EmitOrd& emit_ord, const EmitAdded& emit_added) {
+    if (!props.is_object()) return;
+    std::vector<std::string> keys;
+    keys.reserve(props.as_object().size());
+    for (const auto& [k, _] : props.as_object()) keys.push_back(k);
+    std::sort(keys.begin(), keys.end());
+    bool found_first = false;
+    for (const auto& key : keys) {
+        if (key == "description" || key == "type" || key == "properties" || key == "required" || key == "nullable") {
+            continue;
+        }
+        const Json& val = props.as_object().at(key);
+        if (!val.is_object()) continue;
+        if (found_first) emit_ord(",");
+        found_first = true;
+        emit_ord(key + ":{");
+        bool comma = false;
+        auto sep = [&]() { if (comma) emit_ord(","); else comma = true; };
+
+        if (val.contains("description") && val["description"].is_string() && !val["description"].as_string().empty()) {
+            sep();
+            emit_ord("description:");
+            gemma4_emit_quoted(val["description"].as_string(), emit_ord, emit_added);
+        }
+        std::string ty_up;
+        if (val.contains("type") && val["type"].is_string()) ty_up = gemma4_upper_ascii(val["type"].as_string());
+
+        if (ty_up == "STRING" && val.contains("enum") && val["enum"].is_array() && !val["enum"].as_array().empty()) {
+            sep();
+            emit_ord("enum:");
+            gemma4_emit_arg(val["enum"], true, emit_ord, emit_added);
+        } else if (ty_up == "ARRAY" && val.contains("items") && val["items"].is_object() && !val["items"].as_object().empty()) {
+            sep();
+            emit_ord("items:{");
+            std::vector<std::string> ikeys;
+            for (const auto& [ik, _] : val["items"].as_object()) ikeys.push_back(ik);
+            std::sort(ikeys.begin(), ikeys.end());
+            bool icomma = false;
+            for (const auto& ik : ikeys) {
+                const Json& iv = val["items"].as_object().at(ik);
+                if (iv.is_null()) continue;
+                if (icomma) emit_ord(",");
+                icomma = true;
+                if (ik == "properties" && iv.is_object()) {
+                    emit_ord("properties:{");
+                    gemma4_emit_params(iv, emit_ord, emit_added);
+                    emit_ord("}");
+                } else if (ik == "required" && iv.is_array()) {
+                    emit_ord("required:[");
+                    const auto& rarr = iv.as_array();
+                    for (size_t ri = 0; ri < rarr.size(); ++ri) {
+                        if (ri > 0) emit_ord(",");
+                        if (rarr[ri].is_string()) gemma4_emit_quoted(rarr[ri].as_string(), emit_ord, emit_added);
+                    }
+                    emit_ord("]");
+                } else if (ik == "type") {
+                    emit_ord("type:");
+                    gemma4_emit_type_val(iv, emit_ord, emit_added);
+                } else {
+                    emit_ord(ik + ":");
+                    gemma4_emit_arg(iv, true, emit_ord, emit_added);
+                }
+            }
+            emit_ord("}");
+        }
+        if (val.contains("nullable") && val["nullable"].is_bool() && val["nullable"].as_bool()) {
+            sep();
+            emit_ord("nullable:true");
+        }
+        if (ty_up == "OBJECT") {
+            if (val.contains("properties") && val["properties"].is_object()) {
+                sep();
+                emit_ord("properties:{");
+                gemma4_emit_params(val["properties"], emit_ord, emit_added);
+                emit_ord("}");
+            }
+            if (val.contains("required") && val["required"].is_array() && !val["required"].as_array().empty()) {
+                sep();
+                emit_ord("required:[");
+                const auto& rarr = val["required"].as_array();
+                for (size_t ri = 0; ri < rarr.size(); ++ri) {
+                    if (ri > 0) emit_ord(",");
+                    if (rarr[ri].is_string()) gemma4_emit_quoted(rarr[ri].as_string(), emit_ord, emit_added);
+                }
+                emit_ord("]");
+            }
+        }
+        if (val.contains("type")) {
+            sep();
+            emit_ord("type:");
+            gemma4_emit_type_val(val["type"], emit_ord, emit_added);
+        }
+        emit_ord("}");
+    }
+}
+
+template <typename EmitOrd, typename EmitAdded>
+static void gemma4_emit_tool_decl(const std::string& tj, const EmitOrd& emit_ord, const EmitAdded& emit_added) {
+    try {
+        Json t = parse_json(tj);
+        if (!t.is_object()) return;
+        const Json& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+        std::string name = (fn.contains("name") && fn["name"].is_string()) ? fn["name"].as_string() : "";
+        if (name.empty()) return;
+        std::string desc = (fn.contains("description") && fn["description"].is_string()) ? fn["description"].as_string() : "";
+
+        emit_added("<|tool>");
+        emit_ord("declaration:" + name + "{description:");
+        gemma4_emit_quoted(desc, emit_ord, emit_added);
+        if (fn.contains("parameters") && fn["parameters"].is_object() && !fn["parameters"].as_object().empty()) {
+            const Json& params = fn["parameters"];
+            emit_ord(",parameters:{");
+            bool pcomma = false;
+            if (params.contains("properties") && params["properties"].is_object() && !params["properties"].as_object().empty()) {
+                emit_ord("properties:{");
+                gemma4_emit_params(params["properties"], emit_ord, emit_added);
+                emit_ord("}");
+                pcomma = true;
+            }
+            if (params.contains("required") && params["required"].is_array() && !params["required"].as_array().empty()) {
+                if (pcomma) emit_ord(",");
+                emit_ord("required:[");
+                const auto& rarr = params["required"].as_array();
+                for (size_t ri = 0; ri < rarr.size(); ++ri) {
+                    if (ri > 0) emit_ord(",");
+                    if (rarr[ri].is_string()) gemma4_emit_quoted(rarr[ri].as_string(), emit_ord, emit_added);
+                }
+                emit_ord("]");
+                pcomma = true;
+            }
+            if (params.contains("type")) {
+                if (pcomma) emit_ord(",");
+                emit_ord("type:");
+                gemma4_emit_type_val(params["type"], emit_ord, emit_added);
+            }
+            emit_ord("}");
+        }
+        emit_ord("}");
+        emit_added("<tool|>");
+    } catch (...) {}
+}
+
+template <typename EmitOrd, typename EmitAdded>
+static void gemma4_emit_tool_call(const ToolCall& tc, const EmitOrd& emit_ord, const EmitAdded& emit_added) {
+    emit_added("<|tool_call>");
+    emit_ord("call:" + tc.name + "{");
+    if (!tc.arguments_json.empty()) {
+        try {
+            Json args = parse_json(tc.arguments_json);
+            if (args.is_object()) {
+                std::vector<std::string> keys;
+                keys.reserve(args.as_object().size());
+                for (const auto& [k, _] : args.as_object()) keys.push_back(k);
+                std::sort(keys.begin(), keys.end());
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (i > 0) emit_ord(",");
+                    emit_ord(keys[i] + ":");
+                    gemma4_emit_arg(args.as_object().at(keys[i]), /*escape_keys=*/false, emit_ord, emit_added);
+                }
+            }
+        } catch (...) {
+            emit_ord(tc.arguments_json);
+        }
+    }
+    emit_ord("}");
+    emit_added("<tool_call|>");
+}
+
+template <typename EmitOrd, typename EmitAdded>
+static void gemma4_emit_tool_response(const std::string& fn_name, const std::string& body,
+                                      const EmitOrd& emit_ord, const EmitAdded& emit_added) {
+    emit_added("<|tool_response>");
+    std::string trimmed = gemma4_trim_ws(body);
+    bool emitted_obj = false;
+    if (!trimmed.empty() && trimmed.front() == '{' && trimmed.back() == '}') {
+        try {
+            Json obj = parse_json(trimmed);
+            if (obj.is_object()) {
+                emit_ord("response:" + fn_name + "{");
+                std::vector<std::string> keys;
+                keys.reserve(obj.as_object().size());
+                for (const auto& [k, _] : obj.as_object()) keys.push_back(k);
+                std::sort(keys.begin(), keys.end());
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    if (i > 0) emit_ord(",");
+                    emit_ord(keys[i] + ":");
+                    gemma4_emit_arg(obj.as_object().at(keys[i]), /*escape_keys=*/false, emit_ord, emit_added);
+                }
+                emit_ord("}");
+                emitted_obj = true;
+            }
+        } catch (...) {}
+    }
+    if (!emitted_obj) {
+        emit_ord("response:" + fn_name + "{value:");
+        gemma4_emit_quoted(body, emit_ord, emit_added);
+        emit_ord("}");
+    }
+    emit_added("<tool_response|>");
+}
+
+static std::string resolve_qwen4_effort_str(const std::string& reasoning_effort, bool enable_thinking) {
+    if (!enable_thinking) return "off";
+    if (reasoning_effort == "xhigh" || reasoning_effort == "max") return "xhigh";
+    if (reasoning_effort == "low" || reasoning_effort == "minimal") return "low";
+    return "high";
+}
+
 std::string Tokenizer::apply_chat_template(
     const std::vector<ChatMessage>& messages,
     bool add_generation_prompt,
@@ -4121,28 +4409,79 @@ std::string Tokenizer::apply_chat_template(
     std::string out;
     if (arch_ == "gemma4") {
         const bool enable_thinking = !(reasoning_effort == "none" || reasoning_effort == "off");
+        auto emit_s = [&](std::string_view sv) { out.append(sv.data(), sv.size()); };
+        auto emit_a = [&](const std::string& s) { out += s; };
+
+        size_t lead_sys_end = 0;
+        while (lead_sys_end < messages.size() && messages[lead_sys_end].role == "system") ++lead_sys_end;
+
         out += "<bos>";
-        for (const auto& m : messages) {
-            std::string role = (m.role == "assistant") ? "model" : ((m.role == "tool") ? "user" : m.role);
-            out += "<|turn>" + role + "\n";
-            if (m.role == "assistant" && !m.reasoning_content.empty()) {
-                out += "<|channel>thought\n" + m.reasoning_content + "<channel|>";
-            }
-            if (!m.parts.empty()) {
-                for (const auto& p : m.parts) {
-                    if (!p.is_image) out += p.text;
+        if (enable_thinking || !tools_json.empty() || lead_sys_end > 0) {
+            out += "<|turn>system\n";
+            if (enable_thinking) out += "<|think|>\n";
+            std::string sys_txt;
+            for (size_t idx = 0; idx < lead_sys_end; ++idx) {
+                std::string s = flatten_message_parts_str(messages[idx]);
+                if (!s.empty()) {
+                    if (!sys_txt.empty()) sys_txt += "\n";
+                    sys_txt += s;
                 }
-            } else {
-                out += m.content;
             }
+            out += gemma4_trim_ws(sys_txt);
+            for (const auto& tj : tools_json) gemma4_emit_tool_decl(tj, emit_s, emit_a);
             out += "<turn|>\n";
         }
+
+        size_t last_user_idx = lead_sys_end;
+        bool has_user = false;
+        for (size_t i = lead_sys_end; i < messages.size(); ++i) {
+            if (messages[i].role == "user") { last_user_idx = i; has_user = true; }
+        }
+
+        std::string prev_msg_type;
+        std::string prev_non_tool_role;
+        for (size_t i = lead_sys_end; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            if (m.role == "tool") continue;
+            prev_msg_type.clear();
+            std::string role = (m.role == "assistant") ? "model" : m.role;
+            bool continue_same = (role == "model" && prev_non_tool_role == "assistant");
+            prev_non_tool_role = m.role;
+            if (!continue_same) out += "<|turn>" + role + "\n";
+
+            if (m.role == "assistant" && !m.reasoning_content.empty() &&
+                ((!has_user || i > last_user_idx) && (!m.tool_calls.empty() || i + 1 == messages.size()))) {
+                out += "<|channel>thought\n" + m.reasoning_content + "<channel|>";
+            }
+            if (m.role == "assistant" && !m.tool_calls.empty()) {
+                for (const auto& tc : m.tool_calls) gemma4_emit_tool_call(tc, emit_s, emit_a);
+                prev_msg_type = "tool_call";
+            }
+            bool had_tool_resp = false;
+            if (m.role == "assistant" && !m.tool_calls.empty()) {
+                for (size_t k = i + 1; k < messages.size() && messages[k].role == "tool"; ++k) {
+                    const auto& follow = messages[k];
+                    std::string fn = !follow.name.empty() ? follow.name : "unknown";
+                    for (const auto& tc : m.tool_calls) {
+                        if (!follow.tool_call_id.empty() && tc.id == follow.tool_call_id) { fn = tc.name; break; }
+                    }
+                    gemma4_emit_tool_response(fn, flatten_message_parts_str(follow), emit_s, emit_a);
+                    had_tool_resp = true;
+                    prev_msg_type = "tool_response";
+                }
+            }
+            std::string body = gemma4_trim_ws(flatten_message_parts_str(m));
+            out += body;
+            if (prev_msg_type == "tool_call" && !had_tool_resp) {
+                out += "<|tool_response>";
+            } else if (!(had_tool_resp && body.empty())) {
+                out += "<turn|>\n";
+            }
+        }
         if (add_generation_prompt) {
-            out += "<|turn>model\n";
-            if (enable_thinking) {
-                out += "<|channel>thought\n";
-            } else {
-                out += "<|channel>thought\n<channel|>";
+            if (prev_msg_type != "tool_response" && prev_msg_type != "tool_call") {
+                out += "<|turn>model\n";
+                if (!enable_thinking) out += "<|channel>thought\n<channel|>";
             }
         }
         return out;
@@ -4255,10 +4594,12 @@ std::string Tokenizer::apply_chat_template(
         return out;
     }
 
-    // Qwen 3.5 / 3.8 ChatML template (distinguishes Qwen3.5 vs Qwen3.8 via template metadata)
+    // Qwen 3.5 / 3.8 / 4 ChatML template (distinguishes Qwen3.5 vs Qwen3.8 vs Qwen4 via template metadata)
     bool enable_thinking = !(reasoning_effort == "none" || reasoning_effort == "off");
     std::string reasoning_instr;
-    if (enable_thinking && qwen_has_reasoning_effort_) {
+    if (qwen4_tool_role_) {
+        reasoning_instr = "Reasoning effort is set to " + resolve_qwen4_effort_str(reasoning_effort, enable_thinking) + ".";
+    } else if (enable_thinking && qwen_has_reasoning_effort_) {
         if (reasoning_effort == "xhigh" || reasoning_effort == "high" || reasoning_effort == "max" || reasoning_effort.empty()) {
             reasoning_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
         } else if (reasoning_effort == "low" || reasoning_effort == "minimal") {
@@ -4343,7 +4684,9 @@ std::string Tokenizer::apply_chat_template(
             }
             const bool emit_think = qwen_preserve_thinking_ || (i > last_query_index);
             out += "<|im_start|>assistant\n";
-            if (emit_think) {
+            if (qwen4_tool_role_) {
+                out += "<think>" + (emit_think ? rc : std::string{}) + "</think>" + content;
+            } else if (emit_think) {
                 out += "<think>\n" + rc + "\n</think>\n\n" + content;
             } else {
                 out += content;
@@ -4375,17 +4718,23 @@ std::string Tokenizer::apply_chat_template(
             out += "<|im_end|>\n";
         } else if (m.role == "tool") {
             std::string content = flatten_message_parts_str(m);
-            bool prev_is_tool = (i > lead_sys_end && messages[i - 1].role == "tool");
-            bool next_is_tool = (i + 1 < messages.size() && messages[i + 1].role == "tool");
-            if (!prev_is_tool) out += "<|im_start|>user";
-            out += "\n<tool_response>\n" + content + "\n</tool_response>";
-            if (!next_is_tool) out += "<|im_end|>\n";
+            if (qwen4_tool_role_) {
+                out += "<|im_start|>tool\n" + content + "\n<|im_end|>\n";
+            } else {
+                bool prev_is_tool = (i > lead_sys_end && messages[i - 1].role == "tool");
+                bool next_is_tool = (i + 1 < messages.size() && messages[i + 1].role == "tool");
+                if (!prev_is_tool) out += "<|im_start|>user";
+                out += "\n<tool_response>\n" + content + "\n</tool_response>";
+                if (!next_is_tool) out += "<|im_end|>\n";
+            }
         }
     }
 
     if (add_generation_prompt) {
         out += "<|im_start|>assistant\n";
-        if (!enable_thinking) {
+        if (qwen4_tool_role_) {
+            out += enable_thinking ? "<think>" : "<think></think>";
+        } else if (!enable_thinking) {
             out += "<think>\n\n</think>\n\n";
         } else {
             out += "<think>\n";
@@ -4533,7 +4882,8 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         hdr_hash.mix_bytes(reasoning_effort);
         hdr_hash.mix_u64((system_before_tools ? 1ull : 0ull) |
                          (qwen_has_reasoning_effort_ ? 4ull : 0ull) |
-                         (qwen_preserve_thinking_ ? 8ull : 0ull));
+                         (qwen_preserve_thinking_ ? 8ull : 0ull) |
+                         (qwen4_tool_role_ ? 16ull : 0ull));
         hdr_hash.mix_u64(static_cast<uint64_t>(tools_json.size()));
         for (const auto& tj : tools_json) hdr_hash.mix_bytes(tj);
         hdr_hash.mix_u64(static_cast<uint64_t>(lead_sys_end));
@@ -4913,14 +5263,31 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
 
     if (is_gemma4) {
         const bool enable_thinking = !(reasoning_effort == "none" || reasoning_effort == "off");
+        // Gemma 4 folds role:tool responses into the preceding assistant turn; if any tool calls or
+        // responses exist in the body, reuse the cached system+tools header but re-emit body cleanly.
+        bool g4_has_tools_in_body = false;
+        for (size_t i = lead_sys_end; i < messages.size(); ++i) {
+            if (messages[i].role == "tool" || !messages[i].tool_calls.empty()) {
+                g4_has_tools_in_body = true;
+                break;
+            }
+        }
+        if (g4_has_tools_in_body && best_idx >= 0 && start_body > 0) {
+            out.resize(header_tok_len);
+            boundaries.clear();
+            bps = header_bps;
+            start_body = 0;
+        }
+
         if (best_idx < 0) {
             push_added("<bos>");
             if (track_spans) {
                 hdr_meta.sys_seg_tok_ends.assign(lead_sys_end, 0);
                 hdr_meta.sys_part_tok_ends.resize(lead_sys_end);
+                hdr_meta.tool_tok_ends.assign(tools_json.size(), 0);
             }
-            // Official Gemma 4 template: inject <|think|>\n at top of system turn whenever thinking is enabled.
-            if (enable_thinking || lead_sys_end > 0) {
+            // Official Gemma 4 template: <|turn>system\n[<|think|>\n][sys][<|tool>declaration:...<tool|>]<turn|>\n
+            if (enable_thinking || !tools_json.empty() || lead_sys_end > 0) {
                 push_added("<|turn>");
                 push_ord("system\n");
                 if (enable_thinking) {
@@ -4930,16 +5297,18 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
                 for (size_t idx = 0; idx < lead_sys_end; ++idx) {
                     const auto& m = messages[idx];
                     if (idx > 0) push_ord("\n");
-                    if (!m.parts.empty()) {
-                        for (const auto& p : m.parts) {
-                            if (!p.is_image) push_ord(p.text);
-                        }
-                    } else {
-                        push_ord(m.content);
-                    }
+                    std::string seg = gemma4_trim_ws(flatten_message_parts_str(m));
+                    if (!seg.empty()) push_ord(seg);
                     flush_ord();
                     if (track_spans && idx < hdr_meta.sys_seg_tok_ends.size()) {
                         hdr_meta.sys_seg_tok_ends[idx] = out.size();
+                    }
+                }
+                for (size_t ti = 0; ti < tools_json.size(); ++ti) {
+                    gemma4_emit_tool_decl(tools_json[ti], push_ord, push_added);
+                    flush_ord();
+                    if (track_spans && ti < hdr_meta.tool_tok_ends.size()) {
+                        hdr_meta.tool_tok_ends[ti] = out.size();
                     }
                 }
                 push_added("<turn|>");
@@ -4948,54 +5317,115 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
                 if (lead_sys_end > 0 && track_spans && !hdr_meta.sys_seg_tok_ends.empty()) {
                     hdr_meta.sys_seg_tok_ends.back() = out.size();
                 }
+                if (!tools_json.empty() && track_spans) {
+                    hdr_meta.tools_block_end_bp = out.size();
+                }
                 sys_prefix_len = out.size();
             }
             header_tok_len = out.size();
             emit_header_bps();
             if (max_entries > 0 && track_bps) header_bps = bps;
         }
+
+        size_t last_user_idx = lead_sys_end;
+        bool has_user = false;
+        for (size_t i = lead_sys_end; i < messages.size(); ++i) {
+            if (messages[i].role == "user") { last_user_idx = i; has_user = true; }
+        }
+
+        std::string prev_msg_type;
+        std::string prev_non_tool_role;
+        for (size_t i = lead_sys_end; i < lead_sys_end + start_body; ++i) {
+            if (messages[i].role != "tool") prev_non_tool_role = messages[i].role;
+        }
+
         for (size_t k = start_body; k < n_body; ++k) {
             const size_t i = lead_sys_end + k;
             const auto& m = messages[i];
             const size_t tok_before = out.size();
-            std::string role = (m.role == "assistant") ? "model" : ((m.role == "tool") ? "user" : m.role);
-            push_added("<|turn>");
-            push_ord(role);
-            push_ord("\n");
-            if (m.role == "assistant" && !m.reasoning_content.empty()) {
+            if (m.role == "tool") {
+                if (max_entries > 0 && !g4_has_tools_in_body) {
+                    PrefixCacheEntry::MsgBoundary b;
+                    b.cum_h1 = use_cache ? msg_h1[k] : 0;
+                    b.cum_h2 = use_cache ? msg_h2[k] : 0;
+                    b.cum_bytes = use_cache ? msg_bytes[k] : 0;
+                    b.tok_end = out.size();
+                    b.emitted = false;
+                    b.bp_end = bps.size();
+                    boundaries.push_back(std::move(b));
+                }
+                continue;
+            }
+            prev_msg_type.clear();
+            std::string role = (m.role == "assistant") ? "model" : m.role;
+            const bool continue_same = (role == "model" && prev_non_tool_role == "assistant");
+            prev_non_tool_role = m.role;
+            if (!continue_same) {
+                push_added("<|turn>");
+                push_ord(role);
+                push_ord("\n");
+            }
+            if (m.role == "assistant" && !m.reasoning_content.empty() &&
+                ((!has_user || i > last_user_idx) && (!m.tool_calls.empty() || i + 1 == messages.size()))) {
                 push_added("<|channel>");
                 push_ord("thought\n");
                 push_ord(m.reasoning_content);
                 push_added("<channel|>");
             }
-            if (!m.parts.empty()) {
-                for (const auto& p : m.parts) {
-                    if (!p.is_image) push_ord(p.text);
+            if (m.role == "assistant" && !m.tool_calls.empty()) {
+                for (const auto& tc : m.tool_calls) {
+                    gemma4_emit_tool_call(tc, push_ord, push_added);
                 }
-            } else {
-                push_ord(m.content);
+                prev_msg_type = "tool_call";
             }
-            push_added("<turn|>");
-            push_ord("\n");
+            bool had_tool_resp = false;
+            if (m.role == "assistant" && !m.tool_calls.empty()) {
+                for (size_t t = i + 1; t < messages.size() && messages[t].role == "tool"; ++t) {
+                    const auto& follow = messages[t];
+                    std::string fn = !follow.name.empty() ? follow.name : "unknown";
+                    for (const auto& tc : m.tool_calls) {
+                        if (!follow.tool_call_id.empty() && tc.id == follow.tool_call_id) {
+                            fn = tc.name;
+                            break;
+                        }
+                    }
+                    gemma4_emit_tool_response(fn, flatten_message_parts_str(follow), push_ord, push_added);
+                    had_tool_resp = true;
+                    prev_msg_type = "tool_response";
+                }
+            }
+            std::string body = gemma4_trim_ws(flatten_message_parts_str(m));
+            if (!body.empty()) push_ord(body);
+
+            if (prev_msg_type == "tool_call" && !had_tool_resp) {
+                push_added("<|tool_response>");
+            } else if (!(had_tool_resp && body.empty())) {
+                push_added("<turn|>");
+                push_ord("\n");
+            }
             flush_ord();
-            PrefixCacheEntry::MsgBoundary b;
-            b.cum_h1 = use_cache ? msg_h1[k] : 0;
-            b.cum_h2 = use_cache ? msg_h2[k] : 0;
-            b.cum_bytes = use_cache ? msg_bytes[k] : 0;
-            b.tok_end = out.size();
-            b.emitted = (out.size() > tok_before);
-            emit_msg_bps(m, b);
-            b.bp_end = bps.size();
-            if (max_entries > 0) boundaries.push_back(std::move(b));
+            if (max_entries > 0 && !g4_has_tools_in_body) {
+                PrefixCacheEntry::MsgBoundary b;
+                b.cum_h1 = use_cache ? msg_h1[k] : 0;
+                b.cum_h2 = use_cache ? msg_h2[k] : 0;
+                b.cum_bytes = use_cache ? msg_bytes[k] : 0;
+                b.tok_end = out.size();
+                b.emitted = (out.size() > tok_before);
+                emit_msg_bps(m, b);
+                b.bp_end = bps.size();
+                boundaries.push_back(std::move(b));
+            }
         }
-        save_cache_entry();
+        if (!g4_has_tools_in_body) save_cache_entry();
         if (add_generation_prompt) {
-            push_added("<|turn>");
-            push_ord("model\n");
-            push_added("<|channel>");
-            push_ord("thought\n");
-            if (!enable_thinking) {
-                push_added("<channel|>");
+            if (prev_msg_type != "tool_response" && prev_msg_type != "tool_call") {
+                push_added("<|turn>");
+                push_ord("model\n");
+                if (!enable_thinking) {
+                    push_added("<|channel>");
+                    push_ord("thought\n");
+                    push_added("<channel|>");
+                }
             }
             flush_ord();
         }
@@ -5165,7 +5595,9 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
 
     if (best_idx < 0) {
         std::string reasoning_instr;
-        if (enable_thinking && qwen_has_reasoning_effort_) {
+        if (qwen4_tool_role_) {
+            reasoning_instr = "Reasoning effort is set to " + resolve_qwen4_effort_str(reasoning_effort, enable_thinking) + ".";
+        } else if (enable_thinking && qwen_has_reasoning_effort_) {
             if (reasoning_effort == "xhigh" || reasoning_effort == "high" || reasoning_effort == "max" || reasoning_effort.empty()) {
                 reasoning_instr = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
             } else if (reasoning_effort == "low" || reasoning_effort == "minimal") {
@@ -5350,7 +5782,11 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
             const bool emit_think = qwen_preserve_thinking_ || (i > last_query_index);
             push_added("<|im_start|>");
             push_ord("assistant\n");
-            if (emit_think) {
+            if (qwen4_tool_role_) {
+                push_added("<think>");
+                if (emit_think && !rc.empty()) push_ord(rc);
+                push_added("</think>");
+            } else if (emit_think) {
                 push_added("<think>");
                 if (rc.empty()) {
                     push_ord("\n\n");
@@ -5397,21 +5833,30 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
             push_ord("\n");
         } else if (m.role == "tool") {
             auto ip = trimmed_message_parts_indexed(m);
-            bool prev_is_tool = (i > lead_sys_end && messages[i - 1].role == "tool");
-            bool next_is_tool = (i + 1 < messages.size() && messages[i + 1].role == "tool");
-            if (!prev_is_tool) {
+            if (qwen4_tool_role_) {
                 push_added("<|im_start|>");
-                push_ord("user");
-            }
-            push_ord("\n");
-            push_added("<tool_response>");
-            push_ord("\n");
-            push_indexed_parts(ip, track_msg_parts, false, 0);
-            push_ord("\n");
-            push_added("</tool_response>");
-            if (!next_is_tool) {
+                push_ord("tool\n");
+                push_indexed_parts(ip, track_msg_parts, false, 0);
+                push_ord("\n");
                 push_added("<|im_end|>");
                 push_ord("\n");
+            } else {
+                bool prev_is_tool = (i > lead_sys_end && messages[i - 1].role == "tool");
+                bool next_is_tool = (i + 1 < messages.size() && messages[i + 1].role == "tool");
+                if (!prev_is_tool) {
+                    push_added("<|im_start|>");
+                    push_ord("user");
+                }
+                push_ord("\n");
+                push_added("<tool_response>");
+                push_ord("\n");
+                push_indexed_parts(ip, track_msg_parts, false, 0);
+                push_ord("\n");
+                push_added("</tool_response>");
+                if (!next_is_tool) {
+                    push_added("<|im_end|>");
+                    push_ord("\n");
+                }
             }
         }
         flush_ord();
@@ -5434,7 +5879,9 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         push_added("<|im_start|>");
         push_ord("assistant\n");
         push_added("<think>");
-        if (!enable_thinking) {
+        if (qwen4_tool_role_) {
+            if (!enable_thinking) push_added("</think>");
+        } else if (!enable_thinking) {
             push_ord("\n\n");
             push_added("</think>");
             push_ord("\n\n");

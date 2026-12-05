@@ -277,6 +277,12 @@ static void add_gemma4_synth_vocab(GgufWriter& w, int vocab_size = 512) {
     toks[7] = "<channel|>";  ttypes[7] = 3;
     toks[8] = "\n";          ttypes[8] = 1;
     toks[9] = "<|think|>";   ttypes[9] = 3;
+    toks[10] = "<|tool>";    ttypes[10] = 3;
+    toks[11] = "<tool|>";    ttypes[11] = 3;
+    toks[12] = "<|tool_call>"; ttypes[12] = 3;
+    toks[13] = "<tool_call|>"; ttypes[13] = 3;
+    toks[14] = "<|tool_response>"; ttypes[14] = 3;
+    toks[15] = "<tool_response|>"; ttypes[15] = 3;
     // 256 byte fallback tokens <0x00>..<0xFF> at indices 16..271
     for (int b = 0; b < 256; ++b) {
         char buf[8];
@@ -300,6 +306,7 @@ static void add_gemma4_synth_vocab(GgufWriter& w, int vocab_size = 512) {
     for (const char* s : extra) {
         if (idx < vocab_size) toks[idx++] = s;
     }
+    if (idx < vocab_size) { toks[idx] = "<|\"|>"; ttypes[idx] = 3; ++idx; }
     while (idx < vocab_size) {
         toks[idx] = "tok_" + std::to_string(idx);
         ++idx;
@@ -923,12 +930,42 @@ static void test_gemma4_tokenizer(const std::string& gguf_path) {
             throw std::runtime_error("Unexpected Gemma 4 effort=none template: " + raw_none);
         }
         if (raw_high.find("<|turn>system\n<|think|>\n") == std::string::npos ||
-            raw_high.find("<|turn>model\n<|channel>thought\n") == std::string::npos ||
+            raw_high.find("<|turn>user\nHello world<turn|>\n<|turn>model\n") == std::string::npos ||
             raw_high.find("<channel|>") != std::string::npos) {
             throw std::runtime_error("Unexpected Gemma 4 effort=high template: " + raw_high);
         }
+
+        // 4. Gemma 4 native tool declaration + tool_call + tool_response continuation round-trip
+        std::vector<std::string> tools = {
+            R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"}},"required":["city"]}}})"
+        };
+        std::vector<ChatMessage> agent_msgs;
+        agent_msgs.push_back(ChatMessage{"system", "Be concise.", {}, {}, {}, {}, {}});
+        agent_msgs.push_back(ChatMessage{"user", "Weather in Tokyo?", {}, {}, {}, {}, {}});
+        ChatMessage asst;
+        asst.role = "assistant";
+        asst.reasoning_content = "Need weather";
+        asst.tool_calls.push_back(ToolCall{"call_1", "get_weather", R"({"city":"Tokyo"})"});
+        agent_msgs.push_back(asst);
+        ChatMessage tresp;
+        tresp.role = "tool";
+        tresp.tool_call_id = "call_1";
+        tresp.content = R"({"temp":21})";
+        agent_msgs.push_back(tresp);
+
+        auto ids_agent = tok.encode_chat_template(agent_msgs, true, "high", tools);
+        const std::string raw_agent = tok.decode(ids_agent, false);
+        if (raw_agent.find("<|tool>declaration:get_weather{description:<|\"|>Get weather<|\"|>") == std::string::npos ||
+            raw_agent.find("<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>}<tool_call|>") == std::string::npos ||
+            raw_agent.find("<|tool_response>response:get_weather{temp:21}<tool_response|>") == std::string::npos) {
+            throw std::runtime_error("Unexpected Gemma 4 native tool template: " + raw_agent);
+        }
+        // After tool_response, Gemma 4 stays inside the open model turn (no trailing <|turn>model\n).
+        if (raw_agent.size() < 16 || raw_agent.substr(raw_agent.size() - 16) != "<tool_response|>") {
+            throw std::runtime_error("Gemma 4 tool_response prompt must end at <tool_response|>: " + raw_agent);
+        }
     }
-    std::printf("  [Tokenizer] ASCII, UTF-8 Russian byte-fallback, and Gemma 4 chat template PASS\n");
+    std::printf("  [Tokenizer] ASCII, UTF-8 Russian byte-fallback, and Gemma 4 chat + tool templates PASS\n");
 }
 
 } // namespace

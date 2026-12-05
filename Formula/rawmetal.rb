@@ -7,7 +7,7 @@ class Rawmetal < Formula
   # Update version and sha256 after publishing a GitHub Release:
   url "https://github.com/anarh1st47/rawmetal/releases/download/v0.9.0-beta/rawmetal-v0.9.0-beta-macos-arm64.tar.gz"
   version "0.9.0-beta"
-  sha256 "78f708309a32294c66f49606822f1e1647d4ef119cfe076909d88bdb045dd91e"
+  sha256 "7913faeffd5031983f3a0acabdcf7ad8056070025be492cc2dd1838e511f287a"
 
   # Option 2: build latest main from source (`brew install --HEAD`)
   head "https://github.com/anarh1st47/rawmetal.git", branch: "main"

@@ -2047,8 +2047,13 @@ int main(int argc, char** argv) {
                         clean_content = std::move(inkling_content);
                     } else if (info.arch == "gemma4") {
                         std::string s = std::move(reply_raw);
+                        if (s.rfind("<|channel>thought\n", 0) == 0) {
+                            s.erase(0, 18);
+                        } else if (s.rfind("thought\n", 0) == 0 && thinking_enabled) {
+                            s.erase(0, 8);
+                        }
                         size_t close_pos = s.find("<channel|>");
-                        if (thinking_enabled && close_pos != std::string::npos) {
+                        if (close_pos != std::string::npos) {
                             clean_reasoning = s.substr(0, close_pos);
                             clean_content = s.substr(close_pos + 10);
                         } else if (thinking_enabled) {

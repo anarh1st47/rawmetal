@@ -921,6 +921,204 @@ bool parse_qwen_tool_call(const std::string& body, const ToolSchemaMap& schemas,
     return false;
 }
 
+// Parse native Gemma 4 tool call payload inside <|tool_call>...<tool_call|>:
+//   call:FN_NAME{arg1:<|"|>str value<|"|>,arg2:42,arg3:true,arg4:[<|"|>a<|"|>,1],arg5:{k:<|"|>v<|"|>}}
+// Also falls back to parse_qwen_tool_call() for JSON-style tool payloads.
+bool parse_gemma4_tool_call(const std::string& body, const ToolSchemaMap& schemas,
+                            std::string& out_name, std::string& out_args_json) {
+    const std::string& s = body;
+    size_t i = 0;
+    const size_t n = s.size();
+    auto skip_ws = [&]() {
+        while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    };
+    skip_ws();
+    if (s.compare(i, 5, "call:") == 0) {
+        i += 5;
+        skip_ws();
+    }
+    size_t brace = s.find('{', i);
+    if (brace == std::string::npos) {
+        return parse_qwen_tool_call(body, schemas, out_name, out_args_json);
+    }
+    std::string name = s.substr(i, brace - i);
+    while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.pop_back();
+    if (name.empty() || name.find_first_of("\"{}[]<>\n\r") != std::string::npos) {
+        return parse_qwen_tool_call(body, schemas, out_name, out_args_json);
+    }
+    i = brace;
+
+    static constexpr const char* kG4Q = "<|\"|>";
+    static constexpr size_t kG4QLen = 5;
+
+    auto parse_g4_string = [&](std::string& out) -> bool {
+        if (i + kG4QLen <= n && s.compare(i, kG4QLen, kG4Q) == 0) {
+            i += kG4QLen;
+            size_t end = s.find(kG4Q, i);
+            if (end == std::string::npos) return false;
+            out = s.substr(i, end - i);
+            i = end + kG4QLen;
+            return true;
+        }
+        if (i < n && s[i] == '"') {
+            ++i;
+            out.clear();
+            while (i < n) {
+                char c = s[i++];
+                if (c == '"') return true;
+                if (c == '\\' && i < n) {
+                    char esc = s[i++];
+                    switch (esc) {
+                        case '"': out.push_back('"'); break;
+                        case '\\': out.push_back('\\'); break;
+                        case '/': out.push_back('/'); break;
+                        case 'b': out.push_back('\b'); break;
+                        case 'f': out.push_back('\f'); break;
+                        case 'n': out.push_back('\n'); break;
+                        case 'r': out.push_back('\r'); break;
+                        case 't': out.push_back('\t'); break;
+                        default: out.push_back(esc); break;
+                    }
+                } else {
+                    out.push_back(c);
+                }
+            }
+            return false;
+        }
+        return false;
+    };
+
+    std::function<bool(Json&, int)> parse_val = [&](Json& out_v, int depth) -> bool {
+        if (depth > 32) return false;
+        skip_ws();
+        if (i >= n) return false;
+        if ((i + kG4QLen <= n && s.compare(i, kG4QLen, kG4Q) == 0) || s[i] == '"') {
+            std::string sv;
+            if (!parse_g4_string(sv)) return false;
+            out_v = Json(std::move(sv));
+            return true;
+        }
+        if (s[i] == '{') {
+            ++i;
+            Json::Object obj;
+            skip_ws();
+            if (i < n && s[i] == '}') {
+                ++i;
+                out_v = Json(std::move(obj));
+                return true;
+            }
+            while (i < n) {
+                skip_ws();
+                std::string key;
+                if ((i + kG4QLen <= n && s.compare(i, kG4QLen, kG4Q) == 0) || s[i] == '"') {
+                    if (!parse_g4_string(key)) return false;
+                } else {
+                    size_t ks = i;
+                    while (i < n && s[i] != ':' && s[i] != '}' && s[i] != ',' &&
+                           !std::isspace(static_cast<unsigned char>(s[i]))) {
+                        ++i;
+                    }
+                    key = s.substr(ks, i - ks);
+                    if (key.empty()) return false;
+                }
+                skip_ws();
+                if (i >= n || s[i] != ':') return false;
+                ++i;
+                Json val;
+                if (!parse_val(val, depth + 1)) return false;
+                obj[std::move(key)] = std::move(val);
+                skip_ws();
+                if (i < n && s[i] == ',') {
+                    ++i;
+                    skip_ws();
+                    if (i < n && s[i] == '}') {
+                        ++i;
+                        out_v = Json(std::move(obj));
+                        return true;
+                    }
+                    continue;
+                }
+                if (i < n && s[i] == '}') {
+                    ++i;
+                    out_v = Json(std::move(obj));
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+        if (s[i] == '[') {
+            ++i;
+            Json::Array arr;
+            skip_ws();
+            if (i < n && s[i] == ']') {
+                ++i;
+                out_v = Json(std::move(arr));
+                return true;
+            }
+            while (i < n) {
+                Json elem;
+                if (!parse_val(elem, depth + 1)) return false;
+                arr.push_back(std::move(elem));
+                skip_ws();
+                if (i < n && s[i] == ',') {
+                    ++i;
+                    skip_ws();
+                    if (i < n && s[i] == ']') {
+                        ++i;
+                        out_v = Json(std::move(arr));
+                        return true;
+                    }
+                    continue;
+                }
+                if (i < n && s[i] == ']') {
+                    ++i;
+                    out_v = Json(std::move(arr));
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+        if (s.compare(i, 4, "true") == 0 && (i + 4 == n || s[i + 4] == ',' || s[i + 4] == '}' || s[i + 4] == ']' || std::isspace(static_cast<unsigned char>(s[i + 4])))) {
+            i += 4;
+            out_v = Json(true);
+            return true;
+        }
+        if (s.compare(i, 5, "false") == 0 && (i + 5 == n || s[i + 5] == ',' || s[i + 5] == '}' || s[i + 5] == ']' || std::isspace(static_cast<unsigned char>(s[i + 5])))) {
+            i += 5;
+            out_v = Json(false);
+            return true;
+        }
+        if (s.compare(i, 4, "null") == 0 && (i + 4 == n || s[i + 4] == ',' || s[i + 4] == '}' || s[i + 4] == ']' || std::isspace(static_cast<unsigned char>(s[i + 4])))) {
+            i += 4;
+            out_v = Json(nullptr);
+            return true;
+        }
+        size_t ns = i;
+        while (i < n && s[i] != ',' && s[i] != '}' && s[i] != ']' && !std::isspace(static_cast<unsigned char>(s[i]))) {
+            ++i;
+        }
+        std::string tok = s.substr(ns, i - ns);
+        if (tok.empty()) return false;
+        try {
+            out_v = parse_json(tok);
+            return true;
+        } catch (...) {
+            out_v = Json(std::move(tok));
+            return true;
+        }
+    };
+
+    Json parsed_args;
+    if (!parse_val(parsed_args, 0) || !parsed_args.is_object()) {
+        return parse_qwen_tool_call(body, schemas, out_name, out_args_json);
+    }
+    out_name = std::move(name);
+    out_args_json = parsed_args.dump();
+    return true;
+}
+
 // Check longest suffix of `s` that is a prefix of `tag` (so we never leak partial XML tags / stop seqs while streaming)
 size_t partial_tag_overlap(const std::string& s, std::string_view tag) {
     size_t tlen = tag.size();
@@ -3346,7 +3544,9 @@ void handle_connection(ServerState& st, int fd) {
                             enum class OutMode { THINKING, CONTENT, TOOL_CALL };
                             const bool is_inkling = (st.model.info().arch == "inkling2");
                             const bool is_gemma4  = (st.model.info().arch == "gemma4");
-                            OutMode mode = (is_chat && thinking_enabled) ? OutMode::THINKING : OutMode::CONTENT;
+                            // Gemma 4 emits <|channel>thought\n...<channel|> itself (including after tool_response),
+                            // so Gemma 4 starts in CONTENT and dynamically enters THINKING on <|channel>thought\n.
+                            OutMode mode = (is_chat && thinking_enabled && !is_gemma4) ? OutMode::THINKING : OutMode::CONTENT;
                             std::string pending;
                             std::string tool_buf;
                             std::string utf8_reasoning_buf;
@@ -3735,6 +3935,15 @@ void handle_connection(ServerState& st, int fd) {
                             };
 
                             auto pump_qwen_pending = [&](bool flush_all) {
+                                const char* open_tool_tag  = is_gemma4 ? "<|tool_call>" : "<tool_call>";
+                                const size_t open_tool_len = is_gemma4 ? 13u : 11u;
+                                const char* close_tool_tag  = is_gemma4 ? "<tool_call|>" : "</tool_call>";
+                                const size_t close_tool_len = 12u;
+                                auto parse_tc = [&](const std::string& tb, std::string& fn, std::string& aj) -> bool {
+                                    return is_gemma4 ? parse_gemma4_tool_call(tb, tool_schemas, fn, aj)
+                                                     : parse_qwen_tool_call(tb, tool_schemas, fn, aj);
+                                };
+
                                 while (!pending.empty() && conn_ok && !hit_stop) {
                                     if (mode == OutMode::THINKING) {
                                         const char* close_tag = is_gemma4 ? "<channel|>" : "</think>";
@@ -3757,21 +3966,56 @@ void handle_connection(ServerState& st, int fd) {
                                         }
                                         break;
                                     } else if (mode == OutMode::CONTENT) {
+                                        if (is_gemma4) {
+                                            static constexpr const char* kG4Think = "<|channel>thought\n";
+                                            static constexpr size_t kG4ThinkLen = 18u;
+                                            size_t pos_th = pending.find(kG4Think);
+                                            size_t pos_tc = allow_tool_parsing ? pending.find(open_tool_tag) : std::string::npos;
+                                            if (pos_th != std::string::npos && (pos_tc == std::string::npos || pos_th < pos_tc)) {
+                                                if (pos_th > 0) emit_content(pending.substr(0, pos_th), true);
+                                                if (hit_stop) break;
+                                                pending.erase(0, pos_th + kG4ThinkLen);
+                                                mode = OutMode::THINKING;
+                                                continue;
+                                            }
+                                            if (pos_tc != std::string::npos) {
+                                                if (pos_tc > 0) emit_content(pending.substr(0, pos_tc), true);
+                                                if (hit_stop) break;
+                                                pending.erase(0, pos_tc + open_tool_len);
+                                                tool_buf.clear();
+                                                mode = OutMode::TOOL_CALL;
+                                                continue;
+                                            }
+                                            size_t hold = 0;
+                                            if (!flush_all) {
+                                                hold = partial_tag_overlap(pending, kG4Think);
+                                                if (allow_tool_parsing) {
+                                                    hold = std::max(hold, partial_tag_overlap(pending, open_tool_tag));
+                                                }
+                                            }
+                                            if (pending.size() > hold) {
+                                                emit_content(pending.substr(0, pending.size() - hold), flush_all);
+                                                pending.erase(0, pending.size() - hold);
+                                            } else if (flush_all) {
+                                                emit_content("", true);
+                                            }
+                                            break;
+                                        }
                                         if (!allow_tool_parsing) {
                                             emit_content(std::move(pending), flush_all);
                                             pending.clear();
                                             break;
                                         }
-                                        size_t pos = pending.find("<tool_call>");
+                                        size_t pos = pending.find(open_tool_tag);
                                         if (pos != std::string::npos) {
                                             emit_content(pending.substr(0, pos), true);
                                             if (hit_stop) break;
-                                            pending.erase(0, pos + 11);
+                                            pending.erase(0, pos + open_tool_len);
                                             tool_buf.clear();
                                             mode = OutMode::TOOL_CALL;
                                             continue;
                                         }
-                                        size_t hold = flush_all ? 0 : partial_tag_overlap(pending, "<tool_call>");
+                                        size_t hold = flush_all ? 0 : partial_tag_overlap(pending, open_tool_tag);
                                         if (pending.size() > hold) {
                                             emit_content(pending.substr(0, pending.size() - hold), flush_all);
                                             pending.erase(0, pending.size() - hold);
@@ -3780,21 +4024,21 @@ void handle_connection(ServerState& st, int fd) {
                                         }
                                         break;
                                     } else { // TOOL_CALL
-                                        size_t pos = pending.find("</tool_call>");
+                                        size_t pos = pending.find(close_tool_tag);
                                         if (pos != std::string::npos) {
                                             tool_buf += pending.substr(0, pos);
-                                            pending.erase(0, pos + 12);
+                                            pending.erase(0, pos + close_tool_len);
                                             std::string fn_name, args_json;
-                                            if (allow_tool_parsing && parse_qwen_tool_call(tool_buf, tool_schemas, fn_name, args_json)) {
+                                            if (allow_tool_parsing && parse_tc(tool_buf, fn_name, args_json)) {
                                                 emit_tool_call(fn_name, args_json);
                                             } else {
-                                                emit_content("<tool_call>" + tool_buf + "</tool_call>");
+                                                emit_content(std::string(open_tool_tag) + tool_buf + close_tool_tag);
                                             }
                                             tool_buf.clear();
                                             mode = OutMode::CONTENT;
                                             continue;
                                         }
-                                        size_t hold = flush_all ? 0 : partial_tag_overlap(pending, "</tool_call>");
+                                        size_t hold = flush_all ? 0 : partial_tag_overlap(pending, close_tool_tag);
                                         if (pending.size() > hold) {
                                             tool_buf += pending.substr(0, pending.size() - hold);
                                             pending.erase(0, pending.size() - hold);
@@ -3805,10 +4049,10 @@ void handle_connection(ServerState& st, int fd) {
                                 // Flush buffered incomplete tool call at EOS / max_tokens even when `pending` was already drained!
                                 if (flush_all && mode == OutMode::TOOL_CALL && !tool_buf.empty() && conn_ok && !hit_stop) {
                                     std::string fn_name, args_json;
-                                    if (allow_tool_parsing && parse_qwen_tool_call(tool_buf, tool_schemas, fn_name, args_json)) {
+                                    if (allow_tool_parsing && parse_tc(tool_buf, fn_name, args_json)) {
                                         emit_tool_call(fn_name, args_json);
                                     } else {
-                                        emit_content("<tool_call>" + tool_buf, true);
+                                        emit_content(std::string(open_tool_tag) + tool_buf, true);
                                     }
                                     tool_buf.clear();
                                     mode = OutMode::CONTENT;
@@ -3872,10 +4116,17 @@ void handle_connection(ServerState& st, int fd) {
                                     if (!is_chat) {
                                         emit_content(piece);
                                     } else {
+                                        // Gemma 4 emits <|tool_response> immediately after <|tool_call>...<tool_call|>
+                                        // when yielding control to the tool harness; stop cleanly so it never hallucinates tool output.
+                                        if (is_gemma4 && allow_tool_parsing && piece == "<|tool_response>") {
+                                            --gen_count;
+                                            was_emitted = false;
+                                            finish_reason = "stop";
+                                            return false;
+                                        }
                                         if (piece == "<|im_start|>" || piece == "<|im_end|>" || piece == "<|endoftext|>" ||
                                             (is_gemma4 && (piece == "<bos>" || piece == "<eos>" ||
-                                                           piece == "<|turn>" || piece == "<turn|>" ||
-                                                           piece == "<|channel>"))) {
+                                                           piece == "<|turn>" || piece == "<turn|>"))) {
                                             return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                                         }
                                         pending += piece;

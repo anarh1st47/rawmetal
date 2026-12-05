@@ -149,6 +149,7 @@ private:
     bool is_spm_bpe_ = false;
     bool qwen_has_reasoning_effort_ = true;
     bool qwen_preserve_thinking_ = true;
+    bool qwen4_tool_role_ = false;
     FastPreTok fast_pretok_ = FastPreTok::NONE;
     uint64_t instance_id_ = 0;
     void* regex_handle_ = nullptr; // NSRegularExpression* fallback for unknown regexes (retained via CFBridgingRetain)
