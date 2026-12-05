@@ -134,18 +134,25 @@ private:
     id pso_pos_ = nil;
     id pso_clamp_ = nil;
     id pso_qkv_ = nil;
+    id pso_qkv_f16_ = nil;
     id pso_attn_ = nil;
+    id pso_attn_mma_ = nil;
     id pso_pool_ = nil;
+    uint32_t mma_d_pad_ = 0;
 
     // Scratch buffers (grown on demand up to max_patches)
     uint32_t scratch_cap_n_ = 0;
     id buf_patches_ = nil;
     id buf_x_ = nil;
     id buf_norm_ = nil;
+    id buf_xf16_ = nil;
     id buf_clamp_ = nil;
     id buf_q_ = nil;
     id buf_k_ = nil;
     id buf_v_ = nil;
+    id buf_qh_ = nil;
+    id buf_kh_ = nil;
+    id buf_vh_ = nil;
     id buf_attn_ = nil;
     id buf_proj_ = nil;
     id buf_ff_g_ = nil;
@@ -166,7 +173,7 @@ private:
     void load_from_safetensors();
     void load_from_gguf_mmproj();
     void ensure_scratch(uint32_t n_patches);
-    void encode_clippable_linear(id enc, const ClippableLinear& cl, id x, id y, uint32_t N);
+    void encode_clippable_linear(id enc, const ClippableLinear& cl, id x, id y, uint32_t N, id x_f16 = nil);
 };
 
 } // namespace mi

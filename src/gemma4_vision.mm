@@ -9,6 +9,7 @@
 #include "ollama_loader.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -491,14 +492,22 @@ void Gemma4VisionTower::ensure_loaded() {
     lin_.init(/*allow_metal4=*/true);
     blk_.init();
     ctx_.load_shader_file("gemma4_vision", std::string(RAWMETAL_SHADER_DIR) + "/gemma4_vision.metal");
-    pso_pos_   = ctx_.pipeline("gemma4_vision", "g4v_add_pos_embd");
-    pso_clamp_ = ctx_.pipeline("gemma4_vision", "g4v_clamp");
-    pso_qkv_   = ctx_.pipeline("gemma4_vision", "g4v_qkv_prep");
-    pso_attn_  = ctx_.pipeline("gemma4_vision", "g4v_attn_bidir");
-    pso_pool_  = ctx_.pipeline("gemma4_vision", "g4v_pool_std_norm");
+    pso_pos_     = ctx_.pipeline("gemma4_vision", "g4v_add_pos_embd");
+    pso_clamp_   = ctx_.pipeline("gemma4_vision", "g4v_clamp");
+    pso_qkv_     = ctx_.pipeline("gemma4_vision", "g4v_qkv_prep");
+    pso_qkv_f16_ = ctx_.pipeline("gemma4_vision", "g4v_qkv_prep_f16");
+    pso_attn_    = ctx_.pipeline("gemma4_vision", "g4v_attn_bidir");
+    pso_pool_    = ctx_.pipeline("gemma4_vision", "g4v_pool_std_norm");
 
     if (is_gguf_mmproj_) load_from_gguf_mmproj();
     else                 load_from_safetensors();
+
+    // Select specialized hardware simdgroup_half8x8 FlashAttention pipeline for head_dim <= 128
+    if (head_dim_ <= 32)       { mma_d_pad_ = 32u;  pso_attn_mma_ = ctx_.pipeline("gemma4_vision", "g4v_attn_bidir_mma_d32");  }
+    else if (head_dim_ <= 64)  { mma_d_pad_ = 64u;  pso_attn_mma_ = ctx_.pipeline("gemma4_vision", "g4v_attn_bidir_mma_d64");  }
+    else if (head_dim_ <= 72)  { mma_d_pad_ = 72u;  pso_attn_mma_ = ctx_.pipeline("gemma4_vision", "g4v_attn_bidir_mma_d72");  }
+    else if (head_dim_ <= 128) { mma_d_pad_ = 128u; pso_attn_mma_ = ctx_.pipeline("gemma4_vision", "g4v_attn_bidir_mma_d128"); }
+    else                       { mma_d_pad_ = 0u;   pso_attn_mma_ = nil; }
 
     // Build 2D RoPE inv_freq [head_dim / 4] with theta = 100.0 on half_d = head_dim / 2
     const int half_d = head_dim_ / 2;
@@ -729,10 +738,18 @@ void Gemma4VisionTower::ensure_scratch(uint32_t N) {
     buf_patches_ = ctx_.alloc_shared(static_cast<size_t>(N) * P * 4u);
     buf_x_       = ctx_.alloc_private(static_cast<size_t>(N) * H * 4u);
     buf_norm_    = ctx_.alloc_private(static_cast<size_t>(N) * H * 4u);
+    buf_xf16_    = ctx_.alloc_private(static_cast<size_t>(N) * H * 2u);
     buf_clamp_   = ctx_.alloc_private(static_cast<size_t>(N) * std::max(H, FF) * 4u);
     buf_q_       = ctx_.alloc_private(static_cast<size_t>(N) * H * 4u);
     buf_k_       = ctx_.alloc_private(static_cast<size_t>(N) * H * 4u);
     buf_v_       = ctx_.alloc_private(static_cast<size_t>(N) * H * 4u);
+    if (mma_d_pad_ > 0u) {
+        const size_t n_pad = (static_cast<size_t>(N) + 31u) & ~31u;
+        const size_t qkv_h_bytes = static_cast<size_t>(num_heads_) * n_pad * static_cast<size_t>(mma_d_pad_) * 2u;
+        buf_qh_ = ctx_.alloc_private(qkv_h_bytes);
+        buf_kh_ = ctx_.alloc_private(qkv_h_bytes);
+        buf_vh_ = ctx_.alloc_private(qkv_h_bytes);
+    }
     buf_attn_    = ctx_.alloc_private(static_cast<size_t>(N) * H * 4u);
     buf_proj_    = ctx_.alloc_private(static_cast<size_t>(N) * H * 4u);
     buf_ff_g_    = ctx_.alloc_private(static_cast<size_t>(N) * FF * 4u);
@@ -744,9 +761,10 @@ void Gemma4VisionTower::ensure_scratch(uint32_t N) {
     lin_.ensure_scratch(max_w, static_cast<size_t>(N) * std::max(H, FF));
 }
 
-void Gemma4VisionTower::encode_clippable_linear(id enc_id, const ClippableLinear& cl, id x, id y, uint32_t N) {
+void Gemma4VisionTower::encode_clippable_linear(id enc_id, const ClippableLinear& cl, id x, id y, uint32_t N, id x_f16) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     id xin = x;
+    id use_xf16 = x_f16;
     if (cl.clamp.has_in) {
         G4vClampArgsCPU ca{N * cl.w.cols, cl.clamp.in_min, cl.clamp.in_max, 0u};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_clamp_];
@@ -755,8 +773,9 @@ void Gemma4VisionTower::encode_clippable_linear(id enc_id, const ClippableLinear
         [enc setBytes:&ca length:sizeof(ca) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake((ca.N + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         xin = buf_clamp_;
+        use_xf16 = nil;
     }
-    lin_.encode_linear(enc, cl.w, xin, 0, y, 0, N);
+    lin_.encode_linear(enc, cl.w, xin, 0, y, 0, N, use_xf16);
     if (cl.clamp.has_out) {
         G4vClampArgsCPU ca{N * cl.w.rows, cl.clamp.out_min, cl.clamp.out_max, 0u};
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_clamp_];
@@ -770,6 +789,15 @@ void Gemma4VisionTower::encode_clippable_linear(id enc_id, const ClippableLinear
 EncodedImage Gemma4VisionTower::encode_rgb(const uint8_t* rgb, int width, int height, int max_edge) {
     ensure_loaded();
     std::lock_guard<std::mutex> lk(run_mtx_);
+
+    static const bool kProf = [] {
+        const char* e = std::getenv("RAWMETAL_G4V_PROFILE");
+        return e && std::atoi(e) != 0;
+    }();
+    auto ms_now = []() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const double t_cpu0 = kProf ? ms_now() : 0.0;
 
     int tw = 0, th = 0;
     compute_target_grid(width, height, max_edge, tw, th);
@@ -822,9 +850,20 @@ EncodedImage Gemma4VisionTower::encode_rgb(const uint8_t* rgb, int width, int he
         }
     }
 
+    const double t_cpu_ms = kProf ? (ms_now() - t_cpu0) : 0.0;
+    double ms_patch = 0, ms_qkv_gemm = 0, ms_qkv_prep = 0, ms_attn = 0, ms_o = 0, ms_ffn = 0, ms_norm = 0, ms_proj = 0;
+
     @autoreleasepool {
         id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        auto flush = [&](double& acc) {
+            if (!kProf) return;
+            [enc endEncoding];
+            ctx_.commit_and_wait(cb, "g4v_prof");
+            acc += ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
+            cb = ctx_.new_command_buffer();
+            enc = [cb computeCommandEncoder];
+        };
 
         // 1. Patch projection + 2D learned position embeddings
         lin_.encode_linear(enc, patch_proj_, buf_patches_, 0, buf_x_, 0, N);
@@ -836,46 +875,98 @@ EncodedImage Gemma4VisionTower::encode_rgb(const uint8_t* rgb, int width, int he
             [enc setBytes:&pa length:sizeof(pa) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
+        flush(ms_patch);
 
         // 2. ViT Encoder Stack
-        G4vQkvArgsCPU qa{nx, ny, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(head_dim_), eps_, rope_theta_, 0u, 0u};
-        G4vAttnArgsCPU aa{N, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(head_dim_), 0u};
+        static const bool kNoMma = [] {
+            const char* e = std::getenv("RAWMETAL_G4V_NO_MMA");
+            return e && std::atoi(e) != 0;
+        }();
+        const bool use_mma = (!kNoMma && pso_attn_mma_ != nil && mma_d_pad_ > 0u && N >= 16u);
+        const uint32_t n_pad = (N + 31u) & ~31u;
+        G4vQkvArgsCPU qa{nx, ny, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(head_dim_), eps_, rope_theta_, n_pad, mma_d_pad_};
+        G4vAttnArgsCPU aa{N, static_cast<uint32_t>(num_heads_), static_cast<uint32_t>(head_dim_), n_pad};
+        const bool share_xf16 = (N >= 9u) && lin_.has_metal4();
         for (int l = 0; l < depth_; ++l) {
             const ViTLayer& lw = layers_[static_cast<size_t>(l)];
             blk_.encode_rmsnorm(enc, buf_x_, 0, lw.ln1, buf_norm_, 0, H, N, eps_);
-            encode_clippable_linear(enc, lw.q_proj, buf_norm_, buf_q_, N);
-            encode_clippable_linear(enc, lw.k_proj, buf_norm_, buf_k_, N);
-            encode_clippable_linear(enc, lw.v_proj, buf_norm_, buf_v_, N);
+            flush(ms_norm);
+            id qkv_xf16 = nil;
+            if (share_xf16 && (!lw.q_proj.clamp.has_in || !lw.k_proj.clamp.has_in || !lw.v_proj.clamp.has_in)) {
+                lin_.encode_act_f16(enc, buf_norm_, 0, buf_xf16_, 0, N * H);
+                qkv_xf16 = buf_xf16_;
+            }
+            encode_clippable_linear(enc, lw.q_proj, buf_norm_, buf_q_, N, qkv_xf16);
+            encode_clippable_linear(enc, lw.k_proj, buf_norm_, buf_k_, N, qkv_xf16);
+            encode_clippable_linear(enc, lw.v_proj, buf_norm_, buf_v_, N, qkv_xf16);
+            flush(ms_qkv_gemm);
 
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qkv_];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buf offset:lw.q_norm.offset atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buf offset:lw.k_norm.offset atIndex:4];
-            [enc setBuffer:(id<MTLBuffer>)inv_freq_buf_ offset:0 atIndex:5];
-            [enc setBytes:&qa length:sizeof(qa) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(num_heads_), N, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (use_mma) {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qkv_f16_];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buf offset:lw.q_norm.offset atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buf offset:lw.k_norm.offset atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)inv_freq_buf_ offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_qh_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)buf_kh_ offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)buf_vh_ offset:0 atIndex:8];
+                [enc setBytes:&qa length:sizeof(qa) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(num_heads_), n_pad, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                flush(ms_qkv_prep);
 
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_attn_];
-            [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)buf_attn_ offset:0 atIndex:3];
-            [enc setBytes:&aa length:sizeof(aa) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(num_heads_), N, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_attn_mma_];
+                [enc setBuffer:(id<MTLBuffer>)buf_qh_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_kh_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_vh_ offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_ offset:0 atIndex:3];
+                [enc setBytes:&aa length:sizeof(aa) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, static_cast<uint32_t>(num_heads_), 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                flush(ms_attn);
+            } else {
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qkv_];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.q_norm.buf offset:lw.q_norm.offset atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.k_norm.buf offset:lw.k_norm.offset atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)inv_freq_buf_ offset:0 atIndex:5];
+                [enc setBytes:&qa length:sizeof(qa) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(num_heads_), N, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                flush(ms_qkv_prep);
+
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_attn_];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_v_ offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_ offset:0 atIndex:3];
+                [enc setBytes:&aa length:sizeof(aa) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(num_heads_), N, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                flush(ms_attn);
+            }
 
             encode_clippable_linear(enc, lw.o_proj, buf_attn_, buf_proj_, N);
+            flush(ms_o);
             blk_.encode_post_norm_add(enc, buf_x_, 0, buf_proj_, 0, lw.attn_post_norm, H, N, eps_);
-
             blk_.encode_rmsnorm(enc, buf_x_, 0, lw.ln2, buf_norm_, 0, H, N, eps_);
-            encode_clippable_linear(enc, lw.gate_proj, buf_norm_, buf_ff_g_, N);
-            encode_clippable_linear(enc, lw.up_proj,   buf_norm_, buf_ff_u_, N);
+            flush(ms_norm);
+            id ffn_xf16 = nil;
+            if (share_xf16 && (!lw.gate_proj.clamp.has_in || !lw.up_proj.clamp.has_in)) {
+                lin_.encode_act_f16(enc, buf_norm_, 0, buf_xf16_, 0, N * H);
+                ffn_xf16 = buf_xf16_;
+            }
+            encode_clippable_linear(enc, lw.gate_proj, buf_norm_, buf_ff_g_, N, ffn_xf16);
+            encode_clippable_linear(enc, lw.up_proj,   buf_norm_, buf_ff_u_, N, ffn_xf16);
             blk_.encode_ffn_act(enc, buf_ff_g_, 0, buf_ff_u_, 0, buf_ff_g_, 0, N * FF, /*GeGLU-tanh*/1u);
             encode_clippable_linear(enc, lw.down_proj, buf_ff_g_, buf_proj_, N);
+            flush(ms_ffn);
             blk_.encode_post_norm_add(enc, buf_x_, 0, buf_proj_, 0, lw.ffn_post_norm, H, N, eps_);
+            flush(ms_norm);
         }
 
         // 3. Fused 3x3 Pool * sqrt(H) + strict-FP32 (x - std_bias) * std_scale + weightless pre-proj RMSNorm
@@ -895,9 +986,16 @@ EncodedImage Gemma4VisionTower::encode_rgb(const uint8_t* rgb, int width, int he
 
         // 4. Multimodal Embedder projection -> [n_soft, text_hidden_size] FP32
         lin_.encode_linear(enc, mm_proj_, buf_pooled_, 0, buf_out_, 0, n_soft);
+        flush(ms_proj);
 
         [enc endEncoding];
         ctx_.commit_and_wait(cb, "g4_vision_encode");
+        if (kProf) {
+            const double gpu_tot = ms_patch + ms_qkv_gemm + ms_qkv_prep + ms_attn + ms_o + ms_ffn + ms_norm + ms_proj;
+            std::fprintf(stderr,
+                         "[g4v_prof N=%u (%ux%u -> %u soft)] cpu=%.1f | patch=%.1f qkv=%.1f prep=%.1f attn=%.1f o=%.1f ffn=%.1f norm=%.1f proj=%.1f | gpu_sum=%.1f ms\n",
+                         N, nx, ny, n_soft, t_cpu_ms, ms_patch, ms_qkv_gemm, ms_qkv_prep, ms_attn, ms_o, ms_ffn, ms_norm, ms_proj, gpu_tot);
+        }
     }
 
     const float* out_ptr = static_cast<const float*>([(id<MTLBuffer>)buf_out_ contents]);
