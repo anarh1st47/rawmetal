@@ -147,7 +147,6 @@ private:
     float rms_eps_ = 1e-5f;
     float attn_scale_ = 0.0f;
     float attn_softcap_ = 0.0f;
-    float logit_softcap_ = 0.0f;
     float rope_mscale_ = 1.0f;
     float attn_temp_scale_ = 0.0f;
     float attn_floor_scale_ = 8192.0f;
