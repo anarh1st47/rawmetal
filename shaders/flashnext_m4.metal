@@ -1139,10 +1139,10 @@ kernel void g4_m4_moe_gu_pf_t(device const uchar* w_gu   [[buffer(0)]],
     device const uchar* wp = (is_up ? u_base : g_base) + ulong(gr) * a.gu_row;
     threadgroup half4* dst_w = (threadgroup half4*)(is_up ? &sWu[r_loc][h_idx * 16u] : &sWg[r_loc][h_idx * 16u]);
 
-    const uint cc0 = uint(tid) >> 3;
-    const uint j4  = uint(tid) & 7u;
-    threadgroup half4* dst_x0 = (threadgroup half4*)(&sX[cc0][j4 * 4u]);
-    threadgroup half4* dst_x1 = (threadgroup half4*)(&sX[cc0 + 16u][j4 * 4u]);
+    // 128 threads load 32 rows x 32 halfs via 16B uint4 (1 load/thr instead of 2 half4 loads!)
+    const uint cc = uint(tid) >> 2;
+    const uint j8 = uint(tid) & 3u;
+    threadgroup uint4* dst_x = (threadgroup uint4*)(&sX[cc][j8 * 8u]);
 
     using tX_t = tensor<threadgroup half, extents<int32_t, 32, 16>, tensor_inline>;
     using tW_t = tensor<threadgroup half, extents<int32_t, 32, 32>, tensor_inline>;
@@ -1158,10 +1158,8 @@ kernel void g4_m4_moe_gu_pf_t(device const uchar* w_gu   [[buffer(0)]],
     for (uint k_tok = 0u; k_tok < cnt; k_tok += 32u) {
         const uint rem = min(32u, cnt - k_tok);
         const bool has_hi = (rem > 16u);
-        const bool ok0 = (cc0 < rem);
-        const bool ok1 = (cc0 + 16u < rem);
-        const ulong x_off0 = ok0 ? (ulong(plan[G4_P_TOK + off0 + k_tok + cc0]) * a.n_embd) : 0ul;
-        const ulong x_off1 = ok1 ? (ulong(plan[G4_P_TOK + off0 + k_tok + cc0 + 16u]) * a.n_embd) : 0ul;
+        const bool ok = (cc < rem);
+        const ulong x_off = ok ? (ulong(plan[G4_P_TOK + off0 + k_tok + cc]) * a.n_embd) : 0ul;
 
         auto cG0 = op.template get_destination_cooperative_tensor<tX_t, tW_t, float>();
         auto cU0 = op.template get_destination_cooperative_tensor<tX_t, tW_t, float>();
@@ -1178,27 +1176,74 @@ kernel void g4_m4_moe_gu_pf_t(device const uchar* w_gu   [[buffer(0)]],
             }
         }
 
-        for (uint k0 = 0u; k0 < a.n_embd; k0 += 32u) {
-            const uint u16 = (k0 >> 4) + h_idx;
-            half4 wd[4];
-            M4Dec16<F>::decode(wp, u16, wd, tab);
-            const half4 vx0 = ok0 ? *(device const half4*)(xh + x_off0 + k0 + j4 * 4u) : half4(0.0h);
-            const half4 vx1 = ok1 ? *(device const half4*)(xh + x_off1 + k0 + j4 * 4u) : half4(0.0h);
+        if ((F == FNX_Q4_K || F == FNX_Q5_K) && (a.n_embd & 255u) == 0u) {
+            // Superblock-hoisted Q4_K/Q5_K (6 KB TGSRAM! Reads d/dmin/scales/qh ONCE per 256 elems, ql ONCE per 64!)
+            constexpr ulong BLK_B = (F == FNX_Q4_K) ? 144ul : 176ul;
+            constexpr uint  QS_O  = (F == FNX_Q4_K) ? 16u : 48u;
+            const uint n_sb = a.n_embd >> 8;
+            for (uint sb = 0u; sb < n_sb; ++sb) {
+                device const uchar* b = wp + ulong(sb) * BLK_B;
+                const half2 dd = *(device const half2*)b;
+                const float d = float(dd.x), dm = -float(dd.y);
+                device const uint* sp = (device const uint*)(b + 4u);
+                const uint sc0 = sp[0], sc1 = sp[1], sc2 = sp[2];
+                uint4 hq = uint4(0u);
+                if (F == FNX_Q5_K) hq = *(device const uint4*)(b + 16u + 16u * h_idx);
+                const uint hv[4] = {hq.x, hq.y, hq.z, hq.w};
+                for (uint ch = 0u; ch < 4u; ++ch) {
+                    const uint4 lq = *(device const uint4*)(b + QS_O + 32u * ch + 16u * h_idx);
+                    const uint lv[4] = {lq.x, lq.y, lq.z, lq.w};
+                    #pragma unroll
+                    for (uint hi = 0u; hi < 2u; ++hi) {
+                        const uint k0 = sb * 256u + ch * 64u + hi * 32u;
+                        const uint ui = (ch << 1) + hi;
+                        uint su, mu;
+                        m4_scale_min_k4_u32(ui, sc0, sc1, sc2, su, mu);
+                        const half ds = half(d * float(su)), ms = half(dm * float(mu));
+                        const uint sh = hi * 4u;
+                        half4 wd[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            uint q = (lv[j] >> sh) & 0x0F0F0F0Fu;
+                            if (F == FNX_Q5_K) q |= ((hv[j] >> ui) & 0x01010101u) << 4;
+                            wd[j] = fma(half4(as_type<uchar4>(q)), ds, ms);
+                        }
+                        const uint4 vx = ok ? *(device const uint4*)(xh + x_off + k0 + j8 * 8u) : uint4(0u);
+                        if (k_tok > 0u || k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) dst_w[j] = wd[j];
+                        *dst_x = vx;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        op.run(tX0, tWg, cG0);
+                        op.run(tX0, tWu, cU0);
+                        if (has_hi) {
+                            op.run(tX1, tWg, cG1);
+                            op.run(tX1, tWu, cU1);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint k0 = 0u; k0 < a.n_embd; k0 += 32u) {
+                const uint u16 = (k0 >> 4) + h_idx;
+                half4 wd[4];
+                M4Dec16<F>::decode(wp, u16, wd, tab);
+                const uint4 vx = ok ? *(device const uint4*)(xh + x_off + k0 + j8 * 8u) : uint4(0u);
 
-            if (k_tok > 0u || k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (k_tok > 0u || k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) dst_w[j] = wd[j];
-            *dst_x0 = vx0;
-            if (has_hi) *dst_x1 = vx1;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) dst_w[j] = wd[j];
+                *dst_x = vx;
 
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            op.run(tX0, tWg, cG0);
-            op.run(tX0, tWu, cU0);
-            if (has_hi) {
-                op.run(tX1, tWg, cG1);
-                op.run(tX1, tWu, cU1);
+                op.run(tX0, tWg, cG0);
+                op.run(tX0, tWu, cU0);
+                if (has_hi) {
+                    op.run(tX1, tWg, cG1);
+                    op.run(tX1, tWu, cU1);
+                }
             }
         }
 
@@ -1359,24 +1404,71 @@ kernel void g4_m4_moe_down_pf_t(device const uchar* w_dn  [[buffer(0)]],
             }
         }
 
-        for (uint k0 = 0u; k0 < a.n_ff_exp; k0 += 32u) {
-            const uint u16 = (k0 >> 4) + h_idx;
-            half4 wd[4];
-            M4Dec16<F>::decode(dp, u16, wd, tab);
-            const half4 vx0 = ok0 ? half4(clamp(*(device const float4*)(moe_h + x_off0 + k0 + j4 * 4u), -65500.0f, 65500.0f)) : half4(0.0h);
-            const half4 vx1 = ok1 ? half4(clamp(*(device const float4*)(moe_h + x_off1 + k0 + j4 * 4u), -65500.0f, 65500.0f)) : half4(0.0h);
+        if ((F == FNX_Q4_K || F == FNX_Q5_K) && (a.n_ff_exp & 255u) == 0u) {
+            // Superblock-hoisted Q4_K/Q5_K (6 KB TGSRAM! Reads d/dmin/scales/qh ONCE per 256 elems, ql ONCE per 64!)
+            constexpr ulong BLK_B = (F == FNX_Q4_K) ? 144ul : 176ul;
+            constexpr uint  QS_O  = (F == FNX_Q4_K) ? 16u : 48u;
+            const uint n_sb = a.n_ff_exp >> 8;
+            for (uint sb = 0u; sb < n_sb; ++sb) {
+                device const uchar* b = dp + ulong(sb) * BLK_B;
+                const half2 dd = *(device const half2*)b;
+                const float d = float(dd.x), dm = -float(dd.y);
+                device const uint* sp = (device const uint*)(b + 4u);
+                const uint sc0 = sp[0], sc1 = sp[1], sc2 = sp[2];
+                uint4 hq = uint4(0u);
+                if (F == FNX_Q5_K) hq = *(device const uint4*)(b + 16u + 16u * h_idx);
+                const uint hv[4] = {hq.x, hq.y, hq.z, hq.w};
+                for (uint ch = 0u; ch < 4u; ++ch) {
+                    const uint4 lq = *(device const uint4*)(b + QS_O + 32u * ch + 16u * h_idx);
+                    const uint lv[4] = {lq.x, lq.y, lq.z, lq.w};
+                    #pragma unroll
+                    for (uint hi = 0u; hi < 2u; ++hi) {
+                        const uint k0 = sb * 256u + ch * 64u + hi * 32u;
+                        const uint ui = (ch << 1) + hi;
+                        uint su, mu;
+                        m4_scale_min_k4_u32(ui, sc0, sc1, sc2, su, mu);
+                        const half ds = half(d * float(su)), ms = half(dm * float(mu));
+                        const uint sh = hi * 4u;
+                        half4 wd[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            uint q = (lv[j] >> sh) & 0x0F0F0F0Fu;
+                            if (F == FNX_Q5_K) q |= ((hv[j] >> ui) & 0x01010101u) << 4;
+                            wd[j] = fma(half4(as_type<uchar4>(q)), ds, ms);
+                        }
+                        const half4 vx0 = ok0 ? half4(clamp(*(device const float4*)(moe_h + x_off0 + k0 + j4 * 4u), -65500.0f, 65500.0f)) : half4(0.0h);
+                        const half4 vx1 = ok1 ? half4(clamp(*(device const float4*)(moe_h + x_off1 + k0 + j4 * 4u), -65500.0f, 65500.0f)) : half4(0.0h);
+                        if (k_tok > 0u || k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) dst_w[j] = wd[j];
+                        *dst_x0 = vx0;
+                        if (has_hi) *dst_x1 = vx1;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        op.run(tX0, tW, cT0);
+                        if (has_hi) op.run(tX1, tW, cT1);
+                    }
+                }
+            }
+        } else {
+            for (uint k0 = 0u; k0 < a.n_ff_exp; k0 += 32u) {
+                const uint u16 = (k0 >> 4) + h_idx;
+                half4 wd[4];
+                M4Dec16<F>::decode(dp, u16, wd, tab);
+                const half4 vx0 = ok0 ? half4(clamp(*(device const float4*)(moe_h + x_off0 + k0 + j4 * 4u), -65500.0f, 65500.0f)) : half4(0.0h);
+                const half4 vx1 = ok1 ? half4(clamp(*(device const float4*)(moe_h + x_off1 + k0 + j4 * 4u), -65500.0f, 65500.0f)) : half4(0.0h);
 
-            if (k_tok > 0u || k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (k_tok > 0u || k0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) dst_w[j] = wd[j];
-            *dst_x0 = vx0;
-            if (has_hi) *dst_x1 = vx1;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) dst_w[j] = wd[j];
+                *dst_x0 = vx0;
+                if (has_hi) *dst_x1 = vx1;
 
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            op.run(tX0, tW, cT0);
-            if (has_hi) op.run(tX1, tW, cT1);
+                op.run(tX0, tW, cT0);
+                if (has_hi) op.run(tX1, tW, cT1);
+            }
         }
 
         #pragma clang loop unroll(full)

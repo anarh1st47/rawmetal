@@ -1039,11 +1039,13 @@ void Gemma4Model::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64_t 
         rows_per_tg = use_nr1 ? 4u : g4_gemv_rows_per_tg(w.ggml_type);
         tg_threads = use_nr1 ? 128 : 256;
     } else {
-        const bool fast_mma_q = (w.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0) ||
-                                 w.ggml_type == static_cast<uint32_t>(GgmlType::Q6_K) ||
-                                 w.ggml_type == static_cast<uint32_t>(GgmlType::Q5_K) ||
-                                 w.ggml_type == static_cast<uint32_t>(GgmlType::Q4_K));
-        if (((fast_mma_q && ntok >= 4 && ntok <= 8 && w.rows >= 512u) ||
+        // Coalesced fnx_gemv2..4 (~300 GB/s) wins at M=2..4 for Q8_0/Q6_K; BK=64 MMA8 wins at M=5..8!
+        const bool is_q8_q6 = (w.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0) ||
+                               w.ggml_type == static_cast<uint32_t>(GgmlType::Q6_K));
+        const bool is_q4_q5 = (w.ggml_type == static_cast<uint32_t>(GgmlType::Q5_K) ||
+                               w.ggml_type == static_cast<uint32_t>(GgmlType::Q4_K));
+        if (((is_q8_q6 && ntok >= 5 && ntok <= 8 && w.rows >= 512u) ||
+             (is_q4_q5 && ntok >= 4 && ntok <= 8 && w.rows >= 512u) ||
              (ntok >= 6 && ntok <= 8 && w.rows >= 2048u)) &&
             (w.cols & 31u) == 0u) {
             fn = std::string("fnx_gemv_mma8_") + suf;
@@ -1237,6 +1239,15 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
             [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
             [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q4_K) &&
+                   (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 144u && (w.offset & 3ull) == 0ull) {
+            const uint32_t n_th = ((w.rows * w.cols) / 256u) * 8u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_q4_k_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n_th + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q5_K) &&
                    (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 176u && (w.offset & 3ull) == 0ull) {
             const uint32_t n_th = ((w.rows * w.cols) / 256u) * 8u;

@@ -3135,6 +3135,16 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
             [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q4_K) &&
+                   (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 144u && (w.offset & 3ull) == 0ull) {
+            const uint32_t n_th = ((w.rows * w.cols) / 256u) * 8u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_q4_k_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n_th + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q5_K) &&
                    (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 176u && (w.offset & 3ull) == 0ull) {
             const uint32_t n_th = ((w.rows * w.cols) / 256u) * 8u;

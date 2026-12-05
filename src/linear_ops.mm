@@ -510,7 +510,8 @@ void LinearOps::encode_dq_f16(id enc_id, const LinearWeight& w, id out_f16, uint
         return;
     }
 
-    if (w.type == static_cast<uint32_t>(GgmlType::BF16)) {
+    if (w.type == static_cast<uint32_t>(GgmlType::BF16) &&
+        w.row_bytes == w.cols * 2u && ((w.rows * w.cols) & 7u) == 0u && (w.offset & 1ull) == 0ull) {
         const uint32_t n8 = (w.rows * w.cols) >> 3;
         const uint32_t gx = (n8 + 255u) / 256u;
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fnx("fnx_dq_f16_bf16_flat")];
@@ -520,13 +521,47 @@ void LinearOps::encode_dq_f16(id enc_id, const LinearWeight& w, id out_f16, uint
         [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
-    if (w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+    if (w.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+        (w.cols & 31u) == 0u && w.row_bytes == (w.cols / 32u) * 34u && (w.offset & 1ull) == 0ull) {
         const uint32_t n4 = (w.rows * w.cols) >> 2;
         const uint32_t gx = (n4 + 255u) / 256u;
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fnx("fnx_dq_f16_q8_0_flat")];
         [enc setBuffer:(id<MTLBuffer>)w.buf   offset:w.offset    atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)out_f16 offset:out_f16_off atIndex:1];
         [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if (w.type == static_cast<uint32_t>(GgmlType::Q4_K) &&
+        (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 144u && (w.offset & 3ull) == 0ull) {
+        const uint32_t n_th = ((w.rows * w.cols) >> 8) * 8u;
+        const uint32_t gx = (n_th + 255u) / 256u;
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fnx("fnx_dq_f16_q4_k_flat")];
+        [enc setBuffer:(id<MTLBuffer>)w.buf   offset:w.offset    atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)out_f16 offset:out_f16_off atIndex:1];
+        [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if (w.type == static_cast<uint32_t>(GgmlType::Q5_K) &&
+        (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 176u && (w.offset & 3ull) == 0ull) {
+        const uint32_t n_th = ((w.rows * w.cols) >> 8) * 8u;
+        const uint32_t gx = (n_th + 255u) / 256u;
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fnx("fnx_dq_f16_q5_k_flat")];
+        [enc setBuffer:(id<MTLBuffer>)w.buf   offset:w.offset    atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)out_f16 offset:out_f16_off atIndex:1];
+        [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+    if (w.type == static_cast<uint32_t>(GgmlType::Q6_K) &&
+        (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 210u && (w.offset & 1ull) == 0ull) {
+        const uint32_t n_th = ((w.rows * w.cols) >> 8) * 16u;
+        const uint32_t gx = (n_th + 255u) / 256u;
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fnx("fnx_dq_f16_q6_k_flat")];
+        [enc setBuffer:(id<MTLBuffer>)w.buf   offset:w.offset    atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)out_f16 offset:out_f16_off atIndex:1];
+        [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         return;
     }
@@ -553,7 +588,6 @@ void LinearOps::encode_mpp_f16(id enc_id, id a_f16, uint64_t a_off,
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     const char* kname = "fnx_mpp_64_64_4";
     uint32_t tm = 64u, tn = 64u, threads = 128u;
-    bool swap_xy = false;
     if (M <= 16u) {
         kname = "fnx_mpp_16_32_4";
         tm = 16u; tn = 32u; threads = 128u;
@@ -561,22 +595,25 @@ void LinearOps::encode_mpp_f16(id enc_id, id a_f16, uint64_t a_off,
         if (N >= 1024u) { kname = "fnx_mpp_32_64_4"; tm = 32u; tn = 64u; }
         else            { kname = "fnx_mpp_32_32_4"; tm = 32u; tn = 32u; }
         threads = 128u;
-    } else if (M >= 128u && N >= 2048u) {
+    } else if (N <= 512u) {
+        kname = "fnx_mpp_64_32_4";
+        tm = 64u; tn = 32u; threads = 128u;
+    } else if (ctx_.is_apple10_m5() && M >= 128u && N >= 2048u) {
         kname = "fnx_mpp_128_64_4";
         tm = 128u; tn = 64u; threads = 128u;
-        swap_xy = (K >= 2048u);
-    } else if (N >= 4096u) {
+    } else if (!ctx_.is_apple10_m5() && N >= 4096u && M <= 128u) {
         kname = "fnx_mpp_64_128_4";
         tm = 64u; tn = 128u; threads = 128u;
-        swap_xy = (K >= 2048u);
     }
+    const uint32_t gn = (N + tn - 1u) / tn;
+    const uint32_t gm = (M + tm - 1u) / tm;
+    // Apple7 SLC/L2 swizzle: sweep M-tiles per N-tile so weight matrix B stays hot in SLC!
+    const bool swap_xy = (!ctx_.is_apple10_m5() && gm >= 2u && gn >= 4u);
     FnxMppArgsCPU a{};
     a.M   = static_cast<int32_t>(M);
     a.N   = static_cast<int32_t>(N);
     a.K   = static_cast<int32_t>(K);
     a.pad = swap_xy ? 1 : 0;
-    const uint32_t gn = (N + tn - 1u) / tn;
-    const uint32_t gm = (M + tm - 1u) / tm;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4(kname)];
     [enc setBuffer:(id<MTLBuffer>)a_f16 offset:a_off atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)b_f16 offset:b_off atIndex:1];
@@ -717,7 +754,16 @@ void LinearOps::encode_linear(id enc_id, const LinearWeight& w,
         return;
     }
     if (M <= 8u) {
-        if (M >= 4u && (w.cols % 64u) == 0u && w.rows >= 64u) {
+        // Coalesced fnx_gemv2..4 (~300 GB/s) wins for Q8_0/Q6_K at M<=4; BK=64 MMA8 wins at M=5..8!
+        const bool is_q8_q6 = (w.type == static_cast<uint32_t>(GgmlType::Q8_0) ||
+                               w.type == static_cast<uint32_t>(GgmlType::Q6_K));
+        const bool is_q4_q5 = (w.type == static_cast<uint32_t>(GgmlType::Q4_K) ||
+                               w.type == static_cast<uint32_t>(GgmlType::Q5_K));
+        const bool use_mma8 = ((w.cols & 31u) == 0u) &&
+                              ((is_q8_q6 && M >= 5u && w.rows >= 512u) ||
+                               (is_q4_q5 && M >= 4u && w.rows >= 512u) ||
+                               (!is_q8_q6 && !is_q4_q5 && M >= 6u && w.rows >= 2048u));
+        if (use_mma8) {
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_fnx(std::string("fnx_gemv_mma8_") + suf)];
             [enc setBuffer:(id<MTLBuffer>)w.buf offset:w.offset atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)x_buf offset:x_off    atIndex:1];
@@ -747,6 +793,38 @@ void LinearOps::encode_linear(id enc_id, const LinearWeight& w,
             encode_linear(enc_id, w, x_buf, x_off + static_cast<uint64_t>(off) * w.cols * 4ull,
                           y_buf, y_off + static_cast<uint64_t>(off) * w.rows * 4ull, take);
         }
+        return;
+    }
+
+    // Fused on-the-fly simdgroup_half8x8 GEMM for M=9..64 (or all M when Metal 4 is unavailable!):
+    // Reads quantized weights ONCE with ZERO intermediate FP16 Wh DRAM write/read (1.5-4x faster at M<=64)!
+    if ((M <= 64u || !has_metal4_) && ((w.cols & 31u) == 0u) && linear_g4_fused_supported(w.type) &&
+        (x_f16_buf == nil || (x_f16_off & 15ull) == 0ull)) {
+        const size_t x_elems = static_cast<size_t>(M) * static_cast<size_t>(w.cols);
+        id use_xf16 = x_f16_buf;
+        uint64_t use_xoff = x_f16_off;
+        if (use_xf16 == nil) {
+            ensure_scratch(0u, x_elems);
+            use_xf16 = x_f16_scratch_;
+            use_xoff = 0u;
+            encode_act_f16(enc_id, x_buf, x_off, use_xf16, 0u, static_cast<uint32_t>(x_elems));
+            if ([enc dispatchType] == MTLDispatchTypeConcurrent) {
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+        }
+        const uint32_t bm = (M <= 32u) ? 32u : ((M <= 48u) ? 48u : 64u);
+        const bool use_2sg = (w.rows <= 4096u);
+        const uint32_t bn  = use_2sg ? 32u : 64u;
+        const uint32_t thr = use_2sg ? 64u : 128u;
+        const std::string kname = "g4_sg_gemm" + std::to_string(bm) + (use_2sg ? "_2sg_" : "_4sg_") + suf;
+        G4SgGemmArgsCPU ga{M, w.rows, w.cols, w.row_bytes};
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_g4(kname)];
+        [enc setBuffer:(id<MTLBuffer>)w.buf    offset:w.offset  atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_xf16 offset:use_xoff  atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)y_buf    offset:y_off     atIndex:2];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((w.rows + bn - 1u) / bn, (M + bm - 1u) / bm, 1)
+            threadsPerThreadgroup:MTLSizeMake(thr, 1, 1)];
         return;
     }
     if (has_metal4_ && (w.cols % 16u) == 0u) {

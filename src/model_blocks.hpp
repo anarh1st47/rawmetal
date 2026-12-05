@@ -151,7 +151,8 @@ public:
 
     // 1. Norms & Elementwise
     void encode_rmsnorm(id enc, id x, uint64_t x_off, const NormVec& w, id y, uint64_t y_off,
-                        uint32_t H, uint32_t T, float eps, bool add_one = false, float scale = 1.0f);
+                        uint32_t H, uint32_t T, float eps, bool add_one = false, float scale = 1.0f,
+                        uint32_t src_stride = 0u, uint32_t dst_stride = 0u);
     void encode_add_rmsnorm(id enc, id x, uint64_t x_off, id dx, uint64_t dx_off,
                             const NormVec& w, id y, uint64_t y_off,
                             uint32_t H, uint32_t T, float eps, bool add_one = false, float scale = 1.0f);
@@ -193,6 +194,7 @@ public:
                             bool has_shexp, bool has_sh_gate, bool add_to_dst);
 
     void encode_argmax(id enc, id logits, uint64_t off, id out_id, uint32_t vocab);
+    void encode_argmax_batch(id enc, id logits, uint64_t off, id out_ids, uint32_t vocab, uint32_t n_tok);
 
     id dummy_buf() const { return dummy_; }
 
@@ -200,9 +202,16 @@ private:
     MetalContext& ctx_;
     bool initialized_ = false;
     id dummy_ = nil;
+    id buf_attn_part_ = nil;
+    size_t attn_part_bytes_ = 0;
+    id buf_am_v_ = nil;
+    id buf_am_i_ = nil;
+    size_t am_part_cap_ = 0;
     std::unordered_map<std::string, id> pso_;
 
     id pso_blk(const std::string& name);
+    void ensure_attn_part(size_t bytes);
+    void ensure_am_part(size_t count);
 };
 
 } // namespace mi

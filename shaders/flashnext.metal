@@ -4517,6 +4517,47 @@ kernel void fnx_dq_f16_q8_0_flat(device const uchar* W [[buffer(0)]],
     Wh[gid] = half4(as_type<char4>(w)) * d;
 }
 
+// Flat coalesced Q4_K -> FP16 dequant (8 threads per 256-elem 144B block, reads each block ONCE -> 320+ GB/s!)
+kernel void fnx_dq_f16_q4_k_flat(device const uchar* W [[buffer(0)]],
+                                 device half4* Wh      [[buffer(1)]],
+                                 constant uint& n_th   [[buffer(2)]], // n_blocks * 8
+                                 uint gid [[thread_position_in_grid]]) {
+    if (gid >= n_th) return;
+    const uint blk_id = gid >> 3;
+    const uint il     = gid & 7u;
+    device const uchar* b = W + ulong(blk_id) * 144ul;
+    const half2 dd = *(device const half2*)b;
+    const float d  = float(dd.x);
+    const float dm = float(dd.y);
+    device const uint* sp = (device const uint*)(b + 4);
+    const uint sc0 = sp[0], sc1 = sp[1], sc2 = sp[2];
+    const ulong base4 = ulong(blk_id) * 64ul;
+    #pragma unroll
+    for (uint grp = 0u; grp < 4u; ++grp) {
+        const uint q4 = *(device const uint*)(b + 16u + (grp << 5) + (il << 2));
+        const uint sb_lo = grp << 1;
+        const uint sb_hi = sb_lo + 1u;
+        const uchar4 lo = as_type<uchar4>(q4 & 0x0F0F0F0Fu);
+        const uchar4 hi = as_type<uchar4>((q4 >> 4) & 0x0F0F0F0Fu);
+        uint s_lo, m_lo, s_hi, m_hi;
+        if (grp < 2u) {
+            const uint sh0 = sb_lo << 3;
+            const uint sh1 = sb_hi << 3;
+            s_lo = (sc0 >> sh0) & 63u; m_lo = (sc1 >> sh0) & 63u;
+            s_hi = (sc0 >> sh1) & 63u; m_hi = (sc1 >> sh1) & 63u;
+        } else {
+            const uint k0 = (sb_lo - 4u) << 3;
+            const uint k1 = (sb_hi - 4u) << 3;
+            s_lo = ((sc2 >> k0) & 15u) | (((sc0 >> (k0 + 6u)) & 3u) << 4);
+            m_lo = ((sc2 >> (k0 + 4u)) & 15u) | (((sc1 >> (k0 + 6u)) & 3u) << 4);
+            s_hi = ((sc2 >> k1) & 15u) | (((sc0 >> (k1 + 6u)) & 3u) << 4);
+            m_hi = ((sc2 >> (k1 + 4u)) & 15u) | (((sc1 >> (k1 + 6u)) & 3u) << 4);
+        }
+        Wh[base4 + ulong(sb_lo) * 8ul + il] = half4(fma(float4(lo), d * float(s_lo), -(dm * float(m_lo))));
+        Wh[base4 + ulong(sb_hi) * 8ul + il] = half4(fma(float4(hi), d * float(s_hi), -(dm * float(m_hi))));
+    }
+}
+
 // Flat coalesced Q5_K -> FP16 dequant (8 threads per 256-elem block, reads each 176B block ONCE -> 320+ GB/s!)
 kernel void fnx_dq_f16_q5_k_flat(device const uchar* W [[buffer(0)]],
                                  device half4* Wh      [[buffer(1)]],

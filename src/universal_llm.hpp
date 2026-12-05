@@ -227,6 +227,9 @@ private:
     id buf_act_f16_ = nil;
     id buf_logits_ = nil;
     id buf_argmax_ = nil;
+    id buf_pld_logits_ = nil;
+    id buf_pld_argmax_ = nil;
+    uint32_t pld_cap_b_ = 0;
 
     int pos_ = 0;
     std::vector<int> token_history_;
@@ -241,8 +244,7 @@ private:
     void alloc_kv_cache();
     void ensure_scratch(uint32_t T);
     void fill_embeddings(const int* tokens, uint32_t T, id dst_buf);
-    void run_batch(const int* tokens, uint32_t T, bool compute_logits, int* out_argmax);
-    void encode_moe_layer(id cb_ref, id& enc_ref, uint32_t layer_idx, uint32_t T, uint32_t pos0);
+    void run_batch(const int* tokens, uint32_t T, int logits_mode, int* out_argmax);
 };
 
 } // namespace mi

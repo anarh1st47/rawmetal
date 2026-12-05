@@ -888,10 +888,10 @@ void UniversalLLM::alloc_kv_cache() {
     const size_t eb = (kv_bits_ == 16) ? 2u : 1u;
     for (int l = 0; l < n_layers_; ++l) {
         KvLayer& kvl = kv_[static_cast<size_t>(l)];
-        // Keep at least swa_win + 256 slots in the ring buffer so a single prefill chunk (<= 256 tokens)
+        // Keep at least swa_win + 512 slots in the ring buffer so a single prefill chunk (<= 512 tokens)
         // never overwrites tokens still within token 0's sliding window!
         kvl.kv_cap = (layers_[static_cast<size_t>(l)].swa_win > 0)
-                         ? std::min<uint32_t>(layers_[static_cast<size_t>(l)].swa_win + 256u, static_cast<uint32_t>(max_seq_len_))
+                         ? std::min<uint32_t>(layers_[static_cast<size_t>(l)].swa_win + 512u, static_cast<uint32_t>(max_seq_len_))
                          : static_cast<uint32_t>(max_seq_len_);
         kvl.k_dim = static_cast<uint32_t>(head_dim_);
         kvl.v_dim = static_cast<uint32_t>(v_head_dim_);
@@ -993,51 +993,84 @@ void UniversalLLM::reset() {
 
 void UniversalLLM::fill_embeddings(const int* tokens, uint32_t T, id dst_buf) {
     float* dst = static_cast<float*>([(id<MTLBuffer>)dst_buf contents]);
+    if (T >= 64u) {
+        const int vmax = vocab_size_ - 1;
+        const size_t H = static_cast<size_t>(n_embd_);
+        dispatch_apply(static_cast<size_t>(T), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t t) {
+            const uint32_t tid = static_cast<uint32_t>(std::clamp(tokens[t], 0, vmax));
+            dequantize_linear_row(tok_embd_, tid, dst + t * H);
+        });
+        return;
+    }
     for (uint32_t t = 0; t < T; ++t) {
         const uint32_t tid = static_cast<uint32_t>(std::clamp(tokens[t], 0, vocab_size_ - 1));
         dequantize_linear_row(tok_embd_, tid, dst + static_cast<size_t>(t) * static_cast<size_t>(n_embd_));
     }
 }
 
-void UniversalLLM::run_batch(const int* tokens, uint32_t T, bool compute_logits, int* out_argmax) {
+void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int* out_argmax) {
     ensure_scratch(T);
+    if (logits_mode == 2 && (T > pld_cap_b_ || buf_pld_logits_ == nil)) {
+        pld_cap_b_ = std::max<uint32_t>(8u, T);
+        buf_pld_logits_ = ctx_.alloc_private(static_cast<size_t>(pld_cap_b_) * static_cast<size_t>(vocab_size_) * 4u);
+        buf_pld_argmax_ = ctx_.alloc_shared(static_cast<size_t>(pld_cap_b_) * 4u);
+    }
     fill_embeddings(tokens, T, buf_x_);
 
     const uint32_t H = static_cast<uint32_t>(n_embd_);
     const uint32_t pos0 = static_cast<uint32_t>(pos_);
+    const bool concurrent = (T <= 8u);
+    const bool shared_f16 = (T >= 9u);
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = concurrent
+            ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+            : [cb computeCommandEncoder];
+        auto barrier = [&]() {
+            if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        };
 
         for (int l = 0; l < n_layers_; ++l) {
             const LayerWeights& lw = layers_[static_cast<size_t>(l)];
             const KvLayer& kvl = kv_[static_cast<size_t>(l)];
 
-            // 1. Pre-Attention RMSNorm
+            // 1. Pre-Attention RMSNorm (+ shared FP16 activation cast on prefill!)
             blk_.encode_rmsnorm(enc, buf_x_, 0, lw.attn_norm, buf_norm_, 0, H, T, rms_eps_);
+            barrier();
+            id xh_attn = nil;
+            if (shared_f16) {
+                lin_.encode_act_f16(enc, buf_norm_, 0, buf_act_f16_, 0, T * H);
+                xh_attn = buf_act_f16_;
+            }
 
             // 2. Attention (MLA or Standard GQA/MQA/SWA)
             if (lw.is_mla) {
+                const uint32_t kva_stride = static_cast<uint32_t>(kv_lora_rank_ + qk_rope_dim_);
                 if (lw.q_a_proj.valid()) {
-                    lin_.encode_linear(enc, lw.q_a_proj, buf_norm_, 0, buf_qa_, 0, T);
+                    lin_.encode_linear(enc, lw.q_a_proj,  buf_norm_, 0, buf_qa_,  0, T, xh_attn);
+                    lin_.encode_linear(enc, lw.kv_a_proj, buf_norm_, 0, buf_kva_, 0, T, xh_attn);
+                    barrier();
                     blk_.encode_rmsnorm(enc, buf_qa_, 0, lw.q_a_norm, buf_qa_, 0,
                                         static_cast<uint32_t>(q_lora_rank_), T, rms_eps_);
-                    lin_.encode_linear(enc, lw.q_b_proj, buf_qa_, 0, buf_q_, 0, T);
+                    blk_.encode_rmsnorm(enc, buf_kva_, 0, lw.kv_a_norm, buf_k_, 0,
+                                        static_cast<uint32_t>(kv_lora_rank_), T, rms_eps_,
+                                        false, 1.0f, kva_stride, static_cast<uint32_t>(kv_lora_rank_));
+                    barrier();
+                    lin_.encode_linear(enc, lw.q_b_proj,  buf_qa_, 0, buf_q_,   0, T);
+                    lin_.encode_linear(enc, lw.kv_b_proj, buf_k_,  0, buf_kvb_, 0, T);
+                    barrier();
                 } else {
-                    lin_.encode_linear(enc, lw.q_proj, buf_norm_, 0, buf_q_, 0, T);
+                    lin_.encode_linear(enc, lw.q_proj,    buf_norm_, 0, buf_q_,   0, T, xh_attn);
+                    lin_.encode_linear(enc, lw.kv_a_proj, buf_norm_, 0, buf_kva_, 0, T, xh_attn);
+                    barrier();
+                    blk_.encode_rmsnorm(enc, buf_kva_, 0, lw.kv_a_norm, buf_k_, 0,
+                                        static_cast<uint32_t>(kv_lora_rank_), T, rms_eps_,
+                                        false, 1.0f, kva_stride, static_cast<uint32_t>(kv_lora_rank_));
+                    barrier();
+                    lin_.encode_linear(enc, lw.kv_b_proj, buf_k_, 0, buf_kvb_, 0, T);
+                    barrier();
                 }
-                lin_.encode_linear(enc, lw.kv_a_proj, buf_norm_, 0, buf_kva_, 0, T);
-                // RMSNorm on compressed kv_c [0..kv_lora_rank) per token: use k_buf as normalized kv_c
-                // Copy/norm stride is kv_lora_rank + qk_rope_dim! Handle row-by-row for compact stride:
-                const uint32_t kva_stride = static_cast<uint32_t>(kv_lora_rank_ + qk_rope_dim_);
-                for (uint32_t t = 0; t < T; ++t) {
-                    blk_.encode_rmsnorm(enc, buf_kva_, static_cast<uint64_t>(t) * kva_stride * 4ull,
-                                        lw.kv_a_norm,
-                                        buf_k_, static_cast<uint64_t>(t) * static_cast<uint64_t>(kv_lora_rank_) * 4ull,
-                                        static_cast<uint32_t>(kv_lora_rank_), 1u, rms_eps_);
-                }
-                lin_.encode_linear(enc, lw.kv_b_proj, buf_k_, 0, buf_kvb_, 0, T);
 
                 BlockMlaConfig mc{};
                 mc.n_head = static_cast<uint32_t>(n_head_);
@@ -1053,10 +1086,13 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, bool compute_logits,
                 mc.mscale = rope_mscale_;
                 blk_.encode_mla_prep(enc, buf_q_, buf_kvb_, buf_kva_, buf_inv_freq_, buf_q_prep_,
                                      kvl.k, kvl.v, kvl.ksc, kvl.vsc, T, pos0, mc);
+                barrier();
             } else {
-                lin_.encode_linear(enc, lw.q_proj, buf_norm_, 0, buf_q_, 0, T);
-                lin_.encode_linear(enc, lw.k_proj, buf_norm_, 0, buf_k_, 0, T);
-                lin_.encode_linear(enc, lw.v_proj, buf_norm_, 0, buf_v_, 0, T);
+                // Concurrent Q || K || V projections (shared FP16 input on prefill!)
+                lin_.encode_linear(enc, lw.q_proj, buf_norm_, 0, buf_q_, 0, T, xh_attn);
+                lin_.encode_linear(enc, lw.k_proj, buf_norm_, 0, buf_k_, 0, T, xh_attn);
+                lin_.encode_linear(enc, lw.v_proj, buf_norm_, 0, buf_v_, 0, T, xh_attn);
+                barrier();
 
                 BlockAttnConfig ac{};
                 ac.n_head = static_cast<uint32_t>(n_head_);
@@ -1080,6 +1116,7 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, bool compute_logits,
                                      lw.q_norm, lw.k_norm,
                                      buf_inv_freq_, buf_q_prep_,
                                      kvl.k, kvl.v, kvl.ksc, kvl.vsc, T, pos0, ac);
+                barrier();
             }
 
             BlockAttnConfig ac{};
@@ -1093,51 +1130,77 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, bool compute_logits,
             ac.scale = attn_scale_;
             ac.softcap = attn_softcap_;
             blk_.encode_attn_causal(enc, buf_q_prep_, kvl.k, kvl.v, kvl.ksc, kvl.vsc, buf_attn_out_, T, pos0, ac);
+            barrier();
 
             lin_.encode_linear(enc, lw.o_proj, buf_attn_out_, 0, buf_proj_out_, 0, T);
-            if (lw.o_bias.valid()) blk_.encode_add_bias(enc, buf_proj_out_, 0, lw.o_bias, H, T);
+            barrier();
+            if (lw.o_bias.valid()) {
+                blk_.encode_add_bias(enc, buf_proj_out_, 0, lw.o_bias, H, T);
+                barrier();
+            }
 
-            // 3. Attention residual + Pre-FFN RMSNorm
+            // 3. Attention residual + Pre-FFN RMSNorm (+ shared FP16 activation cast on prefill!)
             if (lw.has_post_norms) {
                 blk_.encode_post_norm_add(enc, buf_x_, 0, buf_proj_out_, 0, lw.post_attn_norm, H, T, rms_eps_);
+                barrier();
                 blk_.encode_rmsnorm(enc, buf_x_, 0, lw.ffn_norm, buf_norm_, 0, H, T, rms_eps_);
+                barrier();
             } else {
                 blk_.encode_add_rmsnorm(enc, buf_x_, 0, buf_proj_out_, 0, lw.ffn_norm, buf_norm_, 0, H, T, rms_eps_);
+                barrier();
+            }
+            id xh_ffn = nil;
+            if (shared_f16) {
+                lin_.encode_act_f16(enc, buf_norm_, 0, buf_act_f16_, 0, T * H);
+                xh_ffn = buf_act_f16_;
             }
 
             // 4. Dense FFN or MoE (with optional SSD MoE Streaming Arena!)
             if (!lw.is_moe) {
-                if (T == 1u && lw.ffn_gate.type == lw.ffn_up.type && lw.ffn_gate.mlx_bits == lw.ffn_up.mlx_bits) {
-                    lin_.encode_fused_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_norm_, 0, buf_ffn_h_, 0, /*is_silu=*/ffn_act_mode_ == 0u);
+                const bool can_fused = (T == 1u) && (lw.ffn_gate.type == lw.ffn_up.type) &&
+                                       (lw.ffn_gate.mlx_bits == lw.ffn_up.mlx_bits) &&
+                                       (lw.ffn_gate.is_mlx() || linear_g4_fused_supported(lw.ffn_gate.type));
+                if (can_fused) {
+                    lin_.encode_fused_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_norm_, 0, buf_ffn_h_, 0,
+                                          /*is_silu=*/ffn_act_mode_ == 0u, buf_ffn_g_, buf_ffn_u_);
+                    barrier();
                 } else {
-                    lin_.encode_linear(enc, lw.ffn_gate, buf_norm_, 0, buf_ffn_g_, 0, T);
-                    lin_.encode_linear(enc, lw.ffn_up,   buf_norm_, 0, buf_ffn_u_, 0, T);
+                    lin_.encode_linear(enc, lw.ffn_gate, buf_norm_, 0, buf_ffn_g_, 0, T, xh_ffn);
+                    lin_.encode_linear(enc, lw.ffn_up,   buf_norm_, 0, buf_ffn_u_, 0, T, xh_ffn);
+                    barrier();
                     blk_.encode_ffn_act(enc, buf_ffn_g_, 0, buf_ffn_u_, 0, buf_ffn_h_, 0, T * lw.ffn_gate.rows, ffn_act_mode_);
+                    barrier();
                 }
                 lin_.encode_linear(enc, lw.ffn_down, buf_ffn_h_, 0, buf_proj_out_, 0, T);
+                barrier();
                 if (lw.has_post_norms && lw.post_ffn_norm.valid()) {
                     blk_.encode_post_norm_add(enc, buf_x_, 0, buf_proj_out_, 0, lw.post_ffn_norm, H, T, rms_eps_);
                 } else {
                     blk_.encode_add_inplace(enc, buf_x_, 0, buf_proj_out_, 0, T * H);
                 }
+                barrier();
             } else {
-                // Optional shared expert(s)
+                // Wave A: overlap router || shared-expert gate/up || shared-expert gate_inp!
+                lin_.encode_linear(enc, lw.router_w, buf_norm_, 0, buf_rlog_, 0, T, xh_ffn);
+                bool sh_fused = false;
                 if (lw.has_shexp) {
-                    if (T == 1u && lw.sh_gate.type == lw.sh_up.type && lw.sh_gate.mlx_bits == lw.sh_up.mlx_bits) {
-                        lin_.encode_fused_gu1(enc, lw.sh_gate, lw.sh_up, buf_norm_, 0, buf_sh_g_, 0, ffn_act_mode_ == 0u);
+                    sh_fused = (T == 1u) && (lw.sh_gate.type == lw.sh_up.type) &&
+                               (lw.sh_gate.mlx_bits == lw.sh_up.mlx_bits) &&
+                               (lw.sh_gate.is_mlx() || linear_g4_fused_supported(lw.sh_gate.type));
+                    if (sh_fused) {
+                        lin_.encode_fused_gu1(enc, lw.sh_gate, lw.sh_up, buf_norm_, 0, buf_sh_g_, 0,
+                                              ffn_act_mode_ == 0u);
                     } else {
-                        lin_.encode_linear(enc, lw.sh_gate, buf_norm_, 0, buf_sh_g_, 0, T);
-                        lin_.encode_linear(enc, lw.sh_up,   buf_norm_, 0, buf_sh_u_, 0, T);
-                        blk_.encode_ffn_act(enc, buf_sh_g_, 0, buf_sh_u_, 0, buf_sh_g_, 0, T * lw.sh_gate.rows, ffn_act_mode_);
+                        lin_.encode_linear(enc, lw.sh_gate, buf_norm_, 0, buf_sh_g_, 0, T, xh_ffn);
+                        lin_.encode_linear(enc, lw.sh_up,   buf_norm_, 0, buf_sh_u_, 0, T, xh_ffn);
                     }
-                    lin_.encode_linear(enc, lw.sh_down, buf_sh_g_, 0, buf_sh_y_, 0, T);
                     if (lw.has_sh_gate) {
-                        lin_.encode_linear(enc, lw.sh_gate_inp, buf_norm_, 0, buf_sh_gate_, 0, T);
+                        lin_.encode_linear(enc, lw.sh_gate_inp, buf_norm_, 0, buf_sh_gate_, 0, T, xh_ffn);
                     }
                 }
+                barrier();
 
-                // Route experts
-                lin_.encode_linear(enc, lw.router_w, buf_norm_, 0, buf_rlog_, 0, T);
+                // Wave B: overlap MoE route || shared-expert activation (or sh_down when fused & non-SSD)!
                 const bool m4 = lin_.use_m4_moe(T, lw.exp_gate);
                 const uint32_t tile_m = m4 ? 64u : 0u;
                 const uint32_t ff_e = static_cast<uint32_t>(n_ff_exp_);
@@ -1154,6 +1217,10 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, bool compute_logits,
                 mcfg.routed_scale = moe_routed_scale_;
                 mcfg.is_silu = (ffn_act_mode_ == 0u);
                 blk_.encode_moe_route(enc, buf_rlog_, lw.router_bias, buf_rids_, buf_rwts_, buf_plan_, T, mcfg, gx_gu, gx_dn);
+                if (lw.has_shexp && !sh_fused) {
+                    blk_.encode_ffn_act(enc, buf_sh_g_, 0, buf_sh_u_, 0, buf_sh_g_, 0, T * lw.sh_gate.rows, ffn_act_mode_);
+                }
+                barrier();
 
                 LinearWeight act_g = lw.exp_gate, act_u = lw.exp_up, act_d = lw.exp_down;
                 uint32_t act_ne = static_cast<uint32_t>(n_expert_);
@@ -1181,47 +1248,76 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, bool compute_logits,
                     }
 
                     cb = ctx_.new_command_buffer();
-                    enc = [cb computeCommandEncoder];
+                    enc = concurrent
+                        ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                        : [cb computeCommandEncoder];
                 }
 
+                // Wave C: overlap MoE plan build || shared-expert down projection!
                 if (T >= 2u) {
                     blk_.encode_moe_plan_build(enc, rids_for_plan, buf_plan_, T, static_cast<uint32_t>(topk_),
                                                act_ne, gx_gu, gx_dn, tile_m);
                 }
-                if (m4) lin_.encode_act_f16(enc, buf_norm_, 0, buf_act_f16_, 0, T * H);
+                if (lw.has_shexp) {
+                    lin_.encode_linear(enc, lw.sh_down, buf_sh_g_, 0, buf_sh_y_, 0, T);
+                }
+                if (m4 && xh_ffn == nil) {
+                    lin_.encode_act_f16(enc, buf_norm_, 0, buf_act_f16_, 0, T * H);
+                    xh_ffn = buf_act_f16_;
+                }
+                barrier();
+
+                // Wave D & E: MoE Gate/Up -> Down -> Combine
                 lin_.encode_moe_gu(enc, act_g, act_u, lw.separate_up_exps,
-                                   buf_norm_, 0, m4 ? buf_act_f16_ : nil, 0,
+                                   buf_norm_, 0, m4 ? xh_ffn : nil, 0,
                                    buf_mh_, 0, buf_plan_, T, static_cast<uint32_t>(topk_), act_ne,
                                    mcfg.is_silu, tile_m);
+                barrier();
                 lin_.encode_moe_dn(enc, act_d, buf_mh_, 0, buf_mye_, 0, buf_plan_,
                                    T, static_cast<uint32_t>(topk_), act_ne, tile_m);
+                barrier();
 
                 if (lw.has_post_norms && lw.post_ffn_norm.valid()) {
                     blk_.encode_moe_combine(enc, buf_mye_, buf_rwts_, buf_sh_y_, buf_sh_gate_, buf_proj_out_,
                                             H, T, static_cast<uint32_t>(topk_), lw.has_shexp, lw.has_sh_gate, false);
+                    barrier();
                     blk_.encode_post_norm_add(enc, buf_x_, 0, buf_proj_out_, 0, lw.post_ffn_norm, H, T, rms_eps_);
                 } else {
                     blk_.encode_moe_combine(enc, buf_mye_, buf_rwts_, buf_sh_y_, buf_sh_gate_, buf_x_,
                                             H, T, static_cast<uint32_t>(topk_), lw.has_shexp, lw.has_sh_gate, true);
                 }
+                barrier();
             }
         }
 
-        if (compute_logits) {
+        if (logits_mode == 1) {
             const uint64_t last_off = static_cast<uint64_t>(T - 1u) * static_cast<uint64_t>(H) * 4ull;
             blk_.encode_rmsnorm(enc, buf_x_, last_off, output_norm_, buf_norm_, 0, H, 1u, rms_eps_);
+            barrier();
             lin_.encode_linear(enc, lm_head_, buf_norm_, 0, buf_logits_, 0, 1u);
             if (out_argmax) {
+                barrier();
                 blk_.encode_argmax(enc, buf_logits_, 0, buf_argmax_, static_cast<uint32_t>(vocab_size_));
             }
+        } else if (logits_mode == 2) {
+            // Single-CB fused PLD verification: batched RMSNorm + LM head + batched 2-stage GPU argmax!
+            blk_.encode_rmsnorm(enc, buf_x_, 0, output_norm_, buf_norm_, 0, H, T, rms_eps_);
+            barrier();
+            lin_.encode_linear(enc, lm_head_, buf_norm_, 0, buf_pld_logits_, 0, T);
+            barrier();
+            blk_.encode_argmax_batch(enc, buf_pld_logits_, 0, buf_pld_argmax_, static_cast<uint32_t>(vocab_size_), T);
         }
 
         [enc endEncoding];
-        ctx_.commit_and_wait(cb, (T == 1u) ? "univ_llm_m1" : "univ_llm_pf");
+        const char* tag = (logits_mode == 2) ? "univ_llm_pld" : ((T == 1u) ? "univ_llm_m1" : "univ_llm_pf");
+        ctx_.commit_and_wait(cb, tag);
     }
 
-    if (compute_logits && out_argmax) {
+    if (logits_mode == 1 && out_argmax) {
         *out_argmax = static_cast<const int32_t*>([(id<MTLBuffer>)buf_argmax_ contents])[0];
+    } else if (logits_mode == 2 && out_argmax) {
+        const int32_t* ids = static_cast<const int32_t*>([(id<MTLBuffer>)buf_pld_argmax_ contents]);
+        for (uint32_t i = 0; i < T; ++i) out_argmax[i] = ids[i];
     }
 }
 
@@ -1232,12 +1328,12 @@ const float* UniversalLLM::forward(const int* tokens, int n_tokens, int* out_arg
         throw std::runtime_error("UniversalLLM: sequence length exceeds max_seq_len=" + std::to_string(max_seq_len_));
     }
 
-    const int max_chunk = is_moe_ ? std::min(256, std::max(32, 4096 / std::max(1, topk_))) : 256;
+    const int max_chunk = is_moe_ ? std::min(256, std::max(32, 4096 / std::max(1, topk_))) : 512;
     int off = 0;
     while (off < n_tokens) {
         const int chunk = std::min(n_tokens - off, max_chunk);
         const bool is_last = (off + chunk == n_tokens);
-        run_batch(tokens + off, static_cast<uint32_t>(chunk), is_last, is_last ? out_argmax : nullptr);
+        run_batch(tokens + off, static_cast<uint32_t>(chunk), is_last ? 1 : 0, is_last ? out_argmax : nullptr);
         pos_ += chunk;
         off += chunk;
     }
@@ -1283,40 +1379,20 @@ void UniversalLLM::forward_mtp_greedy(int anchor_token, std::vector<int>& out_to
         return;
     }
 
-    // Verify anchor + draft in a single multi-token GPU pass (standard attention has no recurrent state to roll back —
-    // simply decrementing pos_ discards any unaccepted suffix KV slots automatically!).
+    // Verify anchor + draft in ONE single GPU command buffer (zero per-round alloc, batched GPU argmax!).
+    // Standard attention has no recurrent state to roll back: incrementing pos_ by n_keep discards suffix KV!
     std::vector<int> batch;
     batch.reserve(1u + draft.size());
     batch.push_back(anchor_token);
     batch.insert(batch.end(), draft.begin(), draft.end());
     const uint32_t B = static_cast<uint32_t>(batch.size());
 
-    ensure_scratch(B);
-    fill_embeddings(batch.data(), B, buf_x_);
+    int argmax_ids[8] = {};
+    run_batch(batch.data(), B, 2, argmax_ids);
 
-    // Run full layers & compute logits for ALL B positions to find exact first mismatch!
-    const uint32_t H = static_cast<uint32_t>(n_embd_);
-    id all_logits = ctx_.alloc_shared(static_cast<size_t>(B) * static_cast<size_t>(vocab_size_) * 4u);
-    run_batch(batch.data(), B, false, nullptr);
-
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        blk_.encode_rmsnorm(enc, buf_x_, 0, output_norm_, buf_norm_, 0, H, B, rms_eps_);
-        lin_.encode_linear(enc, lm_head_, buf_norm_, 0, all_logits, 0, B);
-        [enc endEncoding];
-        ctx_.commit_and_wait(cb, "univ_llm_pld_logits");
-    }
-
-    const float* lg = static_cast<const float*>([(id<MTLBuffer>)all_logits contents]);
     int accepted = 0;
     for (uint32_t i = 0; i < B; ++i) {
-        const float* row = lg + static_cast<size_t>(i) * static_cast<size_t>(vocab_size_);
-        int best = 0;
-        float bv = row[0];
-        for (int v = 1; v < vocab_size_; ++v) {
-            if (row[v] > bv) { bv = row[v]; best = v; }
-        }
+        const int best = argmax_ids[i];
         out_tokens.push_back(best);
         if (i < draft.size() && best == draft[i]) {
             ++accepted;

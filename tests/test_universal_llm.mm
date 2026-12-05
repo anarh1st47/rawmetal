@@ -1053,6 +1053,307 @@ static void test_suite_e_glm4_moe_ssd(MetalContext& ctx, const std::string& tmp)
                  rel_pf, err_ssd, (unsigned long long)m_ssd.ssd_hits(), (unsigned long long)m_ssd.ssd_misses());
 }
 
+// =================================================================================================
+// Suite F: FlashAttention MMA Prefill (64/128/MLA-192x128/256, FP16+Q8_0, SWA, Softcap),
+//          Split-K FlashDecoding (seq=512, M=1 & M=4), 2-Stage Batched Argmax,
+//          Q4_K/Q5_K Flat Dequant + g4_sg_gemm + Superblock-Hoisted g4_m4_moe Parity
+// =================================================================================================
+static void test_suite_f_blocks_fa_splitk_and_q4k(MetalContext& ctx) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite F: FlashAttention MMA + Split-K Decode + Batched Argmax + Q4_K/Q5_K MoE ===\n");
+    LinearOps lin(ctx);
+    lin.init(true);
+    ModelBlocks blk(ctx, lin);
+    blk.init();
+
+    // 1. Test all 4 FlashAttention MMA templates (64x64, 128x128, 192x128 MLA, 256x256) + Split-K Decode (seq=512)!
+    struct AttnCase {
+        const char* label;
+        uint32_t dk, dv, nh, nkv, pos0, n_tok, kv_cap, swa_win, kv_bits;
+        float softcap;
+    };
+    const AttnCase cases[] = {
+        {"FA-64x64 FP16 causal",          64u,  64u,  4u, 2u,   0u, 48u, 128u,  0u, 16u,  0.0f},
+        {"FA-64x64 Q8_0 softcap+pos0",    64u,  64u,  4u, 2u,  32u, 40u, 128u,  0u,  8u, 30.0f},
+        {"FA-128x128 FP16 SWA+ring",     128u, 128u,  8u, 2u,  60u, 64u,  80u, 24u, 16u,  0.0f},
+        {"FA-128x128 Q8_0 causal",       128u, 128u,  8u, 2u,   0u, 64u, 128u,  0u,  8u,  0.0f},
+        {"FA-192x128 MLA FP16",          192u, 128u,  4u, 4u,   0u, 48u, 128u,  0u, 16u,  0.0f},
+        {"FA-192x128 MLA Q8_0",          192u, 128u,  4u, 4u,  16u, 48u, 128u,  0u,  8u,  0.0f},
+        {"FA-256x256 FP16 softcap",      256u, 256u,  4u, 2u,   0u, 48u, 128u,  0u, 16u, 50.0f},
+        {"FA-256x256 Q8_0",              256u, 256u,  4u, 2u,   0u, 40u, 128u,  0u,  8u,  0.0f},
+        {"SplitK-128 FP16 M=1 seq=512",  128u, 128u,  8u, 2u, 511u,  1u, 600u,  0u, 16u,  0.0f},
+        {"SplitK-128 Q8_0 M=4 seq=512",  128u, 128u,  8u, 2u, 508u,  4u, 600u,  0u,  8u, 30.0f},
+        {"SplitK-192x128 MLA M=4 s=512", 192u, 128u,  4u, 4u, 508u,  4u, 600u,  0u, 16u,  0.0f},
+        {"SplitK-128 SWA W=300 ring",    128u, 128u,  4u, 2u, 450u,  4u, 384u, 300u, 16u, 0.0f},
+    };
+
+    uint64_t seed = 0xF100ull;
+    for (const auto& c : cases) {
+        const uint32_t total_kv = c.pos0 + c.n_tok;
+        const uint32_t gqa = c.nh / c.nkv;
+        auto q_h = rand_vec(static_cast<size_t>(c.n_tok) * c.nh * c.dk, seed++, 0.6f);
+        auto k_raw = rand_vec(static_cast<size_t>(c.kv_cap) * c.nkv * c.dk, seed++, 0.6f);
+        auto v_raw = rand_vec(static_cast<size_t>(c.kv_cap) * c.nkv * c.dv, seed++, 0.6f);
+
+        std::vector<float> k_deq(k_raw.size()), v_deq(v_raw.size());
+        id b_k = nil, b_v = nil, b_ksc = nil, b_vsc = nil;
+        if (c.kv_bits == 16u) {
+            std::vector<uint16_t> kh(k_raw.size()), vh(v_raw.size());
+            for (size_t i = 0; i < k_raw.size(); ++i) { kh[i] = f32_to_f16(k_raw[i]); k_deq[i] = f16_to_f32(kh[i]); }
+            for (size_t i = 0; i < v_raw.size(); ++i) { vh[i] = f32_to_f16(v_raw[i]); v_deq[i] = f16_to_f32(vh[i]); }
+            b_k = ctx.alloc_shared_copy(kh.data(), kh.size() * 2u);
+            b_v = ctx.alloc_shared_copy(vh.data(), vh.size() * 2u);
+        } else {
+            const uint32_t knb = c.dk / 32u, vnb = c.dv / 32u;
+            std::vector<int8_t> kq(k_raw.size()), vq(v_raw.size());
+            std::vector<uint16_t> ksc(static_cast<size_t>(c.kv_cap) * c.nkv * knb);
+            std::vector<uint16_t> vsc(static_cast<size_t>(c.kv_cap) * c.nkv * vnb);
+            auto q8_pack = [](const std::vector<float>& src, std::vector<int8_t>& dst,
+                              std::vector<uint16_t>& sc, std::vector<float>& deq) {
+                const size_t nblk = src.size() / 32u;
+                for (size_t b = 0; b < nblk; ++b) {
+                    float am = 0.0f;
+                    for (int j = 0; j < 32; ++j) am = std::max(am, std::fabs(src[b * 32u + j]));
+                    uint16_t dh = f32_to_f16(am / 127.0f);
+                    float d = f16_to_f32(dh);
+                    sc[b] = dh;
+                    float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        int q = std::clamp(static_cast<int>(std::lrintf(src[b * 32u + j] * inv)), -127, 127);
+                        dst[b * 32u + j] = static_cast<int8_t>(q);
+                        deq[b * 32u + j] = static_cast<float>(q) * d;
+                    }
+                }
+            };
+            q8_pack(k_raw, kq, ksc, k_deq);
+            q8_pack(v_raw, vq, vsc, v_deq);
+            b_k   = ctx.alloc_shared_copy(kq.data(),  kq.size());
+            b_v   = ctx.alloc_shared_copy(vq.data(),  vq.size());
+            b_ksc = ctx.alloc_shared_copy(ksc.data(), ksc.size() * 2u);
+            b_vsc = ctx.alloc_shared_copy(vsc.data(), vsc.size() * 2u);
+        }
+
+        id b_q   = ctx.alloc_shared_copy(q_h.data(), q_h.size() * 4u);
+        id b_out = ctx.alloc_shared(static_cast<size_t>(c.n_tok) * c.nh * c.dv * 4u);
+
+        BlockAttnConfig ac{};
+        ac.n_head = c.nh;
+        ac.n_head_kv = c.nkv;
+        ac.head_dim = c.dk;
+        ac.v_head_dim = c.dv;
+        ac.kv_cap = c.kv_cap;
+        ac.swa_win = c.swa_win;
+        ac.kv_bits = c.kv_bits;
+        ac.scale = 1.0f / std::sqrt(static_cast<float>(c.dk));
+        ac.softcap = c.softcap;
+
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+            // Exercise concurrent encoder for Split-K decode path as well!
+            id<MTLComputeCommandEncoder> enc = (c.n_tok <= 8u)
+                ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                : [cb computeCommandEncoder];
+            blk.encode_attn_causal(enc, b_q, b_k, b_v, b_ksc, b_vsc, b_out, c.n_tok, c.pos0, ac);
+            [enc endEncoding];
+            ctx.commit_and_wait(cb, "t_blk_fa");
+        }
+
+        // Exact FP64 CPU reference
+        const float* gpu = static_cast<const float*>([(id<MTLBuffer>)b_out contents]);
+        double max_err = 0.0, max_mag = 1e-6;
+        for (uint32_t t = 0; t < c.n_tok; ++t) {
+            const uint32_t pos_t = c.pos0 + t;
+            const uint32_t p_start = (c.swa_win > 0u && pos_t + 1u > c.swa_win) ? (pos_t + 1u - c.swa_win) : 0u;
+            for (uint32_t h = 0; h < c.nh; ++h) {
+                const uint32_t kvh = h / gqa;
+                const float* qp = q_h.data() + (static_cast<size_t>(t) * c.nh + h) * c.dk;
+                std::vector<double> sc(pos_t - p_start + 1u);
+                double mx = -1e30;
+                for (uint32_t p = p_start; p <= pos_t; ++p) {
+                    const uint32_t slot = p % c.kv_cap;
+                    const float* kp = k_deq.data() + (static_cast<size_t>(slot) * c.nkv + kvh) * c.dk;
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < c.dk; ++d) dot += static_cast<double>(qp[d]) * static_cast<double>(kp[d]);
+                    double s = dot * static_cast<double>(ac.scale);
+                    if (c.softcap > 0.0f) s = static_cast<double>(c.softcap) * std::tanh(s / static_cast<double>(c.softcap));
+                    sc[p - p_start] = s;
+                    mx = std::max(mx, s);
+                }
+                double ls = 0.0;
+                for (double& s : sc) { s = std::exp(s - mx); ls += s; }
+                const float* gp = gpu + (static_cast<size_t>(t) * c.nh + h) * c.dv;
+                for (uint32_t d = 0; d < c.dv; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t p = p_start; p <= pos_t; ++p) {
+                        const uint32_t slot = p % c.kv_cap;
+                        acc += (sc[p - p_start] / ls) *
+                               static_cast<double>(v_deq[(static_cast<size_t>(slot) * c.nkv + kvh) * c.dv + d]);
+                    }
+                    max_err = std::max(max_err, std::fabs(static_cast<double>(gp[d]) - acc));
+                    max_mag = std::max(max_mag, std::fabs(acc));
+                }
+            }
+        }
+        (void)total_kv;
+        const double rel = max_err / max_mag;
+        const double tol = (c.n_tok >= 16u) ? 4e-3 : 5e-4;
+        require(rel < tol, std::string(c.label) + " rel=" + std::to_string(rel));
+    }
+    std::fprintf(stderr, "  [PASS] All 12 FlashAttention MMA (64/128/192x128/256, FP16+Q8_0, SWA, Softcap) & Split-K Decode cases vs CPU FP64!\n");
+
+    // 2. Test 2-Stage Parallel Batched Argmax (vocab=16384, B=6, with exact lowest-index tie-breaking!)
+    {
+        const uint32_t V = 16384u, B = 6u;
+        auto lg = rand_vec(static_cast<size_t>(B) * V, seed++, 2.0f);
+        std::vector<int> exp_ids(B);
+        for (uint32_t b = 0; b < B; ++b) {
+            const uint32_t win = 137u + b * 2731u;
+            lg[static_cast<size_t>(b) * V + win] = 99.5f;
+            if (win + 500u < V) lg[static_cast<size_t>(b) * V + win + 500u] = 99.5f; // exact tie -> lower index must win!
+            exp_ids[b] = static_cast<int>(win);
+        }
+        id b_lg = ctx.alloc_shared_copy(lg.data(), lg.size() * 4u);
+        id b_am = ctx.alloc_shared(B * 4u);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            blk.encode_argmax_batch(enc, b_lg, 0, b_am, V, B);
+            [enc endEncoding];
+            ctx.commit_and_wait(cb, "t_blk_am_batch");
+        }
+        const int32_t* got = static_cast<const int32_t*>([(id<MTLBuffer>)b_am contents]);
+        for (uint32_t b = 0; b < B; ++b) {
+            require(got[b] == exp_ids[b], "Batched argmax b=" + std::to_string(b) +
+                    " got=" + std::to_string(got[b]) + " exp=" + std::to_string(exp_ids[b]));
+        }
+        std::fprintf(stderr, "  [PASS] 2-Stage Parallel Batched Argmax (V=16384, B=6, concurrent + exact tie-break)!\n");
+    }
+
+    // 3. Test Q4_K / Q5_K flat dequant + g4_sg_gemm (M=32) + MPP (M=128) + superblock-hoisted g4_m4_moe_gu/dn!
+    {
+        const uint32_t NE = 4u, TOPK = 2u, H = 512u, FF = 256u;
+        const GgmlType ktypes[2] = {GgmlType::Q4_K, GgmlType::Q5_K};
+        const uint32_t blkb[2]   = {144u, 176u};
+        for (int ti = 0; ti < 2; ++ti) {
+            const GgmlType gt = ktypes[ti];
+            const uint32_t bb = blkb[ti];
+            auto make_rand_k = [&](uint32_t rows, uint32_t cols, uint64_t sd, std::vector<float>& deq) -> LinearWeight {
+                const uint32_t nsb_row = cols / 256u;
+                std::vector<uint8_t> raw(static_cast<size_t>(rows) * nsb_row * bb);
+                std::mt19937 rng(static_cast<uint32_t>(sd));
+                std::uniform_int_distribution<int> byte_d(0, 255);
+                std::uniform_real_distribution<float> sc_d(0.005f, 0.04f);
+                for (size_t b = 0; b < static_cast<size_t>(rows) * nsb_row; ++b) {
+                    uint8_t* p = raw.data() + b * bb;
+                    uint16_t d = f32_to_f16(sc_d(rng)), dm = f32_to_f16(sc_d(rng) * 0.5f);
+                    std::memcpy(p, &d, 2); std::memcpy(p + 2, &dm, 2);
+                    for (uint32_t i = 4; i < bb; ++i) p[i] = static_cast<uint8_t>(byte_d(rng));
+                }
+                LinearWeight lw{};
+                lw.buf       = ctx.alloc_shared_copy(raw.data(), raw.size());
+                lw.bytes     = raw.size();
+                lw.rows      = rows;
+                lw.cols      = cols;
+                lw.row_bytes = nsb_row * bb;
+                lw.type      = static_cast<uint32_t>(gt);
+                deq.resize(static_cast<size_t>(rows) * cols);
+                for (uint32_t r = 0; r < rows; ++r) dequantize_linear_row(lw, r, deq.data() + static_cast<size_t>(r) * cols);
+                return lw;
+            };
+
+            // 3a. Dense Q4_K/Q5_K across M={1, 4, 32 (g4_sg_gemm), 128 (flat dq + MPP)}!
+            std::vector<float> wd_deq;
+            LinearWeight lw = make_rand_k(FF, H, seed++, wd_deq);
+            auto xh = rand_vec(128u * H, seed++, 0.3f);
+            id bx = ctx.alloc_shared_copy(xh.data(), xh.size() * 4u);
+            id by = ctx.alloc_shared(128u * FF * 4u);
+            lin.ensure_scratch(static_cast<size_t>(FF) * H, 128u * H);
+            for (uint32_t M : {1u, 4u, 32u, 128u}) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    lin.encode_linear(enc, lw, bx, 0, by, 0, M);
+                    [enc endEncoding];
+                    ctx.commit_and_wait(cb, "t_k_lin");
+                }
+                const float* yg = static_cast<const float*>([(id<MTLBuffer>)by contents]);
+                double me = 0.0, mm = 1e-6;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t r = 0; r < FF; ++r) {
+                        double s = 0.0;
+                        for (uint32_t k = 0; k < H; ++k) s += static_cast<double>(xh[m * H + k]) * wd_deq[r * H + k];
+                        me = std::max(me, std::fabs(static_cast<double>(yg[m * FF + r]) - s));
+                        mm = std::max(mm, std::fabs(s));
+                    }
+                }
+                require(me / mm < 5e-3, std::string(ggml_type_name(lw.type)) + " M=" + std::to_string(M) +
+                        " rel=" + std::to_string(me / mm));
+            }
+
+            // 3b. Grouped MoE superblock-hoisted g4_m4_moe_gu/dn (M=40, H=512, FF=256)!
+            std::vector<float> eg_d, eu_d, ed_d;
+            LinearWeight wg = make_rand_k(NE * FF, H, seed++, eg_d);
+            LinearWeight wu = make_rand_k(NE * FF, H, seed++, eu_d);
+            LinearWeight wd = make_rand_k(NE * H, FF, seed++, ed_d);
+            wg.n_experts = NE; wg.rows = FF; wg.exp_stride = static_cast<uint64_t>(FF) * wg.row_bytes;
+            wu.n_experts = NE; wu.rows = FF; wu.exp_stride = static_cast<uint64_t>(FF) * wu.row_bytes;
+            wd.n_experts = NE; wd.rows = H;  wd.exp_stride = static_cast<uint64_t>(H)  * wd.row_bytes;
+
+            const uint32_t M = 40u;
+            auto mx = rand_vec(M * H, seed++, 0.25f);
+            std::vector<int32_t> rids(M * TOPK);
+            for (uint32_t t = 0; t < M; ++t) { rids[t * 2u] = int(t % NE); rids[t * 2u + 1u] = int((t + 1u) % NE); }
+            id b_mx   = ctx.alloc_shared_copy(mx.data(), mx.size() * 4u);
+            id b_mxh  = ctx.alloc_private(M * H * 2u);
+            id b_rids = ctx.alloc_shared_copy(rids.data(), rids.size() * 4u);
+            id b_plan = ctx.alloc_private(11272u * 4u);
+            id b_mh   = ctx.alloc_private(M * TOPK * FF * 4u);
+            id b_mye  = ctx.alloc_shared(M * TOPK * H * 4u);
+
+            const bool m4 = lin.use_m4_moe(M, wg);
+            const uint32_t tm = m4 ? 64u : 0u;
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                blk.encode_moe_plan_build(enc, b_rids, b_plan, M, TOPK, NE,
+                                          m4 ? ((FF + 31u) / 32u) : ((FF + 15u) / 16u),
+                                          m4 ? ((H + 63u) / 64u)  : ((H + 31u) / 32u), tm);
+                lin.encode_act_f16(enc, b_mx, 0, b_mxh, 0, M * H);
+                lin.encode_moe_gu(enc, wg, wu, true, b_mx, 0, b_mxh, 0, b_mh, 0, b_plan, M, TOPK, NE, true, tm);
+                lin.encode_moe_dn(enc, wd, b_mh, 0, b_mye, 0, b_plan, M, TOPK, NE, tm);
+                [enc endEncoding];
+                ctx.commit_and_wait(cb, "t_k_moe");
+            }
+            const float* ye = static_cast<const float*>([(id<MTLBuffer>)b_mye contents]);
+            double me = 0.0, mm = 1e-6;
+            for (uint32_t t = 0; t < M; ++t) {
+                for (uint32_t k = 0; k < TOPK; ++k) {
+                    const uint32_t e = static_cast<uint32_t>(rids[t * TOPK + k]);
+                    std::vector<double> hv(FF);
+                    for (uint32_t r = 0; r < FF; ++r) {
+                        double g = 0.0, u = 0.0;
+                        const size_t ro = (static_cast<size_t>(e) * FF + r) * H;
+                        for (uint32_t c = 0; c < H; ++c) {
+                            g += static_cast<double>(mx[t * H + c]) * eg_d[ro + c];
+                            u += static_cast<double>(mx[t * H + c]) * eu_d[ro + c];
+                        }
+                        hv[r] = (g / (1.0 + std::exp(-g))) * u;
+                    }
+                    for (uint32_t r = 0; r < H; ++r) {
+                        double s = 0.0;
+                        const size_t ro = (static_cast<size_t>(e) * H + r) * FF;
+                        for (uint32_t c = 0; c < FF; ++c) s += hv[c] * ed_d[ro + c];
+                        const float gv = ye[(t * TOPK + k) * H + r];
+                        me = std::max(me, std::fabs(static_cast<double>(gv) - s));
+                        mm = std::max(mm, std::fabs(s));
+                    }
+                }
+            }
+            require(me / mm < 5e-3, std::string("MoE ") + ggml_type_name(wg.type) + " rel=" + std::to_string(me / mm));
+        }
+        std::fprintf(stderr, "  [PASS] Q4_K & Q5_K flat dequant + g4_sg_gemm + MPP + superblock-hoisted g4_m4_moe_gu/dn vs CPU FP64!\n");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1070,8 +1371,9 @@ int main() {
             test_suite_c_mixtral_gguf(ctx, tmp);
             test_suite_d_deepseek_v3_mla(ctx, tmp);
             test_suite_e_glm4_moe_ssd(ctx, tmp);
+            test_suite_f_blocks_fa_splitk_and_q4k(ctx);
         }
-        std::fprintf(stderr, "[test_universal_llm] ALL 5 SUITES PASSED!\n");
+        std::fprintf(stderr, "[test_universal_llm] ALL 6 SUITES PASSED!\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "[test_universal_llm] FAILED: %s\n", ex.what());
