@@ -323,9 +323,12 @@ template <> struct FnxDec<FNX_Q8_0> {
         device const ushort* p = (device const ushort*)(b + 2);
         threadgroup half4* d4 = (threadgroup half4*)dst;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint w32 = uint(p[2 * j]) | (uint(p[2 * j + 1]) << 16);
-            d4[j] = half4(as_type<char4>(w32)) * d;
+        for (int j = 0; j < 4; ++j) {
+            const ushort4 v = ushort4(*(device const packed_ushort4*)(p + 4 * j));
+            const uint w0 = uint(v.x) | (uint(v.y) << 16);
+            const uint w1 = uint(v.z) | (uint(v.w) << 16);
+            d4[2 * j]     = half4(as_type<char4>(w0)) * d;
+            d4[2 * j + 1] = half4(as_type<char4>(w1)) * d;
         }
     }
 };
@@ -1032,6 +1035,48 @@ struct FnxGrArgs {
     uint skip_xn;  // 1 in prefill when all consumers read FP16 xnh (skips 20MB FP32 xn write!)
 };
 
+// Helper: register-resident gr_norm for common multiples of 256 (H=2560 -> NJ=10, H=2048 -> NJ=8)
+template <int NJ>
+static inline void fnx_gr_norm_fixed(device float* r, device const float* b, device const float* w,
+                                     device float* o, device half* oh, float g, uint apply, uint skip_xn,
+                                     uint n, float eps, threadgroup float* part, ushort tid, ushort sg, ushort lane) {
+    float rv[NJ], wv[NJ], bv[NJ];
+    #pragma unroll
+    for (int j = 0; j < NJ; ++j) rv[j] = r[tid + 256u * uint(j)];
+    if (apply) {
+        #pragma unroll
+        for (int j = 0; j < NJ; ++j) bv[j] = b[tid + 256u * uint(j)];
+    }
+    #pragma unroll
+    for (int j = 0; j < NJ; ++j) wv[j] = w[tid + 256u * uint(j)];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        float v = rv[j];
+        if (apply) {
+            v = fma(bv[j], g, v);
+            rv[j] = v;
+        }
+        ss = fma(v, v, ss);
+    }
+    if (apply) {
+        #pragma unroll
+        for (int j = 0; j < NJ; ++j) r[tid + 256u * uint(j)] = rv[j];
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; ++i) tot += part[i];
+    const float rs = rsqrt(tot / float(n) + eps);
+    #pragma unroll
+    for (int j = 0; j < NJ; ++j) {
+        const float v = rv[j] * wv[j] * rs;
+        if (!skip_xn) o[tid + 256u * uint(j)] = v;
+        oh[tid + 256u * uint(j)] = half(clamp(v, -65500.0f, 65500.0f));
+    }
+}
+
 // Standalone batched-load gr_norm: grid (hc=4, n_tok), 256 threads
 // Writes both FP32 xn (for gr_up / M=1) and FP16 xnh (for zero-barrier Apple7 MMA gr_down!).
 kernel void fnx_gr_norm(device float* R          [[buffer(0)]],
@@ -1045,30 +1090,30 @@ kernel void fnx_gr_norm(device float* R          [[buffer(0)]],
                         ushort tid [[thread_index_in_threadgroup]],
                         ushort sg  [[simdgroup_index_in_threadgroup]],
                         ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int NJ = 10;
     threadgroup float part[8];
     const uint c = tg.x, t = tg.y, n = a.n_embd;
     device float* r = R + (t * a.hc + c) * n;
     device const float* b = bo + t * n;
     device const float* w = wn + c * n;
-    float rv[NJ], wv[NJ], bv[NJ];
-    for (int j = 0; j < NJ; ++j) rv[j] = r[tid + 256u * uint(j)];
-    if (a.apply) {
-        for (int j = 0; j < NJ; ++j) bv[j] = b[tid + 256u * uint(j)];
-    }
-    for (int j = 0; j < NJ; ++j) wv[j] = w[tid + 256u * uint(j)];
+    device float* o  = xn  + (t * a.hc + c) * n;
+    device half*  oh = xnh + (t * a.hc + c) * n;
     const float g = a.apply ? (2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc)))) : 0.0f;
+    if (n == 2560u) {
+        fnx_gr_norm_fixed<10>(r, b, w, o, oh, g, a.apply, a.skip_xn, n, a.eps, part, tid, sg, lane);
+        return;
+    }
+    if (n == 2048u) {
+        fnx_gr_norm_fixed<8>(r, b, w, o, oh, g, a.apply, a.skip_xn, n, a.eps, part, tid, sg, lane);
+        return;
+    }
     float ss = 0.0f;
-    for (int j = 0; j < NJ; ++j) {
-        float v = rv[j];
+    for (uint i = uint(tid); i < n; i += 256u) {
+        float v = r[i];
         if (a.apply) {
-            v = fma(bv[j], g, v);
-            rv[j] = v;
+            v = fma(b[i], g, v);
+            r[i] = v;
         }
         ss = fma(v, v, ss);
-    }
-    if (a.apply) {
-        for (int j = 0; j < NJ; ++j) r[tid + 256u * uint(j)] = rv[j];
     }
     ss = simd_sum(ss);
     if (lane == 0) part[sg] = ss;
@@ -1076,12 +1121,10 @@ kernel void fnx_gr_norm(device float* R          [[buffer(0)]],
     float tot = 0.0f;
     for (int i = 0; i < 8; ++i) tot += part[i];
     const float rs = rsqrt(tot / float(n) + a.eps);
-    device float* o  = xn  + (t * a.hc + c) * n;
-    device half*  oh = xnh + (t * a.hc + c) * n;
-    for (int j = 0; j < NJ; ++j) {
-        const float v = rv[j] * wv[j] * rs;
-        if (!a.skip_xn) o[tid + 256u * uint(j)] = v;
-        oh[tid + 256u * uint(j)] = half(clamp(v, -65500.0f, 65500.0f));
+    for (uint i = uint(tid); i < n; i += 256u) {
+        const float v = r[i] * w[i] * rs;
+        if (!a.skip_xn) o[i] = v;
+        oh[i] = half(clamp(v, -65500.0f, 65500.0f));
     }
 }
 
@@ -1401,8 +1444,8 @@ kernel void fnx_gr_down_mma_bf16(device const uchar* w_down   [[buffer(0)]],
 
 // gr_down Q8_0 batched (M=2..8) using ZERO-BARRIER Apple7 hardware simdgroup_half8x8 -> float8x8 MMA!
 // Each loop iteration b=0..nin/32-1 aligns 1:1 to one 32-element Q8_0 block (1.88x less weight DRAM than BF16!).
-// w_down is Q8_0; w_inject (only 4 rows = 80 KB) stays native BF16.
-template <int NT>
+// INJ_Q8=false: w_inject is BF16; INJ_Q8=true: w_inject is Q8_0 (Qwen4-35B-A3B fused hc_*_down_inject!).
+template <int NT, bool INJ_Q8>
 kernel void fnx_gr_down_mma_q8(device const uchar* w_down   [[buffer(0)]],
                                device const uchar* w_inject [[buffer(1)]],
                                device const half* xnh       [[buffer(2)]],
@@ -1430,8 +1473,11 @@ kernel void fnx_gr_down_mma_q8(device const uchar* w_down   [[buffer(0)]],
     const bool valid = (row < nrows);
     const bool is_dn = (row < a.hc_lr);
     const ulong rb_dn = ulong(nb) * 34ul;
-    device const uchar* dn_row = (valid && is_dn) ? (w_down + ulong(row) * rb_dn) : w_down;
-    device const ushort* inj_wp = (valid && !is_dn)
+    device const uchar* q8_row = valid
+        ? (is_dn ? (w_down + ulong(row) * rb_dn)
+                 : (INJ_Q8 ? (w_inject + ulong(row - a.hc_lr) * rb_dn) : w_down))
+        : w_down;
+    device const ushort* inj_wp = (valid && !is_dn && !INJ_Q8)
         ? ((device const ushort*)(w_inject + ulong(row - a.hc_lr) * ulong(nin) * 2ul) + fn)
         : (device const ushort*)w_inject;
 
@@ -1445,8 +1491,8 @@ kernel void fnx_gr_down_mma_q8(device const uchar* w_down   [[buffer(0)]],
         simdgroup_load(B3, xnh + k0 + 24u, nin, ulong2(0, 0), true);
 
         simdgroup_half8x8 A0, A1, A2, A3;
-        if (is_dn) {
-            device const uchar* blk = dn_row + ulong(b) * 34ul;
+        if (is_dn || INJ_Q8) {
+            device const uchar* blk = q8_row + ulong(b) * 34ul;
             const half d = *(device const half*)blk;
             device const uchar* qs = blk + 2u + fn;
             const ushort p0 = *(device const ushort*)(qs + 0u);
@@ -1496,11 +1542,11 @@ template [[host_name("fnx_gr_down1_bf16")]] kernel decltype(fnx_gr_down1_t<FNX_B
 template [[host_name("fnx_gr_down1_q8")]]   kernel decltype(fnx_gr_down1_t<FNX_Q8_0, FNX_BF16>)        fnx_gr_down1_t<FNX_Q8_0, FNX_BF16>;
 template [[host_name("fnx_gr_down1_q8q8")]] kernel decltype(fnx_gr_down1_t<FNX_Q8_0, FNX_Q8_0>)        fnx_gr_down1_t<FNX_Q8_0, FNX_Q8_0>;
 template [[host_name("fnx_gr_down4_bf16")]] kernel decltype(fnx_gr_down_mma_bf16<4>)                   fnx_gr_down_mma_bf16<4>;
-template [[host_name("fnx_gr_down4_q8")]]   kernel decltype(fnx_gr_down_mma_q8<4>)                     fnx_gr_down_mma_q8<4>;
-template [[host_name("fnx_gr_down4_q8q8")]] kernel decltype(fnx_gr_down_batched_t<FNX_Q8_0, FNX_Q8_0, 4>) fnx_gr_down_batched_t<FNX_Q8_0, FNX_Q8_0, 4>;
+template [[host_name("fnx_gr_down4_q8")]]   kernel decltype(fnx_gr_down_mma_q8<4, false>)              fnx_gr_down_mma_q8<4, false>;
+template [[host_name("fnx_gr_down4_q8q8")]] kernel decltype(fnx_gr_down_mma_q8<4, true>)               fnx_gr_down_mma_q8<4, true>;
 template [[host_name("fnx_gr_down8_bf16")]] kernel decltype(fnx_gr_down_mma_bf16<8>)                   fnx_gr_down_mma_bf16<8>;
-template [[host_name("fnx_gr_down8_q8")]]   kernel decltype(fnx_gr_down_mma_q8<8>)                     fnx_gr_down_mma_q8<8>;
-template [[host_name("fnx_gr_down8_q8q8")]] kernel decltype(fnx_gr_down_batched_t<FNX_Q8_0, FNX_Q8_0, 8>) fnx_gr_down_batched_t<FNX_Q8_0, FNX_Q8_0, 8>;
+template [[host_name("fnx_gr_down8_q8")]]   kernel decltype(fnx_gr_down_mma_q8<8, false>)              fnx_gr_down_mma_q8<8, false>;
+template [[host_name("fnx_gr_down8_q8q8")]] kernel decltype(fnx_gr_down_mma_q8<8, true>)               fnx_gr_down_mma_q8<8, true>;
 
 #define FNX_GR_UP_INST(NT) \
     template [[host_name("fnx_gr_up" #NT "_bf16")]] kernel decltype(fnx_gr_up_nt_t<FNX_BF16, NT>) fnx_gr_up_nt_t<FNX_BF16, NT>; \
@@ -1912,9 +1958,8 @@ kernel void fnx_gdn_step(device uchar* state_raw     [[buffer(0)]],
 }
 
 // =================================================================================================
-// QSA Sparse Full Attention (12 layers): 24 Q heads, 2 KV heads, D=256, n_rot=64, INT8 KV + Indexer
+// QSA Sparse Full Attention: 24 or 16 Q heads (a.n_head), 2 KV heads, D=256, n_rot=64, INT8 KV + Indexer
 // =================================================================================================
-#define FNX_QH     24
 #define FNX_QKV     2
 #define FNX_QD    256
 #define FNX_QROT   64
@@ -1929,6 +1974,7 @@ struct FnxQsaArgs {
     uint max_cells;
     uint n_tok;
     float eps;
+    uint n_head;
 };
 
 static inline float qsa_tg_sum256(float v, threadgroup float* part, ushort sg, ushort lane) {
@@ -1989,7 +2035,8 @@ kernel void fnx_qsa_prep(device const float* qfull  [[buffer(0)]],
     threadgroup float row[256];
     threadgroup float amax[8];
     const int r = int(tg.x);
-    if (r == (FNX_QH + 2 * FNX_QKV + FNX_IH)) {
+    const int n_qh = int(a.n_head);
+    if (r == (n_qh + 2 * FNX_QKV + FNX_IH)) {
         if (tg.y != 0) return;
         for (uint t = 0; t < a.n_tok; ++t) {
             const uint cell = a.pos0 + t;
@@ -2014,13 +2061,13 @@ kernel void fnx_qsa_prep(device const float* qfull  [[buffer(0)]],
     }
     const uint t = tg.y;
     const uint cell = a.pos0 + t;
-    if (r < FNX_QH) {
-        const float x = qfull[(t * FNX_QH + uint(r)) * 2u * FNX_QD + tid];
+    if (r < n_qh) {
+        const float x = qfull[(t * a.n_head + uint(r)) * 2u * FNX_QD + tid];
         const float o = qsa_norm_rope(x, qn, row, part, tid, sg, lane, FNX_QD, a.eps, cs, cell, true);
-        qcur[(t * FNX_QH + uint(r)) * FNX_QD + tid] = o;
-    } else if (r < FNX_QH + 2 * FNX_QKV) {
-        const bool isv = (r >= FNX_QH + FNX_QKV);
-        const uint h = uint(r - FNX_QH - (isv ? FNX_QKV : 0));
+        qcur[(t * a.n_head + uint(r)) * FNX_QD + tid] = o;
+    } else if (r < n_qh + 2 * FNX_QKV) {
+        const bool isv = (r >= n_qh + FNX_QKV);
+        const uint h = uint(r - n_qh - (isv ? FNX_QKV : 0));
         float x = (isv ? vcur : kcur)[(t * FNX_QKV + h) * FNX_QD + tid];
         if (!isv) x = qsa_norm_rope(x, kn, row, part, tid, sg, lane, FNX_QD, a.eps, cs, cell, true);
         float m = simd_max(fabs(x));
@@ -2035,7 +2082,7 @@ kernel void fnx_qsa_prep(device const float* qfull  [[buffer(0)]],
         (isv ? vq : kq)[rowi * FNX_QD + tid] = char(q);
         if ((tid & 63u) == 0u) (isv ? vsc : ksc)[rowi * 4u + g] = sh;
     } else {
-        const uint h = uint(r - FNX_QH - 2 * FNX_QKV);
+        const uint h = uint(r - n_qh - 2 * FNX_QKV);
         const float x = (tid < FNX_ID) ? iqraw[(t * FNX_IH + h) * FNX_ID + tid] : 0.0f;
         const float o = qsa_norm_rope(x, iqn, row, part, tid, sg, lane, FNX_ID, a.eps, cs, cell, true);
         if (tid < FNX_ID) qidx[(t * FNX_IH + h) * FNX_ID + tid] = o;
@@ -2160,19 +2207,20 @@ kernel void fnx_qsa_topk(device const float* scores [[buffer(0)]],
 }
 
 // grid (FNX_QCHUNKS=33, FNX_QKV=2, n_tok), 256 threads
-kernel void fnx_qsa_attn(device const float* qcur [[buffer(0)]],
-                         device const char* kq    [[buffer(1)]],
-                         device const char* vq    [[buffer(2)]],
-                         device const half* ksc   [[buffer(3)]],
-                         device const half* vsc   [[buffer(4)]],
-                         device const int* ids    [[buffer(5)]],
-                         device float* part       [[buffer(6)]],
-                         constant FnxQsaArgs& a   [[buffer(7)]],
-                         uint3 tg    [[threadgroup_position_in_grid]],
-                         ushort tid  [[thread_index_in_threadgroup]],
-                         ushort sg   [[simdgroup_index_in_threadgroup]],
-                         ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = FNX_QH / FNX_QKV; // 12
+template <uint QH>
+kernel void fnx_qsa_attn_t(device const float* qcur [[buffer(0)]],
+                           device const char* kq    [[buffer(1)]],
+                           device const char* vq    [[buffer(2)]],
+                           device const half* ksc   [[buffer(3)]],
+                           device const half* vsc   [[buffer(4)]],
+                           device const int* ids    [[buffer(5)]],
+                           device float* part       [[buffer(6)]],
+                           constant FnxQsaArgs& a   [[buffer(7)]],
+                           uint3 tg    [[threadgroup_position_in_grid]],
+                           ushort tid  [[thread_index_in_threadgroup]],
+                           ushort sg   [[simdgroup_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int HPG = int(QH / FNX_QKV); // 12 (QH=24) or 8 (QH=16)
     threadgroup float qs[HPG][FNX_QD];
     threadgroup float s[HPG][FNX_QCH];
     threadgroup int cid[FNX_QCH];
@@ -2180,18 +2228,18 @@ kernel void fnx_qsa_attn(device const float* qcur [[buffer(0)]],
     const uint n_kv = a.pos0 + t + 1u;
     const uint width = min(n_kv, uint(FNX_BUD));
     const uint c0 = chunk * FNX_QCH;
-    device float* pp = part + ((t * FNX_QCHUNKS + chunk) * FNX_QH) * (FNX_QD + 2u);
+    device float* pp = part + ((t * FNX_QCHUNKS + chunk) * QH) * (FNX_QD + 2u);
     if (c0 >= width) {
         if (tid == 0) {
             for (int h = 0; h < HPG; ++h) {
-                pp[(g * HPG + uint(h)) * (FNX_QD + 2u) + FNX_QD]      = -INFINITY;
-                pp[(g * HPG + uint(h)) * (FNX_QD + 2u) + FNX_QD + 1u] = 0.0f;
+                pp[(g * uint(HPG) + uint(h)) * (FNX_QD + 2u) + FNX_QD]      = -INFINITY;
+                pp[(g * uint(HPG) + uint(h)) * (FNX_QD + 2u) + FNX_QD + 1u] = 0.0f;
             }
         }
         return;
     }
     const int nc = int(min(uint(FNX_QCH), width - c0));
-    for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * FNX_QH + g * HPG + uint(h)) * FNX_QD + tid];
+    for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * QH + g * uint(HPG) + uint(h)) * FNX_QD + tid];
     if (tid < FNX_QCH) {
         cid[tid] = (int(tid) < nc) ? ((n_kv <= FNX_BUD) ? int(c0 + tid) : ids[t * FNX_BUD + c0 + tid]) : 0;
     }
@@ -2233,13 +2281,15 @@ kernel void fnx_qsa_attn(device const float* qcur [[buffer(0)]],
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }
     for (int h = 0; h < HPG; ++h) {
-        device float* o = pp + (g * HPG + uint(h)) * (FNX_QD + 2u);
+        device float* o = pp + (g * uint(HPG) + uint(h)) * (FNX_QD + 2u);
         o[tid] = acc[h];
         if (tid == 0) { o[FNX_QD] = mh[h]; o[FNX_QD + 1u] = lh[h]; }
     }
 }
+template [[host_name("fnx_qsa_attn")]]     kernel decltype(fnx_qsa_attn_t<24u>) fnx_qsa_attn_t<24u>;
+template [[host_name("fnx_qsa_attn_h16")]] kernel decltype(fnx_qsa_attn_t<16u>) fnx_qsa_attn_t<16u>;
 
-// grid (FNX_QH=24, n_tok), 256 threads -> writes flat float y[ntok, 6144]
+// grid (a.n_head, n_tok), 256 threads -> writes flat float y[ntok, a.n_head * 256]
 kernel void fnx_qsa_merge(device const float* part  [[buffer(0)]],
                           device const float* qfull [[buffer(1)]],
                           device float* y           [[buffer(2)]],
@@ -2250,19 +2300,19 @@ kernel void fnx_qsa_merge(device const float* part  [[buffer(0)]],
     const uint n_kv = a.pos0 + t + 1u;
     const uint width = min(n_kv, uint(FNX_BUD));
     const uint nc = (width + FNX_QCH - 1u) / FNX_QCH;
-    device const float* pp = part + (t * FNX_QCHUNKS * FNX_QH + h) * (FNX_QD + 2u);
+    device const float* pp = part + (t * FNX_QCHUNKS * a.n_head + h) * (FNX_QD + 2u);
     float M = -INFINITY;
-    for (uint k = 0; k < nc; ++k) M = max(M, pp[k * FNX_QH * (FNX_QD + 2u) + FNX_QD]);
+    for (uint k = 0; k < nc; ++k) M = max(M, pp[k * a.n_head * (FNX_QD + 2u) + FNX_QD]);
     float L = 0.0f, o = 0.0f;
     for (uint k = 0; k < nc; ++k) {
-        device const float* q = pp + k * FNX_QH * (FNX_QD + 2u);
+        device const float* q = pp + k * a.n_head * (FNX_QD + 2u);
         const float e = exp(q[FNX_QD] - M);
         L = fma(q[FNX_QD + 1u], e, L);
         o = fma(q[tid], e, o);
     }
     o = (L > 0.0f) ? (o / L) : 0.0f;
-    const float gate = qfull[(t * FNX_QH + h) * 2u * FNX_QD + FNX_QD + tid];
-    y[t * (FNX_QH * FNX_QD) + h * FNX_QD + tid] = o * (1.0f / (1.0f + exp(-gate)));
+    const float gate = qfull[(t * a.n_head + h) * 2u * FNX_QD + FNX_QD + tid];
+    y[t * (a.n_head * FNX_QD) + h * FNX_QD + tid] = o * (1.0f / (1.0f + exp(-gate)));
 }
 
 // =================================================================================================
@@ -2278,7 +2328,6 @@ kernel void fnx_qsa_merge(device const float* part  [[buffer(0)]],
 #define P_EW     (P_ETOK + P_MAXE)
 #define P_TOKENT (P_EW + P_MAXE)
 #define P_INTS   (P_TOKENT + P_MAXE)
-#define FNX_TOPK 10
 
 struct FnxMoeArgs {
     ulong gate_off;
@@ -2307,7 +2356,7 @@ static inline device const uchar* fnx_arena_slot(uint v, device const uchar* W0,
 }
 
 template <int NL>
-static inline void fnx_route_tok(device const float* l, device int* ids, device float* w, ushort lane) {
+static inline void fnx_route_tok(device const float* l, device int* ids, device float* w, uint topk, ushort lane) {
     float v[NL];
     for (int i = 0; i < NL; ++i) v[i] = l[lane + 32 * i];
     float mx = -INFINITY;
@@ -2325,7 +2374,7 @@ static inline void fnx_route_tok(device const float* l, device int* ids, device 
         if (isnan(v[i])) v[i] = -FLT_MAX;
     }
     float selected = 0.0f, ssum = 0.0f;
-    for (int rank = 0; rank < FNX_TOPK; ++rank) {
+    for (uint rank = 0; rank < topk; ++rank) {
         float best = v[0];
         int ex = int(lane);
         for (int i = 1; i < NL; ++i) {
@@ -2341,12 +2390,12 @@ static inline void fnx_route_tok(device const float* l, device int* ids, device 
             ids[rank] = ex;
             ssum += best;
         }
-        if (rank == int(lane)) selected = best;
+        if (rank == uint(lane)) selected = best;
     }
     for (ushort m = 16; m > 0; m >>= 1) ssum += simd_shuffle_xor(ssum, m);
     ssum = max(ssum, 6.103515625e-5f);
     const float inv = 1.0f / ssum;
-    if (lane < FNX_TOPK) w[lane] = selected * inv;
+    if (uint(lane) < topk) w[lane] = selected * inv;
 }
 
 static inline void fnx_plan_body(device const int* ids, device const float* w, device int* plan,
@@ -2405,8 +2454,8 @@ kernel void fnx_moe_route(device const float* logits [[buffer(0)]],
                           ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup int s_grp[32], s_ent[32];
     if (sg < a.n_tok) {
-        if (a.n_expert == 256u) fnx_route_tok<8>(logits + uint(sg) * a.n_expert, ids + uint(sg) * FNX_TOPK, w + uint(sg) * FNX_TOPK, lane);
-        else                    fnx_route_tok<16>(logits + uint(sg) * a.n_expert, ids + uint(sg) * FNX_TOPK, w + uint(sg) * FNX_TOPK, lane);
+        if (a.n_expert == 256u) fnx_route_tok<8>(logits + uint(sg) * a.n_expert, ids + uint(sg) * a.topk, w + uint(sg) * a.topk, a.topk, lane);
+        else                    fnx_route_tok<16>(logits + uint(sg) * a.n_expert, ids + uint(sg) * a.topk, w + uint(sg) * a.topk, a.topk, lane);
     }
     threadgroup_barrier(mem_flags::mem_device);
     fnx_plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
@@ -2790,6 +2839,10 @@ FNX_GU_INST(q8_0,    FNX_Q8_0)
     template [[host_name("fnx_moe_down_" #NAME)]]  kernel decltype(fnx_moe_down_t<F, L, S, R>)  fnx_moe_down_t<F, L, S, R>;
 FNX_DN_INST(q2_0,   FNX_Q2_0,   8, 8, 2)
 FNX_DN_INST(iq4_nl, FNX_IQ4_NL, 8, 8, 1)
+FNX_DN_INST(iq4_xs, FNX_IQ4_XS, 8, 8, 1)
+FNX_DN_INST(q4_k,   FNX_Q4_K,   8, 8, 1)
+FNX_DN_INST(q5_k,   FNX_Q5_K,   8, 8, 1)
+FNX_DN_INST(q6_k,   FNX_Q6_K,   8, 8, 1)
 FNX_DN_INST(q8_0,   FNX_Q8_0,   8, 8, 2)
 FNX_DN_INST(q4_0,   FNX_Q4_0,   8, 8, 2)
 FNX_DN_INST(q5_0,   FNX_Q5_0,   8, 8, 2)
@@ -3397,6 +3450,96 @@ kernel void fnx_gr_inject4_f16_bf16(device const uint4* W    [[buffer(0)]],
     }
 }
 
+// Fused 4-row Q8_0 hc_inject GEMM reading FP16 pf_.xnh ONCE across all 4 rows & 4 tokens/TG (Qwen4-35B-A3B!)
+// Grid: (ceil(n_tok / 4), 1, 1), TG: (256, 1, 1)
+kernel void fnx_gr_inject4_f16_q8(device const uchar* W    [[buffer(0)]],
+                                  device const half4* xh   [[buffer(1)]],
+                                  device float* y          [[buffer(2)]],
+                                  constant FnxGemvArgs& a  [[buffer(3)]],
+                                  uint3 tg    [[threadgroup_position_in_grid]],
+                                  ushort tid  [[thread_index_in_threadgroup]],
+                                  ushort sg   [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8][16];
+    const uint t0 = tg.x * 4u;
+    const uint nt = min(4u, a.n_tok - t0);
+    const uint nb = a.n_in >> 5;
+    const ulong rb = ulong(a.row_bytes);
+    const uint xh4_stride = a.n_in >> 2;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) acc[t][r] = 0.0f;
+    }
+
+    for (uint b = uint(tid); b < nb; b += 256u) {
+        device const uchar* b0 = W + 0ul * rb + ulong(b) * 34ul;
+        device const uchar* b1 = W + 1ul * rb + ulong(b) * 34ul;
+        device const uchar* b2 = W + 2ul * rb + ulong(b) * 34ul;
+        device const uchar* b3 = W + 3ul * rb + ulong(b) * 34ul;
+        const float d0 = float(*(device const half*)b0);
+        const float d1 = float(*(device const half*)b1);
+        const float d2 = float(*(device const half*)b2);
+        const float d3 = float(*(device const half*)b3);
+        float loc[4][4];
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) loc[t][r] = 0.0f;
+        }
+        const uint idx4_base = b * 8u;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            device const ushort* q0p = (device const ushort*)(b0 + 2u + s * 4u);
+            device const ushort* q1p = (device const ushort*)(b1 + 2u + s * 4u);
+            device const ushort* q2p = (device const ushort*)(b2 + 2u + s * 4u);
+            device const ushort* q3p = (device const ushort*)(b3 + 2u + s * 4u);
+            const float4 w0 = float4(as_type<char4>(uint(q0p[0]) | (uint(q0p[1]) << 16)));
+            const float4 w1 = float4(as_type<char4>(uint(q1p[0]) | (uint(q1p[1]) << 16)));
+            const float4 w2 = float4(as_type<char4>(uint(q2p[0]) | (uint(q2p[1]) << 16)));
+            const float4 w3 = float4(as_type<char4>(uint(q3p[0]) | (uint(q3p[1]) << 16)));
+            #pragma unroll
+            for (uint dt = 0u; dt < 4u; ++dt) {
+                if (dt < nt) {
+                    const float4 xv = float4(xh[(t0 + dt) * xh4_stride + idx4_base + s]);
+                    loc[dt][0] += dot(w0, xv);
+                    loc[dt][1] += dot(w1, xv);
+                    loc[dt][2] += dot(w2, xv);
+                    loc[dt][3] += dot(w3, xv);
+                }
+            }
+        }
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            acc[dt][0] = fma(loc[dt][0], d0, acc[dt][0]);
+            acc[dt][1] = fma(loc[dt][1], d1, acc[dt][1]);
+            acc[dt][2] = fma(loc[dt][2], d2, acc[dt][2]);
+            acc[dt][3] = fma(loc[dt][3], d3, acc[dt][3]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float s = simd_sum(acc[t][r]);
+            if (lane == 0) red[sg][t * 4 + r] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        const uint dt = uint(tid) >> 2;
+        const uint r  = uint(tid) & 3u;
+        if (dt < nt) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) tot += red[i][tid];
+            y[(t0 + dt) * 4u + r] = tot;
+        }
+    }
+}
+
 kernel void fnx_gr_mix_pf(device const float* xn  [[buffer(0)]],
                           device const float* up  [[buffer(1)]],
                           device float* mixed     [[buffer(2)]],
@@ -3457,12 +3600,12 @@ kernel void fnx_moe_topk_pf(device const float* logits [[buffer(0)]],
                             ushort lane [[thread_index_in_simdgroup]]) {
     const uint t = tg.x * 4u + uint(sg);
     if (t < a.n_tok) {
-        if (a.n_expert == 256u) fnx_route_tok<8>(logits + t * a.n_expert, ids + t * FNX_TOPK, w + t * FNX_TOPK, lane);
-        else                    fnx_route_tok<16>(logits + t * a.n_expert, ids + t * FNX_TOPK, w + t * FNX_TOPK, lane);
+        if (a.n_expert == 256u) fnx_route_tok<8>(logits + t * a.n_expert, ids + t * a.topk, w + t * a.topk, a.topk, lane);
+        else                    fnx_route_tok<16>(logits + t * a.n_expert, ids + t * a.topk, w + t * a.topk, a.topk, lane);
     }
     threadgroup_barrier(mem_flags::mem_device);
     if (t < a.n_tok && uint(lane) < a.topk) {
-        const int ex = ids[t * FNX_TOPK + uint(lane)];
+        const int ex = ids[t * a.topk + uint(lane)];
         atomic_fetch_add_explicit(plan_a + PF_CNT + ex, 1, memory_order_relaxed);
     }
 }
@@ -3846,6 +3989,10 @@ FNX_GU_PF_INST(q8_0,    FNX_Q8_0)
     template [[host_name("fnx_moe_down_pf_" #NAME)]] kernel decltype(fnx_moe_down_pf_t<F, L, S, R>) fnx_moe_down_pf_t<F, L, S, R>;
 FNX_DN_PF_INST(q2_0,   FNX_Q2_0,   8, 8, 2)
 FNX_DN_PF_INST(iq4_nl, FNX_IQ4_NL, 8, 8, 1)
+FNX_DN_PF_INST(iq4_xs, FNX_IQ4_XS, 8, 8, 1)
+FNX_DN_PF_INST(q4_k,   FNX_Q4_K,   8, 8, 1)
+FNX_DN_PF_INST(q5_k,   FNX_Q5_K,   8, 8, 1)
+FNX_DN_PF_INST(q6_k,   FNX_Q6_K,   8, 8, 1)
 FNX_DN_PF_INST(q8_0,   FNX_Q8_0,   8, 8, 2)
 FNX_DN_PF_INST(q4_0,   FNX_Q4_0,   8, 8, 2)
 FNX_DN_PF_INST(q5_0,   FNX_Q5_0,   8, 8, 2)
@@ -4320,10 +4467,11 @@ kernel void fnx_qsa_prep_tree(device const float* qfull  [[buffer(0)]],
     threadgroup float row[256];
     threadgroup float amax[8];
     const int r = int(tg.x);
+    const int n_qh = int(a.n_head);
     const uint t = tg.y;
     const uint rope_pos = a.pos0 + tr.depth[t];
     const uint cell = a.pos0 + t;
-    if (r == (FNX_QH + 2 * FNX_QKV + FNX_IH)) {
+    if (r == (n_qh + 2 * FNX_QKV + FNX_IH)) {
         const uint n_kv = rope_pos + 1u;
         if (n_kv <= FNX_BUD) return;
         const uint n_bid = n_kv >> 2;
@@ -4348,13 +4496,13 @@ kernel void fnx_qsa_prep_tree(device const float* qfull  [[buffer(0)]],
         }
         return;
     }
-    if (r < FNX_QH) {
-        const float x = qfull[(t * FNX_QH + uint(r)) * 2u * FNX_QD + tid];
+    if (r < n_qh) {
+        const float x = qfull[(t * a.n_head + uint(r)) * 2u * FNX_QD + tid];
         const float o = qsa_norm_rope(x, qn, row, part, tid, sg, lane, FNX_QD, a.eps, cs, rope_pos, true);
-        qcur[(t * FNX_QH + uint(r)) * FNX_QD + tid] = o;
-    } else if (r < FNX_QH + 2 * FNX_QKV) {
-        const bool isv = (r >= FNX_QH + FNX_QKV);
-        const uint h = uint(r - FNX_QH - (isv ? FNX_QKV : 0));
+        qcur[(t * a.n_head + uint(r)) * FNX_QD + tid] = o;
+    } else if (r < n_qh + 2 * FNX_QKV) {
+        const bool isv = (r >= n_qh + FNX_QKV);
+        const uint h = uint(r - n_qh - (isv ? FNX_QKV : 0));
         float x = (isv ? vcur : kcur)[(t * FNX_QKV + h) * FNX_QD + tid];
         if (!isv) x = qsa_norm_rope(x, kn, row, part, tid, sg, lane, FNX_QD, a.eps, cs, rope_pos, true);
         float m = simd_max(fabs(x));
@@ -4369,7 +4517,7 @@ kernel void fnx_qsa_prep_tree(device const float* qfull  [[buffer(0)]],
         (isv ? vq : kq)[rowi * FNX_QD + tid] = char(q);
         if ((tid & 63u) == 0u) (isv ? vsc : ksc)[rowi * 4u + g] = sh;
     } else {
-        const uint h = uint(r - FNX_QH - 2 * FNX_QKV);
+        const uint h = uint(r - n_qh - 2 * FNX_QKV);
         const float x = (tid < FNX_ID) ? iqraw[(t * FNX_IH + h) * FNX_ID + tid] : 0.0f;
         const float o = qsa_norm_rope(x, iqn, row, part, tid, sg, lane, FNX_ID, a.eps, cs, rope_pos, true);
         if (tid < FNX_ID) qidx[(t * FNX_IH + h) * FNX_ID + tid] = o;
@@ -4490,20 +4638,21 @@ kernel void fnx_qsa_topk_tree(device const float* scores [[buffer(0)]],
     }
 }
 
-kernel void fnx_qsa_attn_tree(device const float* qcur [[buffer(0)]],
-                              device const char* kq    [[buffer(1)]],
-                              device const char* vq    [[buffer(2)]],
-                              device const half* ksc   [[buffer(3)]],
-                              device const half* vsc   [[buffer(4)]],
-                              device const int* ids    [[buffer(5)]],
-                              device float* part       [[buffer(6)]],
-                              constant FnxQsaArgs& a   [[buffer(7)]],
-                              constant FnxTreeArgs& tr [[buffer(8)]],
-                              uint3 tg    [[threadgroup_position_in_grid]],
-                              ushort tid  [[thread_index_in_threadgroup]],
-                              ushort sg   [[simdgroup_index_in_threadgroup]],
-                              ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = FNX_QH / FNX_QKV;
+template <uint QH>
+kernel void fnx_qsa_attn_tree_t(device const float* qcur [[buffer(0)]],
+                                device const char* kq    [[buffer(1)]],
+                                device const char* vq    [[buffer(2)]],
+                                device const half* ksc   [[buffer(3)]],
+                                device const half* vsc   [[buffer(4)]],
+                                device const int* ids    [[buffer(5)]],
+                                device float* part       [[buffer(6)]],
+                                constant FnxQsaArgs& a   [[buffer(7)]],
+                                constant FnxTreeArgs& tr [[buffer(8)]],
+                                uint3 tg    [[threadgroup_position_in_grid]],
+                                ushort tid  [[thread_index_in_threadgroup]],
+                                ushort sg   [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int HPG = int(QH / FNX_QKV);
     threadgroup float qs[HPG][FNX_QD];
     threadgroup float s[HPG][FNX_QCH];
     threadgroup int cid[FNX_QCH];
@@ -4511,18 +4660,18 @@ kernel void fnx_qsa_attn_tree(device const float* qcur [[buffer(0)]],
     const uint n_kv = a.pos0 + tr.depth[t] + 1u;
     const uint width = min(n_kv, uint(FNX_BUD));
     const uint c0 = chunk * FNX_QCH;
-    device float* pp = part + ((t * FNX_QCHUNKS + chunk) * FNX_QH) * (FNX_QD + 2u);
+    device float* pp = part + ((t * FNX_QCHUNKS + chunk) * QH) * (FNX_QD + 2u);
     if (c0 >= width) {
         if (tid == 0) {
             for (int h = 0; h < HPG; ++h) {
-                pp[(g * HPG + uint(h)) * (FNX_QD + 2u) + FNX_QD]      = -INFINITY;
-                pp[(g * HPG + uint(h)) * (FNX_QD + 2u) + FNX_QD + 1u] = 0.0f;
+                pp[(g * uint(HPG) + uint(h)) * (FNX_QD + 2u) + FNX_QD]      = -INFINITY;
+                pp[(g * uint(HPG) + uint(h)) * (FNX_QD + 2u) + FNX_QD + 1u] = 0.0f;
             }
         }
         return;
     }
     const int nc = int(min(uint(FNX_QCH), width - c0));
-    for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * FNX_QH + g * HPG + uint(h)) * FNX_QD + tid];
+    for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * QH + g * uint(HPG) + uint(h)) * FNX_QD + tid];
     if (tid < FNX_QCH) {
         int raw_c = (int(tid) < nc) ? ((n_kv <= FNX_BUD) ? int(c0 + tid) : ids[t * FNX_BUD + c0 + tid]) : 0;
         if (int(tid) < nc && uint(raw_c) >= a.pos0) {
@@ -4568,11 +4717,13 @@ kernel void fnx_qsa_attn_tree(device const float* qcur [[buffer(0)]],
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }
     for (int h = 0; h < HPG; ++h) {
-        device float* o = pp + (g * HPG + uint(h)) * (FNX_QD + 2u);
+        device float* o = pp + (g * uint(HPG) + uint(h)) * (FNX_QD + 2u);
         o[tid] = acc[h];
         if (tid == 0) { o[FNX_QD] = mh[h]; o[FNX_QD + 1u] = lh[h]; }
     }
 }
+template [[host_name("fnx_qsa_attn_tree")]]     kernel decltype(fnx_qsa_attn_tree_t<24u>) fnx_qsa_attn_tree_t<24u>;
+template [[host_name("fnx_qsa_attn_tree_h16")]] kernel decltype(fnx_qsa_attn_tree_t<16u>) fnx_qsa_attn_tree_t<16u>;
 
 kernel void fnx_qsa_merge_tree(device const float* part  [[buffer(0)]],
                                device const float* qfull [[buffer(1)]],
@@ -4585,19 +4736,19 @@ kernel void fnx_qsa_merge_tree(device const float* part  [[buffer(0)]],
     const uint n_kv = a.pos0 + tr.depth[t] + 1u;
     const uint width = min(n_kv, uint(FNX_BUD));
     const uint nc = (width + FNX_QCH - 1u) / FNX_QCH;
-    device const float* pp = part + (t * FNX_QCHUNKS * FNX_QH + h) * (FNX_QD + 2u);
+    device const float* pp = part + (t * FNX_QCHUNKS * a.n_head + h) * (FNX_QD + 2u);
     float M = -INFINITY;
-    for (uint k = 0; k < nc; ++k) M = max(M, pp[k * FNX_QH * (FNX_QD + 2u) + FNX_QD]);
+    for (uint k = 0; k < nc; ++k) M = max(M, pp[k * a.n_head * (FNX_QD + 2u) + FNX_QD]);
     float L = 0.0f, o = 0.0f;
     for (uint k = 0; k < nc; ++k) {
-        device const float* q = pp + k * FNX_QH * (FNX_QD + 2u);
+        device const float* q = pp + k * a.n_head * (FNX_QD + 2u);
         const float e = exp(q[FNX_QD] - M);
         L = fma(q[FNX_QD + 1u], e, L);
         o = fma(q[tid], e, o);
     }
     o = (L > 0.0f) ? (o / L) : 0.0f;
-    const float gate = qfull[(t * FNX_QH + h) * 2u * FNX_QD + FNX_QD + tid];
-    y[t * (FNX_QH * FNX_QD) + h * FNX_QD + tid] = o * (1.0f / (1.0f + exp(-gate)));
+    const float gate = qfull[(t * a.n_head + h) * 2u * FNX_QD + FNX_QD + tid];
+    y[t * (a.n_head * FNX_QD) + h * FNX_QD + tid] = o * (1.0f / (1.0f + exp(-gate)));
 }
 
 // Compact winning tree path KV rows [pos0 + src_node] -> [pos0 + t] in-place (src_node >= t!)
@@ -4711,7 +4862,113 @@ kernel void fnx_mtp_eh_concat(device const float* tok_emb [[buffer(0)]],
     }
 }
 
-// Grid (1, 1), 256 threads: computes exact softmax probability of argmax token in out_tok[0]
+// Parallel 128-TG fused argmax + exact top-1 softmax probability for MTP (replaces serial 1-TG 248K exp loop!)
+// Pass 1: Grid (128, 1), TG (256, 1) -> online max + sum_exp over all vocab entries
+kernel void fnx_mtp_argmax_prob_part(device const float* logits [[buffer(0)]],
+                                     device float* part_val     [[buffer(1)]],
+                                     device uint* part_idx      [[buffer(2)]],
+                                     device float* part_sum     [[buffer(3)]],
+                                     constant FnxArgmaxArgs& a  [[buffer(4)]],
+                                     uint3 tg    [[threadgroup_position_in_grid]],
+                                     ushort tid  [[thread_index_in_threadgroup]],
+                                     ushort sg   [[simdgroup_index_in_threadgroup]],
+                                     ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sv[8];
+    threadgroup uint  si[8];
+    threadgroup float sl[8];
+    const uint p = tg.x;
+    const uint stride = a.n_parts * 256u;
+    float best = -INFINITY;
+    uint  bidx = 0u;
+    float sum  = 0.0f;
+    for (uint i = p * 256u + uint(tid); i < a.vocab_size; i += stride) {
+        const float v = logits[i];
+        if (v > best) {
+            sum = (best > -INFINITY) ? (sum * exp(best - v) + 1.0f) : 1.0f;
+            best = v;
+            bidx = i;
+        } else {
+            sum += exp(v - best);
+        }
+    }
+    float sm = best;
+    uint  si_l = bidx;
+    for (ushort o = 16; o > 0; o >>= 1) {
+        const float ov = simd_shuffle_xor(sm, o);
+        const uint  oi = simd_shuffle_xor(si_l, o);
+        if (ov > sm || (ov == sm && oi < si_l)) { sm = ov; si_l = oi; }
+    }
+    const float s_sum = simd_sum((best > -INFINITY) ? (sum * exp(best - sm)) : 0.0f);
+    if (lane == 0) { sv[sg] = sm; si[sg] = si_l; sl[sg] = s_sum; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float mb = sv[0]; uint mi = si[0];
+        for (int i = 1; i < 8; ++i) {
+            if (sv[i] > mb || (sv[i] == mb && si[i] < mi)) { mb = sv[i]; mi = si[i]; }
+        }
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            if (sv[i] > -INFINITY) tot += sl[i] * exp(sv[i] - mb);
+        }
+        part_val[p] = mb;
+        part_idx[p] = mi;
+        part_sum[p] = tot;
+    }
+}
+
+// Pass 2: Grid (1, 1), TG (256, 1) -> reduces 128 partial (max, idx, sum_exp) to out_tok[0] + out_prob[0]
+kernel void fnx_mtp_argmax_prob_final(device const float* part_val [[buffer(0)]],
+                                      device const uint* part_idx  [[buffer(1)]],
+                                      device const float* part_sum [[buffer(2)]],
+                                      device int* out_tok          [[buffer(3)]],
+                                      device float* out_prob       [[buffer(4)]],
+                                      constant FnxArgmaxArgs& a    [[buffer(5)]],
+                                      ushort tid  [[thread_index_in_threadgroup]],
+                                      ushort sg   [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sv[8];
+    threadgroup uint  si[8];
+    threadgroup float sl[8];
+    float best = -INFINITY;
+    uint  bidx = 0u;
+    float sum  = 0.0f;
+    for (uint i = uint(tid); i < a.n_parts; i += 256u) {
+        const float v = part_val[i];
+        const uint  ix = part_idx[i];
+        const float l = part_sum[i];
+        if (v > best || (v == best && ix < bidx)) {
+            sum = (best > -INFINITY) ? (sum * exp(best - v) + l) : l;
+            best = v;
+            bidx = ix;
+        } else if (v > -INFINITY) {
+            sum += l * exp(v - best);
+        }
+    }
+    float sm = best;
+    uint  si_l = bidx;
+    for (ushort o = 16; o > 0; o >>= 1) {
+        const float ov = simd_shuffle_xor(sm, o);
+        const uint  oi = simd_shuffle_xor(si_l, o);
+        if (ov > sm || (ov == sm && oi < si_l)) { sm = ov; si_l = oi; }
+    }
+    const float s_sum = simd_sum((best > -INFINITY) ? (sum * exp(best - sm)) : 0.0f);
+    if (lane == 0) { sv[sg] = sm; si[sg] = si_l; sl[sg] = s_sum; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float mb = sv[0]; uint mi = si[0];
+        for (int i = 1; i < 8; ++i) {
+            if (sv[i] > mb || (sv[i] == mb && si[i] < mi)) { mb = sv[i]; mi = si[i]; }
+        }
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            if (sv[i] > -INFINITY) tot += sl[i] * exp(sv[i] - mb);
+        }
+        out_tok[0]  = int(mi);
+        out_prob[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+}
+
+// Grid (1, 1), 256 threads: legacy top1_prob kept for compatibility
 kernel void fnx_mtp_top1_prob(device const float* logits [[buffer(0)]],
                               device const int* out_tok  [[buffer(1)]],
                               device float* out_prob     [[buffer(2)]],

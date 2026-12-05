@@ -1127,6 +1127,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
                 tok_model = r.read_string();
             } else if (k == "tokenizer.ggml.pre" && vt == GGUF_TYPE_STRING) {
                 tok_pre = r.read_string();
+                fp_hash = fnv1a_update(fp_hash, tok_pre.data(), tok_pre.size());
             } else if (k == "tokenizer.chat_template" && vt == GGUF_TYPE_STRING) {
                 chat_template = r.read_string();
             } else if (k == "tokenizer.ggml.bos_token_id") {
@@ -1464,7 +1465,9 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
             }
             os << "\n  ],\n";
 
-            os << "  \"model\": {\n    \"type\": \"BPE\",\n    \"vocab\": {\n";
+            os << "  \"model\": {\n    \"type\": \"BPE\",\n";
+            if (tok_pre == "qwen4") os << "    \"ignore_merges\": true,\n";
+            os << "    \"vocab\": {\n";
             for (size_t i = 0; i < vocab_tokens.size(); ++i) {
                 if (i > 0) os << ",\n";
                 os << "      ";

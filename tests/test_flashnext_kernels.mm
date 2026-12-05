@@ -54,6 +54,7 @@ struct FnxGdnArgs {
 struct FnxQsaArgs {
     uint32_t pos0, max_cells, n_tok;
     float eps;
+    uint32_t n_head;
 };
 
 struct FnxTapArgs {
@@ -964,7 +965,7 @@ bool test_qsa_parity(MetalContext& ctx) {
         id<MTLBuffer> b_part   = ctx.alloc_shared(NTOK * 33 * QH * (QD + 2) * 4);
         id<MTLBuffer> b_y      = ctx.alloc_shared(NTOK * QH * QD * 4);
 
-        FnxQsaArgs qa{pos0, MAX_CELLS, NTOK, 1e-6f};
+        FnxQsaArgs qa{pos0, MAX_CELLS, NTOK, 1e-6f, QH};
         id<MTLCommandBuffer> cb = ctx.new_command_buffer();
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 

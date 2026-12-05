@@ -144,6 +144,7 @@ private:
 
     std::string arch_;
     bool use_nfc_ = false;
+    bool ignore_merges_ = false;
     bool qwen_has_reasoning_effort_ = true;
     bool qwen_preserve_thinking_ = true;
     FastPreTok fast_pretok_ = FastPreTok::NONE;

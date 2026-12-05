@@ -2290,6 +2290,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     }
     arch_ = arch;
     use_nfc_ = false;
+    ignore_merges_ = false;
     qwen_has_reasoning_effort_ = (arch != "qwen35");
     qwen_preserve_thinking_ = (arch != "qwen35");
     fast_pretok_ = FastPreTok::NONE;
@@ -2354,6 +2355,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
                     cur.skip_ws();
                     if (mkey == "vocab") vocab_sv = cur.skip_value();
                     else if (mkey == "merges") merges_sv = cur.skip_value();
+                    else if (mkey == "ignore_merges") ignore_merges_ = (cur.skip_value() == "true");
                     else (void)cur.skip_value();
                     cur.skip_ws();
                     if (cur.p < cur.end && *cur.p == ',') ++cur.p;
@@ -2812,6 +2814,19 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
         return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
                static_cast<uint32_t>(b);
     };
+
+    // Qwen4 / HF BPE ignore_merges: emit direct whole-piece vocab match before running BPE merges
+    if (ignore_merges_ && raw_n >= 2) {
+        std::string bl;
+        bl.reserve(raw_n * 2u);
+        for (unsigned char b : raw_bytes) bl.append(byte_to_utf8_[b]);
+        const int whole_id = find_token_id(bl);
+        if (whole_id >= 0) {
+            out.push_back(whole_id);
+            store_cache(out_start);
+            return;
+        }
+    }
 
     // Fast 2-byte path: single merge_ht_ probe, zero scratch setup
     if (raw_n == 2) {

@@ -368,6 +368,7 @@ private:
     int ple_fd_ = -1;
     uint64_t ple_data_off_ = 0;
     uint32_t ple_type_ = 0;
+    int ple_head_dim_ = 160;
     uint32_t ple_row_bytes_ = 90;
     uint64_t ple_mult_[3] = {23703573157769ull, 20109073645365ull, 8052911324071ull};
     uint64_t ple_vocab_[16] = {};
@@ -419,6 +420,7 @@ private:
     id buf_xn_ = nil;         // private float[MAX_WIN * 4 * 2560]
     id buf_xnh_ = nil;        // shared half[MAX_WIN * 4 * 2560] (for zero-barrier MMA gr_down)
     id buf_lo_ = nil;         // private float[MAX_WIN * 320]
+    id buf_up_ = nil;         // private float[MAX_WIN * HCD] (universal gr_read fallback for Q5_K/Q4_K/etc.)
     id buf_inj_[2] = {nil, nil}; // private float[MAX_WIN * 4]
     int cur_inj_ = 0;
     id buf_x_attn_ = nil;     // private float[MAX_WIN * 2560]
