@@ -7,6 +7,7 @@
 #include "metal_ctx.hpp"
 #include "model.hpp"
 #include "safetensors.hpp"
+#include "ssd_moe_arena.hpp"
 #include "suffix_cache.hpp"
 
 #include <atomic>
@@ -86,8 +87,9 @@ public:
     struct DFlash2State; // opaque native DF2P block drafter state
     struct MtpState;     // opaque native qwen4exp GGUF MTP block drafter state
 
-    uint64_t stream_hits() const { return stream_hits_; }
-    uint64_t stream_misses() const { return stream_misses_; }
+    uint64_t stream_hits() const { return (mlx_ssd_moe_ && mlx_ssd_arena_) ? mlx_ssd_arena_->hits() : stream_hits_; }
+    uint64_t stream_misses() const { return (mlx_ssd_moe_ && mlx_ssd_arena_) ? mlx_ssd_arena_->misses() : stream_misses_; }
+    bool mlx_ssd_active() const { return mlx_ssd_moe_ && mlx_ssd_arena_ && mlx_ssd_arena_->active(); }
 
 private:
     struct MmapChunk {
@@ -221,10 +223,15 @@ private:
     void load_weights_resident(const GgufModelMeta& meta);
     void load_weights_streaming(const GgufModelMeta& meta, double cache_gb, const std::string& model_spec);
     void load_mlx_safetensors(const std::string& dir, std::string& display_name,
-                              std::vector<int>& eos_ids, uint64_t& total_weight_bytes);
+                              std::vector<int>& eos_ids, uint64_t& total_weight_bytes,
+                              double expert_cache_gb, const std::string& mtp_path, int req_mtp_depth);
     void dequant_tensor_row(const TensorRef& t, uint32_t row, float* out_f32) const;
-    void encode_g4_moe_window(id enc, const LayerWeights& lw, int ntok, bool concurrent);
-    void encode_g4_moe_pf(id enc, const LayerWeights& lw, int ntok);
+    struct G4MoeCmd {
+        id cb = nil;
+        id enc = nil;
+    };
+    void encode_g4_moe_window(G4MoeCmd& cmd, int layer_idx, const LayerWeights& lw, int ntok, bool concurrent);
+    void encode_g4_moe_pf(G4MoeCmd& cmd, int layer_idx, const LayerWeights& lw, int ntok);
     size_t warm_profile_experts(const std::string& model_spec);
     void build_q8_hc_and_routers(const GgufModelMeta& meta);
     void init_ple_reader(const GgufModelMeta& meta);
@@ -569,6 +576,11 @@ private:
     // In-RAM GPU blit snapshot ring (for instant multi-turn chat/serve prefix reuse)
     std::vector<RamSnapshot> ram_snapshots_;
     uint64_t ram_snap_seq_ = 0;
+
+    // Optional Format-Agnostic SSD MoE Streaming Arena for MLX/HF safetensors mode
+    std::unique_ptr<SsdMoeArena> mlx_ssd_arena_;
+    bool mlx_ssd_moe_ = false;
+    id buf_mlx_rids_local_ = nil;
 };
 
 } // namespace mi

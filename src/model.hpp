@@ -15,9 +15,13 @@ class Tokenizer;
 struct EncodedImage {
     uint64_t content_hash = 0;
     int grid_t = 1;
-    int grid_h = 0; // patch grid height (multiple of spatial_merge_size=2)
-    int grid_w = 0; // patch grid width  (multiple of spatial_merge_size=2)
-    int num_tokens() const { return grid_t * (grid_h / 2) * (grid_w / 2); }
+    int grid_h = 0; // patch grid height (multiple of spatial_merge_size)
+    int grid_w = 0; // patch grid width  (multiple of spatial_merge_size)
+    int merge_size = 2; // 2 for Qwen3.5/3.8, 3 for Gemma 4 Vision
+    int num_tokens() const {
+        const int m = (merge_size > 0) ? merge_size : 2;
+        return grid_t * (grid_h / m) * (grid_w / m);
+    }
     // Shared immutable embedding buffer [num_tokens, out_hidden_size] FP32 (O(1) copy-on-hit!)
     std::shared_ptr<const std::vector<float>> embeddings_shared;
     const float* embeddings_data() const { return embeddings_shared ? embeddings_shared->data() : nullptr; }

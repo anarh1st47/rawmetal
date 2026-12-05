@@ -177,7 +177,8 @@ Gemma4Model::Gemma4Model(MetalContext& ctx,
                          const std::string& model_spec,
                          int max_seq_len,
                          int kv_bits,
-                         bool enable_pld)
+                         bool enable_pld,
+                         const std::string& mmproj_path)
     : ctx_(ctx),
       enable_pld_(enable_pld),
       max_seq_len_(std::max(1024, max_seq_len)),
@@ -215,6 +216,13 @@ Gemma4Model::Gemma4Model(MetalContext& ctx,
     alloc_runtime_buffers();
     reset();
 
+    // 4.5. Lazy-detect Gemma 4 Vision (safetensors vision_tower.* or GGUF *mmproj*.gguf; 0 B until first image)
+    std::string effective_mmproj = mmproj_path;
+    if (effective_mmproj.empty()) {
+        if (const char* env = std::getenv("RAWMETAL_MMPROJ"); env && *env) effective_mmproj = env;
+    }
+    vision_ = Gemma4VisionTower::create_lazy(ctx_, model_spec, effective_mmproj);
+
     // 5. Populate ModelInfo
     info_.arch = "gemma4";
     info_.model_dir = model_spec;
@@ -251,7 +259,8 @@ Gemma4Model::Gemma4Model(MetalContext& ctx,
     desc += " (" + qname +
             ", KV=" + (kv_bits_ == 16 ? "FP16" : "Q8_0") +
             (m4_loaded_ ? (ctx_.is_apple10_m5() ? ", NAX-PF" : ", MPP-PF") : ", MMA-PF") +
-            (enable_pld_ ? ", PLD" : "") + ")";
+            (enable_pld_ ? ", PLD" : "") +
+            ((vision_ && vision_->ready()) ? ", Vision" : "") + ")";
     info_.quant_desc = desc;
 
     int n_swa = 0, n_full = 0;
@@ -928,28 +937,33 @@ static void dequant_mlx_row_to_f32(const uint8_t* w_base, uint64_t w_row_bytes,
     }
 }
 
-void Gemma4Model::fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_ple_tok) {
-    const uint8_t* emb_base = static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.buf contents]) + tok_embd_.offset;
-    const uint8_t* emb_s = tok_embd_.is_mlx()
-        ? (static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.scales_buf contents]) + tok_embd_.scales_off) : nullptr;
-    const uint8_t* emb_b = tok_embd_.is_mlx()
-        ? (static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.biases_buf contents]) + tok_embd_.biases_off) : nullptr;
+void Gemma4Model::fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_ple_tok,
+                                  const float* override_embd) {
     float* x_ptr = static_cast<float*>([(id<MTLBuffer>)dst_x contents]);
-    const float emb_scale = std::sqrt(static_cast<float>(n_embd_));
     const size_t H = static_cast<size_t>(n_embd_);
-    for (int t = 0; t < ntok; ++t) {
-        const int tok = std::clamp(tokens[t], 0, vocab_size_ - 1);
-        float* row = x_ptr + static_cast<size_t>(t) * H;
-        if (tok_embd_.is_mlx()) {
-            dequant_mlx_row_to_f32(emb_base, tok_embd_.row_bytes, emb_s, emb_b, tok_embd_.sb_row_bytes,
-                                   static_cast<uint32_t>(tok), tok_embd_.mlx_bits, tok_embd_.mlx_group,
-                                   tok_embd_.mlx_sb_f16, row, H);
-        } else {
-            gguf_dequantize_row_to_f32(tok_embd_.ggml_type,
-                                       emb_base + static_cast<uint64_t>(tok) * tok_embd_.row_bytes,
-                                       row, H);
+    if (override_embd != nullptr) {
+        std::memcpy(x_ptr, override_embd, static_cast<size_t>(ntok) * H * sizeof(float));
+    } else {
+        const uint8_t* emb_base = static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.buf contents]) + tok_embd_.offset;
+        const uint8_t* emb_s = tok_embd_.is_mlx()
+            ? (static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.scales_buf contents]) + tok_embd_.scales_off) : nullptr;
+        const uint8_t* emb_b = tok_embd_.is_mlx()
+            ? (static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.biases_buf contents]) + tok_embd_.biases_off) : nullptr;
+        const float emb_scale = std::sqrt(static_cast<float>(n_embd_));
+        for (int t = 0; t < ntok; ++t) {
+            const int tok = std::clamp(tokens[t], 0, vocab_size_ - 1);
+            float* row = x_ptr + static_cast<size_t>(t) * H;
+            if (tok_embd_.is_mlx()) {
+                dequant_mlx_row_to_f32(emb_base, tok_embd_.row_bytes, emb_s, emb_b, tok_embd_.sb_row_bytes,
+                                       static_cast<uint32_t>(tok), tok_embd_.mlx_bits, tok_embd_.mlx_group,
+                                       tok_embd_.mlx_sb_f16, row, H);
+            } else {
+                gguf_dequantize_row_to_f32(tok_embd_.ggml_type,
+                                           emb_base + static_cast<uint64_t>(tok) * tok_embd_.row_bytes,
+                                           row, H);
+            }
+            for (size_t i = 0; i < H; ++i) row[i] *= emb_scale;
         }
-        for (size_t i = 0; i < H; ++i) row[i] *= emb_scale;
     }
     if (ple_dim_ > 0 && dst_ple_tok != nil && ple_tok_embd_.buf != nil) {
         const uint8_t* pbase = static_cast<const uint8_t*>([(id<MTLBuffer>)ple_tok_embd_.buf contents]) + ple_tok_embd_.offset;
@@ -960,7 +974,8 @@ void Gemma4Model::fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_
         float* pdst = static_cast<float*>([(id<MTLBuffer>)dst_ple_tok contents]);
         const size_t row_elems = static_cast<size_t>(n_layers_) * static_cast<size_t>(ple_dim_);
         for (int t = 0; t < ntok; ++t) {
-            const int tok = std::clamp(tokens[t], 0, static_cast<int>(ple_tok_embd_.rows) - 1);
+            const int raw_tok = tokens ? tokens[t] : 0;
+            const int tok = (raw_tok >= 0 && raw_tok < static_cast<int>(ple_tok_embd_.rows)) ? raw_tok : 0;
             if (ple_tok_embd_.is_mlx()) {
                 dequant_mlx_row_to_f32(pbase, ple_tok_embd_.row_bytes, ps, pb, ple_tok_embd_.sb_row_bytes,
                                        static_cast<uint32_t>(tok), ple_tok_embd_.mlx_bits, ple_tok_embd_.mlx_group,
@@ -1121,6 +1136,15 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         [enc setBytes:&ma length:sizeof(ma) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gy : gx, swap_xy ? gx : gy, 1)
             threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(sg * 32u), 1, 1)];
+        return;
+    }
+
+    if (ntok < 16) {
+        for (int off = 0; off < ntok; off += MAX_WIN) {
+            const int take = std::min(MAX_WIN, ntok - off);
+            encode_gemv(enc_id, w, x_buf, x_off + static_cast<uint64_t>(off) * w.cols * 4ull,
+                        y_buf, y_off + static_cast<uint64_t>(off) * w.rows * 4ull, take);
+        }
         return;
     }
 
@@ -2149,10 +2173,11 @@ void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool
     }
 }
 
-void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats) {
+void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats,
+                                    const float* override_embd, bool bidir_chunk) {
     const double t0 = now_ms();
     ensure_pf_buffers(std::min(PF_CHUNK, std::max(ntok, 64)));
-    fill_embeddings(tokens, ntok, pf_.x, pf_.ple_tok);
+    fill_embeddings(tokens, ntok, pf_.x, pf_.ple_tok, override_embd);
 
     const uint32_t H = static_cast<uint32_t>(n_embd_);
     const uint32_t T = static_cast<uint32_t>(ntok);
@@ -2271,7 +2296,7 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                     static_cast<uint32_t>(n_head_), static_cast<uint32_t>(lw.n_head_kv),
                     static_cast<uint32_t>(lw.head_dim), kv.kv_cap,
                     lw.is_swa ? 1u : 0u, static_cast<uint32_t>(sliding_window_),
-                    static_cast<uint32_t>(kv_bits_), 1u, 0u, M_pad
+                    static_cast<uint32_t>(kv_bits_), 1u, bidir_chunk ? 1u : 0u, M_pad
                 };
                 if (lw.head_dim == 256) {
                     [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_attn_prefill_mma256")];
@@ -2647,6 +2672,114 @@ const float* Gemma4Model::forward(const int* tokens, int n_tokens, int* out_argm
     return static_cast<const float*>([(id<MTLBuffer>)buf_logits_ contents]);
 }
 
+EncodedImage Gemma4Model::encode_image_url(const std::string& url, int max_edge) {
+    if (!vision_ || !vision_->ready()) {
+        throw std::runtime_error("Gemma4Model: vision tower not available (provide --mmproj <path> for GGUF or use a multimodal safetensors model)");
+    }
+    return vision_->encode_url(url, max_edge);
+}
+
+int Gemma4Model::count_image_tokens_url(const std::string& url, int max_edge) const {
+    if (!vision_ || !vision_->ready()) {
+        throw std::runtime_error("Gemma4Model: vision tower not available");
+    }
+    return vision_->count_image_tokens_url(url, max_edge);
+}
+
+const float* Gemma4Model::forward_multimodal(
+    const int* tokens, int n_tokens, const std::vector<EncodedImage>& images,
+    int* out_argmax, StepStats* stats
+) {
+    if (images.empty() || !vision_ || !vision_->ready()) {
+        return forward(tokens, n_tokens, out_argmax, stats);
+    }
+    if (!tokens || n_tokens <= 0) throw std::runtime_error("Gemma4::forward_multimodal: empty tokens");
+    if (pos_ + n_tokens > max_seq_len_) {
+        throw std::runtime_error("Gemma4: sequence length exceeds max_seq_len (" + std::to_string(max_seq_len_) + ")");
+    }
+    const int img_tok = vision_->image_token_id();
+    bool has_any_img = false;
+    for (int i = 0; i < n_tokens; ++i) {
+        if (tokens[i] == img_tok) { has_any_img = true; break; }
+    }
+    if (!has_any_img) {
+        return forward(tokens, n_tokens, out_argmax, stats);
+    }
+
+    static const bool kNoPf = [] {
+        const char* e = std::getenv("RAWMETAL_G4_NO_PF");
+        return e && std::atoi(e) != 0;
+    }();
+    const int pf_chunk_cap = (swa_kv_cap_ > 0) ? std::min(PF_CHUNK, swa_kv_cap_) : PF_CHUNK;
+    const bool use_bidir = vision_->use_bidirectional_image_attn();
+
+    size_t img_idx = 0;
+    int img_tok_off = 0;
+    int off = 0;
+    while (off < n_tokens) {
+        if (tokens[off] == img_tok) {
+            int end = off;
+            while (end < n_tokens && tokens[end] == img_tok) ++end;
+            int run_rem = end - off;
+            int run_pos = off;
+            while (run_rem > 0) {
+                while (img_idx < images.size() && img_tok_off >= images[img_idx].num_tokens()) {
+                    ++img_idx;
+                    img_tok_off = 0;
+                }
+                if (img_idx >= images.size()) {
+                    throw std::runtime_error("Gemma4::forward_multimodal: more image tokens than provided EncodedImages");
+                }
+                const auto& img = images[img_idx];
+                const int img_avail = img.num_tokens() - img_tok_off;
+                const int take = std::min({run_rem, img_avail, pf_chunk_cap});
+                const size_t need_floats = static_cast<size_t>(img_tok_off + take) * static_cast<size_t>(n_embd_);
+                if (!img.embeddings_data() || img.embeddings_size() < need_floats) {
+                    throw std::runtime_error("Gemma4::forward_multimodal: EncodedImage embedding buffer too small for hidden_size=" + std::to_string(n_embd_));
+                }
+                const float* emb_ptr = img.embeddings_data() + static_cast<size_t>(img_tok_off) * static_cast<size_t>(n_embd_);
+                const bool is_last = (run_pos + take == n_tokens);
+                run_prefill_chunk(tokens + run_pos, take, is_last, is_last && (out_argmax != nullptr),
+                                  stats, emb_ptr, use_bidir);
+                token_history_.insert(token_history_.end(), tokens + run_pos, tokens + run_pos + take);
+                if (enable_pld_) suffix_cache_.push_session_tokens(tokens + run_pos, static_cast<size_t>(take));
+                run_pos += take;
+                run_rem -= take;
+                img_tok_off += take;
+            }
+            off = end;
+        } else {
+            int end = off;
+            while (end < n_tokens && tokens[end] != img_tok) ++end;
+            int t_pos = off;
+            while (t_pos < end) {
+                const int rem = end - t_pos;
+                if (!kNoPf && rem >= 16) {
+                    const int take = std::min(pf_chunk_cap, rem);
+                    const bool is_last = (t_pos + take == n_tokens);
+                    run_prefill_chunk(tokens + t_pos, take, is_last, is_last && (out_argmax != nullptr), stats);
+                    token_history_.insert(token_history_.end(), tokens + t_pos, tokens + t_pos + take);
+                    if (enable_pld_) suffix_cache_.push_session_tokens(tokens + t_pos, static_cast<size_t>(take));
+                    t_pos += take;
+                } else {
+                    const int take = std::min(MAX_WIN, rem);
+                    const bool is_last = (t_pos + take == n_tokens);
+                    run_window(tokens + t_pos, take, is_last, is_last && (out_argmax != nullptr),
+                               /*head_last_only=*/true, /*commit_n=*/take, stats);
+                    token_history_.insert(token_history_.end(), tokens + t_pos, tokens + t_pos + take);
+                    if (enable_pld_) suffix_cache_.push_session_tokens(tokens + t_pos, static_cast<size_t>(take));
+                    t_pos += take;
+                }
+            }
+            off = end;
+        }
+    }
+    if (out_argmax) {
+        *out_argmax = static_cast<int>(static_cast<const int32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents])[0]);
+    }
+    return static_cast<const float*>([(id<MTLBuffer>)buf_logits_ contents]);
+}
+
 int Gemma4Model::forward_greedy(int token, StepStats* stats) {
     if (pos_ + 1 > max_seq_len_) {
         throw std::runtime_error("Gemma4: sequence length exceeds max_seq_len");
@@ -2775,9 +2908,10 @@ void Gemma4Model::forward_mtp_sampled(int anchor_token, Sampler& sampler, std::v
 bool Gemma4Model::save_ram_snapshot(const std::vector<int>& tokens,
                                     const std::vector<uint64_t>& image_hashes,
                                     int pin_priority) {
-    if (!image_hashes.empty() || pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
+    if (pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
     RamSnapshot snap;
     snap.tokens = tokens;
+    snap.image_hashes = image_hashes;
     snap.pos = pos_;
     snap.pin_priority = pin_priority;
     snap.lru_tick = ++ram_snap_tick_;
@@ -2824,13 +2958,15 @@ int Gemma4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
                                            const std::vector<uint64_t>& target_image_hashes,
                                            std::vector<uint64_t>* out_image_hashes) {
     if (out_image_hashes) out_image_hashes->clear();
-    if (!target_image_hashes.empty() || ram_snaps_.empty()) return 0;
+    if (ram_snaps_.empty()) return 0;
     int best_idx = -1;
     int best_len = 0;
     for (int i = 0; i < static_cast<int>(ram_snaps_.size()); ++i) {
         const auto& s = ram_snaps_[static_cast<size_t>(i)];
         if (s.pos > static_cast<int>(target_tokens.size())) continue;
         if (s.pos <= best_len) continue;
+        if (s.image_hashes.size() > target_image_hashes.size()) continue;
+        if (!std::equal(s.image_hashes.begin(), s.image_hashes.end(), target_image_hashes.begin())) continue;
         if (std::equal(s.tokens.begin(), s.tokens.end(), target_tokens.begin())) {
             best_len = s.pos;
             best_idx = i;
@@ -2839,6 +2975,7 @@ int Gemma4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
     if (best_idx < 0) return 0;
     auto& s = ram_snaps_[static_cast<size_t>(best_idx)];
     s.lru_tick = ++ram_snap_tick_;
+    if (out_image_hashes) *out_image_hashes = s.image_hashes;
 
     for (int il = 0; il < n_layers_; ++il) {
         if (!layers_[static_cast<size_t>(il)].has_kv) continue;

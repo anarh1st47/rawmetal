@@ -588,7 +588,7 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
         std::string disp;
         std::vector<int> eos_ids;
         uint64_t mapped_bytes = 0;
-        load_mlx_safetensors(model_spec, disp, eos_ids, mapped_bytes);
+        load_mlx_safetensors(model_spec, disp, eos_ids, mapped_bytes, expert_cache_gb, mtp_path, mtp_depth);
 
         if (n_layers_ <= 40 && n_embd_ <= 2048) {
             if (ctx_.is_apple10_m5()) {
@@ -627,9 +627,12 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
         if (layers_[0].attn_qkv.is_mlx()) {
             qdesc += "+Q" + std::to_string(layers_[0].attn_qkv.mlx_bits);
         }
-        std::string mode_desc = "ZeroCopy-mmap (" + qdesc + ")";
+        std::string mode_desc = mlx_ssd_moe_
+            ? ("SSD-Stream (" + qdesc + ", " + std::to_string(mlx_ssd_arena_->cache_bytes() / (1ull << 20)) + " MiB arena)")
+            : ("ZeroCopy-mmap (" + qdesc + ")");
         if (ple_on_) mode_desc += " + PLE(SSD+LRU)";
         if (m4_loaded_) mode_desc += " + MPP-PF";
+        if (mtp_loaded_) mode_desc += " + MTP";
         if (enable_pld_) mode_desc += " + PLD";
         info_.quant_desc = "FlashNext-MLX (" + mode_desc + ")";
         std::fprintf(stderr,
@@ -1627,7 +1630,8 @@ void FlashNextModel::build_q8_hc_and_routers(const GgufModelMeta& /*meta*/) {
 // Native MLX / HF Safetensors Loader (qwen4_moe: mixed 2/3/4/5/6/8-bit MLX + BF16/F16/F32 + PLE)
 // =================================================================================================
 void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& display_name,
-                                          std::vector<int>& eos_ids, uint64_t& total_weight_bytes) {
+                                          std::vector<int>& eos_ids, uint64_t& total_weight_bytes,
+                                          double expert_cache_gb, const std::string& mtp_path, int req_mtp_depth) {
     namespace fs = std::filesystem;
     Json cfg = parse_json(read_file_to_string(dir + "/config.json"));
     const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
@@ -1692,11 +1696,46 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         default_group = static_cast<uint32_t>((*qcfg)["group_size"].as_int(64));
     }
 
-    // Zero-copy mmap all non-vision, non-PLE-table tensors (keeps ~11.5 GiB PLE tables on NVMe!)
-    st_store_.load_dir(ctx_.device(), dir,
-                       {"vision_tower.", "visual.", "multi_modal_projector.", "mtp.",
-                        "model.layers.1.ple.ple_embedding.",
-                        "language_model.model.layers.1.ple.ple_embedding."},
+    // Header-only inspect (0 bytes mapped!) for MLX SSD MoE Streaming & bundled MTP detection
+    const bool want_mtp = (mtp_path != "off" && mtp_path != "none") &&
+                          !(std::getenv("RAWMETAL_FNX_MTP") &&
+                            (std::string(std::getenv("RAWMETAL_FNX_MTP")) == "off" ||
+                             std::string(std::getenv("RAWMETAL_FNX_MTP")) == "none"));
+    std::unordered_map<std::string, SafetensorsLoc> st_locs = inspect_safetensors_dir(dir);
+    uint64_t st_exp_bytes = 0, st_res_bytes = 0, ssd_budget = 0;
+    bool has_bundled_mtp = false;
+    for (const auto& kv : st_locs) {
+        if (kv.first == "mtp.fc.weight" || kv.first == "mtp.eh_proj.weight") has_bundled_mtp = true;
+        if (kv.first.rfind("mtp.", 0) != 0 &&
+            kv.first.find(".layers.") != std::string::npos &&
+            kv.first.find(".switch_mlp.") != std::string::npos) {
+            st_exp_bytes += kv.second.nbytes;
+        } else if (kv.first.find(".ple.ple_embedding.") == std::string::npos &&
+                   kv.first.rfind("vision_tower.", 0) != 0 && kv.first.rfind("visual.", 0) != 0 &&
+                   kv.first.rfind("multi_modal_projector.", 0) != 0) {
+            st_res_bytes += kv.second.nbytes;
+        }
+    }
+    if (st_exp_bytes > 0) {
+        if (expert_cache_gb > 0.0) {
+            mlx_ssd_moe_ = true;
+            ssd_budget = static_cast<uint64_t>(expert_cache_gb * static_cast<double>(1ull << 30));
+        } else if (expert_cache_gb == 0.0) {
+            mlx_ssd_moe_ = false;
+        } else {
+            mlx_ssd_moe_ = SsdMoeArena::should_enable_streaming(ctx_, st_exp_bytes, st_res_bytes, ssd_budget);
+        }
+    }
+
+    // Zero-copy mmap all non-vision, non-PLE-table tensors (keeps ~11.5 GiB PLE tables & optional streamed MoE experts on NVMe!)
+    std::vector<std::string> skip_pfx = {
+        "vision_tower.", "visual.", "multi_modal_projector.",
+        "model.layers.1.ple.ple_embedding.",
+        "language_model.model.layers.1.ple.ple_embedding."
+    };
+    if (!(want_mtp && has_bundled_mtp)) skip_pfx.push_back("mtp.");
+    if (mlx_ssd_moe_) skip_pfx.push_back("*switch_mlp.");
+    st_store_.load_dir(ctx_.device(), dir, skip_pfx,
                        /*prefetch_now=*/false, /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
     total_weight_bytes = st_store_.total_mapped_bytes();
 
@@ -1785,6 +1824,57 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
 
     // Per-layer weights
     layers_.assign(static_cast<size_t>(n_layers_), LayerWeights{});
+    std::vector<SsdLayerSpec> ssd_specs;
+    if (mlx_ssd_moe_) {
+        mlx_ssd_arena_ = std::make_unique<SsdMoeArena>(ctx_);
+    }
+    auto build_st_ssd_slice = [&](const std::string& base) -> SsdTensorSlice {
+        auto it_w = st_locs.find(base + ".weight");
+        if (it_w == st_locs.end() || it_w->second.shape.size() != 3u) return SsdTensorSlice{};
+        const auto& lw_loc = it_w->second;
+        const uint32_t R = static_cast<uint32_t>(lw_loc.shape[1]);
+        SsdTensorSlice sl{};
+        sl.fd = mlx_ssd_arena_->open_shard(lw_loc.shard_path);
+        sl.base_offset = lw_loc.file_offset;
+        sl.rows = R;
+        auto it_s = st_locs.find(base + ".scales");
+        auto it_b = st_locs.find(base + ".biases");
+        if (it_s != st_locs.end() && it_b != st_locs.end()) {
+            const uint32_t w_u32 = static_cast<uint32_t>(lw_loc.shape[2]);
+            const uint32_t ng    = static_cast<uint32_t>(it_s->second.shape[2]);
+            uint32_t grp = default_group;
+            uint32_t bits = (qcfg && qcfg->is_object() && qcfg->contains("bits"))
+                                ? static_cast<uint32_t>((*qcfg)["bits"].as_int(4)) : 4u;
+            if (const Json* sub = find_mlx_quant_override(qcfg, base)) {
+                if (sub->contains("group_size")) grp  = static_cast<uint32_t>((*sub)["group_size"].as_int(grp));
+                if (sub->contains("bits"))       bits = static_cast<uint32_t>((*sub)["bits"].as_int(bits));
+            }
+            const uint32_t cols = ng * grp;
+            if (cols > 0 && ((w_u32 * 32u) % cols) == 0u) bits = (w_u32 * 32u) / cols;
+            sl.cols = cols;
+            sl.row_bytes = w_u32 * 4u;
+            sl.exp_stride = static_cast<uint64_t>(R) * sl.row_bytes;
+            sl.type = linear_mlx_type_from_bits(bits);
+            sl.mlx_bits = bits;
+            sl.mlx_group = grp;
+            sl.mlx_sb_f16 = (it_s->second.dtype == DType::F16) ? 1u : 0u;
+            sl.scales_fd = mlx_ssd_arena_->open_shard(it_s->second.shard_path);
+            sl.scales_base = it_s->second.file_offset;
+            sl.biases_fd = mlx_ssd_arena_->open_shard(it_b->second.shard_path);
+            sl.biases_base = it_b->second.file_offset;
+            sl.sb_row_bytes = ng * 2u;
+            sl.sb_exp_stride = static_cast<uint64_t>(R) * sl.sb_row_bytes;
+        } else {
+            const uint32_t cols = static_cast<uint32_t>(lw_loc.shape[2]);
+            sl.cols = cols;
+            sl.type = (lw_loc.dtype == DType::F32) ? static_cast<uint32_t>(GgmlType::F32)
+                    : (lw_loc.dtype == DType::F16) ? static_cast<uint32_t>(GgmlType::F16)
+                                                   : static_cast<uint32_t>(GgmlType::BF16);
+            sl.row_bytes = static_cast<uint32_t>(ggml_row_bytes(sl.type, cols));
+            sl.exp_stride = static_cast<uint64_t>(R) * sl.row_bytes;
+        }
+        return sl;
+    };
     gdn_grouped_v_ = true; // HF/MLX Qwen4 GDN orders V-heads grouped per K-head (hk = h / (Hv/Hk))
     int gdn_idx = 0, qsa_idx = 0;
 
@@ -1852,15 +1942,41 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         lw.shexp_down     = bind_linear(lp + "mlp.shared_expert.down_proj", true);
 
         lw.use_g4_moe   = true;
-        lw.exp_gate_ref = bind_linear(lp + "mlp.switch_mlp.gate_proj", true);
-        lw.exp_up_ref   = bind_linear(lp + "mlp.switch_mlp.up_proj",   true);
-        lw.exp_down_ref = bind_linear(lp + "mlp.switch_mlp.down_proj", true);
-        lw.exp_gu_type      = lw.exp_gate_ref.ggml_type;
-        lw.exp_dn_type      = lw.exp_down_ref.ggml_type;
-        lw.exp_gu_row_bytes = lw.exp_gate_ref.row_bytes;
-        lw.exp_dn_row_bytes = lw.exp_down_ref.row_bytes;
-        lw.exp_gu_stride    = static_cast<uint64_t>(lw.exp_gate_ref.rows) * static_cast<uint64_t>(lw.exp_gate_ref.row_bytes);
-        lw.exp_dn_stride    = static_cast<uint64_t>(lw.exp_down_ref.rows) * static_cast<uint64_t>(lw.exp_down_ref.row_bytes);
+        if (mlx_ssd_moe_) {
+            SsdLayerSpec sp{};
+            sp.n_experts   = static_cast<uint32_t>(n_expert_);
+            sp.separate_up = true;
+            sp.gate        = build_st_ssd_slice(lp + "mlp.switch_mlp.gate_proj");
+            sp.up          = build_st_ssd_slice(lp + "mlp.switch_mlp.up_proj");
+            sp.down        = build_st_ssd_slice(lp + "mlp.switch_mlp.down_proj");
+            lw.exp_gate_ref.ggml_type  = sp.gate.type;
+            lw.exp_gate_ref.mlx_bits   = sp.gate.mlx_bits;
+            lw.exp_gate_ref.mlx_group  = sp.gate.mlx_group;
+            lw.exp_gate_ref.mlx_sb_f16 = sp.gate.mlx_sb_f16;
+            lw.exp_gate_ref.row_bytes  = sp.gate.row_bytes;
+            lw.exp_down_ref.ggml_type  = sp.down.type;
+            lw.exp_down_ref.mlx_bits   = sp.down.mlx_bits;
+            lw.exp_down_ref.mlx_group  = sp.down.mlx_group;
+            lw.exp_down_ref.mlx_sb_f16 = sp.down.mlx_sb_f16;
+            lw.exp_down_ref.row_bytes  = sp.down.row_bytes;
+            lw.exp_gu_type             = sp.gate.type;
+            lw.exp_dn_type             = sp.down.type;
+            lw.exp_gu_row_bytes        = sp.gate.row_bytes;
+            lw.exp_dn_row_bytes        = sp.down.row_bytes;
+            lw.exp_gu_stride           = sp.gate.exp_stride;
+            lw.exp_dn_stride           = sp.down.exp_stride;
+            ssd_specs.push_back(sp);
+        } else {
+            lw.exp_gate_ref = bind_linear(lp + "mlp.switch_mlp.gate_proj", true);
+            lw.exp_up_ref   = bind_linear(lp + "mlp.switch_mlp.up_proj",   true);
+            lw.exp_down_ref = bind_linear(lp + "mlp.switch_mlp.down_proj", true);
+            lw.exp_gu_type      = lw.exp_gate_ref.ggml_type;
+            lw.exp_dn_type      = lw.exp_down_ref.ggml_type;
+            lw.exp_gu_row_bytes = lw.exp_gate_ref.row_bytes;
+            lw.exp_dn_row_bytes = lw.exp_down_ref.row_bytes;
+            lw.exp_gu_stride    = static_cast<uint64_t>(lw.exp_gate_ref.rows) * static_cast<uint64_t>(lw.exp_gate_ref.row_bytes);
+            lw.exp_dn_stride    = static_cast<uint64_t>(lw.exp_down_ref.rows) * static_cast<uint64_t>(lw.exp_down_ref.row_bytes);
+        }
     }
     n_gdn_ = gdn_idx;
     n_qsa_ = qsa_idx;
@@ -2034,6 +2150,127 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 while (n_sets * 2u <= want && n_sets < (1u << 21)) n_sets *= 2u;
             }
             ple_cache_.resize(n_sets);
+        }
+    }
+
+    if (mlx_ssd_moe_ && !ssd_specs.empty()) {
+        const uint32_t max_act = static_cast<uint32_t>(std::min(n_expert_, std::max(64, MAX_PF * topk_)));
+        mlx_ssd_arena_->init(std::move(ssd_specs), ssd_budget, total_weight_bytes,
+                             std::min<uint32_t>(max_act, static_cast<uint32_t>(n_expert_)));
+        mlx_ssd_arena_->prewarm(std::min<uint32_t>(8u, static_cast<uint32_t>(n_expert_)));
+    } else {
+        mlx_ssd_moe_ = false;
+        mlx_ssd_arena_.reset();
+    }
+
+    // Optional bundled MLX MTP drafter (mtp.fc / mtp.eh_proj + mtp.layers.0.*)
+    if (want_mtp && has_bundled_mtp && st_store_.has("mtp.layers.0.self_attn.q_proj.weight")) {
+        try {
+            auto m = std::make_unique<MtpState>();
+            m->source_path = dir + " (embedded mtp.*)";
+            const std::string eh_key = st_store_.has("mtp.eh_proj.weight") ? "mtp.eh_proj" : "mtp.fc";
+            const std::string en_key = st_store_.has("mtp.enorm.weight") ? "mtp.enorm.weight" : "mtp.pre_fc_norm_embedding.weight";
+            const std::string hn_key = st_store_.has("mtp.hnorm.weight") ? "mtp.hnorm.weight" : "mtp.pre_fc_norm_hidden.weight";
+            m->eh_proj = bind_linear(eh_key, true);
+            defer_f32(m->enorm, en_key, true);
+            defer_f32(m->hnorm, hn_key, true);
+            const std::string hm_pfx = st_store_.has("mtp.hyper_connection_mixer.hc_norm.weight")
+                                           ? "mtp.hyper_connection_mixer." : "mtp.";
+            if (st_store_.has(hm_pfx + "hc_norm.weight")) {
+                defer_f32(m->hc_head_norm, hm_pfx + "hc_norm.weight", true);
+                m->hc_head_down = bind_linear(hm_pfx + "input_mix_weight_down", true);
+                m->hc_head_up   = bind_linear(hm_pfx + "input_mix_weight_up", true);
+            } else {
+                defer_f32(m->hc_head_norm, "mtp.hc_head_norm.weight", true);
+                m->hc_head_down = bind_linear("mtp.hc_head_down", true);
+                m->hc_head_up   = bind_linear("mtp.hc_head_up", true);
+            }
+            if (st_store_.has("mtp.shared_head.head.weight")) {
+                m->lm_head_override = bind_linear("mtp.shared_head.head", false);
+            }
+            LayerWeights& mlw = m->layer;
+            const std::string mp = "mtp.layers.0.";
+            mlw.is_qsa = true;
+            mlw.sub_idx = 0;
+            defer_f32(mlw.hc_attn_norm, mp + "attn_hyper_connection.hc_norm.weight", true);
+            TensorRef mad = bind_linear(mp + "attn_hyper_connection.input_mix_weight_down", true);
+            mlw.hc_attn_down   = slice_rows(mad, 0u, static_cast<uint32_t>(hc_lr_));
+            mlw.hc_attn_inject = slice_rows(mad, static_cast<uint32_t>(hc_lr_), static_cast<uint32_t>(hc_));
+            mlw.hc_attn_up     = bind_linear(mp + "attn_hyper_connection.input_mix_weight_up", true);
+
+            mlw.attn_q      = bind_linear(mp + "self_attn.q_proj", true);
+            mlw.attn_k      = bind_linear(mp + "self_attn.k_proj", true);
+            mlw.attn_v      = bind_linear(mp + "self_attn.v_proj", true);
+            mlw.attn_output = bind_linear(mp + "self_attn.o_proj", true);
+            if (st_store_.has(mp + "self_attn.indexer.index_qk_proj.weight")) {
+                TensorRef qki = bind_linear(mp + "self_attn.indexer.index_qk_proj", true);
+                mlw.idx_q_proj = slice_rows(qki, 0u, 512u);
+                mlw.idx_k_proj = slice_rows(qki, 512u, 128u);
+            } else {
+                mlw.idx_q_proj = bind_linear(mp + "self_attn.indexer.q_proj", true);
+                mlw.idx_k_proj = bind_linear(mp + "self_attn.indexer.k_proj", true);
+            }
+            defer_f32(mlw.attn_q_norm, mp + "self_attn.q_norm.weight", true);
+            defer_f32(mlw.attn_k_norm, mp + "self_attn.k_norm.weight", true);
+            defer_f32(mlw.idx_q_norm,  mp + "self_attn.indexer.q_layernorm.weight", true);
+            defer_f32(mlw.idx_k_norm,  mp + "self_attn.indexer.k_layernorm.weight", true);
+
+            defer_f32(mlw.hc_ffn_norm, mp + "mlp_hyper_connection.hc_norm.weight", true);
+            TensorRef mfd = bind_linear(mp + "mlp_hyper_connection.input_mix_weight_down", true);
+            mlw.hc_ffn_down   = slice_rows(mfd, 0u, static_cast<uint32_t>(hc_lr_));
+            mlw.hc_ffn_inject = slice_rows(mfd, static_cast<uint32_t>(hc_lr_), static_cast<uint32_t>(hc_));
+            mlw.hc_ffn_up     = bind_linear(mp + "mlp_hyper_connection.input_mix_weight_up", true);
+
+            mlw.router_w       = bind_linear(mp + "mlp.gate", true);
+            mlw.shexp_gate_inp = bind_linear(mp + "mlp.shared_expert_gate", true);
+            mlw.shexp_gate     = bind_linear(mp + "mlp.shared_expert.gate_proj", true);
+            mlw.shexp_up       = bind_linear(mp + "mlp.shared_expert.up_proj",   true);
+            mlw.shexp_down     = bind_linear(mp + "mlp.shared_expert.down_proj", true);
+            mlw.use_g4_moe     = true;
+            mlw.exp_gate_ref   = bind_linear(mp + "mlp.switch_mlp.gate_proj", true);
+            mlw.exp_up_ref     = bind_linear(mp + "mlp.switch_mlp.up_proj",   true);
+            mlw.exp_down_ref   = bind_linear(mp + "mlp.switch_mlp.down_proj", true);
+            mlw.exp_gu_type      = mlw.exp_gate_ref.ggml_type;
+            mlw.exp_dn_type      = mlw.exp_down_ref.ggml_type;
+            mlw.exp_gu_row_bytes = mlw.exp_gate_ref.row_bytes;
+            mlw.exp_dn_row_bytes = mlw.exp_down_ref.row_bytes;
+            mlw.exp_gu_stride    = static_cast<uint64_t>(mlw.exp_gate_ref.rows) * static_cast<uint64_t>(mlw.exp_gate_ref.row_bytes);
+            mlw.exp_dn_stride    = static_cast<uint64_t>(mlw.exp_down_ref.rows) * static_cast<uint64_t>(mlw.exp_down_ref.row_bytes);
+
+            const size_t max_blocks = static_cast<size_t>(max_seq_len_ / 4 + 2);
+            const size_t HCD = static_cast<size_t>(hc_ * n_embd_);
+            m->qsa_kq         = ctx_.alloc_private(static_cast<size_t>(max_seq_len_) * static_cast<size_t>(n_head_kv_) * static_cast<size_t>(head_dim_));
+            m->qsa_vq         = ctx_.alloc_private(static_cast<size_t>(max_seq_len_) * static_cast<size_t>(n_head_kv_) * static_cast<size_t>(head_dim_));
+            m->qsa_ksc        = ctx_.alloc_private(static_cast<size_t>(max_seq_len_) * static_cast<size_t>(n_head_kv_) * 4u * 2u);
+            m->qsa_vsc        = ctx_.alloc_private(static_cast<size_t>(max_seq_len_) * static_cast<size_t>(n_head_kv_) * 4u * 2u);
+            m->qsa_tail       = ctx_.alloc_shared(4u * 128u * 4u);
+            m->qsa_dead       = ctx_.alloc_shared(128u * 2u);
+            m->qsa_pooled     = ctx_.alloc_private(max_blocks * 128u * 2u);
+            m->buf_tok_emb    = ctx_.alloc_shared(static_cast<size_t>(MAX_WIN + 1) * static_cast<size_t>(n_embd_) * 4u);
+            m->buf_h_seq      = ctx_.alloc_shared(static_cast<size_t>(MAX_WIN) * HCD * 4u);
+            m->buf_eh_in      = ctx_.alloc_private(static_cast<size_t>(MAX_WIN) * HCD * 2u * 4u);
+            m->buf_pending_h  = ctx_.alloc_shared(HCD * 4u);
+            m->buf_tgt_h_save = ctx_.alloc_shared(static_cast<size_t>(MAX_WIN) * HCD * 4u);
+            m->buf_prob_part  = ctx_.alloc_private(128u * 4u);
+            m->buf_prob_out   = ctx_.alloc_shared(16u * 4u);
+            m->qsa_tail_snap  = ctx_.alloc_shared(4u * 128u * 4u);
+
+            m->depth = (req_mtp_depth > 0) ? std::clamp(req_mtp_depth, 1, MAX_WIN - 1) : ((n_embd_ <= 2048) ? 2 : 5);
+            if (const char* e = std::getenv("RAWMETAL_FNX_MTP_DEPTH"); e && std::atoi(e) > 0) {
+                m->depth = std::clamp(std::atoi(e), 1, MAX_WIN - 1);
+            }
+            m->conf = 0.0f;
+            m->conf_override = false;
+            if (const char* e = std::getenv("RAWMETAL_FNX_MTP_CONF"); e && *e) {
+                m->conf = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 0.99f);
+                m->conf_override = true;
+            }
+            m->step_ema_ms = ctx_.is_apple10_m5() ? 1.0 : 1.8;
+            mtp_depth_ = m->depth;
+            mtp_ = std::move(m);
+            mtp_loaded_ = true;
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[flashnext] Warning: MLX MTP init skipped (%s)\n", ex.what());
         }
     }
 
@@ -2463,6 +2700,9 @@ void FlashNextModel::alloc_runtime_buffers() {
     if (is_mlx_safetensors_) {
         buf_g4_moe_plan_ = ctx_.alloc_private(static_cast<size_t>(FNX_G4_PLAN_UINTS) * 4u);
         buf_dummy_f32_   = ctx_.alloc_shared(64u);
+        if (mlx_ssd_moe_) {
+            buf_mlx_rids_local_ = ctx_.alloc_shared(static_cast<size_t>(MAX_PF) * static_cast<size_t>(topk_) * 4u);
+        }
     }
     buf_moe_h_      = ctx_.alloc_private(MAX_WIN * static_cast<size_t>(topk_) * static_cast<size_t>(n_ff_) * 4u);
     buf_moe_ye_     = ctx_.alloc_private(MAX_WIN * static_cast<size_t>(topk_) * static_cast<size_t>(n_embd_) * 4u);
@@ -3118,7 +3358,9 @@ void FlashNextModel::alloc_prefill_scratch(int need_ntok) {
     pf_.qsa_ids    = ctx_.alloc_private(CAP * 2051u * 4u);
     pf_.qsa_y      = ctx_.alloc_private(CAP * QOUT * 4u);
     pf_.rt_logits  = ctx_.alloc_private(CAP * static_cast<size_t>(n_expert_) * 4u);
-    pf_.rt_ids     = ctx_.alloc_private(CAP * static_cast<size_t>(topk_) * 4u);
+    pf_.rt_ids     = mlx_ssd_moe_
+        ? ctx_.alloc_shared(CAP * static_cast<size_t>(topk_) * 4u)
+        : ctx_.alloc_private(CAP * static_cast<size_t>(topk_) * 4u);
     pf_.rt_wts     = ctx_.alloc_private(CAP * static_cast<size_t>(topk_) * 4u);
     pf_.moe_h      = ctx_.alloc_private(CAP * static_cast<size_t>(topk_) * static_cast<size_t>(n_ff_) * 4u);
     pf_.moe_ye     = ctx_.alloc_private(CAP * static_cast<size_t>(topk_) * static_cast<size_t>(n_embd_) * 4u);
@@ -3264,8 +3506,10 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
 // =================================================================================================
 // Native MLX / HF Safetensors MoE Dispatch (Window M=1..8 & Prefill M=9..512, Mixed Bits + SiLU)
 // =================================================================================================
-void FlashNextModel::encode_g4_moe_window(id enc_id, const LayerWeights& lw, int ntok, bool concurrent) {
-    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+void FlashNextModel::encode_g4_moe_window(G4MoeCmd& cmd, int layer_idx,
+                                          const LayerWeights& lw, int ntok, bool concurrent) {
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)cmd.cb;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)cmd.enc;
     auto bar = [&]() {
         if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     };
@@ -3274,7 +3518,7 @@ void FlashNextModel::encode_g4_moe_window(id enc_id, const LayerWeights& lw, int
     const uint32_t T  = static_cast<uint32_t>(ntok);
     const uint32_t K  = static_cast<uint32_t>(topk_);
     const uint32_t NE = static_cast<uint32_t>(n_expert_);
-    const uint32_t max_act = static_cast<uint32_t>(std::min(n_expert_, ntok * topk_));
+    uint32_t max_act = static_cast<uint32_t>(std::min(n_expert_, ntok * topk_));
     const bool rt_nr1 = (ntok == 1 && lw.router_w.rows <= 512u);
 
     // Wave 1 (CONCURRENT): Router GEMV || Shared Expert (fused M=1 MLX gate+up+SiLU or separate) + shexp scalar gate
@@ -3346,46 +3590,103 @@ void FlashNextModel::encode_g4_moe_window(id enc_id, const LayerWeights& lw, int
     }
     bar();
 
-    if (ntok >= 2) {
+    LayerWeights ssd_eff{};
+    const LayerWeights* use_lw = &lw;
+    uint32_t eff_ne = NE;
+    bool sh_down_done = can_fuse_sh_mlx;
+    if (mlx_ssd_moe_ && layer_idx >= 0 && cb != nil) {
+        if (!sh_down_done) {
+            encode_gemv(enc, lw.shexp_down, buf_sh_h_, 0, buf_sh_y_, 0, ntok);
+            sh_down_done = true;
+        }
+        [enc endEncoding];
+        ctx_.commit_and_wait(cb, "fnx_mlx_win_rt");
+
+        const int32_t* raw_rids = static_cast<const int32_t*>([(id<MTLBuffer>)buf_rt_ids_ contents]);
+        int32_t* loc_rids = static_cast<int32_t*>([(id<MTLBuffer>)buf_mlx_rids_local_ contents]);
+        SsdActiveWeights act = mlx_ssd_arena_->gather_layer(
+            static_cast<uint32_t>(layer_idx), raw_rids, T * K, loc_rids);
+
+        auto to_tref = [](const LinearWeight& w) -> TensorRef {
+            TensorRef r{};
+            r.buf = w.buf; r.offset = w.offset; r.bytes = w.bytes;
+            r.ggml_type = w.type; r.rows = w.rows; r.cols = w.cols; r.row_bytes = w.row_bytes;
+            r.scales_buf = w.scales_buf; r.scales_off = w.scales_off;
+            r.biases_buf = w.biases_buf; r.biases_off = w.biases_off;
+            r.mlx_bits = w.mlx_bits; r.mlx_group = w.mlx_group; r.mlx_sb_f16 = w.mlx_sb_f16;
+            r.sb_row_bytes = w.sb_row_bytes; r.sb_exp_stride = w.sb_exp_stride;
+            return r;
+        };
+        ssd_eff = lw;
+        ssd_eff.exp_gate_ref     = to_tref(act.gate);
+        ssd_eff.exp_up_ref       = to_tref(act.up);
+        ssd_eff.exp_down_ref     = to_tref(act.down);
+        ssd_eff.exp_gu_stride    = act.gate.exp_stride;
+        ssd_eff.exp_dn_stride    = act.down.exp_stride;
+        ssd_eff.exp_gu_row_bytes = act.gate.row_bytes;
+        ssd_eff.exp_dn_row_bytes = act.down.row_bytes;
+        use_lw  = &ssd_eff;
+        eff_ne  = act.n_unique;
+        max_act = act.n_unique;
+
+        cb = ctx_.new_command_buffer();
+        enc = concurrent ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                         : [cb computeCommandEncoder];
+        cmd.cb  = cb;
+        cmd.enc = enc;
+
+        ma.n_expert  = eff_ne;
+        ma.gu_stride = use_lw->exp_gu_stride;
+        ma.d_stride  = use_lw->exp_dn_stride;
+        ma.gu_row    = use_lw->exp_gate_ref.row_bytes;
+        ma.d_row     = use_lw->exp_down_ref.row_bytes;
+        [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_plan_build")];
+        [enc setBuffer:(id<MTLBuffer>)buf_mlx_rids_local_ offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_    offset:0 atIndex:1];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+    } else if (ntok >= 2) {
         [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_plan_build")];
         [enc setBuffer:(id<MTLBuffer>)buf_rt_ids_      offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:1];
         [enc setBytes:&ma length:sizeof(ma) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        if (!can_fuse_sh_mlx) {
+        if (!sh_down_done) {
             encode_gemv(enc, lw.shexp_down, buf_sh_h_, 0, buf_sh_y_, 0, ntok);
+            sh_down_done = true;
         }
         bar();
     }
 
     // Wave 3 (CONCURRENT): MoE Gate+Up+SiLU (direct grid avoids concurrent indirect-buffer hazard!)
-    if (lw.exp_gate_ref.is_mlx()) {
+    if (use_lw->exp_gate_ref.is_mlx()) {
         FnxG4MlxMoeArgs mma{};
-        mma.w_gu_stride_u32  = lw.exp_gu_stride / 4ull;
-        mma.sb_gu_stride_u16 = lw.exp_gate_ref.sb_exp_stride / 2ull;
-        mma.w_dn_stride_u32  = lw.exp_dn_stride / 4ull;
-        mma.sb_dn_stride_u16 = lw.exp_down_ref.sb_exp_stride / 2ull;
-        mma.w_gu_row_u32     = lw.exp_gate_ref.row_bytes / 4u;
-        mma.sb_gu_row_u16    = lw.exp_gate_ref.sb_row_bytes / 2u;
-        mma.w_dn_row_u32     = lw.exp_down_ref.row_bytes / 4u;
-        mma.sb_dn_row_u16    = lw.exp_down_ref.sb_row_bytes / 2u;
+        mma.w_gu_stride_u32  = use_lw->exp_gu_stride / 4ull;
+        mma.sb_gu_stride_u16 = use_lw->exp_gate_ref.sb_exp_stride / 2ull;
+        mma.w_dn_stride_u32  = use_lw->exp_dn_stride / 4ull;
+        mma.sb_dn_stride_u16 = use_lw->exp_down_ref.sb_exp_stride / 2ull;
+        mma.w_gu_row_u32     = use_lw->exp_gate_ref.row_bytes / 4u;
+        mma.sb_gu_row_u16    = use_lw->exp_gate_ref.sb_row_bytes / 2u;
+        mma.w_dn_row_u32     = use_lw->exp_down_ref.row_bytes / 4u;
+        mma.sb_dn_row_u16    = use_lw->exp_down_ref.sb_row_bytes / 2u;
         mma.n_embd           = H;
         mma.n_ff_exp         = FF;
         mma.n_tok            = T;
         mma.topk             = K;
-        mma.n_expert         = NE;
-        mma.group_shift      = fnx_mlx_group_shift(lw.exp_gate_ref.mlx_group);
-        mma.sb_is_f16        = lw.exp_gate_ref.mlx_sb_f16;
+        mma.n_expert         = eff_ne;
+        mma.group_shift      = fnx_mlx_group_shift(use_lw->exp_gate_ref.mlx_group);
+        mma.sb_is_f16        = use_lw->exp_gate_ref.mlx_sb_f16;
         mma.tile_m           = (1u << 16); // SiLU
         const std::string fn = std::string(ntok == 1 ? "g4_mlx_moe_gu1_" : "g4_mlx_moe_gu_") +
-                               fnx_mlx_suffix(lw.exp_gate_ref.mlx_bits);
+                               fnx_mlx_suffix(use_lw->exp_gate_ref.mlx_bits);
         [enc setComputePipelineState:ctx_.pipeline("gemma4", fn)];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_gate_ref.buf        offset:static_cast<NSUInteger>(lw.exp_gate_ref.offset)     atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_gate_ref.scales_buf offset:static_cast<NSUInteger>(lw.exp_gate_ref.scales_off) atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_gate_ref.biases_buf offset:static_cast<NSUInteger>(lw.exp_gate_ref.biases_off) atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_up_ref.buf          offset:static_cast<NSUInteger>(lw.exp_up_ref.offset)       atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_up_ref.scales_buf   offset:static_cast<NSUInteger>(lw.exp_up_ref.scales_off)   atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_up_ref.biases_buf   offset:static_cast<NSUInteger>(lw.exp_up_ref.biases_off)   atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_gate_ref.buf        offset:static_cast<NSUInteger>(use_lw->exp_gate_ref.offset)     atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_gate_ref.scales_buf offset:static_cast<NSUInteger>(use_lw->exp_gate_ref.scales_off) atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_gate_ref.biases_buf offset:static_cast<NSUInteger>(use_lw->exp_gate_ref.biases_off) atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_up_ref.buf          offset:static_cast<NSUInteger>(use_lw->exp_up_ref.offset)       atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_up_ref.scales_buf   offset:static_cast<NSUInteger>(use_lw->exp_up_ref.scales_off)   atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_up_ref.biases_buf   offset:static_cast<NSUInteger>(use_lw->exp_up_ref.biases_off)   atIndex:5];
         [enc setBuffer:(id<MTLBuffer>)buf_x_ffn_       offset:0 atIndex:6];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_h_       offset:0 atIndex:7];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:8];
@@ -3393,46 +3694,46 @@ void FlashNextModel::encode_g4_moe_window(id enc_id, const LayerWeights& lw, int
         [enc dispatchThreadgroups:MTLSizeMake(ma.gx_gu, max_act, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
         const std::string fn = std::string(ntok == 1 ? "g4_moe_gu1_" : "g4_moe_gu_") +
-                               gemv_kernel_suffix(lw.exp_gate_ref.ggml_type);
+                               gemv_kernel_suffix(use_lw->exp_gate_ref.ggml_type);
         [enc setComputePipelineState:ctx_.pipeline("gemma4", fn)];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_gate_ref.buf offset:static_cast<NSUInteger>(lw.exp_gate_ref.offset) atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_gate_ref.buf offset:static_cast<NSUInteger>(use_lw->exp_gate_ref.offset) atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)buf_x_ffn_       offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_h_       offset:0 atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:3];
         [enc setBytes:&ma length:sizeof(ma) atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_up_ref.buf offset:static_cast<NSUInteger>(lw.exp_up_ref.offset) atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_up_ref.buf offset:static_cast<NSUInteger>(use_lw->exp_up_ref.offset) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(ma.gx_gu, max_act, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    if (ntok == 1 && !can_fuse_sh_mlx) {
+    if (ntok == 1 && !sh_down_done) {
         encode_gemv(enc, lw.shexp_down, buf_sh_h_, 0, buf_sh_y_, 0, ntok);
     }
     bar();
 
     // Wave 4: MoE Down (supports independent bit-width / format, e.g. 5-bit down + 4-bit gate/up!)
-    if (lw.exp_down_ref.is_mlx()) {
+    if (use_lw->exp_down_ref.is_mlx()) {
         FnxG4MlxMoeArgs mma{};
-        mma.w_gu_stride_u32  = lw.exp_gu_stride / 4ull;
-        mma.sb_gu_stride_u16 = lw.exp_gate_ref.sb_exp_stride / 2ull;
-        mma.w_dn_stride_u32  = lw.exp_dn_stride / 4ull;
-        mma.sb_dn_stride_u16 = lw.exp_down_ref.sb_exp_stride / 2ull;
-        mma.w_gu_row_u32     = lw.exp_gate_ref.row_bytes / 4u;
-        mma.sb_gu_row_u16    = lw.exp_gate_ref.sb_row_bytes / 2u;
-        mma.w_dn_row_u32     = lw.exp_down_ref.row_bytes / 4u;
-        mma.sb_dn_row_u16    = lw.exp_down_ref.sb_row_bytes / 2u;
+        mma.w_gu_stride_u32  = use_lw->exp_gu_stride / 4ull;
+        mma.sb_gu_stride_u16 = use_lw->exp_gate_ref.sb_exp_stride / 2ull;
+        mma.w_dn_stride_u32  = use_lw->exp_dn_stride / 4ull;
+        mma.sb_dn_stride_u16 = use_lw->exp_down_ref.sb_exp_stride / 2ull;
+        mma.w_gu_row_u32     = use_lw->exp_gate_ref.row_bytes / 4u;
+        mma.sb_gu_row_u16    = use_lw->exp_gate_ref.sb_row_bytes / 2u;
+        mma.w_dn_row_u32     = use_lw->exp_down_ref.row_bytes / 4u;
+        mma.sb_dn_row_u16    = use_lw->exp_down_ref.sb_row_bytes / 2u;
         mma.n_embd           = H;
         mma.n_ff_exp         = FF;
         mma.n_tok            = T;
         mma.topk             = K;
-        mma.n_expert         = NE;
-        mma.group_shift      = fnx_mlx_group_shift(lw.exp_down_ref.mlx_group);
-        mma.sb_is_f16        = lw.exp_down_ref.mlx_sb_f16;
+        mma.n_expert         = eff_ne;
+        mma.group_shift      = fnx_mlx_group_shift(use_lw->exp_down_ref.mlx_group);
+        mma.sb_is_f16        = use_lw->exp_down_ref.mlx_sb_f16;
         mma.tile_m           = (1u << 16);
         const std::string fn = std::string(ntok == 1 ? "g4_mlx_moe_dn1_" : "g4_mlx_moe_dn_") +
-                               fnx_mlx_suffix(lw.exp_down_ref.mlx_bits);
+                               fnx_mlx_suffix(use_lw->exp_down_ref.mlx_bits);
         [enc setComputePipelineState:ctx_.pipeline("gemma4", fn)];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_down_ref.buf        offset:static_cast<NSUInteger>(lw.exp_down_ref.offset)     atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_down_ref.scales_buf offset:static_cast<NSUInteger>(lw.exp_down_ref.scales_off) atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_down_ref.biases_buf offset:static_cast<NSUInteger>(lw.exp_down_ref.biases_off) atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_down_ref.buf        offset:static_cast<NSUInteger>(use_lw->exp_down_ref.offset)     atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_down_ref.scales_buf offset:static_cast<NSUInteger>(use_lw->exp_down_ref.scales_off) atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_down_ref.biases_buf offset:static_cast<NSUInteger>(use_lw->exp_down_ref.biases_off) atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_h_       offset:0 atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_ye_      offset:0 atIndex:4];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:5];
@@ -3440,9 +3741,9 @@ void FlashNextModel::encode_g4_moe_window(id enc_id, const LayerWeights& lw, int
         [enc dispatchThreadgroups:MTLSizeMake(ma.gx_dn, max_act, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
         const std::string fn = std::string(ntok == 1 ? "g4_moe_dn1_" : "g4_moe_dn_") +
-                               gemv_kernel_suffix(lw.exp_down_ref.ggml_type);
+                               gemv_kernel_suffix(use_lw->exp_down_ref.ggml_type);
         [enc setComputePipelineState:ctx_.pipeline("gemma4", fn)];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_down_ref.buf offset:static_cast<NSUInteger>(lw.exp_down_ref.offset) atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_down_ref.buf offset:static_cast<NSUInteger>(use_lw->exp_down_ref.offset) atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_h_       offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_ye_      offset:0 atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:3];
@@ -3463,8 +3764,10 @@ void FlashNextModel::encode_g4_moe_window(id enc_id, const LayerWeights& lw, int
     bar();
 }
 
-void FlashNextModel::encode_g4_moe_pf(id enc_id, const LayerWeights& lw, int ntok) {
-    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+void FlashNextModel::encode_g4_moe_pf(G4MoeCmd& cmd, int layer_idx,
+                                      const LayerWeights& lw, int ntok) {
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)cmd.cb;
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)cmd.enc;
     const uint32_t H  = static_cast<uint32_t>(n_embd_);
     const uint32_t FF = static_cast<uint32_t>(n_ff_);
     const uint32_t T  = static_cast<uint32_t>(ntok);
@@ -3544,7 +3847,55 @@ void FlashNextModel::encode_g4_moe_pf(id enc_id, const LayerWeights& lw, int nto
     [enc setBytes:&ma length:sizeof(ma) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    if (ntok >= 2) {
+    LayerWeights ssd_eff{};
+    const LayerWeights* use_lw = &lw;
+    uint32_t eff_ne = NE;
+    if (mlx_ssd_moe_ && layer_idx >= 0 && cb != nil) {
+        [enc endEncoding];
+        ctx_.commit_and_wait(cb, "fnx_mlx_pf_rt");
+
+        const int32_t* raw_rids = static_cast<const int32_t*>([(id<MTLBuffer>)pf_.rt_ids contents]);
+        int32_t* loc_rids = static_cast<int32_t*>([(id<MTLBuffer>)buf_mlx_rids_local_ contents]);
+        SsdActiveWeights act = mlx_ssd_arena_->gather_layer(
+            static_cast<uint32_t>(layer_idx), raw_rids, T * K, loc_rids);
+
+        auto to_tref = [](const LinearWeight& w) -> TensorRef {
+            TensorRef r{};
+            r.buf = w.buf; r.offset = w.offset; r.bytes = w.bytes;
+            r.ggml_type = w.type; r.rows = w.rows; r.cols = w.cols; r.row_bytes = w.row_bytes;
+            r.scales_buf = w.scales_buf; r.scales_off = w.scales_off;
+            r.biases_buf = w.biases_buf; r.biases_off = w.biases_off;
+            r.mlx_bits = w.mlx_bits; r.mlx_group = w.mlx_group; r.mlx_sb_f16 = w.mlx_sb_f16;
+            r.sb_row_bytes = w.sb_row_bytes; r.sb_exp_stride = w.sb_exp_stride;
+            return r;
+        };
+        ssd_eff = lw;
+        ssd_eff.exp_gate_ref     = to_tref(act.gate);
+        ssd_eff.exp_up_ref       = to_tref(act.up);
+        ssd_eff.exp_down_ref     = to_tref(act.down);
+        ssd_eff.exp_gu_stride    = act.gate.exp_stride;
+        ssd_eff.exp_dn_stride    = act.down.exp_stride;
+        ssd_eff.exp_gu_row_bytes = act.gate.row_bytes;
+        ssd_eff.exp_dn_row_bytes = act.down.row_bytes;
+        use_lw = &ssd_eff;
+        eff_ne = act.n_unique;
+
+        cb = ctx_.new_command_buffer();
+        enc = [cb computeCommandEncoder];
+        cmd.cb  = cb;
+        cmd.enc = enc;
+
+        ma.n_expert  = eff_ne;
+        ma.gu_stride = use_lw->exp_gu_stride;
+        ma.d_stride  = use_lw->exp_dn_stride;
+        ma.gu_row    = use_lw->exp_gate_ref.row_bytes;
+        ma.d_row     = use_lw->exp_down_ref.row_bytes;
+        [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_plan_build")];
+        [enc setBuffer:(id<MTLBuffer>)buf_mlx_rids_local_ offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_    offset:0 atIndex:1];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else if (ntok >= 2) {
         [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_plan_build")];
         [enc setBuffer:(id<MTLBuffer>)pf_.rt_ids       offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:1];
@@ -3564,35 +3915,35 @@ void FlashNextModel::encode_g4_moe_pf(id enc_id, const LayerWeights& lw, int nto
     }
 
     // 4. Routed MoE Gate + Up + SiLU
-    if (lw.exp_gate_ref.is_mlx()) {
+    if (use_lw->exp_gate_ref.is_mlx()) {
         FnxG4MlxMoeArgs mma{};
-        mma.w_gu_stride_u32  = lw.exp_gu_stride / 4ull;
-        mma.sb_gu_stride_u16 = lw.exp_gate_ref.sb_exp_stride / 2ull;
-        mma.w_dn_stride_u32  = lw.exp_dn_stride / 4ull;
-        mma.sb_dn_stride_u16 = lw.exp_down_ref.sb_exp_stride / 2ull;
-        mma.w_gu_row_u32     = lw.exp_gate_ref.row_bytes / 4u;
-        mma.sb_gu_row_u16    = lw.exp_gate_ref.sb_row_bytes / 2u;
-        mma.w_dn_row_u32     = lw.exp_down_ref.row_bytes / 4u;
-        mma.sb_dn_row_u16    = lw.exp_down_ref.sb_row_bytes / 2u;
+        mma.w_gu_stride_u32  = use_lw->exp_gu_stride / 4ull;
+        mma.sb_gu_stride_u16 = use_lw->exp_gate_ref.sb_exp_stride / 2ull;
+        mma.w_dn_stride_u32  = use_lw->exp_dn_stride / 4ull;
+        mma.sb_dn_stride_u16 = use_lw->exp_down_ref.sb_exp_stride / 2ull;
+        mma.w_gu_row_u32     = use_lw->exp_gate_ref.row_bytes / 4u;
+        mma.sb_gu_row_u16    = use_lw->exp_gate_ref.sb_row_bytes / 2u;
+        mma.w_dn_row_u32     = use_lw->exp_down_ref.row_bytes / 4u;
+        mma.sb_dn_row_u16    = use_lw->exp_down_ref.sb_row_bytes / 2u;
         mma.n_embd           = H;
         mma.n_ff_exp         = FF;
         mma.n_tok            = T;
         mma.topk             = K;
-        mma.n_expert         = NE;
-        mma.group_shift      = fnx_mlx_group_shift(lw.exp_gate_ref.mlx_group);
-        mma.sb_is_f16        = lw.exp_gate_ref.mlx_sb_f16;
+        mma.n_expert         = eff_ne;
+        mma.group_shift      = fnx_mlx_group_shift(use_lw->exp_gate_ref.mlx_group);
+        mma.sb_is_f16        = use_lw->exp_gate_ref.mlx_sb_f16;
         mma.tile_m           = base_tile_m | (1u << 16);
         const char* lib_name = use_m4_gu ? "fnx_m4" : "gemma4";
         const std::string fn = use_m4_gu
-            ? (std::string("g4_m4_moe_gu_pf_mlx_") + fnx_mlx_suffix(lw.exp_gate_ref.mlx_bits))
-            : (std::string(ntok == 1 ? "g4_mlx_moe_gu1_" : "g4_mlx_moe_gu_") + fnx_mlx_suffix(lw.exp_gate_ref.mlx_bits));
+            ? (std::string("g4_m4_moe_gu_pf_mlx_") + fnx_mlx_suffix(use_lw->exp_gate_ref.mlx_bits))
+            : (std::string(ntok == 1 ? "g4_mlx_moe_gu1_" : "g4_mlx_moe_gu_") + fnx_mlx_suffix(use_lw->exp_gate_ref.mlx_bits));
         [enc setComputePipelineState:ctx_.pipeline(lib_name, fn)];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_gate_ref.buf        offset:static_cast<NSUInteger>(lw.exp_gate_ref.offset)     atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_gate_ref.scales_buf offset:static_cast<NSUInteger>(lw.exp_gate_ref.scales_off) atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_gate_ref.biases_buf offset:static_cast<NSUInteger>(lw.exp_gate_ref.biases_off) atIndex:2];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_up_ref.buf          offset:static_cast<NSUInteger>(lw.exp_up_ref.offset)       atIndex:3];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_up_ref.scales_buf   offset:static_cast<NSUInteger>(lw.exp_up_ref.scales_off)   atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_up_ref.biases_buf   offset:static_cast<NSUInteger>(lw.exp_up_ref.biases_off)   atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_gate_ref.buf        offset:static_cast<NSUInteger>(use_lw->exp_gate_ref.offset)     atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_gate_ref.scales_buf offset:static_cast<NSUInteger>(use_lw->exp_gate_ref.scales_off) atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_gate_ref.biases_buf offset:static_cast<NSUInteger>(use_lw->exp_gate_ref.biases_off) atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_up_ref.buf          offset:static_cast<NSUInteger>(use_lw->exp_up_ref.offset)       atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_up_ref.scales_buf   offset:static_cast<NSUInteger>(use_lw->exp_up_ref.scales_off)   atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_up_ref.biases_buf   offset:static_cast<NSUInteger>(use_lw->exp_up_ref.biases_off)   atIndex:5];
         [enc setBuffer:(id<MTLBuffer>)(use_m4_gu ? pf_.xh : pf_.x_ffn) offset:0 atIndex:6];
         [enc setBuffer:(id<MTLBuffer>)pf_.moe_h        offset:0 atIndex:7];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:8];
@@ -3603,47 +3954,47 @@ void FlashNextModel::encode_g4_moe_pf(id enc_id, const LayerWeights& lw, int nto
     } else {
         const char* lib_name = use_m4_gu ? "fnx_m4" : "gemma4";
         const std::string fn = use_m4_gu
-            ? (std::string("g4_m4_moe_gu_pf_") + gemv_kernel_suffix(lw.exp_gate_ref.ggml_type))
-            : (std::string(ntok == 1 ? "g4_moe_gu1_" : "g4_moe_gu_") + gemv_kernel_suffix(lw.exp_gate_ref.ggml_type));
+            ? (std::string("g4_m4_moe_gu_pf_") + gemv_kernel_suffix(use_lw->exp_gate_ref.ggml_type))
+            : (std::string(ntok == 1 ? "g4_moe_gu1_" : "g4_moe_gu_") + gemv_kernel_suffix(use_lw->exp_gate_ref.ggml_type));
         [enc setComputePipelineState:ctx_.pipeline(lib_name, fn)];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_gate_ref.buf offset:static_cast<NSUInteger>(lw.exp_gate_ref.offset) atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_gate_ref.buf offset:static_cast<NSUInteger>(use_lw->exp_gate_ref.offset) atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)(use_m4_gu ? pf_.xh : pf_.x_ffn) offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)pf_.moe_h        offset:0 atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:3];
         [enc setBytes:&ma length:sizeof(ma) atIndex:4];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_up_ref.buf offset:static_cast<NSUInteger>(lw.exp_up_ref.offset) atIndex:5];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_up_ref.buf offset:static_cast<NSUInteger>(use_lw->exp_up_ref.offset) atIndex:5];
         [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_g4_moe_plan_
                                indirectBufferOffset:(FNX_G4_P_IGU * 4u)
                               threadsPerThreadgroup:MTLSizeMake(use_m4_gu ? 128 : 256, 1, 1)];
     }
 
     // 5. Routed MoE Down (independent bit-width / format!)
-    if (lw.exp_down_ref.is_mlx()) {
+    if (use_lw->exp_down_ref.is_mlx()) {
         FnxG4MlxMoeArgs mma{};
-        mma.w_gu_stride_u32  = lw.exp_gu_stride / 4ull;
-        mma.sb_gu_stride_u16 = lw.exp_gate_ref.sb_exp_stride / 2ull;
-        mma.w_dn_stride_u32  = lw.exp_dn_stride / 4ull;
-        mma.sb_dn_stride_u16 = lw.exp_down_ref.sb_exp_stride / 2ull;
-        mma.w_gu_row_u32     = lw.exp_gate_ref.row_bytes / 4u;
-        mma.sb_gu_row_u16    = lw.exp_gate_ref.sb_row_bytes / 2u;
-        mma.w_dn_row_u32     = lw.exp_down_ref.row_bytes / 4u;
-        mma.sb_dn_row_u16    = lw.exp_down_ref.sb_row_bytes / 2u;
+        mma.w_gu_stride_u32  = use_lw->exp_gu_stride / 4ull;
+        mma.sb_gu_stride_u16 = use_lw->exp_gate_ref.sb_exp_stride / 2ull;
+        mma.w_dn_stride_u32  = use_lw->exp_dn_stride / 4ull;
+        mma.sb_dn_stride_u16 = use_lw->exp_down_ref.sb_exp_stride / 2ull;
+        mma.w_gu_row_u32     = use_lw->exp_gate_ref.row_bytes / 4u;
+        mma.sb_gu_row_u16    = use_lw->exp_gate_ref.sb_row_bytes / 2u;
+        mma.w_dn_row_u32     = use_lw->exp_down_ref.row_bytes / 4u;
+        mma.sb_dn_row_u16    = use_lw->exp_down_ref.sb_row_bytes / 2u;
         mma.n_embd           = H;
         mma.n_ff_exp         = FF;
         mma.n_tok            = T;
         mma.topk             = K;
-        mma.n_expert         = NE;
-        mma.group_shift      = fnx_mlx_group_shift(lw.exp_down_ref.mlx_group);
-        mma.sb_is_f16        = lw.exp_down_ref.mlx_sb_f16;
+        mma.n_expert         = eff_ne;
+        mma.group_shift      = fnx_mlx_group_shift(use_lw->exp_down_ref.mlx_group);
+        mma.sb_is_f16        = use_lw->exp_down_ref.mlx_sb_f16;
         mma.tile_m           = base_tile_m | (1u << 16);
         const char* lib_name = use_m4_dn ? "fnx_m4" : "gemma4";
         const std::string fn = use_m4_dn
-            ? (std::string("g4_m4_moe_dn_pf_mlx_") + fnx_mlx_suffix(lw.exp_down_ref.mlx_bits))
-            : (std::string(ntok == 1 ? "g4_mlx_moe_dn1_" : "g4_mlx_moe_dn_") + fnx_mlx_suffix(lw.exp_down_ref.mlx_bits));
+            ? (std::string("g4_m4_moe_dn_pf_mlx_") + fnx_mlx_suffix(use_lw->exp_down_ref.mlx_bits))
+            : (std::string(ntok == 1 ? "g4_mlx_moe_dn1_" : "g4_mlx_moe_dn_") + fnx_mlx_suffix(use_lw->exp_down_ref.mlx_bits));
         [enc setComputePipelineState:ctx_.pipeline(lib_name, fn)];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_down_ref.buf        offset:static_cast<NSUInteger>(lw.exp_down_ref.offset)     atIndex:0];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_down_ref.scales_buf offset:static_cast<NSUInteger>(lw.exp_down_ref.scales_off) atIndex:1];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_down_ref.biases_buf offset:static_cast<NSUInteger>(lw.exp_down_ref.biases_off) atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_down_ref.buf        offset:static_cast<NSUInteger>(use_lw->exp_down_ref.offset)     atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_down_ref.scales_buf offset:static_cast<NSUInteger>(use_lw->exp_down_ref.scales_off) atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_down_ref.biases_buf offset:static_cast<NSUInteger>(use_lw->exp_down_ref.biases_off) atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)pf_.moe_h        offset:0 atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)pf_.moe_ye       offset:0 atIndex:4];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:5];
@@ -3654,10 +4005,10 @@ void FlashNextModel::encode_g4_moe_pf(id enc_id, const LayerWeights& lw, int nto
     } else {
         const char* lib_name = use_m4_dn ? "fnx_m4" : "gemma4";
         const std::string fn = use_m4_dn
-            ? (std::string("g4_m4_moe_down_pf_") + gemv_kernel_suffix(lw.exp_down_ref.ggml_type))
-            : (std::string(ntok == 1 ? "g4_moe_dn1_" : "g4_moe_dn_") + gemv_kernel_suffix(lw.exp_down_ref.ggml_type));
+            ? (std::string("g4_m4_moe_down_pf_") + gemv_kernel_suffix(use_lw->exp_down_ref.ggml_type))
+            : (std::string(ntok == 1 ? "g4_moe_dn1_" : "g4_moe_dn_") + gemv_kernel_suffix(use_lw->exp_down_ref.ggml_type));
         [enc setComputePipelineState:ctx_.pipeline(lib_name, fn)];
-        [enc setBuffer:(id<MTLBuffer>)lw.exp_down_ref.buf offset:static_cast<NSUInteger>(lw.exp_down_ref.offset) atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)use_lw->exp_down_ref.buf offset:static_cast<NSUInteger>(use_lw->exp_down_ref.offset) atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)pf_.moe_h        offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)pf_.moe_ye       offset:0 atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)buf_g4_moe_plan_ offset:0 atIndex:3];
@@ -5062,6 +5413,10 @@ void FlashNextModel::mtp_encode_block(id enc_id, int ntok, int pos0, bool need_l
     encode_gr_read(enc, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, &lw.hc_ffn_inject,
                    /*apply_prev=*/true, buf_x_ffn_, ntok, true, concurrent, false);
     bar();
+    if (lw.use_g4_moe) {
+        G4MoeCmd cmd{nil, enc};
+        encode_g4_moe_window(cmd, -1, lw, ntok, concurrent);
+    } else {
     FnxMoeArgs ma{};
     ma.gate_off  = lw.exp_gate_rel;
     ma.up_off    = lw.exp_up_rel;
@@ -5165,10 +5520,11 @@ void FlashNextModel::mtp_encode_block(id enc_id, int ntok, int pos0, bool need_l
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         bar();
     }
+    }
 
     // C. Fused MoE combine + Final MTP mHC Head (updates buf_R_ in-place to next step's res_hc!) + LM Head + Argmax + Top1 Prob
     encode_gr_read(enc, m.hc_head_norm, m.hc_head_down, m.hc_head_up, nullptr,
-                   /*apply_prev=*/true, buf_x_attn_, ntok, false, concurrent, /*fused_moe_combine=*/true);
+                   /*apply_prev=*/true, buf_x_attn_, ntok, false, concurrent, /*fused_moe_combine=*/!lw.use_g4_moe);
     bar();
     const TensorRef& head_w = (m.lm_head_override.buf != nil) ? m.lm_head_override : lm_head_;
     const uint64_t lm_x_off = (ntok > 1) ? (static_cast<uint64_t>(ntok - 1) * static_cast<uint64_t>(n_embd_) * 4ull) : 0ull;
@@ -6011,7 +6367,10 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
 
             const bool has_tap = (capture_taps && df2_loaded_ && tap_slot_[l] >= 0);
             if (lw.use_g4_moe) {
-                encode_g4_moe_window(enc, lw, ntok, /*concurrent=*/true);
+                G4MoeCmd cmd{cb, enc};
+                encode_g4_moe_window(cmd, l, lw, ntok, /*concurrent=*/true);
+                cb  = (id<MTLCommandBuffer>)cmd.cb;
+                enc = (id<MTLComputeCommandEncoder>)cmd.enc;
                 prof_mark(t_moe_dn);
             } else {
             FnxMoeArgs ma{};
@@ -6712,7 +7071,10 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
             pf_mark(t_mhc);
 
             if (lw.use_g4_moe) {
-                encode_g4_moe_pf(enc, lw, ntok);
+                G4MoeCmd cmd{cb, enc};
+                encode_g4_moe_pf(cmd, l, lw, ntok);
+                cb  = (id<MTLCommandBuffer>)cmd.cb;
+                enc = (id<MTLComputeCommandEncoder>)cmd.enc;
                 pf_mark(t_moe_dn);
             } else {
             FnxMoeArgs ma{};

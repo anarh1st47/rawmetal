@@ -89,7 +89,7 @@ struct ThreadJoinGuard {
 bool matches_any_prefix(const std::string& key, const std::vector<std::string>& prefixes) {
     for (const auto& p : prefixes) {
         if (p == "*switch_mlp.") {
-            if (key.find(".layers.") != std::string::npos && key.find(".switch_mlp.") != std::string::npos) return true;
+            if (key.rfind("mtp.", 0) != 0 && key.find(".layers.") != std::string::npos && key.find(".switch_mlp.") != std::string::npos) return true;
         } else if (key.rfind(p, 0) == 0) {
             return true;
         }
@@ -3068,6 +3068,68 @@ void CpuMmapQ4Weight::gather_f32(const int* token_ids, int M, float* out_f32) co
 #endif
         }
     }
+}
+
+std::unordered_map<std::string, SafetensorsLoc> inspect_safetensors_dir(const std::string& dir) {
+    namespace fs = std::filesystem;
+    std::unordered_map<std::string, SafetensorsLoc> out;
+    std::vector<std::string> files;
+    std::error_code ec;
+    const std::string idx_p = dir + "/model.safetensors.index.json";
+    if (fs::is_regular_file(idx_p, ec) && !ec) {
+        Json idx = parse_json(read_file_to_string(idx_p));
+        if (idx.contains("weight_map") && idx["weight_map"].is_object()) {
+            std::unordered_map<std::string, bool> seen;
+            for (const auto& kv : idx["weight_map"].as_object()) {
+                if (!kv.second.is_string()) continue;
+                std::string fn = kv.second.as_string();
+                if (!seen[fn]) {
+                    seen[fn] = true;
+                    files.push_back(dir + "/" + fn);
+                }
+            }
+        }
+    }
+    if (files.empty() && fs::is_directory(dir, ec) && !ec) {
+        for (const auto& e : fs::directory_iterator(dir, ec)) {
+            if (e.is_regular_file(ec) && e.path().extension() == ".safetensors") {
+                files.push_back(e.path().string());
+            }
+        }
+        std::sort(files.begin(), files.end());
+    }
+    for (const auto& fp : files) {
+        std::ifstream ifs(fp, std::ios::binary);
+        if (!ifs) continue;
+        uint64_t hlen = 0;
+        ifs.read(reinterpret_cast<char*>(&hlen), 8);
+        if (!ifs || hlen == 0 || hlen > (128ull << 20)) continue;
+        std::string hdr(static_cast<size_t>(hlen), '\0');
+        ifs.read(hdr.data(), static_cast<std::streamsize>(hlen));
+        if (!ifs) continue;
+        const uint64_t data_base = 8ull + hlen;
+        Json hj = parse_json(hdr);
+        if (!hj.is_object()) continue;
+        for (const auto& kv : hj.as_object()) {
+            if (kv.first == "__metadata__" || !kv.second.is_object()) continue;
+            const Json& obj = kv.second;
+            if (!obj.contains("data_offsets") || !obj["data_offsets"].is_array() ||
+                obj["data_offsets"].as_array().size() != 2u) continue;
+            const uint64_t o0 = static_cast<uint64_t>(obj["data_offsets"][0].as_int(0));
+            const uint64_t o1 = static_cast<uint64_t>(obj["data_offsets"][1].as_int(0));
+            if (o1 < o0) continue;
+            SafetensorsLoc loc;
+            loc.shard_path = fp;
+            loc.file_offset = data_base + o0;
+            loc.nbytes = o1 - o0;
+            loc.dtype = parse_dtype(obj.contains("dtype") && obj["dtype"].is_string() ? obj["dtype"].as_string() : "");
+            if (obj.contains("shape") && obj["shape"].is_array()) {
+                for (const auto& d : obj["shape"].as_array()) loc.shape.push_back(d.as_int(0));
+            }
+            out.emplace(kv.first, std::move(loc));
+        }
+    }
+    return out;
 }
 
 } // namespace mi

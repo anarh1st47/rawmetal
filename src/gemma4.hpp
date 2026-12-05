@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gemma4_vision.hpp"
 #include "gguf_loader.hpp"
 #include "metal_ctx.hpp"
 #include "model.hpp"
@@ -22,7 +23,8 @@ public:
                 const std::string& model_spec,
                 int max_seq_len = 8192,
                 int kv_bits = 8,
-                bool enable_pld = true);
+                bool enable_pld = true,
+                const std::string& mmproj_path = "");
     ~Gemma4Model() override;
 
     const ModelInfo& info() const override { return info_; }
@@ -38,6 +40,15 @@ public:
     bool supports_mtp_sampled() const override { return enable_pld_; }
     void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
     void set_max_spec_tokens(int max_tokens) override { max_spec_tokens_ = max_tokens; }
+
+    bool has_vision() const override { return vision_ && vision_->ready(); }
+    int image_token_id() const override { return (vision_ && vision_->ready()) ? vision_->image_token_id() : -1; }
+    EncodedImage encode_image_url(const std::string& url, int max_edge = 1280) override;
+    int count_image_tokens_url(const std::string& url, int max_edge = 1280) const override;
+    const float* forward_multimodal(
+        const int* tokens, int n_tokens, const std::vector<EncodedImage>& images,
+        int* out_argmax = nullptr, StepStats* stats = nullptr
+    ) override;
 
     bool save_ram_snapshot(const std::vector<int>& tokens,
                            const std::vector<uint64_t>& image_hashes = {},
@@ -131,6 +142,7 @@ private:
 
     struct RamSnapshot {
         std::vector<int> tokens;
+        std::vector<uint64_t> image_hashes;
         int pos = 0;
         int pin_priority = 0;
         uint64_t lru_tick = 0;
@@ -253,6 +265,9 @@ private:
     std::vector<RamSnapshot> ram_snaps_;
     uint64_t ram_snap_tick_ = 0;
 
+    // Optional lazy-loaded Gemma 4 Vision encoder (safetensors vision_tower or GGUF mmproj)
+    std::unique_ptr<Gemma4VisionTower> vision_;
+
     // Helpers
     void load_gguf(const std::string& model_spec, size_t& total_mapped_bytes,
                    std::string& display_name, std::vector<int>& eos_ids);
@@ -261,7 +276,8 @@ private:
     void build_routers_and_rope();
     void alloc_runtime_buffers();
     void ensure_pf_buffers(int chunk_cap);
-    void fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_ple_tok);
+    void fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_ple_tok,
+                         const float* override_embd = nullptr);
     void encode_gemv(id enc, const TensorRef& w, id x_buf, uint64_t x_off,
                      id y_buf, uint64_t y_off, int ntok, bool use_nr1 = false);
     void encode_gemm_pf(id enc, const TensorRef& w, id x_buf, uint64_t x_off,
@@ -274,7 +290,8 @@ private:
                            int ntok, uint32_t max_act, bool prefill_m4);
     void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
                     bool head_last_only, int commit_n, StepStats* stats);
-    void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats);
+    void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats,
+                           const float* override_embd = nullptr, bool bidir_chunk = false);
 };
 
 } // namespace mi

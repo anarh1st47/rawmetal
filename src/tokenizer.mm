@@ -4407,6 +4407,52 @@ std::string Tokenizer::apply_chat_template(
     bool system_before_tools
 ) const {
     std::string out;
+    if (arch_ == "llama" || arch_ == "llama4") {
+        // Llama 3 / 3.1 / 3.2 / 3.3 / 4 official Instruct template
+        out += "<|begin_of_text|>";
+        for (const auto& m : messages) {
+            out += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n";
+            out += flatten_message_parts_str(m);
+            out += "<|eot_id|>";
+        }
+        if (add_generation_prompt) out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        return out;
+    }
+    if (arch_ == "mistral" || arch_ == "mixtral" || arch_ == "ministral") {
+        out += "<s>";
+        std::string sys_txt;
+        for (const auto& m : messages) {
+            if (m.role == "system") {
+                if (!sys_txt.empty()) sys_txt += "\n\n";
+                sys_txt += flatten_message_parts_str(m);
+            } else if (m.role == "user") {
+                out += "[INST] ";
+                if (!sys_txt.empty()) { out += sys_txt + "\n\n"; sys_txt.clear(); }
+                out += flatten_message_parts_str(m) + " [/INST]";
+            } else if (m.role == "assistant") {
+                out += " " + flatten_message_parts_str(m) + "</s>";
+            }
+        }
+        return out;
+    }
+    if (arch_ == "deepseek_v2" || arch_ == "deepseek_v3" || arch_ == "deepseek2") {
+        out += "<\xef\xbd\x9c""begin\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>";
+        for (const auto& m : messages) {
+            if (m.role == "system") out += flatten_message_parts_str(m) + "\n\n";
+            else if (m.role == "user") out += "<\xef\xbd\x9c""User\xef\xbd\x9c>" + flatten_message_parts_str(m);
+            else if (m.role == "assistant") out += "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>" + flatten_message_parts_str(m) + "<\xef\xbd\x9c""end\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>";
+        }
+        if (add_generation_prompt) out += "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>";
+        return out;
+    }
+    if (arch_ == "glm4" || arch_ == "glm4_moe" || arch_ == "glm4moe") {
+        out += "[gMASK]<sop>";
+        for (const auto& m : messages) {
+            out += "<|" + m.role + "|>\n" + flatten_message_parts_str(m);
+        }
+        if (add_generation_prompt) out += "<|assistant|>\n";
+        return out;
+    }
     if (arch_ == "gemma4") {
         const bool enable_thinking = !(reasoning_effort == "none" || reasoning_effort == "off");
         auto emit_s = [&](std::string_view sv) { out.append(sv.data(), sv.size()); };
@@ -4783,6 +4829,15 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
     const bool use_cache = (max_entries > 0 || !cache_entries.empty());
     const bool is_inkling = (arch_ == "inkling2");
     const bool is_gemma4 = (arch_ == "gemma4");
+    const bool is_simple_template = (arch_ == "llama" || arch_ == "llama4" ||
+                                     arch_ == "mistral" || arch_ == "mixtral" || arch_ == "ministral" ||
+                                     arch_ == "deepseek_v2" || arch_ == "deepseek_v3" || arch_ == "deepseek2" ||
+                                     arch_ == "glm4" || arch_ == "glm4_moe" || arch_ == "glm4moe");
+    if (is_simple_template) {
+        std::string rendered = apply_chat_template(messages, add_generation_prompt, reasoning_effort,
+                                                   tools_json, system_before_tools);
+        return encode(rendered, true);
+    }
 
     size_t lead_sys_end = 0;
     while (lead_sys_end < messages.size() && messages[lead_sys_end].role == "system") {
@@ -5171,6 +5226,18 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
         }
         push_added("<|vision_end|>");
     };
+    auto push_gemma4_image = [&](int n_tokens) {
+        flush_ord();
+        push_added("<|image>");
+        const int count = std::max(1, n_tokens);
+        auto pit = added_to_id_.find("<|image|>");
+        if (pit != added_to_id_.end()) {
+            out.insert(out.end(), static_cast<size_t>(count), pit->second);
+        } else {
+            out.insert(out.end(), static_cast<size_t>(count), 258880);
+        }
+        push_added("<image|>");
+    };
     auto push_inkling_image = [&](int n_tokens) {
         flush_ord();
         push_added("<|content_image|>");
@@ -5394,12 +5461,28 @@ std::vector<int> Tokenizer::encode_chat_template_cached(
                     prev_msg_type = "tool_response";
                 }
             }
-            std::string body = gemma4_trim_ws(flatten_message_parts_str(m));
-            if (!body.empty()) push_ord(body);
+            bool body_empty = true;
+            if (!m.parts.empty()) {
+                for (const auto& p : m.parts) {
+                    if (p.is_image) {
+                        push_gemma4_image(p.image_tokens);
+                        body_empty = false;
+                    } else if (!p.text.empty()) {
+                        push_ord(p.text);
+                        body_empty = false;
+                    }
+                }
+            } else {
+                std::string body = gemma4_trim_ws(m.content);
+                if (!body.empty()) {
+                    push_ord(body);
+                    body_empty = false;
+                }
+            }
 
             if (prev_msg_type == "tool_call" && !had_tool_resp) {
                 push_added("<|tool_response>");
-            } else if (!(had_tool_resp && body.empty())) {
+            } else if (!(had_tool_resp && body_empty)) {
                 push_added("<turn|>");
                 push_ord("\n");
             }

@@ -183,6 +183,18 @@ private:
     uint32_t groups_per_row_ = 0;
 };
 
+struct SafetensorsLoc {
+    std::string shard_path;
+    uint64_t file_offset = 0; // absolute byte offset inside shard file
+    uint64_t nbytes = 0;
+    DType dtype = DType::UNKNOWN;
+    std::vector<int64_t> shape;
+};
+
+// Header-only scan of all .safetensors shards in `dir` (0 bytes mmap'd, <2 ms).
+// Used by SsdMoeArena to stream cold MLX/HF MoE experts directly via F_NOCACHE pread().
+std::unordered_map<std::string, SafetensorsLoc> inspect_safetensors_dir(const std::string& dir);
+
 DType parse_dtype(const std::string& s);
 size_t dtype_size(DType d);
 std::string read_file_to_string(const std::string& path);

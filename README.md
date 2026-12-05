@@ -13,7 +13,7 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
   <img src="docs/m5max_benchmarks.svg" alt="RawMetal vs llama.cpp NAX and LM Studio MLX-NAX benchmarks on Apple M5 Max 48 GB" width="100%">
 </p>
 
-> **Upstream attribution:** Originally forked from the MIT-licensed [`mometal`](https://github.com/tinjakr/mometal) (`f5ff330`) by Rijad Tinjak (starmo.ai), adding a universal zero-copy weight format layer (**18** GGML formats, **MLX `2/3/4/5/6/8`-bit** + mixed per-tensor, and unquantized **HF `BF16/F16/F32`**), `Gemma 4` (GGUF + MLX + HF), `Qwen4-35B-A3B` & `Qwen3.8-Flash-Next` (`qwen4exp` / `qwen4_moe`), `Qwen3.5/3.6/3.8` Dense & MoE + Ollama NVFP4, wired SSD expert streaming + PLE offload, DFlash2/MTP/PLD speculative decoding, and `Apple10` (M5 Max NAX) Metal 4 kernels. See [NOTICE](NOTICE).
+> **Upstream attribution:** Originally forked from the MIT-licensed [`mometal`](https://github.com/tinjakr/mometal) (`f5ff330`) by Rijad Tinjak (starmo.ai), adding a universal zero-copy weight format layer (**18** GGML formats, **MLX `2/3/4/5/6/8`-bit** + mixed per-tensor, and unquantized **HF `BF16/F16/F32`**), a modular transformer builder (`ModelBlocks`, `SsdMoeArena`, `BlockPrefixCache`) powering **`UniversalLLM`** (**Llama 3/4, Qwen 2/3/3-MoE, Mistral/Mixtral/Ministral, DeepSeek-V2/V3/R1 MLA, GLM-4/4-MoE**), **`Gemma 4` + native Vision** (GGUF `mmproj` + MLX + HF), `Qwen4-35B-A3B` & `Qwen3.8-Flash-Next` (`qwen4exp` / `qwen4_moe`), `Qwen3.5/3.6/3.8` Dense & MoE + Ollama NVFP4, format-agnostic wired NVMe SSD MoE streaming + PLE offload, DFlash2/MTP/PLD speculative decoding, and `Apple10` (M5 Max NAX) Metal 4 kernels. See [NOTICE](NOTICE).
 
 ---
 
@@ -25,7 +25,7 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
   - `Qwen3.8-27B-MLX-4bit`: **`753.8 / 790.2 tok/s`** prefill with Metal 4 NAX + M5 ANE (**+35.4%**), **`26.6–27.7 tok/s`** decode (**+10%..+17%**), **`0.17–0.73 s`** load (**11–50× faster**).
 - **Faster decode than native `llama.cpp` (Metal 4 NAX, `-ngl 99 -fa 1`) on every tested GGUF model** across both **M1 Max (64 GB)** and **M5 Max (48 GB)** — including **`Qwen4-35B-A3B`** at **`96.5 tok/s` (`M=1`) / `146.3 tok/s` (built-in MTP, ~2× `llama.cpp`)** using only **`23 GiB` RAM** via `PLE(SSD+LRU)`.
 - **Zero-copy model discovery (`rawmetal models`):** Instantly scans your existing Ollama, LM Studio, HuggingFace Hub, and local `.gguf` directories and prints ready-to-run commands with zero weight duplication.
-- **OpenAI- and Anthropic-compatible HTTP server** (`rawmetal serve`) with SSE streaming, reasoning-channel splitting (`<channel|>` / `<think>`), RAM snapshot prefix caching, and disk-backed `MICACHE3` checkpoints.
+- **OpenAI- and Anthropic-compatible HTTP server** (`rawmetal serve`) with SSE streaming, **multimodal vision** (`image_url` / Anthropic `image` blocks on Gemma 4 & Qwen 3.5/3.8), reasoning-channel splitting (`<channel|>` / `<think>`), RAM snapshot prefix caching, and disk-backed `MICACHE3` checkpoints.
 
 ---
 
@@ -43,14 +43,19 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
 
 | Architecture Family | Example Models | Formats | Speculative Decode | Extra Accelerators |
 |---|---|---|---|---|
-| **Gemma 4** (`gemma4`, `gemma4_text`) | `Gemma 4 26B-A4B MoE`, `31B Dense`, `E2B` / `E4B` (Shared-KV + PLE) | **GGUF (18 GGML formats)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`**, Ollama GGUF | PLD (`SuffixCache`) | Metal 4 NAX/MPP (`BM=64` MLX, `BM=32` GGUF), Apple7 `simdgroup` MoE & GEMM, FP16/Q8_0 KV |
-| **Qwen 4 / Flash-Next** (`qwen4exp`, `qwen4_moe`) | `Qwen4-35B-A3B` (`UD-Q4_K_XL` / MLX `4/5/8`-bit + MTP), `Qwen3.8-Flash-Next` (`125B-A5B`) | **GGUF (18 GGML formats)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`** | Native GGUF **MTP** (embedded & sidecar), **DFlash2** (`DF2P` + Cyrillic/EN vocab + BTV tree), **PLD** | Wired NVMe **SSD expert streaming** (`--expert-cache-gb auto`), direct-NVMe `PLE(SSD+LRU)`, `HC-Q8`, `MICACHE3`, optional ANE `shexp` |
-| **Qwen 3.5 / 3.6 / 3.8** (`qwen35`, `qwen35moe`, `qwen3_5`, `qwen3_5_moe`) | `Qwen3.8-27B` (MLX/NVFP4), `Qwen3.5/3.6-35B-A3B`, `Qwen3.5-0.8B/9B`, `Ornith-1.5-9B/35B`, `OmniCoder-9B` | **GGUF (18 GGML formats)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`** (raw & MLX), **Ollama NVFP4 & GGUF** | Built-in **MTP**, **DFlash2**, **PLD** | **Apple Neural Engine (`h13g`–`h17g`)** prefill (SIP ON & single-copy ANE-Share), 2-pass 50.6 TFLOPS NAX (`128×64`), zero-copy `UniversalQwen35` for non-4bit/HF/high-prec GGUF, SSD MoE streaming, Vision (dense) |
+| **Gemma 4 + Vision** (`gemma4`, `gemma4_text`) | `Gemma 4 26B-A4B MoE`, `31B Dense`, `E2B` / `E4B` (Shared-KV + PLE + Vision) | **GGUF (18 GGML formats + `mmproj`)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`**, Ollama GGUF | PLD (`SuffixCache`) | Native zero-Python **Vision** (safetensors + GGUF `mmproj`, bidirectional image-span attention, FP32 standardization), Metal 4 NAX/MPP (`BM=64` MLX, `BM=32` GGUF), FP16/Q8_0 KV |
+| **Qwen 4 / Flash-Next** (`qwen4exp`, `qwen4_moe`) | `Qwen4-35B-A3B` (`UD-Q4_K_XL` / MLX `4/5/8`-bit + MTP), `Qwen3.8-Flash-Next` (`125B-A5B`) | **GGUF (18 GGML formats)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`** | Native **MTP** (embedded/bundled GGUF & MLX + sidecar), **DFlash2** (`DF2P` + Cyrillic/EN vocab + BTV tree), **PLD** | Wired NVMe **SSD expert streaming** (GGUF & MLX `--expert-cache-gb auto`), direct-NVMe `PLE(SSD+LRU)`, `HC-Q8`, `MICACHE3`, optional ANE `shexp` |
+| **Qwen 3.5 / 3.6 / 3.8** (`qwen35`, `qwen35moe`, `qwen3_5`, `qwen3_5_moe`) | `Qwen3.8-27B` (MLX/NVFP4), `Qwen3.5/3.6-35B-A3B`, `Qwen3.5-0.8B/9B`, `Ornith-1.5-9B/35B`, `OmniCoder-9B` | **GGUF (18 GGML formats)**, **MLX (`2/3/4/5/6/8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`** (raw & MLX), **Ollama NVFP4 & GGUF** | Built-in **MTP** (GGUF & MLX/HF), **DFlash2**, **PLD** | **Apple Neural Engine (`h13g`–`h17g`)** prefill (SIP ON & single-copy ANE-Share), 2-pass 50.6 TFLOPS NAX (`128×64`), `UniversalQwen35` (Vision, `MICACHE3`, `SsdMoeArena`, Bundled MTP, zero-copy modulo-V GDN) |
+| **Llama 3 / 4** (`llama`, `llama4`, `llama4_text`) | `Llama 3.1/3.2/3.3`, `Llama 4 Scout / Maverick` (Llama3 RoPE + NoPE + QK-norm + temp tuning) | **GGUF (18 formats)**, **MLX (`2..8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`**, Ollama GGUF | PLD (`SuffixCache`) | Modular `UniversalLLM` (`ModelBlocks`), format-agnostic `SsdMoeArena` NVMe MoE streaming, FP16/Q8_0 KV, RAM snapshots + `MICACHE3` |
+| **Qwen 2 / 2.5 / 3 / 3-MoE** (`qwen2`, `qwen2_moe`, `qwen3`, `qwen3_moe`) | `Qwen2.5-Coder`, `Qwen3-32B`, `Qwen3-30B-A3B`, `Qwen3-235B-A22B` | **GGUF (18 formats)**, **MLX (`2..8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`**, Ollama GGUF | PLD (`SuffixCache`) | QKV bias, QK-norm, shared experts, `SsdMoeArena` NVMe streaming, Metal 4 NAX/MPP, FP16/Q8_0 KV, `MICACHE3` |
+| **Mistral / Mixtral / Ministral** (`mistral`, `mixtral`, `ministral`) | `Mistral 7B/Small`, `Mixtral 8x7B / 8x22B`, `Ministral` | **GGUF (18 formats)**, **MLX (`2..8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`**, Ollama GGUF | PLD (`SuffixCache`) | Sliding Window Attention (SWA), interleaved & NeoX RoPE, `SsdMoeArena` NVMe streaming, FP16/Q8_0 KV, `MICACHE3` |
+| **DeepSeek-V2 / V3 / R1** (`deepseek_v2`, `deepseek_v3`, `deepseek2`) | `DeepSeek-V2-Lite`, `DeepSeek-V3`, `DeepSeek-R1` | **GGUF (18 formats)**, **MLX (`2..8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`** | PLD (`SuffixCache`) | Full **Multi-Head Latent Attention (MLA)** with decoupled RoPE & YaRN, **sigmoid group-limited MoE** (`e_score_correction_bias`, `n_group`/`topk_group`), `SsdMoeArena` NVMe streaming |
+| **GLM-4 / 4-MoE** (`glm4`, `glm4_moe`) | `GLM-4-9B`, `GLM-4.5` / `GLM-4.5-Air` | **GGUF (18 formats)**, **MLX (`2..8`-bit + mixed)**, **HF `BF16`/`F16`/`F32`** | PLD (`SuffixCache`) | Partial RoPE (`0.5`), post-attention & post-FFN RMSNorms, sigmoid MoE routing + bias, `SsdMoeArena` NVMe streaming |
 | **Inkling 2** (`inkling2_loop`) | `Inkling 2 Mini` | HF safetensors | Built-in **MTP** | Native NVFP4 Metal kernels |
 
 ### Honest Limitations (Not Yet Supported)
-- Architectures outside the 4 families above (**Llama 3/4, DeepSeek-V3/V4, Mistral, GLM-4/5, Qwen 2.5/3, Nemotron**) are not supported yet — open or upvote an [Architecture Request](https://github.com/anarh1st47/rawmetal/issues/new?template=model_request.yml).
-- **Gemma 4 Vision** (`vision_tower`) is currently skipped on load (text-only; vision is supported on Qwen 3.8 dense).
+- Architectures outside the families above (e.g. **Nemotron-H, Mamba-2, RWKV, Phi-4-MoE**) are not supported yet — open or upvote an [Architecture Request](https://github.com/anarh1st47/rawmetal/issues/new?template=model_request.yml).
+- **Gemma 4 Audio** (`audio_tower` on E2B/E4B) is not yet supported (text + vision are fully supported).
 - HTTP server currently handles **one active request at a time** (no multi-user continuous batching yet).
 - Metal 4 NAX/MPP paths require **macOS 26+** on Apple Silicon (M1–M5); macOS 15 runs all Metal 3 kernels cleanly.
 
@@ -83,7 +88,7 @@ git clone https://github.com/anarh1st47/rawmetal.git
 cd rawmetal
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build --output-on-failure   # 6/6 synthetic Metal E2E suites (~20–45 s)
+ctest --test-dir build --output-on-failure   # 8/8 synthetic Metal E2E suites (~30–40 s)
 ```
 
 ### Option 3: Homebrew Formula
@@ -102,9 +107,9 @@ brew install --HEAD ./Formula/rawmetal.rb
 # 1. Discover local Ollama, LM Studio, HF, and GGUF models with RAM-fit diagnostics
 ./build/rawmetal models
 
-# 2. Interactive chat with Gemma 4 (GGUF or MLX directory)
+# 2. Interactive chat or Vision inference with Gemma 4 (GGUF + auto-discovered mmproj, or MLX directory)
 ./build/rawmetal chat --model /path/to/gemma-4-26B-A4B-it-MLX-4bit
-./build/rawmetal chat --model ollama://gemma4-uncensored:latest
+./build/rawmetal run  --model /path/to/gemma4-31b-vision-Q4_K_M.gguf --image photo.png --prompt "Describe this image."
 
 # 3. Qwen4-35B-A3B with built-in MTP (146 tok/s on M5 Max, 23 GiB RAM)
 ./build/rawmetal chat --model /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mtp auto
@@ -125,7 +130,7 @@ brew install --HEAD ./Formula/rawmetal.rb
 
 ## Benchmarks
 
-All numbers below are measured directly on hardware with **SIP enabled**, **no `sysctl` changes**, greedy `T=0`, and verified for accuracy via `eval-ppl` KL divergence and `ctest` (**6/6 PASS** on Apple Silicon). Reproduce on your own machine with `./benchmarks/repro_h2h.sh --model <path>`.
+All numbers below are measured directly on hardware with **SIP enabled**, **no `sysctl` changes**, greedy `T=0`, and verified for accuracy via `eval-ppl` KL divergence and `ctest` (**8/8 PASS** on Apple Silicon in both Metal 4 and Metal 3.x fallback modes). Reproduce on your own machine with `./benchmarks/repro_h2h.sh --model <path>`.
 
 ### 1. Apple M5 Max (`Mac17,6`, 40 GPU cores, 18 CPU cores, 48 GB RAM, macOS 26.5.1, Metal 4 NAX, SIP ON)
 
@@ -170,7 +175,7 @@ All numbers below are measured directly on hardware with **SIP enabled**, **no `
 
 Every fast path (Metal 4 NAX/MPP prefill, `HC-Q8`, BF16 GDN, speculative verify) is validated against FP32 / `M=1` reference logits via `rawmetal eval-ppl` and automated synthetic Metal tests (`ctest`):
 
-- **`ctest --test-dir build --output-on-failure`:** **6/6 PASS** (`wave0_regression`, `e2e_synthetic`, `flashnext_kernels`, `flashnext_e2e`, `gemma4_e2e`, and `universal_formats` covering all 6 MLX bit-widths `2/3/4/5/6/8` × `g{32,64,128}` × `{BF16,F16}`, unaligned zero-copy `F16/BF16/F32`, 320-expert mixed-bit MoE, Gemma 4 MLX-6bit/BF16, FlashNext `qwen4_moe` mixed `4/5/8`-bit + direct-NVMe PLE, UniversalQwen35 Dense/MoE + exact Raw-HF == MLX BF16 `max_diff=0.00000`, and cross-engine parity vs `Qwen38Model` with `cos_sim=0.99977` on zero-copy GGUF modulo-V GDN).
+- **`ctest --test-dir build --output-on-failure`:** **8/8 PASS** (both Metal 4 and Metal 3.x fallback): `wave0_regression`, `e2e_synthetic`, `flashnext_kernels`, `flashnext_e2e`, `gemma4_e2e`, `universal_formats` (all 6 MLX bit-widths `2/3/4/5/6/8` × `g{32,64,128}` × `{BF16,F16}`, unaligned zero-copy `F16/BF16/F32`, 320-expert mixed-bit MoE, Gemma 4 MLX-6bit/BF16, FlashNext `qwen4_moe` mixed `4/5/8`-bit + direct-NVMe PLE + `MICACHE3` + MLX `SsdMoeArena` bit-exact `rel=0.000000`, UniversalQwen35 Dense/MoE + exact Raw-HF == MLX BF16 `max_diff=0.00000` + `MICACHE3` + `SsdMoeArena` + Bundled Native MTP 10/10 exact + cross-engine parity vs `Qwen38Model`), `universal_llm` (Llama 4 MLX-6bit Llama3 RoPE/NoPE/QK-norm/temp tuning, Qwen 3 MoE mixed 4/5/8 + QKV bias + `MICACHE3` + PLD, Mixtral GGUF Q8_0 interleaved RoPE + SWA + GGUF `SsdMoeArena`, DeepSeek-V3 MLA + sigmoid group-limited MoE vs CPU FP64 `rel=0.00013`, GLM-4-MoE partial RoPE 0.5 + post-norms + MLX `SsdMoeArena`), and `gemma4_vision` (Safetensors `ClippableLinear` + strict-FP32 `std_bias` + MLX-4bit vs CPU FP64 `rel=0.00000`, GGUF `mmproj` auto-discovery CHW Conv2D `rel=0.00022`, and `Gemma4Model::forward_multimodal` bidirectional MMA E2E + live-verified OCR & scene recognition on real Gemma 4 31B Vision).
 - **`gemma-4-26B-A4B-it-MLX-4bit` (`BM=64` NAX-PF vs FP32 `NO_PF` on M5 Max):** `mean_kl = 0.001257`, `median_kl = 0.000000`, `top1_agree = 100.00%` (155 scored tokens), bit-exact `PLD == M=1`.
 - **`Qwen3.8-27B-MLX-4bit` (2-pass 50.6 TFLOPS NAX vs Metal 3 ref on M5 Max):** `mean_kl = 0.000047`, `median_kl = 0.000003`, `top1_agree = 100.00%`, 100% character-for-character greedy parity (`331/331` chars).
 - **`Gemma 4 31B Dense` & `26B-A4B MoE` GGUF:** 100% greedy parity vs `llama.cpp`, `mean_kl = 0.000005` (`31B`), `median_kl = 0.000035` (`26B-A4B`).
@@ -191,6 +196,7 @@ rawmetal build-ane --model <path>                  # Build CoreML ANE prefill ca
 ```
 
 Key tuning flags:
+- `--image <path>` (repeatable in `run`) and `--mmproj <path>` (explicit GGUF vision projector; auto-discovered by default)
 - `--kv-bits 8|16` (defaults to `16` on Gemma 4, `8` on Qwen)
 - `--mtp auto|off|<path>` and `--mtp-depth N`
 - `--dflash auto|off|<dir>` and `--no-pld`

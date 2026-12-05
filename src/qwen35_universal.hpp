@@ -5,10 +5,13 @@
 #include "metal_ctx.hpp"
 #include "model.hpp"
 #include "safetensors.hpp"
+#include "ssd_moe_arena.hpp"
 #include "suffix_cache.hpp"
+#include "vision.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,7 +33,9 @@ public:
                          const std::string& model_spec,
                          int max_seq_len = 8192,
                          bool enable_pld = true,
-                         int kv_bits = 16);
+                         int kv_bits = 16,
+                         const std::string& mtp_dir = "auto",
+                         int mtp_depth = 0);
     ~UniversalQwen35Model() override;
 
     const ModelInfo& info() const override { return info_; }
@@ -40,17 +45,30 @@ public:
     const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
     int forward_greedy(int token, StepStats* stats = nullptr) override;
 
-    bool has_mtp() const override { return enable_pld_; }
-    int mtp_depth() const override { return enable_pld_ ? (MAX_WIN - 1) : 0; }
+    bool has_mtp() const override { return mtp_.loaded || enable_pld_; }
+    int mtp_depth() const override { return mtp_.loaded ? mtp_depth_ : (enable_pld_ ? (MAX_WIN - 1) : 0); }
+    bool has_native_mtp() const { return mtp_.loaded; }
     void set_max_spec_tokens(int max_tokens) override { max_spec_tokens_ = max_tokens; }
     void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
-    bool supports_mtp_sampled() const override { return enable_pld_; }
+    bool supports_mtp_sampled() const override { return mtp_.loaded || enable_pld_; }
     void forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
+
+    // Vision / multimodal (QwenVisionTower lazy-loaded for safetensors models)
+    bool has_vision() const override { return vision_ && vision_->ready(); }
+    int image_token_id() const override { return (vision_ && vision_->ready()) ? image_token_id_ : -1; }
+    EncodedImage encode_image_url(const std::string& url, int max_edge = 1280) override;
+    int count_image_tokens_url(const std::string& url, int max_edge = 1280) const override;
+    const float* forward_multimodal(
+        const int* tokens, int n_tokens, const std::vector<EncodedImage>& images,
+        int* out_argmax = nullptr, StepStats* stats = nullptr
+    ) override;
 
     void set_prefill_cancel_check(std::function<bool()> fn) override { cancel_check_ = std::move(fn); }
     bool was_prefill_cancelled() const override { return prefill_cancelled_; }
     void add_suffix_corpus(const int* tokens, int n_tokens) override { suffix_cache_.add_repo_doc(tokens, n_tokens); }
 
+    bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) override;
+    bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) override;
     bool save_ram_snapshot(const std::vector<int>& tokens,
                            const std::vector<uint64_t>& image_hashes = {},
                            int pin_priority = 0) override;
@@ -59,6 +77,10 @@ public:
                                   const std::vector<uint64_t>& target_image_hashes = {},
                                   std::vector<uint64_t>* out_image_hashes = nullptr) override;
     void clear_ram_snapshots() override;
+
+    bool ssd_streaming_active() const { return use_ssd_moe_ && ssd_arena_.active(); }
+    uint64_t ssd_hits() const { return ssd_arena_.hits(); }
+    uint64_t ssd_misses() const { return ssd_arena_.misses(); }
 
 private:
     static constexpr int MAX_WIN = 8;
@@ -144,6 +166,7 @@ private:
 
     struct RamSnapshot {
         std::vector<int> tokens;
+        std::vector<uint64_t> image_hashes;
         int position = 0;
         int pin_priority = 0;
         uint64_t last_used_seq = 0;
@@ -152,18 +175,43 @@ private:
         bool valid = false;
     };
 
+    struct MtpWeights {
+        bool loaded = false;
+        LinearWeight fc; // [H, 2*H]
+        NormRef pre_fc_norm_emb;
+        NormRef pre_fc_norm_hid;
+        NormRef norm;
+        LayerWeights layer; // 1 full-attention + dense/MoE layer
+        KvLayerBuf kv;
+        id buf_last_x = nil;      // [H] F32 last target pre-norm hidden state
+        id buf_ver_x = nil;       // [MAX_WIN, H] F32 target hidden states from verify window
+        id buf_emb = nil;         // [H] F32 shared token embedding
+        id buf_concat = nil;      // [2*H] F32
+        id buf_x = nil;           // [H] F32
+        id buf_h = nil;           // [H] F32
+        int pos = 0;
+        bool has_last_x = false;
+    };
+
     void load_safetensors(const std::string& dir, size_t& total_mapped_bytes,
-                          std::string& display_name, std::vector<int>& eos_ids);
+                          std::string& display_name, std::vector<int>& eos_ids, bool want_mtp);
     void load_gguf(const std::string& model_spec, size_t& total_mapped_bytes,
-                   std::string& display_name, std::vector<int>& eos_ids);
+                   std::string& display_name, std::vector<int>& eos_ids, bool want_mtp);
     void build_rope_table();
     void alloc_runtime_buffers();
     void ensure_pf_buffers(int need_ntok);
-    void fill_embeddings(const int* tokens, int ntok, id out_buf) const;
+    void fill_embeddings(const int* tokens, int ntok, id out_buf, const float* override_embd = nullptr) const;
     void encode_gdn_commit_saved(id enc, int n_keep);
+    size_t compute_state_blob_bytes(int p) const;
+    void encode_state_blit(id blit, id flat_buf, size_t base_off, int p, bool to_flat) const;
+    int run_mtp_step(id hid_buf, uint64_t hid_off, int next_tok, int kv_pos, bool need_argmax,
+                     id out_hid_buf = nil, uint64_t out_hid_off = 0);
+    void ingest_mtp_range(id x_buf, const int* tokens, int ntok, bool had_prev_last_x);
     void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
-                    bool head_last_only, int commit_n, bool save_gdn, StepStats* stats);
-    void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats);
+                    bool head_last_only, int commit_n, bool save_gdn, StepStats* stats,
+                    const float* override_embd = nullptr);
+    void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats,
+                           const float* override_embd = nullptr);
 
     MetalContext& ctx_;
     LinearOps lin_;
@@ -242,6 +290,20 @@ private:
 
     RamSnapshot ram_snaps_[MAX_RAM_SNAPSHOTS];
     uint64_t ram_snap_seq_ = 0;
+
+    // Optional lazy-loaded Qwen Vision Tower (safetensors models)
+    std::unique_ptr<QwenVisionTower> vision_;
+    int image_token_id_ = 248056;
+
+    // Optional Universal SSD MoE Streaming Arena (both GGUF & MLX safetensors)
+    SsdMoeArena ssd_arena_;
+    bool use_ssd_moe_ = false;
+    std::vector<int> moe_ssd_idx_;
+    id buf_rt_ids_local_ = nil;
+
+    // Optional Bundled Native MTP Drafter (mtp.fc + mtp.layers.0.*)
+    MtpWeights mtp_;
+    int mtp_depth_ = 3;
 };
 
 } // namespace mi

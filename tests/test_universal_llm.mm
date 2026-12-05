@@ -1,0 +1,1080 @@
+// tests/test_universal_llm.mm - Comprehensive GPU Unit + E2E Test Suite for UniversalLLM & SsdMoeArena
+//   Suite A: Llama 4 (MLX 6-bit, Llama3 RoPE + NoPE layers + QK-norm + attn temp tuning, GPU vs CPU FP64, PF vs M1, Q8_0 KV)
+//   Suite B: Qwen 3 MoE (mixed 4/5/8-bit MLX, QKV bias + QK-norm + shared expert, PF vs M1, RAM snapshot, MICACHE3 disk, PLD)
+//   Suite C: Mixtral GGUF Q8_0 (interleaved RoPE, Sliding Window Attention W=8, 8E MoE, GPU vs CPU FP64, GGUF SSD MoE bit-exact!)
+//   Suite D: DeepSeek-V3 MLA + Sigmoid Group-Limited MoE (decoupled RoPE MLA, e_score_correction_bias, n_group=4 topk_group=2, GPU vs CPU FP64)
+//   Suite E: GLM-4-MoE (partial RoPE 0.5, post-norms, sigmoid MoE, MLX SSD MoE Streaming bit-exact parity!)
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "metal_ctx.hpp"
+#include "universal_llm.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace mi;
+
+namespace {
+
+static void require(bool cond, const std::string& msg) {
+    if (!cond) throw std::runtime_error("TEST FAILED: " + msg);
+}
+
+static uint16_t f32_to_bf16(float f) {
+    uint32_t u = 0; std::memcpy(&u, &f, 4);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+static uint16_t f32_to_f16(float f) {
+    __fp16 h = static_cast<__fp16>(f);
+    uint16_t u = 0; std::memcpy(&u, &h, 2);
+    return u;
+}
+static float bf16_to_f32(uint16_t b) {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f; std::memcpy(&f, &u, 4); return f;
+}
+static float f16_to_f32(uint16_t h) {
+    __fp16 v; std::memcpy(&v, &h, 2); return static_cast<float>(v);
+}
+
+static std::vector<float> rand_vec(size_t n, uint64_t seed, float scale = 0.05f) {
+    std::mt19937 rng(static_cast<uint32_t>(seed ^ (seed >> 32)));
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = dist(rng);
+    return v;
+}
+
+struct MlxPacked {
+    std::vector<uint32_t> w;
+    std::vector<uint16_t> s;
+    std::vector<uint16_t> b;
+    std::vector<float> deq; // exact quantized float values for CPU FP64 reference
+    uint32_t w_u32 = 0, n_grp = 0;
+};
+
+static MlxPacked quantize_mlx(const std::vector<float>& src, uint32_t rows, uint32_t cols,
+                              uint32_t bits, uint32_t grp, bool sb_f16) {
+    MlxPacked out;
+    out.w_u32 = (cols * bits) / 32u;
+    out.n_grp = cols / grp;
+    const uint32_t qmax = (1u << bits) - 1u;
+    out.w.assign(static_cast<size_t>(rows) * out.w_u32, 0u);
+    out.s.assign(static_cast<size_t>(rows) * out.n_grp, 0u);
+    out.b.assign(static_cast<size_t>(rows) * out.n_grp, 0u);
+    out.deq.assign(src.size(), 0.0f);
+
+    for (uint32_t r = 0; r < rows; ++r) {
+        const float* xr = src.data() + static_cast<size_t>(r) * cols;
+        float* dr = out.deq.data() + static_cast<size_t>(r) * cols;
+        uint32_t* wr = out.w.data() + static_cast<size_t>(r) * out.w_u32;
+        uint16_t* sr = out.s.data() + static_cast<size_t>(r) * out.n_grp;
+        uint16_t* br = out.b.data() + static_cast<size_t>(r) * out.n_grp;
+        for (uint32_t g = 0; g < out.n_grp; ++g) {
+            const float* xg = xr + g * grp;
+            float mn = xg[0], mx = xg[0];
+            for (uint32_t j = 1; j < grp; ++j) { mn = std::min(mn, xg[j]); mx = std::max(mx, xg[j]); }
+            const float sc = (mx > mn) ? ((mx - mn) / static_cast<float>(qmax)) : 1e-4f;
+            sr[g] = sb_f16 ? f32_to_f16(sc) : f32_to_bf16(sc);
+            br[g] = sb_f16 ? f32_to_f16(mn) : f32_to_bf16(mn);
+            const float sc_q = sb_f16 ? f16_to_f32(sr[g]) : bf16_to_f32(sr[g]);
+            const float bi_q = sb_f16 ? f16_to_f32(br[g]) : bf16_to_f32(br[g]);
+            const float inv = (sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+            for (uint32_t j = 0; j < grp; ++j) {
+                const uint32_t c = g * grp + j;
+                int q = static_cast<int>(std::lrintf((xg[j] - bi_q) * inv));
+                uint32_t qu = static_cast<uint32_t>(std::clamp(q, 0, static_cast<int>(qmax)));
+                dr[c] = sc_q * static_cast<float>(qu) + bi_q;
+                const uint32_t bit = c * bits;
+                const uint32_t wi = bit >> 5, sh = bit & 31u;
+                wr[wi] |= (qu << sh);
+                if (sh + bits > 32u) wr[wi + 1u] |= (qu >> (32u - sh));
+            }
+        }
+    }
+    return out;
+}
+
+struct StWriter {
+    struct Entry { std::string name, dtype; std::vector<int64_t> shape; std::vector<uint8_t> bytes; };
+    std::vector<Entry> items;
+    void add_raw(const std::string& n, const std::string& dt, std::vector<int64_t> sh, const void* p, size_t nb) {
+        Entry e{n, dt, std::move(sh), {}};
+        e.bytes.resize(nb);
+        if (nb) std::memcpy(e.bytes.data(), p, nb);
+        items.push_back(std::move(e));
+    }
+    void add_f32(const std::string& n, std::vector<int64_t> sh, const std::vector<float>& v) {
+        add_raw(n, "F32", std::move(sh), v.data(), v.size() * 4u);
+    }
+    std::vector<float> add_bf16(const std::string& n, std::vector<int64_t> sh, const std::vector<float>& v) {
+        std::vector<uint16_t> b(v.size());
+        std::vector<float> deq(v.size());
+        for (size_t i = 0; i < v.size(); ++i) { b[i] = f32_to_bf16(v[i]); deq[i] = bf16_to_f32(b[i]); }
+        add_raw(n, "BF16", std::move(sh), b.data(), b.size() * 2u);
+        return deq;
+    }
+    std::vector<float> add_mlx_2d(const std::string& base, uint32_t rows, uint32_t cols,
+                                  uint32_t bits, uint32_t grp, bool sb_f16, uint64_t seed, float sc = 0.04f) {
+        auto pk = quantize_mlx(rand_vec(static_cast<size_t>(rows) * cols, seed, sc), rows, cols, bits, grp, sb_f16);
+        const char* dt = sb_f16 ? "F16" : "BF16";
+        add_raw(base + ".weight", "U32", {rows, pk.w_u32}, pk.w.data(), pk.w.size() * 4u);
+        add_raw(base + ".scales", dt,    {rows, pk.n_grp}, pk.s.data(), pk.s.size() * 2u);
+        add_raw(base + ".biases", dt,    {rows, pk.n_grp}, pk.b.data(), pk.b.size() * 2u);
+        return pk.deq;
+    }
+    std::vector<float> add_mlx_3d(const std::string& base, uint32_t ne, uint32_t rows, uint32_t cols,
+                                  uint32_t bits, uint32_t grp, bool sb_f16, uint64_t seed, float sc = 0.04f) {
+        auto pk = quantize_mlx(rand_vec(static_cast<size_t>(ne) * rows * cols, seed, sc), ne * rows, cols, bits, grp, sb_f16);
+        const char* dt = sb_f16 ? "F16" : "BF16";
+        add_raw(base + ".weight", "U32", {ne, rows, pk.w_u32}, pk.w.data(), pk.w.size() * 4u);
+        add_raw(base + ".scales", dt,    {ne, rows, pk.n_grp}, pk.s.data(), pk.s.size() * 2u);
+        add_raw(base + ".biases", dt,    {ne, rows, pk.n_grp}, pk.b.data(), pk.b.size() * 2u);
+        return pk.deq;
+    }
+    void write(const std::string& path) const {
+        std::ostringstream hdr;
+        hdr << "{";
+        uint64_t off = 0;
+        std::vector<uint64_t> offs;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& e = items[i];
+            if (e.dtype == "U32" || e.dtype == "F32") off = (off + 3ull) & ~3ull;
+            offs.push_back(off);
+            const uint64_t end = off + e.bytes.size();
+            if (i > 0) hdr << ",";
+            hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[";
+            for (size_t d = 0; d < e.shape.size(); ++d) { if (d) hdr << ","; hdr << e.shape[d]; }
+            hdr << "],\"data_offsets\":[" << off << "," << end << "]}";
+            off = end;
+        }
+        hdr << "}";
+        std::string hs = hdr.str();
+        while (((8u + hs.size()) & 3u) != 0u) hs.push_back(' ');
+        std::ofstream f(path, std::ios::binary);
+        uint64_t hlen = hs.size();
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hs.data(), static_cast<std::streamsize>(hs.size()));
+        uint64_t cur = 0;
+        const uint8_t z[4] = {};
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (offs[i] > cur) f.write(reinterpret_cast<const char*>(z), static_cast<std::streamsize>(offs[i] - cur));
+            f.write(reinterpret_cast<const char*>(items[i].bytes.data()), static_cast<std::streamsize>(items[i].bytes.size()));
+            cur = offs[i] + items[i].bytes.size();
+        }
+    }
+};
+
+// Minimal GGUF v3 writer (F32 + Q8_0)
+struct GgufWriter {
+    std::vector<uint8_t> kv_buf;
+    uint64_t n_kv = 0;
+    struct Ten { std::string name; std::vector<uint64_t> dims; uint32_t type; std::vector<uint8_t> data; };
+    std::vector<Ten> tens;
+
+    void put_u32(std::vector<uint8_t>& b, uint32_t v) { const uint8_t* p = reinterpret_cast<const uint8_t*>(&v); b.insert(b.end(), p, p + 4); }
+    void put_u64(std::vector<uint8_t>& b, uint64_t v) { const uint8_t* p = reinterpret_cast<const uint8_t*>(&v); b.insert(b.end(), p, p + 8); }
+    void put_f32(std::vector<uint8_t>& b, float v)    { const uint8_t* p = reinterpret_cast<const uint8_t*>(&v); b.insert(b.end(), p, p + 4); }
+    void put_str(std::vector<uint8_t>& b, const std::string& s) { put_u64(b, s.size()); b.insert(b.end(), s.begin(), s.end()); }
+
+    void kv_str(const std::string& k, const std::string& v) { put_str(kv_buf, k); put_u32(kv_buf, 8u); put_str(kv_buf, v); ++n_kv; }
+    void kv_u32(const std::string& k, uint32_t v)           { put_str(kv_buf, k); put_u32(kv_buf, 4u); put_u32(kv_buf, v); ++n_kv; }
+    void kv_f32(const std::string& k, float v)              { put_str(kv_buf, k); put_u32(kv_buf, 6u); put_f32(kv_buf, v); ++n_kv; }
+    void kv_str_arr(const std::string& k, const std::vector<std::string>& arr) {
+        put_str(kv_buf, k); put_u32(kv_buf, 9u); put_u32(kv_buf, 8u); put_u64(kv_buf, arr.size());
+        for (const auto& s : arr) put_str(kv_buf, s);
+        ++n_kv;
+    }
+
+    void add_f32(const std::string& n, std::vector<uint64_t> dims, const std::vector<float>& v) {
+        Ten t{n, std::move(dims), 0u /*F32*/, {}};
+        t.data.resize(v.size() * 4u);
+        std::memcpy(t.data.data(), v.data(), t.data.size());
+        tens.push_back(std::move(t));
+    }
+
+    std::vector<float> add_q8_0(const std::string& n, std::vector<uint64_t> dims, const std::vector<float>& v) {
+        const size_t nblk = v.size() / 32u;
+        Ten t{n, std::move(dims), 8u /*Q8_0*/, {}};
+        t.data.resize(nblk * 34u);
+        std::vector<float> deq(v.size());
+        for (size_t b = 0; b < nblk; ++b) {
+            const float* src = v.data() + b * 32u;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[j]));
+            float d = (amax > 0.0f) ? (amax / 127.0f) : 1e-6f;
+            uint16_t dh = f32_to_f16(d);
+            float dq = f16_to_f32(dh);
+            uint8_t* dst = t.data.data() + b * 34u;
+            std::memcpy(dst, &dh, 2);
+            const float inv = (dq > 0.0f) ? (1.0f / dq) : 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                int q = std::clamp(static_cast<int>(std::lrintf(src[j] * inv)), -127, 127);
+                dst[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(q));
+                deq[b * 32u + j] = static_cast<float>(q) * dq;
+            }
+        }
+        tens.push_back(std::move(t));
+        return deq;
+    }
+
+    void write(const std::string& path) const {
+        std::vector<uint8_t> out;
+        out.insert(out.end(), {'G', 'G', 'U', 'F'});
+        auto w32 = [&](uint32_t v) { const uint8_t* p = reinterpret_cast<const uint8_t*>(&v); out.insert(out.end(), p, p + 4); };
+        auto w64 = [&](uint64_t v) { const uint8_t* p = reinterpret_cast<const uint8_t*>(&v); out.insert(out.end(), p, p + 8); };
+        w32(3u);
+        w64(tens.size());
+        w64(n_kv);
+        out.insert(out.end(), kv_buf.begin(), kv_buf.end());
+
+        uint64_t cur_off = 0;
+        std::vector<uint64_t> toffs;
+        for (const auto& t : tens) {
+            cur_off = (cur_off + 31ull) & ~31ull;
+            toffs.push_back(cur_off);
+            w64(t.name.size());
+            out.insert(out.end(), t.name.begin(), t.name.end());
+            w32(static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t d : t.dims) w64(d);
+            w32(t.type);
+            w64(cur_off);
+            cur_off += t.data.size();
+        }
+        while ((out.size() & 31u) != 0u) out.push_back(0u);
+        const size_t data_base = out.size();
+        for (size_t i = 0; i < tens.size(); ++i) {
+            const size_t target = data_base + static_cast<size_t>(toffs[i]);
+            if (out.size() < target) out.resize(target, 0u);
+            out.insert(out.end(), tens[i].data.begin(), tens[i].data.end());
+        }
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    }
+};
+
+// CPU FP64 Reference helpers
+static void cpu_rmsnorm(const std::vector<double>& x, const std::vector<float>* w, double eps, std::vector<double>& out) {
+    const size_t n = x.size();
+    out.resize(n);
+    double ss = 0.0;
+    for (size_t i = 0; i < n; ++i) ss += x[i] * x[i];
+    const double inv = 1.0 / std::sqrt(ss / static_cast<double>(n) + eps);
+    for (size_t i = 0; i < n; ++i) out[i] = x[i] * inv * (w ? static_cast<double>((*w)[i]) : 1.0);
+}
+
+static std::vector<double> cpu_matvec(const std::vector<float>& W, uint32_t rows, uint32_t cols,
+                                      const std::vector<double>& x, const std::vector<float>* bias = nullptr) {
+    std::vector<double> y(rows, 0.0);
+    for (uint32_t r = 0; r < rows; ++r) {
+        double s = bias ? static_cast<double>((*bias)[r]) : 0.0;
+        const float* wr = W.data() + static_cast<size_t>(r) * cols;
+        for (uint32_t c = 0; c < cols; ++c) s += static_cast<double>(wr[c]) * x[c];
+        y[r] = s;
+    }
+    return y;
+}
+
+static double rel_l_inf(const std::vector<float>& a, const std::vector<double>& b) {
+    double md = 0.0, mm = 1e-9;
+    for (size_t i = 0; i < a.size(); ++i) {
+        md = std::max(md, std::fabs(static_cast<double>(a[i]) - b[i]));
+        mm = std::max(mm, std::fabs(b[i]));
+    }
+    return md / mm;
+}
+
+static double rel_l_inf_f(const std::vector<float>& a, const std::vector<float>& b) {
+    double md = 0.0, mm = 1e-9;
+    for (size_t i = 0; i < a.size(); ++i) {
+        md = std::max(md, std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
+        mm = std::max(mm, std::fabs(static_cast<double>(b[i])));
+    }
+    return md / mm;
+}
+
+// =================================================================================================
+// Suite A: Llama 4 (MLX 6-bit, Llama3 RoPE + NoPE + QK-norm + attn temp tuning) GPU vs CPU FP64
+// =================================================================================================
+static void test_suite_a_llama4(MetalContext& ctx, const std::string& tmp) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite A: Llama 4 (MLX 6-bit, Llama3 RoPE + NoPE + QK-norm + Temp Tuning) ===\n");
+    const std::string dir = tmp + "/llama4_mlx6";
+    std::filesystem::create_directories(dir);
+    const int L = 2, H = 128, FF = 256, V = 256, NH = 4, NKV = 2, HD = 64;
+    const double theta = 500000.0, eps = 1e-5;
+    const double attn_scale = 0.1, floor_scale = 4.0;
+
+    {
+        std::ofstream cf(dir + "/config.json");
+        cf << "{\n"
+           << "  \"model_type\": \"llama4_text\",\n"
+           << "  \"hidden_size\": " << H << ", \"intermediate_size\": " << FF << ",\n"
+           << "  \"num_hidden_layers\": " << L << ", \"vocab_size\": " << V << ",\n"
+           << "  \"num_attention_heads\": " << NH << ", \"num_key_value_heads\": " << NKV << ", \"head_dim\": " << HD << ",\n"
+           << "  \"rms_norm_eps\": 1e-5, \"rope_theta\": 500000.0,\n"
+           << "  \"use_qk_norm\": true, \"attn_temperature_tuning\": true,\n"
+           << "  \"attn_scale\": 0.1, \"floor_scale\": 4.0,\n"
+           << "  \"no_rope_layers\": [1, 0],\n"
+           << "  \"rope_scaling\": {\"rope_type\": \"llama3\", \"factor\": 8.0, \"low_freq_factor\": 1.0, \"high_freq_factor\": 4.0, \"original_max_position_embeddings\": 8192},\n"
+           << "  \"quantization\": {\"bits\": 6, \"group_size\": 64, \"mode\": \"affine\"}\n"
+           << "}\n";
+    }
+
+    StWriter st;
+    uint64_t s = 0x1100ull;
+    auto emb = st.add_mlx_2d("model.embed_tokens", V, H, 6u, 64u, false, s++, 0.12f);
+    auto lmh = st.add_mlx_2d("lm_head", V, H, 6u, 64u, false, s++, 0.08f);
+    std::vector<float> out_nw = rand_vec(H, s++, 0.2f);
+    for (float& v : out_nw) v += 1.0f;
+    out_nw = st.add_bf16("model.norm.weight", {H}, out_nw);
+
+    struct L4Cpu {
+        std::vector<float> an, fn, q, k, v, o, g, u, d;
+        bool is_nope;
+    };
+    std::vector<L4Cpu> cl(L);
+    for (int l = 0; l < L; ++l) {
+        std::string lp = "model.layers." + std::to_string(l) + ".";
+        cl[l].is_nope = (l == 1);
+        auto an = rand_vec(H, s++, 0.15f); for (float& v : an) v += 1.0f;
+        auto fn = rand_vec(H, s++, 0.15f); for (float& v : fn) v += 1.0f;
+        cl[l].an = st.add_bf16(lp + "input_layernorm.weight", {H}, an);
+        cl[l].fn = st.add_bf16(lp + "post_attention_layernorm.weight", {H}, fn);
+        cl[l].q  = st.add_mlx_2d(lp + "self_attn.q_proj", NH * HD, H, 6u, 64u, false, s++, 0.05f);
+        cl[l].k  = st.add_mlx_2d(lp + "self_attn.k_proj", NKV * HD, H, 6u, 64u, false, s++, 0.05f);
+        cl[l].v  = st.add_mlx_2d(lp + "self_attn.v_proj", NKV * HD, H, 6u, 64u, false, s++, 0.05f);
+        cl[l].o  = st.add_mlx_2d(lp + "self_attn.o_proj", H, NH * HD, 6u, 64u, false, s++, 0.05f);
+        cl[l].g  = st.add_mlx_2d(lp + "mlp.gate_proj", FF, H, 6u, 64u, false, s++, 0.05f);
+        cl[l].u  = st.add_mlx_2d(lp + "mlp.up_proj",   FF, H, 6u, 64u, false, s++, 0.05f);
+        cl[l].d  = st.add_mlx_2d(lp + "mlp.down_proj", H, FF, 6u, 64u, false, s++, 0.05f);
+    }
+    st.write(dir + "/model.safetensors");
+
+    // Independent CPU FP64 Llama-4 reference
+    std::vector<double> inv_f(HD / 2);
+    const double pi2 = 2.0 * M_PI;
+    for (int i = 0; i < HD / 2; ++i) {
+        double f = std::pow(theta, -2.0 * i / HD);
+        double wlen = pi2 / f;
+        double low_w = 8192.0 / 1.0, hi_w = 8192.0 / 4.0;
+        if (wlen > low_w) f /= 8.0;
+        else if (wlen >= hi_w) {
+            double sm = (8192.0 / wlen - 1.0) / (4.0 - 1.0);
+            f = (1.0 - sm) * (f / 8.0) + sm * f;
+        }
+        inv_f[i] = f;
+    }
+
+    const std::vector<int> toks = {5, 19, 42, 7, 103, 12, 88, 31, 64, 9, 27, 55, 14, 99, 2, 77, 18, 63, 41, 8};
+    std::vector<std::vector<std::vector<double>>> kc(L), vc(L);
+    std::vector<double> cpu_logits;
+    for (size_t pos = 0; pos < toks.size(); ++pos) {
+        std::vector<double> x(H);
+        for (int i = 0; i < H; ++i) x[i] = emb[static_cast<size_t>(toks[pos]) * H + i];
+        for (int l = 0; l < L; ++l) {
+            std::vector<double> h;
+            cpu_rmsnorm(x, &cl[l].an, eps, h);
+            auto q = cpu_matvec(cl[l].q, NH * HD, H, h);
+            auto k = cpu_matvec(cl[l].k, NKV * HD, H, h);
+            auto v = cpu_matvec(cl[l].v, NKV * HD, H, h);
+            // RoPE (layer 0) + QK weightless norm (layer 0) OR NoPE temp tuning (layer 1)
+            if (!cl[l].is_nope) {
+                for (int hh = 0; hh < NH; ++hh) {
+                    std::vector<double> qh(q.begin() + hh * HD, q.begin() + (hh + 1) * HD);
+                    for (int j = 0; j < HD / 2; ++j) {
+                        double ang = static_cast<double>(pos) * inv_f[j];
+                        double a = qh[j], b = qh[j + HD / 2];
+                        qh[j]          = a * std::cos(ang) - b * std::sin(ang);
+                        qh[j + HD / 2] = b * std::cos(ang) + a * std::sin(ang);
+                    }
+                    cpu_rmsnorm(qh, nullptr, eps, qh);
+                    std::copy(qh.begin(), qh.end(), q.begin() + hh * HD);
+                }
+                for (int hh = 0; hh < NKV; ++hh) {
+                    std::vector<double> kh(k.begin() + hh * HD, k.begin() + (hh + 1) * HD);
+                    for (int j = 0; j < HD / 2; ++j) {
+                        double ang = static_cast<double>(pos) * inv_f[j];
+                        double a = kh[j], b = kh[j + HD / 2];
+                        kh[j]          = a * std::cos(ang) - b * std::sin(ang);
+                        kh[j + HD / 2] = b * std::cos(ang) + a * std::sin(ang);
+                    }
+                    cpu_rmsnorm(kh, nullptr, eps, kh);
+                    std::copy(kh.begin(), kh.end(), k.begin() + hh * HD);
+                }
+            } else {
+                double sc = std::log(std::floor((static_cast<double>(pos) + 1.0) / floor_scale) + 1.0) * attn_scale + 1.0;
+                for (double& qv : q) qv *= sc;
+            }
+            kc[l].push_back(k);
+            vc[l].push_back(v);
+            std::vector<double> ao(NH * HD, 0.0);
+            const double scale = 1.0 / std::sqrt(static_cast<double>(HD));
+            for (int hh = 0; hh < NH; ++hh) {
+                int kh = hh / (NH / NKV);
+                std::vector<double> scs(pos + 1);
+                double mx = -1e30;
+                for (size_t p = 0; p <= pos; ++p) {
+                    double dot = 0.0;
+                    for (int d = 0; d < HD; ++d) dot += q[hh * HD + d] * kc[l][p][kh * HD + d];
+                    scs[p] = dot * scale;
+                    mx = std::max(mx, scs[p]);
+                }
+                double ls = 0.0;
+                for (size_t p = 0; p <= pos; ++p) { scs[p] = std::exp(scs[p] - mx); ls += scs[p]; }
+                for (size_t p = 0; p <= pos; ++p) {
+                    double w = scs[p] / ls;
+                    for (int d = 0; d < HD; ++d) ao[hh * HD + d] += w * vc[l][p][kh * HD + d];
+                }
+            }
+            auto op = cpu_matvec(cl[l].o, H, NH * HD, ao);
+            for (int i = 0; i < H; ++i) x[i] += op[i];
+            cpu_rmsnorm(x, &cl[l].fn, eps, h);
+            auto fg = cpu_matvec(cl[l].g, FF, H, h);
+            auto fu = cpu_matvec(cl[l].u, FF, H, h);
+            std::vector<double> fm(FF);
+            for (int i = 0; i < FF; ++i) fm[i] = (fg[i] / (1.0 + std::exp(-fg[i]))) * fu[i];
+            auto fd = cpu_matvec(cl[l].d, H, FF, fm);
+            for (int i = 0; i < H; ++i) x[i] += fd[i];
+        }
+        if (pos + 1 == toks.size()) {
+            std::vector<double> hn;
+            cpu_rmsnorm(x, &out_nw, eps, hn);
+            cpu_logits = cpu_matvec(lmh, V, H, hn);
+        }
+    }
+    int cpu_am = static_cast<int>(std::max_element(cpu_logits.begin(), cpu_logits.end()) - cpu_logits.begin());
+
+    UniversalLLM m16(ctx, dir, 512, true, /*kv_bits=*/16);
+    int am_pf = -1;
+    const float* lg_pf = m16.forward(toks.data(), static_cast<int>(toks.size()), &am_pf);
+    std::vector<float> v_pf(lg_pf, lg_pf + V);
+    m16.reset();
+    int am_m1 = -1;
+    const float* lg_m1 = nullptr;
+    for (int t : toks) lg_m1 = m16.forward(&t, 1, &am_m1);
+    std::vector<float> v_m1(lg_m1, lg_m1 + V);
+
+    double err_cpu = rel_l_inf(v_m1, cpu_logits);
+    double err_pf  = rel_l_inf_f(v_pf, v_m1);
+    require(am_m1 == cpu_am && am_pf == cpu_am && err_cpu < 3e-3 && err_pf < 2e-3,
+            "Llama4 GPU vs CPU err=" + std::to_string(err_cpu) + " pf=" + std::to_string(err_pf) +
+            " am=" + std::to_string(am_m1) + "/" + std::to_string(cpu_am));
+
+    // Verify Q8_0 KV cache too!
+    UniversalLLM m8(ctx, dir, 512, true, /*kv_bits=*/8);
+    int am_q8 = -1;
+    const float* lg_q8 = m8.forward(toks.data(), static_cast<int>(toks.size()), &am_q8);
+    double err_q8 = rel_l_inf(std::vector<float>(lg_q8, lg_q8 + V), cpu_logits);
+    require(am_q8 == cpu_am && err_q8 < 1.5e-2, "Llama4 Q8_0 KV err=" + std::to_string(err_q8));
+    std::fprintf(stderr, "  [PASS] Llama 4 MLX-6bit (Llama3 RoPE + NoPE + QK-norm + Temp): CPU rel=%.5f, PF/M1=%.5f, Q8_KV=%.5f (am=%d)\n",
+                 err_cpu, err_pf, err_q8, am_m1);
+}
+
+// =================================================================================================
+// Suite B: Qwen 3 MoE (mixed 4/5/8-bit MLX, QKV bias, QK-norm, shared expert, RAM snap, MICACHE3, PLD)
+// =================================================================================================
+static void test_suite_b_qwen3_moe(MetalContext& ctx, const std::string& tmp) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite B: Qwen 3 MoE (Mixed 4/5/8-bit + QKV Bias + MICACHE3 + PLD) ===\n");
+    const std::string dir = tmp + "/qwen3_moe_mlx";
+    std::filesystem::create_directories(dir);
+    const int L = 2, H = 128, FF_EXP = 128, V = 256, NH = 4, NKV = 2, HD = 64, NE = 8, TOPK = 2;
+
+    {
+        std::ofstream cf(dir + "/config.json");
+        cf << "{\n"
+           << "  \"model_type\": \"qwen3_moe\",\n"
+           << "  \"hidden_size\": " << H << ", \"moe_intermediate_size\": " << FF_EXP << ",\n"
+           << "  \"shared_expert_intermediate_size\": " << FF_EXP << ",\n"
+           << "  \"num_hidden_layers\": " << L << ", \"vocab_size\": " << V << ",\n"
+           << "  \"num_attention_heads\": " << NH << ", \"num_key_value_heads\": " << NKV << ", \"head_dim\": " << HD << ",\n"
+           << "  \"num_experts\": " << NE << ", \"num_experts_per_tok\": " << TOPK << ", \"norm_topk_prob\": true,\n"
+           << "  \"rms_norm_eps\": 1e-6, \"rope_theta\": 1000000.0,\n"
+           << "  \"quantization\": {\"bits\": 4, \"group_size\": 64, \"mode\": \"affine\"}\n"
+           << "}\n";
+    }
+
+    StWriter st;
+    uint64_t s = 0x2200ull;
+    st.add_mlx_2d("model.embed_tokens", V, H, 8u, 64u, false, s++, 0.1f);
+    st.add_mlx_2d("lm_head", V, H, 8u, 64u, false, s++, 0.08f);
+    st.add_bf16("model.norm.weight", {H}, std::vector<float>(H, 1.0f));
+    for (int l = 0; l < L; ++l) {
+        std::string lp = "model.layers." + std::to_string(l) + ".";
+        st.add_bf16(lp + "input_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        st.add_bf16(lp + "post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        st.add_mlx_2d(lp + "self_attn.q_proj", NH * HD, H, 8u, 64u, false, s++, 0.05f);
+        st.add_mlx_2d(lp + "self_attn.k_proj", NKV * HD, H, 8u, 64u, false, s++, 0.05f);
+        st.add_mlx_2d(lp + "self_attn.v_proj", NKV * HD, H, 8u, 64u, false, s++, 0.05f);
+        st.add_mlx_2d(lp + "self_attn.o_proj", H, NH * HD, 8u, 64u, false, s++, 0.05f);
+        st.add_bf16(lp + "self_attn.q_proj.bias", {NH * HD}, rand_vec(NH * HD, s++, 0.05f));
+        st.add_bf16(lp + "self_attn.k_proj.bias", {NKV * HD}, rand_vec(NKV * HD, s++, 0.05f));
+        st.add_bf16(lp + "self_attn.v_proj.bias", {NKV * HD}, rand_vec(NKV * HD, s++, 0.05f));
+        st.add_bf16(lp + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+        st.add_bf16(lp + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+        st.add_bf16(lp + "mlp.gate.weight", {NE, H}, rand_vec(NE * H, s++, 0.08f));
+        st.add_mlx_3d(lp + "mlp.switch_mlp.gate_proj", NE, FF_EXP, H, 4u, 64u, false, s++, 0.05f);
+        st.add_mlx_3d(lp + "mlp.switch_mlp.up_proj",   NE, FF_EXP, H, 4u, 64u, false, s++, 0.05f);
+        st.add_mlx_3d(lp + "mlp.switch_mlp.down_proj", NE, H, FF_EXP, 5u, 64u, false, s++, 0.05f);
+        st.add_mlx_2d(lp + "mlp.shared_expert.gate_proj", FF_EXP, H, 8u, 64u, false, s++, 0.04f);
+        st.add_mlx_2d(lp + "mlp.shared_expert.up_proj",   FF_EXP, H, 8u, 64u, false, s++, 0.04f);
+        st.add_mlx_2d(lp + "mlp.shared_expert.down_proj", H, FF_EXP, 8u, 64u, false, s++, 0.04f);
+        st.add_mlx_2d(lp + "mlp.shared_expert_gate", 1u, H, 8u, 64u, false, s++, 0.04f);
+    }
+    st.write(dir + "/model.safetensors");
+
+    UniversalLLM m(ctx, dir, 512, true, 16);
+    const std::vector<int> pfx = {3, 11, 27, 9, 44, 15, 8, 22, 3, 11, 27, 9, 44, 15, 8, 22};
+    const std::vector<int> tail = {51, 62, 73, 84};
+    std::vector<int> full = pfx;
+    full.insert(full.end(), tail.begin(), tail.end());
+
+    int am_pf = -1;
+    const float* lg_pf = m.forward(full.data(), static_cast<int>(full.size()), &am_pf);
+    std::vector<float> v_pf(lg_pf, lg_pf + V);
+
+    m.reset();
+    int am_m1 = -1;
+    const float* lg_m1 = nullptr;
+    for (int t : full) lg_m1 = m.forward(&t, 1, &am_m1);
+    std::vector<float> v_m1(lg_m1, lg_m1 + V);
+    double rel_pf = rel_l_inf_f(v_pf, v_m1);
+    require(am_pf == am_m1 && rel_pf < 3e-3, "Qwen3-MoE PF vs M1 rel=" + std::to_string(rel_pf));
+
+    // RAM Snapshot + MICACHE3 Disk Cache Round-trip!
+    m.reset();
+    (void)m.forward(pfx.data(), static_cast<int>(pfx.size()));
+    require(m.save_ram_snapshot(pfx), "Qwen3-MoE save_ram_snapshot failed");
+    const std::string cpath = tmp + "/qwen3_moe.micache";
+    require(m.save_state_to_file(cpath, pfx), "Qwen3-MoE save_state_to_file failed");
+
+    m.reset();
+    std::vector<int> rest_toks;
+    require(m.restore_best_ram_snapshot(full, rest_toks) == static_cast<int>(pfx.size()), "RAM snap restore mismatch");
+    int am_ram = -1;
+    const float* lg_ram = m.forward(tail.data(), static_cast<int>(tail.size()), &am_ram);
+    double rel_ram = rel_l_inf_f(std::vector<float>(lg_ram, lg_ram + V), v_pf);
+    require(am_ram == am_pf && rel_ram < 2e-3, "Qwen3-MoE RAM snap rel=" + std::to_string(rel_ram));
+
+    m.reset();
+    rest_toks.clear();
+    require(m.load_state_from_file(cpath, rest_toks) && rest_toks == pfx, "MICACHE3 load failed");
+    int am_disk = -1;
+    const float* lg_disk = m.forward(tail.data(), static_cast<int>(tail.size()), &am_disk);
+    double rel_disk = rel_l_inf_f(std::vector<float>(lg_disk, lg_disk + V), v_pf);
+    require(am_disk == am_pf && rel_disk < 2e-3, "Qwen3-MoE MICACHE3 rel=" + std::to_string(rel_disk));
+
+    // PLD speculative == M=1 exact sequence
+    m.reset();
+    (void)m.forward(full.data(), static_cast<int>(full.size()));
+    std::vector<int> seq_m1;
+    int cur = am_m1;
+    for (int i = 0; i < 12; ++i) { cur = m.forward_greedy(cur); seq_m1.push_back(cur); }
+    m.reset();
+    (void)m.forward(full.data(), static_cast<int>(full.size()));
+    std::vector<int> seq_pld;
+    cur = am_m1;
+    while (seq_pld.size() < seq_m1.size()) {
+        std::vector<int> out;
+        m.forward_mtp_greedy(cur, out);
+        for (int t : out) { if (seq_pld.size() < seq_m1.size()) seq_pld.push_back(t); cur = t; }
+    }
+    require(seq_pld == seq_m1, "Qwen3-MoE PLD != M=1 greedy");
+    std::fprintf(stderr, "  [PASS] Qwen3-MoE (mixed 4/5/8 + QKV bias + shexp): PF/M1=%.5f, RAM=%.5f, MICACHE3=%.5f, PLD 12/12 exact\n",
+                 rel_pf, rel_ram, rel_disk);
+}
+
+// =================================================================================================
+// Suite C: Mixtral GGUF Q8_0 (Interleaved RoPE, SWA W=8, 8E MoE) + GGUF SSD MoE Streaming Bit-Parity
+// =================================================================================================
+static void test_suite_c_mixtral_gguf(MetalContext& ctx, const std::string& tmp) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite C: Mixtral GGUF Q8_0 (Interleaved RoPE + SWA W=8 + GGUF SSD MoE) ===\n");
+    const std::string gpath = tmp + "/mixtral_q8.gguf";
+    const uint32_t L = 2, H = 128, FF = 128, V = 128, NH = 4, NKV = 2, HD = 32, NE = 8, TOPK = 2, SWA = 8;
+    const double theta = 1000000.0, eps = 1e-5;
+
+    GgufWriter g;
+    g.kv_str("general.architecture", "mistral");
+    g.kv_str("general.name", "mixtral-synth-q8");
+    g.kv_u32("mistral.block_count", L);
+    g.kv_u32("mistral.embedding_length", H);
+    g.kv_u32("mistral.feed_forward_length", FF);
+    g.kv_u32("mistral.attention.head_count", NH);
+    g.kv_u32("mistral.attention.head_count_kv", NKV);
+    g.kv_u32("mistral.attention.key_length", HD);
+    g.kv_u32("mistral.attention.sliding_window", SWA);
+    g.kv_u32("mistral.expert_count", NE);
+    g.kv_u32("mistral.expert_used_count", TOPK);
+    g.kv_f32("mistral.attention.layer_norm_rms_epsilon", static_cast<float>(eps));
+    g.kv_f32("mistral.rope.freq_base", static_cast<float>(theta));
+    std::vector<std::string> vocab(V);
+    for (uint32_t i = 0; i < V; ++i) vocab[i] = "t" + std::to_string(i);
+    g.kv_str_arr("tokenizer.ggml.tokens", vocab);
+    g.kv_u32("tokenizer.ggml.eos_token_id", 2u);
+
+    uint64_t s = 0x3300ull;
+    auto emb = g.add_q8_0("token_embd.weight", {H, V}, rand_vec(V * H, s++, 0.1f));
+    auto lmh = g.add_q8_0("output.weight", {H, V}, rand_vec(V * H, s++, 0.08f));
+    std::vector<float> out_nw(H, 1.0f);
+    g.add_f32("output_norm.weight", {H}, out_nw);
+
+    struct MixCpu { std::vector<float> an, fn, q, k, v, o, rt, ge, ue, de; };
+    std::vector<MixCpu> cl(L);
+    for (uint32_t l = 0; l < L; ++l) {
+        std::string bp = "blk." + std::to_string(l) + ".";
+        cl[l].an.assign(H, 1.0f); cl[l].fn.assign(H, 1.0f);
+        g.add_f32(bp + "attn_norm.weight", {H}, cl[l].an);
+        g.add_f32(bp + "ffn_norm.weight",  {H}, cl[l].fn);
+        cl[l].q  = g.add_q8_0(bp + "attn_q.weight",      {H, NH * HD}, rand_vec(NH * HD * H, s++, 0.05f));
+        cl[l].k  = g.add_q8_0(bp + "attn_k.weight",      {H, NKV * HD}, rand_vec(NKV * HD * H, s++, 0.05f));
+        cl[l].v  = g.add_q8_0(bp + "attn_v.weight",      {H, NKV * HD}, rand_vec(NKV * HD * H, s++, 0.05f));
+        cl[l].o  = g.add_q8_0(bp + "attn_output.weight", {NH * HD, H}, rand_vec(H * NH * HD, s++, 0.05f));
+        cl[l].rt = g.add_q8_0(bp + "ffn_gate_inp.weight",{H, NE}, rand_vec(NE * H, s++, 0.08f));
+        cl[l].ge = g.add_q8_0(bp + "ffn_gate_exps.weight",{H, FF, NE}, rand_vec(NE * FF * H, s++, 0.05f));
+        cl[l].ue = g.add_q8_0(bp + "ffn_up_exps.weight",  {H, FF, NE}, rand_vec(NE * FF * H, s++, 0.05f));
+        cl[l].de = g.add_q8_0(bp + "ffn_down_exps.weight",{FF, H, NE}, rand_vec(NE * H * FF, s++, 0.05f));
+    }
+    g.write(gpath);
+
+    // Independent CPU FP64 Mixtral reference with INTERLEAVED RoPE & SWA W=8 over T=16 > W!
+    const std::vector<int> toks = {4, 17, 29, 8, 53, 12, 91, 6, 42, 77, 15, 3, 66, 21, 88, 10};
+    std::vector<double> inv_f(HD / 2);
+    for (uint32_t i = 0; i < HD / 2; ++i) inv_f[i] = std::pow(theta, -2.0 * i / HD);
+    std::vector<std::vector<std::vector<double>>> kc(L), vc(L);
+    std::vector<double> cpu_logits;
+
+    for (size_t pos = 0; pos < toks.size(); ++pos) {
+        std::vector<double> x(H);
+        for (uint32_t i = 0; i < H; ++i) x[i] = emb[static_cast<size_t>(toks[pos]) * H + i];
+        for (uint32_t l = 0; l < L; ++l) {
+            std::vector<double> h;
+            cpu_rmsnorm(x, &cl[l].an, eps, h);
+            auto q = cpu_matvec(cl[l].q, NH * HD, H, h);
+            auto k = cpu_matvec(cl[l].k, NKV * HD, H, h);
+            auto v = cpu_matvec(cl[l].v, NKV * HD, H, h);
+            for (uint32_t hh = 0; hh < NH; ++hh) {
+                for (uint32_t j = 0; j < HD / 2; ++j) {
+                    double ang = static_cast<double>(pos) * inv_f[j];
+                    double a = q[hh * HD + 2 * j], b = q[hh * HD + 2 * j + 1];
+                    q[hh * HD + 2 * j]     = a * std::cos(ang) - b * std::sin(ang);
+                    q[hh * HD + 2 * j + 1] = b * std::cos(ang) + a * std::sin(ang);
+                }
+            }
+            for (uint32_t hh = 0; hh < NKV; ++hh) {
+                for (uint32_t j = 0; j < HD / 2; ++j) {
+                    double ang = static_cast<double>(pos) * inv_f[j];
+                    double a = k[hh * HD + 2 * j], b = k[hh * HD + 2 * j + 1];
+                    k[hh * HD + 2 * j]     = a * std::cos(ang) - b * std::sin(ang);
+                    k[hh * HD + 2 * j + 1] = b * std::cos(ang) + a * std::sin(ang);
+                }
+            }
+            kc[l].push_back(k); vc[l].push_back(v);
+            std::vector<double> ao(NH * HD, 0.0);
+            const double scale = 1.0 / std::sqrt(static_cast<double>(HD));
+            const size_t lo = (pos + 1 > SWA) ? (pos + 1 - SWA) : 0;
+            for (uint32_t hh = 0; hh < NH; ++hh) {
+                uint32_t kh = hh / (NH / NKV);
+                std::vector<double> scs(pos + 1, 0.0);
+                double mx = -1e30;
+                for (size_t p = lo; p <= pos; ++p) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < HD; ++d) dot += q[hh * HD + d] * kc[l][p][kh * HD + d];
+                    scs[p] = dot * scale;
+                    mx = std::max(mx, scs[p]);
+                }
+                double ls = 0.0;
+                for (size_t p = lo; p <= pos; ++p) { scs[p] = std::exp(scs[p] - mx); ls += scs[p]; }
+                for (size_t p = lo; p <= pos; ++p) {
+                    double w = scs[p] / ls;
+                    for (uint32_t d = 0; d < HD; ++d) ao[hh * HD + d] += w * vc[l][p][kh * HD + d];
+                }
+            }
+            auto op = cpu_matvec(cl[l].o, H, NH * HD, ao);
+            for (uint32_t i = 0; i < H; ++i) x[i] += op[i];
+            cpu_rmsnorm(x, &cl[l].fn, eps, h);
+            auto rl = cpu_matvec(cl[l].rt, NE, H, h);
+            double rmax = *std::max_element(rl.begin(), rl.end());
+            double rsum = 0.0;
+            std::vector<std::pair<double, uint32_t>> probs(NE);
+            for (uint32_t e = 0; e < NE; ++e) { double pe = std::exp(rl[e] - rmax); rsum += pe; probs[e] = {pe, e}; }
+            for (auto& pr : probs) pr.first /= rsum;
+            std::sort(probs.begin(), probs.end(), [](auto a, auto b){ return a.first > b.first; });
+            double wsum = 0.0;
+            for (uint32_t k_i = 0; k_i < TOPK; ++k_i) wsum += probs[k_i].first;
+            std::vector<double> moe_y(H, 0.0);
+            for (uint32_t k_i = 0; k_i < TOPK; ++k_i) {
+                uint32_t e = probs[k_i].second;
+                double w = probs[k_i].first / wsum;
+                std::vector<float> ge_e(cl[l].ge.begin() + e * FF * H, cl[l].ge.begin() + (e + 1) * FF * H);
+                std::vector<float> ue_e(cl[l].ue.begin() + e * FF * H, cl[l].ue.begin() + (e + 1) * FF * H);
+                std::vector<float> de_e(cl[l].de.begin() + e * H * FF, cl[l].de.begin() + (e + 1) * H * FF);
+                auto fg = cpu_matvec(ge_e, FF, H, h);
+                auto fu = cpu_matvec(ue_e, FF, H, h);
+                std::vector<double> fm(FF);
+                for (uint32_t i = 0; i < FF; ++i) fm[i] = (fg[i] / (1.0 + std::exp(-fg[i]))) * fu[i];
+                auto fd = cpu_matvec(de_e, H, FF, fm);
+                for (uint32_t i = 0; i < H; ++i) moe_y[i] += w * fd[i];
+            }
+            for (uint32_t i = 0; i < H; ++i) x[i] += moe_y[i];
+        }
+        if (pos + 1 == toks.size()) {
+            std::vector<double> hn;
+            cpu_rmsnorm(x, &out_nw, eps, hn);
+            cpu_logits = cpu_matvec(lmh, V, H, hn);
+        }
+    }
+    int cpu_am = static_cast<int>(std::max_element(cpu_logits.begin(), cpu_logits.end()) - cpu_logits.begin());
+
+    // 1. Resident GGUF mmap
+    ::setenv("RAWMETAL_EXPERT_CACHE_GB", "0", 1);
+    UniversalLLM m_res(ctx, gpath, 512, true, 16);
+    require(!m_res.ssd_streaming_active(), "Mixtral resident should not use SSD arena");
+    int am_res = -1;
+    const float* lg_res = m_res.forward(toks.data(), static_cast<int>(toks.size()), &am_res);
+    std::vector<float> v_res(lg_res, lg_res + V);
+    double err_cpu = rel_l_inf(v_res, cpu_logits);
+    require(am_res == cpu_am && err_cpu < 3e-3, "Mixtral GGUF GPU vs CPU err=" + std::to_string(err_cpu));
+
+    // 2. Forced GGUF SSD MoE Streaming Arena -> MUST be bit-exact vs resident mmap!
+    ::setenv("RAWMETAL_EXPERT_CACHE_GB", "0.0001", 1);
+    UniversalLLM m_ssd(ctx, gpath, 512, true, 16);
+    ::unsetenv("RAWMETAL_EXPERT_CACHE_GB");
+    require(m_ssd.ssd_streaming_active(), "Mixtral SSD mode should engage SsdMoeArena");
+    int am_ssd = -1;
+    const float* lg_ssd = m_ssd.forward(toks.data(), static_cast<int>(toks.size()), &am_ssd);
+    std::vector<float> v_ssd(lg_ssd, lg_ssd + V);
+    double err_ssd = rel_l_inf_f(v_ssd, v_res);
+    require(am_ssd == am_res && err_ssd < 1e-4, "Mixtral GGUF SSD vs Resident err=" + std::to_string(err_ssd));
+    require(m_ssd.ssd_hits() + m_ssd.ssd_misses() > 0, "Mixtral SSD arena recorded 0 accesses");
+    std::fprintf(stderr, "  [PASS] Mixtral GGUF Q8_0 (Interleaved RoPE + SWA W=8): CPU rel=%.5f, SSD-MoE vs Resident=%.6f (hits=%llu misses=%llu)\n",
+                 err_cpu, err_ssd, (unsigned long long)m_ssd.ssd_hits(), (unsigned long long)m_ssd.ssd_misses());
+}
+
+// =================================================================================================
+// Suite D: DeepSeek-V3 MLA + Sigmoid Group-Limited MoE (e_score_correction_bias, n_group=4, topk_group=2)
+// =================================================================================================
+static void test_suite_d_deepseek_v3_mla(MetalContext& ctx, const std::string& tmp) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite D: DeepSeek-V3 MLA + Sigmoid Group-Limited MoE ===\n");
+    const std::string dir = tmp + "/deepseek_v3_bf16";
+    std::filesystem::create_directories(dir);
+    const int L = 2, H = 128, FF = 256, FF_EXP = 64, V = 128;
+    const int NH = 4, QL = 64, KVL = 64, QK_NOPE = 32, QK_ROPE = 32, V_HD = 32;
+    const int K_DIM = QK_NOPE + QK_ROPE; // 64
+    const int NE = 8, TOPK = 2, NGRP = 4, TOPK_GRP = 2;
+    const double theta = 10000.0, eps = 1e-6, rscale = 2.5;
+
+    {
+        std::ofstream cf(dir + "/config.json");
+        cf << "{\n"
+           << "  \"model_type\": \"deepseek_v3\",\n"
+           << "  \"hidden_size\": " << H << ", \"intermediate_size\": " << FF << ",\n"
+           << "  \"moe_intermediate_size\": " << FF_EXP << ", \"num_hidden_layers\": " << L << ", \"vocab_size\": " << V << ",\n"
+           << "  \"num_attention_heads\": " << NH << ", \"num_key_value_heads\": " << NH << ",\n"
+           << "  \"q_lora_rank\": " << QL << ", \"kv_lora_rank\": " << KVL << ",\n"
+           << "  \"qk_nope_head_dim\": " << QK_NOPE << ", \"qk_rope_head_dim\": " << QK_ROPE << ", \"v_head_dim\": " << V_HD << ",\n"
+           << "  \"first_k_dense_replace\": 1, \"n_routed_experts\": " << NE << ", \"num_experts_per_tok\": " << TOPK << ",\n"
+           << "  \"n_group\": " << NGRP << ", \"topk_group\": " << TOPK_GRP << ", \"routed_scaling_factor\": " << rscale << ",\n"
+           << "  \"n_shared_experts\": 1, \"scoring_func\": \"sigmoid\", \"norm_topk_prob\": true,\n"
+           << "  \"rms_norm_eps\": 1e-6, \"rope_theta\": 10000.0\n"
+           << "}\n";
+    }
+
+    StWriter st;
+    uint64_t s = 0x4400ull;
+    auto emb = st.add_bf16("model.embed_tokens.weight", {V, H}, rand_vec(V * H, s++, 0.12f));
+    auto lmh = st.add_bf16("lm_head.weight", {V, H}, rand_vec(V * H, s++, 0.08f));
+    auto out_nw = st.add_bf16("model.norm.weight", {H}, std::vector<float>(H, 1.0f));
+
+    struct DsCpu {
+        std::vector<float> an, fn, qa, qa_n, qb, kva, kva_n, kvb, o;
+        std::vector<float> fg, fu, fd; // dense layer 0
+        std::vector<float> rt, rbias, shg, shu, shd;
+        std::vector<std::vector<float>> eg, eu, ed; // per-expert 2D HF layout!
+    };
+    std::vector<DsCpu> cl(L);
+    for (int l = 0; l < L; ++l) {
+        std::string lp = "model.layers." + std::to_string(l) + ".";
+        cl[l].an    = st.add_bf16(lp + "input_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        cl[l].fn    = st.add_bf16(lp + "post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        cl[l].qa    = st.add_bf16(lp + "self_attn.q_a_proj.weight", {QL, H}, rand_vec(QL * H, s++, 0.05f));
+        cl[l].qa_n  = st.add_bf16(lp + "self_attn.q_a_layernorm.weight", {QL}, std::vector<float>(QL, 1.0f));
+        cl[l].qb    = st.add_bf16(lp + "self_attn.q_b_proj.weight", {NH * K_DIM, QL}, rand_vec(NH * K_DIM * QL, s++, 0.05f));
+        cl[l].kva   = st.add_bf16(lp + "self_attn.kv_a_proj_with_mqa.weight", {KVL + QK_ROPE, H}, rand_vec((KVL + QK_ROPE) * H, s++, 0.05f));
+        cl[l].kva_n = st.add_bf16(lp + "self_attn.kv_a_layernorm.weight", {KVL}, std::vector<float>(KVL, 1.0f));
+        cl[l].kvb   = st.add_bf16(lp + "self_attn.kv_b_proj.weight", {NH * (QK_NOPE + V_HD), KVL}, rand_vec(NH * (QK_NOPE + V_HD) * KVL, s++, 0.05f));
+        cl[l].o     = st.add_bf16(lp + "self_attn.o_proj.weight", {H, NH * V_HD}, rand_vec(H * NH * V_HD, s++, 0.05f));
+        if (l == 0) {
+            cl[l].fg = st.add_bf16(lp + "mlp.gate_proj.weight", {FF, H}, rand_vec(FF * H, s++, 0.05f));
+            cl[l].fu = st.add_bf16(lp + "mlp.up_proj.weight",   {FF, H}, rand_vec(FF * H, s++, 0.05f));
+            cl[l].fd = st.add_bf16(lp + "mlp.down_proj.weight", {H, FF}, rand_vec(H * FF, s++, 0.05f));
+        } else {
+            cl[l].rt    = st.add_bf16(lp + "mlp.gate.weight", {NE, H}, rand_vec(NE * H, s++, 0.1f));
+            cl[l].rbias = st.add_bf16(lp + "mlp.gate.e_score_correction_bias", {NE}, rand_vec(NE, s++, 0.25f));
+            cl[l].shg   = st.add_bf16(lp + "mlp.shared_experts.gate_proj.weight", {FF_EXP, H}, rand_vec(FF_EXP * H, s++, 0.05f));
+            cl[l].shu   = st.add_bf16(lp + "mlp.shared_experts.up_proj.weight",   {FF_EXP, H}, rand_vec(FF_EXP * H, s++, 0.05f));
+            cl[l].shd   = st.add_bf16(lp + "mlp.shared_experts.down_proj.weight", {H, FF_EXP}, rand_vec(H * FF_EXP, s++, 0.05f));
+            cl[l].eg.resize(NE); cl[l].eu.resize(NE); cl[l].ed.resize(NE);
+            for (int e = 0; e < NE; ++e) {
+                std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+                cl[l].eg[e] = st.add_bf16(ep + "gate_proj.weight", {FF_EXP, H}, rand_vec(FF_EXP * H, s++, 0.05f));
+                cl[l].eu[e] = st.add_bf16(ep + "up_proj.weight",   {FF_EXP, H}, rand_vec(FF_EXP * H, s++, 0.05f));
+                cl[l].ed[e] = st.add_bf16(ep + "down_proj.weight", {H, FF_EXP}, rand_vec(H * FF_EXP, s++, 0.05f));
+            }
+        }
+    }
+    st.write(dir + "/model.safetensors");
+
+    // Independent CPU FP64 DeepSeek-V3 MLA + Sigmoid Group-Limited MoE reference
+    const std::vector<int> toks = {2, 9, 15, 31, 44, 7, 19, 88, 5, 23, 61, 12, 37, 94, 18, 4, 52, 71};
+    std::vector<double> inv_f(QK_ROPE / 2);
+    for (int i = 0; i < QK_ROPE / 2; ++i) inv_f[i] = std::pow(theta, -2.0 * i / QK_ROPE);
+    std::vector<std::vector<std::vector<double>>> kc(L), vc(L);
+    std::vector<double> cpu_logits;
+
+    for (size_t pos = 0; pos < toks.size(); ++pos) {
+        std::vector<double> x(H);
+        for (int i = 0; i < H; ++i) x[i] = emb[static_cast<size_t>(toks[pos]) * H + i];
+        for (int l = 0; l < L; ++l) {
+            std::vector<double> h;
+            cpu_rmsnorm(x, &cl[l].an, eps, h);
+            auto qa = cpu_matvec(cl[l].qa, QL, H, h);
+            std::vector<double> qa_n; cpu_rmsnorm(qa, &cl[l].qa_n, eps, qa_n);
+            auto q = cpu_matvec(cl[l].qb, NH * K_DIM, QL, qa_n);
+            auto kva = cpu_matvec(cl[l].kva, KVL + QK_ROPE, H, h);
+            std::vector<double> ckv(kva.begin(), kva.begin() + KVL);
+            std::vector<double> kpe(kva.begin() + KVL, kva.end());
+            std::vector<double> ckv_n; cpu_rmsnorm(ckv, &cl[l].kva_n, eps, ckv_n);
+            auto kvb = cpu_matvec(cl[l].kvb, NH * (QK_NOPE + V_HD), KVL, ckv_n);
+
+            // Interleaved decoupled RoPE on q[..., QK_NOPE..K_DIM) and shared kpe[0..QK_ROPE)
+            for (int j = 0; j < QK_ROPE / 2; ++j) {
+                double ang = static_cast<double>(pos) * inv_f[j];
+                double c = std::cos(ang), sn = std::sin(ang);
+                double a = kpe[2 * j], b = kpe[2 * j + 1];
+                kpe[2 * j] = a * c - b * sn; kpe[2 * j + 1] = b * c + a * sn;
+                for (int hh = 0; hh < NH; ++hh) {
+                    int base = hh * K_DIM + QK_NOPE;
+                    double qa0 = q[base + 2 * j], qb0 = q[base + 2 * j + 1];
+                    q[base + 2 * j]     = qa0 * c - qb0 * sn;
+                    q[base + 2 * j + 1] = qb0 * c + qa0 * sn;
+                }
+            }
+            std::vector<double> k_full(NH * K_DIM), v_full(NH * V_HD);
+            for (int hh = 0; hh < NH; ++hh) {
+                for (int d = 0; d < QK_NOPE; ++d) k_full[hh * K_DIM + d] = kvb[hh * (QK_NOPE + V_HD) + d];
+                for (int d = 0; d < QK_ROPE; ++d) k_full[hh * K_DIM + QK_NOPE + d] = kpe[d];
+                for (int d = 0; d < V_HD; ++d)    v_full[hh * V_HD + d] = kvb[hh * (QK_NOPE + V_HD) + QK_NOPE + d];
+            }
+            kc[l].push_back(k_full); vc[l].push_back(v_full);
+            std::vector<double> ao(NH * V_HD, 0.0);
+            const double scale = 1.0 / std::sqrt(static_cast<double>(K_DIM));
+            for (int hh = 0; hh < NH; ++hh) {
+                std::vector<double> scs(pos + 1);
+                double mx = -1e30;
+                for (size_t p = 0; p <= pos; ++p) {
+                    double dot = 0.0;
+                    for (int d = 0; d < K_DIM; ++d) dot += q[hh * K_DIM + d] * kc[l][p][hh * K_DIM + d];
+                    scs[p] = dot * scale;
+                    mx = std::max(mx, scs[p]);
+                }
+                double ls = 0.0;
+                for (size_t p = 0; p <= pos; ++p) { scs[p] = std::exp(scs[p] - mx); ls += scs[p]; }
+                for (size_t p = 0; p <= pos; ++p) {
+                    double w = scs[p] / ls;
+                    for (int d = 0; d < V_HD; ++d) ao[hh * V_HD + d] += w * vc[l][p][hh * V_HD + d];
+                }
+            }
+            auto op = cpu_matvec(cl[l].o, H, NH * V_HD, ao);
+            for (int i = 0; i < H; ++i) x[i] += op[i];
+            cpu_rmsnorm(x, &cl[l].fn, eps, h);
+            if (l == 0) {
+                auto fg = cpu_matvec(cl[l].fg, FF, H, h);
+                auto fu = cpu_matvec(cl[l].fu, FF, H, h);
+                std::vector<double> fm(FF);
+                for (int i = 0; i < FF; ++i) fm[i] = (fg[i] / (1.0 + std::exp(-fg[i]))) * fu[i];
+                auto fd = cpu_matvec(cl[l].fd, H, FF, fm);
+                for (int i = 0; i < H; ++i) x[i] += fd[i];
+            } else {
+                // DeepSeek-V3 sigmoid + e_score_correction_bias + group top-k + shared_experts
+                auto rl = cpu_matvec(cl[l].rt, NE, H, h);
+                std::vector<double> sig(NE), sel(NE);
+                for (int e = 0; e < NE; ++e) {
+                    sig[e] = 1.0 / (1.0 + std::exp(-rl[e]));
+                    sel[e] = sig[e] + static_cast<double>(cl[l].rbias[e]);
+                }
+                const int gsz = NE / NGRP; // 2
+                std::vector<std::pair<double, int>> gs(NGRP);
+                for (int g = 0; g < NGRP; ++g) {
+                    std::vector<double> gv;
+                    for (int j = 0; j < gsz; ++j) gv.push_back(sel[g * gsz + j]);
+                    std::sort(gv.begin(), gv.end(), std::greater<double>());
+                    double top2 = gv[0] + (gv.size() > 1 ? gv[1] : 0.0);
+                    gs[g] = {top2, g};
+                }
+                std::sort(gs.begin(), gs.end(), [](auto a, auto b){ return a.first > b.first; });
+                std::vector<bool> gkeep(NGRP, false);
+                for (int k = 0; k < TOPK_GRP; ++k) gkeep[gs[k].second] = true;
+                std::vector<std::pair<double, int>> cands;
+                for (int e = 0; e < NE; ++e) cands.push_back({gkeep[e / gsz] ? sel[e] : -1e30, e});
+                std::sort(cands.begin(), cands.end(), [](auto a, auto b){ return a.first > b.first; });
+                double wsum = 0.0;
+                for (int k = 0; k < TOPK; ++k) wsum += sig[cands[k].second];
+                std::vector<double> my(H, 0.0);
+                for (int k = 0; k < TOPK; ++k) {
+                    int e = cands[k].second;
+                    double w = (sig[e] / std::max(wsum, 1e-20)) * rscale;
+                    auto fg = cpu_matvec(cl[l].eg[e], FF_EXP, H, h);
+                    auto fu = cpu_matvec(cl[l].eu[e], FF_EXP, H, h);
+                    std::vector<double> fm(FF_EXP);
+                    for (int i = 0; i < FF_EXP; ++i) fm[i] = (fg[i] / (1.0 + std::exp(-fg[i]))) * fu[i];
+                    auto fd = cpu_matvec(cl[l].ed[e], H, FF_EXP, fm);
+                    for (int i = 0; i < H; ++i) my[i] += w * fd[i];
+                }
+                auto sg = cpu_matvec(cl[l].shg, FF_EXP, H, h);
+                auto su = cpu_matvec(cl[l].shu, FF_EXP, H, h);
+                std::vector<double> sm(FF_EXP);
+                for (int i = 0; i < FF_EXP; ++i) sm[i] = (sg[i] / (1.0 + std::exp(-sg[i]))) * su[i];
+                auto sd = cpu_matvec(cl[l].shd, H, FF_EXP, sm);
+                for (int i = 0; i < H; ++i) x[i] += my[i] + sd[i];
+            }
+        }
+        if (pos + 1 == toks.size()) {
+            std::vector<double> hn;
+            cpu_rmsnorm(x, &out_nw, eps, hn);
+            cpu_logits = cpu_matvec(lmh, V, H, hn);
+        }
+    }
+    int cpu_am = static_cast<int>(std::max_element(cpu_logits.begin(), cpu_logits.end()) - cpu_logits.begin());
+
+    UniversalLLM m(ctx, dir, 512, true, 16);
+    int am_pf = -1;
+    const float* lg_pf = m.forward(toks.data(), static_cast<int>(toks.size()), &am_pf);
+    std::vector<float> v_pf(lg_pf, lg_pf + V);
+    m.reset();
+    int am_m1 = -1;
+    const float* lg_m1 = nullptr;
+    for (int t : toks) lg_m1 = m.forward(&t, 1, &am_m1);
+    std::vector<float> v_m1(lg_m1, lg_m1 + V);
+
+    double err_cpu = rel_l_inf(v_m1, cpu_logits);
+    double err_pf  = rel_l_inf_f(v_pf, v_m1);
+    require(am_m1 == cpu_am && am_pf == cpu_am && err_cpu < 3e-3 && err_pf < 2e-3,
+            "DeepSeek-V3 MLA GPU vs CPU err=" + std::to_string(err_cpu) + " pf=" + std::to_string(err_pf));
+    std::fprintf(stderr, "  [PASS] DeepSeek-V3 (MLA decoupled RoPE + Sigmoid Group-Limited MoE + 2D HF pack): CPU rel=%.5f, PF/M1=%.5f (am=%d)\n",
+                 err_cpu, err_pf, am_m1);
+}
+
+// =================================================================================================
+// Suite E: GLM-4-MoE (Partial RoPE 0.5 + Post-Norms + Sigmoid MoE) + MLX SSD MoE Streaming Bit-Parity
+// =================================================================================================
+static void test_suite_e_glm4_moe_ssd(MetalContext& ctx, const std::string& tmp) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite E: GLM-4-MoE (Partial RoPE 0.5 + Post-Norms + MLX SSD MoE) ===\n");
+    const std::string dir = tmp + "/glm4_moe_mlx4";
+    std::filesystem::create_directories(dir);
+    const int L = 2, H = 128, FF_EXP = 128, V = 128, NH = 4, NKV = 2, HD = 64, NE = 8, TOPK = 2;
+
+    {
+        std::ofstream cf(dir + "/config.json");
+        cf << "{\n"
+           << "  \"model_type\": \"glm4_moe\",\n"
+           << "  \"hidden_size\": " << H << ", \"moe_intermediate_size\": " << FF_EXP << ",\n"
+           << "  \"num_hidden_layers\": " << L << ", \"vocab_size\": " << V << ",\n"
+           << "  \"num_attention_heads\": " << NH << ", \"num_key_value_heads\": " << NKV << ", \"head_dim\": " << HD << ",\n"
+           << "  \"partial_rotary_factor\": 0.5, \"rope_theta\": 1000000.0, \"rms_norm_eps\": 1e-5,\n"
+           << "  \"n_routed_experts\": " << NE << ", \"num_experts_per_tok\": " << TOPK << ",\n"
+           << "  \"scoring_func\": \"sigmoid\", \"norm_topk_prob\": true,\n"
+           << "  \"quantization\": {\"bits\": 4, \"group_size\": 64, \"mode\": \"affine\"}\n"
+           << "}\n";
+    }
+
+    StWriter st;
+    uint64_t s = 0x5500ull;
+    st.add_mlx_2d("model.embed_tokens", V, H, 4u, 64u, false, s++, 0.1f);
+    st.add_mlx_2d("lm_head", V, H, 4u, 64u, false, s++, 0.08f);
+    st.add_bf16("model.norm.weight", {H}, std::vector<float>(H, 1.0f));
+    for (int l = 0; l < L; ++l) {
+        std::string lp = "model.layers." + std::to_string(l) + ".";
+        st.add_bf16(lp + "input_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        st.add_bf16(lp + "post_self_attn_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        st.add_bf16(lp + "post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        st.add_bf16(lp + "post_mlp_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        st.add_mlx_2d(lp + "self_attn.q_proj", NH * HD, H, 4u, 64u, false, s++, 0.05f);
+        st.add_mlx_2d(lp + "self_attn.k_proj", NKV * HD, H, 4u, 64u, false, s++, 0.05f);
+        st.add_mlx_2d(lp + "self_attn.v_proj", NKV * HD, H, 4u, 64u, false, s++, 0.05f);
+        st.add_mlx_2d(lp + "self_attn.o_proj", H, NH * HD, 4u, 64u, false, s++, 0.05f);
+        st.add_bf16(lp + "mlp.gate.weight", {NE, H}, rand_vec(NE * H, s++, 0.08f));
+        st.add_bf16(lp + "mlp.gate.e_score_correction_bias", {NE}, rand_vec(NE, s++, 0.1f));
+        st.add_mlx_3d(lp + "mlp.switch_mlp.gate_proj", NE, FF_EXP, H, 4u, 64u, false, s++, 0.05f);
+        st.add_mlx_3d(lp + "mlp.switch_mlp.up_proj",   NE, FF_EXP, H, 4u, 64u, false, s++, 0.05f);
+        st.add_mlx_3d(lp + "mlp.switch_mlp.down_proj", NE, H, FF_EXP, 4u, 64u, false, s++, 0.05f);
+    }
+    st.write(dir + "/model.safetensors");
+
+    const std::vector<int> toks = {1, 8, 19, 34, 55, 7, 12, 90, 22, 41, 63, 14, 28, 76, 5, 39};
+
+    ::setenv("RAWMETAL_EXPERT_CACHE_GB", "0", 1);
+    UniversalLLM m_res(ctx, dir, 512, true, 16);
+    require(!m_res.ssd_streaming_active(), "GLM4 resident should not stream");
+    int am_res = -1;
+    const float* lg_res = m_res.forward(toks.data(), static_cast<int>(toks.size()), &am_res);
+    std::vector<float> v_res(lg_res, lg_res + V);
+
+    m_res.reset();
+    int am_m1 = -1;
+    const float* lg_m1 = nullptr;
+    for (int t : toks) lg_m1 = m_res.forward(&t, 1, &am_m1);
+    double rel_pf = rel_l_inf_f(v_res, std::vector<float>(lg_m1, lg_m1 + V));
+    require(am_res == am_m1 && rel_pf < 3e-3, "GLM4-MoE PF vs M1 rel=" + std::to_string(rel_pf));
+
+    // Forced MLX SSD MoE Streaming Arena -> MUST match resident mmap!
+    ::setenv("RAWMETAL_EXPERT_CACHE_GB", "0.0001", 1);
+    UniversalLLM m_ssd(ctx, dir, 512, true, 16);
+    ::unsetenv("RAWMETAL_EXPERT_CACHE_GB");
+    require(m_ssd.ssd_streaming_active(), "GLM4-MoE SSD mode should engage SsdMoeArena");
+    int am_ssd = -1;
+    const float* lg_ssd = m_ssd.forward(toks.data(), static_cast<int>(toks.size()), &am_ssd);
+    std::vector<float> v_ssd(lg_ssd, lg_ssd + V);
+    double err_ssd = rel_l_inf_f(v_ssd, v_res);
+    require(am_ssd == am_res && err_ssd < 1e-4, "GLM4-MoE MLX SSD vs Resident err=" + std::to_string(err_ssd));
+    std::fprintf(stderr, "  [PASS] GLM-4-MoE (Partial RoPE 0.5 + Post-Norms + Sigmoid): PF/M1=%.5f, MLX SSD-MoE vs Resident=%.6f (hits=%llu misses=%llu)\n",
+                 rel_pf, err_ssd, (unsigned long long)m_ssd.ssd_hits(), (unsigned long long)m_ssd.ssd_misses());
+}
+
+} // namespace
+
+int main() {
+    const std::string tmp = "/tmp/rawmetal_test_ullm_" + std::to_string(static_cast<long long>(::getpid()));
+    struct Cleanup {
+        std::string p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+    } cleanup{tmp};
+
+    try {
+        @autoreleasepool {
+            MetalContext ctx;
+            test_suite_a_llama4(ctx, tmp);
+            test_suite_b_qwen3_moe(ctx, tmp);
+            test_suite_c_mixtral_gguf(ctx, tmp);
+            test_suite_d_deepseek_v3_mla(ctx, tmp);
+            test_suite_e_glm4_moe_ssd(ctx, tmp);
+        }
+        std::fprintf(stderr, "[test_universal_llm] ALL 5 SUITES PASSED!\n");
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[test_universal_llm] FAILED: %s\n", ex.what());
+        return 1;
+    }
+}

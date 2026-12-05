@@ -26,12 +26,15 @@ add_library(rawmetal_core STATIC
     src/safetensors.mm
     src/metal_ctx.mm
     src/linear_ops.mm
+    src/ssd_moe_arena.mm
+    src/model_blocks.mm
     src/ane_mlp.mm
     src/ane_share.mm
     src/ane_builder.mm
     src/dflash.mm
     src/moe_pager.mm
     src/vision.mm
+    src/gemma4_vision.mm
     src/tokenizer.mm
     src/sampler.cpp
     src/qwen38.mm
@@ -39,6 +42,7 @@ add_library(rawmetal_core STATIC
     src/gemma4.mm
     src/inkling2.mm
     src/qwen35_universal.mm
+    src/universal_llm.mm
     src/server.cpp
 )
 
@@ -198,11 +202,13 @@ if(RAWMETAL_HAS_METAL_RC EQUAL 0 AND RAWMETAL_HAS_METALLIB_RC EQUAL 0)
     rawmetal_add_metallib("moe"          "moe.metal"          "metal3.0" "m30")
     rawmetal_add_metallib("flashnext"    "flashnext.metal"    "metal3.2" "m32")
     rawmetal_add_metallib("gemma4"       "gemma4.metal"       "metal3.2" "m32")
+    rawmetal_add_metallib("blocks"       "blocks.metal"       "metal3.0" "m30")
     rawmetal_add_metallib("fnx_df2"      "flashnext_dflash2.metal" "metal3.0" "m30")
     rawmetal_add_metallib("dflash"       "dflash.metal"       "metal3.0" "m30")
     rawmetal_add_metallib("inkling2"     "inkling2.metal"     "metal3.0" "m30")
     rawmetal_add_metallib("vision"       "vision.metal"       "metal3.0" "m30")
     rawmetal_add_metallib("vision"       "vision.metal"       "metal3.1" "m31")
+    rawmetal_add_metallib("gemma4_vision" "gemma4_vision.metal" "metal3.0" "m30")
 
     add_custom_target(rawmetal_shaders ALL DEPENDS ${RAWMETAL_METALLIBS})
     add_dependencies(rawmetal rawmetal_shaders)
@@ -327,6 +333,46 @@ if(BUILD_TESTING)
         add_test(
             NAME universal_formats
             COMMAND $<TARGET_FILE:test_universal_formats>
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_universal_llm.mm")
+        add_executable(test_universal_llm tests/test_universal_llm.mm)
+        target_link_libraries(test_universal_llm PRIVATE rawmetal_core)
+        target_compile_options(test_universal_llm PRIVATE
+            $<$<CONFIG:Release>:-O2>
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -Wno-unused-function
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+        )
+        if(TARGET rawmetal_shaders)
+            add_dependencies(test_universal_llm rawmetal_shaders)
+        endif()
+        add_test(
+            NAME universal_llm
+            COMMAND $<TARGET_FILE:test_universal_llm>
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_gemma4_vision.mm")
+        add_executable(test_gemma4_vision tests/test_gemma4_vision.mm)
+        target_link_libraries(test_gemma4_vision PRIVATE rawmetal_core)
+        target_compile_options(test_gemma4_vision PRIVATE
+            $<$<CONFIG:Release>:-O2>
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -Wno-unused-function
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+        )
+        if(TARGET rawmetal_shaders)
+            add_dependencies(test_gemma4_vision rawmetal_shaders)
+        endif()
+        add_test(
+            NAME gemma4_vision
+            COMMAND $<TARGET_FILE:test_gemma4_vision>
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         )
     endif()

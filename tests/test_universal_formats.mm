@@ -793,10 +793,11 @@ static void test_suite3_flashnext_mlx(MetalContext& ctx, const std::string& tmp_
     int am_m1 = -1;
     const float* lg_m1 = nullptr;
     for (int tok : prompt) lg_m1 = m.forward(&tok, 1, &am_m1);
+    std::vector<float> v_m1(lg_m1, lg_m1 + m.info().vocab_size);
     float max_diff = 0.0f, max_mag = 1e-6f;
     for (int i = 0; i < m.info().vocab_size; ++i) {
-        max_diff = std::max(max_diff, std::fabs(v_pf[i] - lg_m1[i]));
-        max_mag  = std::max(max_mag,  std::fabs(lg_m1[i]));
+        max_diff = std::max(max_diff, std::fabs(v_pf[i] - v_m1[i]));
+        max_mag  = std::max(max_mag,  std::fabs(v_m1[i]));
     }
     require(am_pf == am_m1 && (max_diff / max_mag) < 1e-2f,
             "FlashNext-MLX PF vs M1 rel=" + std::to_string(max_diff / max_mag) +
@@ -832,6 +833,48 @@ static void test_suite3_flashnext_mlx(MetalContext& ctx, const std::string& tmp_
         }
     }
     require(seq_pld == seq_m1, "FlashNext-MLX PLD greedy != M=1 greedy");
+    // Also test FlashNext-MLX MICACHE3 disk save/load round-trip AND MLX SsdMoeArena streaming bit-exact parity!
+    {
+        const std::vector<int> pfx(prompt.begin(), prompt.begin() + 24);
+        const std::vector<int> tail(prompt.begin() + 24, prompt.end());
+        const std::string cpath = tmp_root + "/fnx_mlx.micache";
+        m.reset();
+        (void)m.forward(pfx.data(), static_cast<int>(pfx.size()));
+        require(m.save_state_to_file(cpath, pfx), "FlashNext-MLX save_state_to_file failed");
+
+        m.reset();
+        std::vector<int> loaded;
+        require(m.load_state_from_file(cpath, loaded) && loaded == pfx, "FlashNext-MLX load_state_from_file failed");
+        int am_disk = -1;
+        const float* lg_disk = m.forward(tail.data(), static_cast<int>(tail.size()), &am_disk);
+        float d_disk = 0.0f;
+        for (int i = 0; i < m.info().vocab_size; ++i) d_disk = std::max(d_disk, std::fabs(lg_disk[i] - v_pf[i]));
+        require(am_disk == am_pf && (d_disk / max_mag) < 5e-3f,
+                "FlashNext-MLX MICACHE3 diff=" + std::to_string(d_disk / max_mag));
+
+        // Forced MLX SsdMoeArena streaming (expert_cache_gb = 0.0001) -> MUST match resident mmap!
+        FlashNextModel m_ssd(ctx, dir, 1024, /*dflash=*/"", /*expert_cache_gb=*/0.0001, /*enable_pld=*/false, /*mtp=*/"off", 0, "off");
+        require(m_ssd.mlx_ssd_active(), "FlashNext-MLX SSD streaming did not engage");
+        int am_ssd_pf = -1;
+        const float* lg_ssd_pf = m_ssd.forward(prompt.data(), static_cast<int>(prompt.size()), &am_ssd_pf);
+        float d_ssd_pf = 0.0f;
+        for (int i = 0; i < m.info().vocab_size; ++i) d_ssd_pf = std::max(d_ssd_pf, std::fabs(lg_ssd_pf[i] - v_pf[i]));
+        require(am_ssd_pf == am_pf && (d_ssd_pf / max_mag) < 1e-4f,
+                "FlashNext-MLX SSD PF vs resident rel=" + std::to_string(d_ssd_pf / max_mag));
+
+        m_ssd.reset();
+        int am_ssd_m1 = -1;
+        const float* lg_ssd_m1 = nullptr;
+        for (int tok : prompt) lg_ssd_m1 = m_ssd.forward(&tok, 1, &am_ssd_m1);
+        float d_ssd_m1 = 0.0f;
+        for (int i = 0; i < m.info().vocab_size; ++i) d_ssd_m1 = std::max(d_ssd_m1, std::fabs(lg_ssd_m1[i] - v_m1[i]));
+        require(am_ssd_m1 == am_m1 && (d_ssd_m1 / max_mag) < 1e-4f,
+                "FlashNext-MLX SSD M1 vs resident rel=" + std::to_string(d_ssd_m1 / max_mag));
+        require(m_ssd.stream_hits() + m_ssd.stream_misses() > 0, "FlashNext-MLX SSD arena recorded 0 accesses");
+        std::fprintf(stderr, "  [PASS] FlashNext-MLX MICACHE3 (rel=%.5f) + MLX SsdMoeArena PF/M1 bit-exact (rel=%.6f, hits=%llu misses=%llu)\n",
+                     d_disk / max_mag, std::max(d_ssd_pf, d_ssd_m1) / max_mag,
+                     (unsigned long long)m_ssd.stream_hits(), (unsigned long long)m_ssd.stream_misses());
+    }
     std::fprintf(stderr, "  [PASS] FlashNext qwen4_moe (mixed 4/5/8-bit + PLE): PF(T=32)/M=4/M=1 rel=%.4f (am=%d), PLD 12/12 exact\n",
                  max_diff / max_mag, am_pf);
 }
@@ -1370,6 +1413,161 @@ static void test_suite5_cross_engine_parity(MetalContext& ctx, const std::string
     }
 }
 
+static void test_suite6_q35_disk_ssd_mtp(MetalContext& ctx, const std::string& tmp_root) {
+    std::fprintf(stderr, "[test_universal] === Suite 6: UniversalQwen35 MICACHE3 + SsdMoeArena + Bundled MTP ===\n");
+    const std::vector<int> prompt = {5, 11, 22, 33, 44, 7, 19, 28, 37, 46, 8, 17, 26, 35, 48, 9,
+                                     13, 21, 30, 39, 50, 6, 15, 24};
+    const std::vector<int> pfx(prompt.begin(), prompt.begin() + 16);
+    const std::vector<int> tail(prompt.begin() + 16, prompt.end());
+
+    // 6a. UniversalQwen35 MoE mixed 4/5/8-bit: MICACHE3 disk save/load + SsdMoeArena bit-exact parity!
+    {
+        const std::string dir = tmp_root + "/q35_s6_moe";
+        write_synth_q35(dir, 3);
+        ::setenv("RAWMETAL_EXPERT_CACHE_GB", "0", 1);
+        UniversalQwen35Model m_res(ctx, dir, 1024, false, 16);
+        require(!m_res.ssd_streaming_active(), "Q35 resident should not stream");
+        int am_res = -1;
+        const float* lg_res = m_res.forward(prompt.data(), static_cast<int>(prompt.size()), &am_res);
+        std::vector<float> v_res(lg_res, lg_res + m_res.info().vocab_size);
+        float max_mag = 1e-6f;
+        for (float x : v_res) max_mag = std::max(max_mag, std::fabs(x));
+
+        // MICACHE3 disk save/load round-trip
+        const std::string cpath = tmp_root + "/q35u_moe.micache";
+        m_res.reset();
+        (void)m_res.forward(pfx.data(), static_cast<int>(pfx.size()));
+        require(m_res.save_state_to_file(cpath, pfx), "UniversalQwen35 save_state_to_file failed");
+        m_res.reset();
+        std::vector<int> loaded;
+        require(m_res.load_state_from_file(cpath, loaded) && loaded == pfx, "UniversalQwen35 load_state_from_file failed");
+        int am_disk = -1;
+        const float* lg_disk = m_res.forward(tail.data(), static_cast<int>(tail.size()), &am_disk);
+        float d_disk = 0.0f;
+        for (size_t i = 0; i < v_res.size(); ++i) d_disk = std::max(d_disk, std::fabs(lg_disk[i] - v_res[i]));
+        require(am_disk == am_res && (d_disk / max_mag) < 5e-3f,
+                "UniversalQwen35 MICACHE3 rel=" + std::to_string(d_disk / max_mag));
+
+        // Forced SsdMoeArena streaming -> MUST be bit-exact vs resident mmap!
+        ::setenv("RAWMETAL_EXPERT_CACHE_GB", "0.0001", 1);
+        UniversalQwen35Model m_ssd(ctx, dir, 1024, false, 16);
+        ::unsetenv("RAWMETAL_EXPERT_CACHE_GB");
+        require(m_ssd.ssd_streaming_active(), "UniversalQwen35 SSD arena did not engage");
+        int am_ssd = -1;
+        const float* lg_ssd = m_ssd.forward(prompt.data(), static_cast<int>(prompt.size()), &am_ssd);
+        float d_ssd = 0.0f;
+        for (size_t i = 0; i < v_res.size(); ++i) d_ssd = std::max(d_ssd, std::fabs(lg_ssd[i] - v_res[i]));
+        require(am_ssd == am_res && (d_ssd / max_mag) < 1e-4f,
+                "UniversalQwen35 SSD vs resident rel=" + std::to_string(d_ssd / max_mag));
+        std::fprintf(stderr, "  [PASS] UniversalQwen35-MoE MICACHE3 (rel=%.5f) + SsdMoeArena (rel=%.6f, hits=%llu misses=%llu)\n",
+                     d_disk / max_mag, d_ssd / max_mag,
+                     (unsigned long long)m_ssd.ssd_hits(), (unsigned long long)m_ssd.ssd_misses());
+    }
+
+    // 6b. UniversalQwen35 Dense BF16 + Bundled Native MTP (mtp.fc + mtp.layers.0.*) -> 100% lossless greedy parity!
+    {
+        const std::string dir = tmp_root + "/q35_s6_mtp";
+        std::filesystem::create_directories(dir);
+        const int L = 4, H = 256, FF = 256, V = 512, NH = 4, NKV = 2, HD = 256, HK = 2, HV = 4, SD = 128;
+        const int CONV = (2 * HK + HV) * SD, ZV = HV * SD;
+        {
+            std::ofstream cf(dir + "/config.json");
+            cf << "{\n  \"model_type\": \"qwen3_5\",\n  \"text_config\": {\n"
+               << "    \"hidden_size\": " << H << ", \"intermediate_size\": " << FF << ", \"num_hidden_layers\": " << L << ",\n"
+               << "    \"full_attention_interval\": 4, \"num_attention_heads\": " << NH << ", \"num_key_value_heads\": " << NKV << ",\n"
+               << "    \"head_dim\": " << HD << ", \"partial_rotary_factor\": 0.25, \"rope_theta\": 10000000.0,\n"
+               << "    \"rms_norm_eps\": 1e-6, \"linear_num_key_heads\": " << HK << ", \"linear_num_value_heads\": " << HV << ",\n"
+               << "    \"linear_key_head_dim\": " << SD << ", \"vocab_size\": " << V << ", \"mtp_num_hidden_layers\": 1\n"
+               << "  }\n}\n";
+        }
+        StWriter w;
+        uint64_t s = 0x7777ull;
+        const std::string p = "language_model.model.";
+        w.add_bf16(p + "embed_tokens.weight", {V, H}, rand_vec(V * H, s++, 0.05f));
+        w.add_bf16("language_model.lm_head.weight", {V, H}, rand_vec(V * H, s++, 0.05f));
+        w.add_bf16(p + "norm.weight", {H}, std::vector<float>(H, 1.0f));
+        for (int l = 0; l < L; ++l) {
+            const std::string lp = p + "layers." + std::to_string(l) + ".";
+            w.add_bf16(lp + "input_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+            w.add_bf16(lp + "post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+            if (l < 3) {
+                w.add_bf16(lp + "linear_attn.in_proj_qkv.weight", {CONV, H}, rand_vec(CONV * H, s++, 0.04f));
+                w.add_bf16(lp + "linear_attn.in_proj_z.weight",   {ZV, H},   rand_vec(ZV * H, s++, 0.04f));
+                w.add_bf16(lp + "linear_attn.in_proj_a.weight",   {HV, H},   rand_vec(HV * H, s++, 0.04f));
+                w.add_bf16(lp + "linear_attn.in_proj_b.weight",   {HV, H},   rand_vec(HV * H, s++, 0.04f));
+                w.add_bf16(lp + "linear_attn.out_proj.weight",    {H, ZV},   rand_vec(H * ZV, s++, 0.04f));
+                w.add_bf16(lp + "linear_attn.conv1d.weight",      {CONV, 4, 1}, rand_vec(CONV * 4u, s++, 0.1f));
+                w.add_bf16(lp + "linear_attn.dt_bias",            {HV}, rand_vec(HV, s++, 0.2f));
+                w.add_f32 (lp + "linear_attn.A_log",              {HV}, rand_vec(HV, s++, 0.2f));
+                w.add_bf16(lp + "linear_attn.norm.weight",        {SD}, std::vector<float>(SD, 1.0f));
+            } else {
+                w.add_bf16(lp + "self_attn.q_proj.weight", {NH * 2 * HD, H}, rand_vec(NH * 2 * HD * H, s++, 0.04f));
+                w.add_bf16(lp + "self_attn.k_proj.weight", {NKV * HD, H},    rand_vec(NKV * HD * H, s++, 0.04f));
+                w.add_bf16(lp + "self_attn.v_proj.weight", {NKV * HD, H},    rand_vec(NKV * HD * H, s++, 0.04f));
+                w.add_bf16(lp + "self_attn.o_proj.weight", {H, NH * HD},     rand_vec(H * NH * HD, s++, 0.04f));
+                w.add_bf16(lp + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+                w.add_bf16(lp + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+            }
+            w.add_bf16(lp + "mlp.gate_proj.weight", {FF, H}, rand_vec(FF * H, s++, 0.04f));
+            w.add_bf16(lp + "mlp.up_proj.weight",   {FF, H}, rand_vec(FF * H, s++, 0.04f));
+            w.add_bf16(lp + "mlp.down_proj.weight", {H, FF}, rand_vec(H * FF, s++, 0.04f));
+        }
+        // Bundled MTP drafter weights
+        w.add_bf16("mtp.fc.weight", {H, 2 * H}, rand_vec(H * 2 * H, s++, 0.04f));
+        w.add_bf16("mtp.pre_fc_norm_embedding.weight", {H}, std::vector<float>(H, 1.0f));
+        w.add_bf16("mtp.pre_fc_norm_hidden.weight",    {H}, std::vector<float>(H, 1.0f));
+        w.add_bf16("mtp.norm.weight",                  {H}, std::vector<float>(H, 1.0f));
+        const std::string mp = "mtp.layers.0.";
+        w.add_bf16(mp + "input_layernorm.weight",          {H}, std::vector<float>(H, 1.0f));
+        w.add_bf16(mp + "post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+        w.add_bf16(mp + "self_attn.q_proj.weight", {NH * 2 * HD, H}, rand_vec(NH * 2 * HD * H, s++, 0.04f));
+        w.add_bf16(mp + "self_attn.k_proj.weight", {NKV * HD, H},    rand_vec(NKV * HD * H, s++, 0.04f));
+        w.add_bf16(mp + "self_attn.v_proj.weight", {NKV * HD, H},    rand_vec(NKV * HD * H, s++, 0.04f));
+        w.add_bf16(mp + "self_attn.o_proj.weight", {H, NH * HD},     rand_vec(H * NH * HD, s++, 0.04f));
+        w.add_bf16(mp + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+        w.add_bf16(mp + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+        w.add_bf16(mp + "mlp.gate_proj.weight",    {FF, H}, rand_vec(FF * H, s++, 0.04f));
+        w.add_bf16(mp + "mlp.up_proj.weight",      {FF, H}, rand_vec(FF * H, s++, 0.04f));
+        w.add_bf16(mp + "mlp.down_proj.weight",    {H, FF}, rand_vec(H * FF, s++, 0.04f));
+        w.write(dir + "/model.safetensors");
+
+        UniversalQwen35Model m_mtp(ctx, dir, 1024, /*enable_pld=*/false, 16, /*mtp_dir=*/"auto", /*mtp_depth=*/3);
+        require(m_mtp.has_native_mtp() && m_mtp.mtp_depth() == 3, "UniversalQwen35 bundled MTP not loaded");
+        int am0 = -1;
+        (void)m_mtp.forward(prompt.data(), static_cast<int>(prompt.size()), &am0);
+        std::vector<int> seq_m1;
+        int cur = am0;
+        for (int i = 0; i < 10; ++i) { cur = m_mtp.forward_greedy(cur); seq_m1.push_back(cur); }
+
+        m_mtp.reset();
+        int am1 = -1;
+        (void)m_mtp.forward(prompt.data(), static_cast<int>(prompt.size()), &am1);
+        require(am1 == am0, "MTP prefill argmax mismatch");
+        std::vector<int> seq_mtp;
+        cur = am1;
+        StepStats mst{};
+        while (seq_mtp.size() < seq_m1.size()) {
+            std::vector<int> out;
+            m_mtp.forward_mtp_greedy(cur, out, &mst);
+            for (int t : out) {
+                if (seq_mtp.size() < seq_m1.size()) seq_mtp.push_back(t);
+                cur = t;
+            }
+        }
+        if (seq_mtp != seq_m1 || mst.mtp_drafted <= 0) {
+            std::string msg = "UniversalQwen35 bundled MTP mismatch (drafted=" + std::to_string(mst.mtp_drafted) +
+                              " acc=" + std::to_string(mst.mtp_accepted) + "): m1=[";
+            for (size_t i = 0; i < seq_m1.size(); ++i) msg += (i ? "," : "") + std::to_string(seq_m1[i]);
+            msg += "] mtp=[";
+            for (size_t i = 0; i < seq_mtp.size(); ++i) msg += (i ? "," : "") + std::to_string(seq_mtp[i]);
+            msg += "]";
+            require(false, msg);
+        }
+        std::fprintf(stderr, "  [PASS] UniversalQwen35 Bundled Native MTP (depth=3): 10/10 exact greedy parity (drafted=%d)\n",
+                     mst.mtp_drafted);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1387,6 +1585,7 @@ int main() {
         test_suite3_flashnext_mlx(ctx, tmp_root);
         test_suite4_qwen35_universal(ctx, tmp_root);
         test_suite5_cross_engine_parity(ctx, tmp_root);
+        test_suite6_q35_disk_ssd_mtp(ctx, tmp_root);
         std::fprintf(stderr, "\nALL UNIVERSAL FORMAT TESTS PASSED!\n");
         return 0;
     } catch (const std::exception& ex) {

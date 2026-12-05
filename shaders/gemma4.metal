@@ -837,13 +837,14 @@ kernel void g4_attn_prefill_mma256(device const half* q_h    [[buffer(0)]], // [
     const uint my_t  = t0 + fm;
     const bool valid_q = (my_t < a.n_tok);
     const uint q_pos = a.pos0 + my_t;
+    const uint q_hi  = (a.part_size != 0u) ? (a.pos0 + a.n_tok - 1u) : q_pos;
     const uint my_win_lo = (a.is_swa && q_pos >= a.sliding_window) ? (q_pos + 1u - a.sliding_window) : 0u;
 
     const uint t_last = min(t0 + 7u, a.n_tok - 1u);
     const uint q_pos_min = a.pos0 + t0;
     const uint q_pos_max = a.pos0 + t_last;
     const uint kv_lo = (a.is_swa && q_pos_min >= a.sliding_window) ? (q_pos_min + 1u - a.sliding_window) : 0u;
-    const uint kv_hi = q_pos_max + 1u;
+    const uint kv_hi = (a.part_size != 0u) ? (a.pos0 + a.n_tok) : (q_pos_max + 1u);
     const uint win_lo_max = (a.is_swa && q_pos_max >= a.sliding_window) ? (q_pos_max + 1u - a.sliding_window) : 0u;
 
     // ONLY 8 FP32 simdgroup matrices = 16 FP32 regs/thread -> zero spill!
@@ -880,7 +881,7 @@ kernel void g4_attn_prefill_mma256(device const half* q_h    [[buffer(0)]], // [
                        a.kv_cap, a.is_swa, a.n_head_kv, kh, a.kv_bits);
 
         if (sg == 0u) {
-            const bool interior = (kb + 16u <= q_pos_min) && (!a.is_swa || kb >= win_lo_max);
+            const bool interior = (a.part_size == 0u) && (kb + 16u <= q_pos_min) && (!a.is_swa || kb >= win_lo_max);
             float2 sv0 = *(threadgroup float2*)(&sS[0][fm][0u + fn]) + *(threadgroup float2*)(&sS[1][fm][0u + fn]);
             float2 sv1 = *(threadgroup float2*)(&sS[0][fm][8u + fn]) + *(threadgroup float2*)(&sS[1][fm][8u + fn]);
             float v0 = sv0.x * kLog2E, v1 = sv0.y * kLog2E;
@@ -888,10 +889,10 @@ kernel void g4_attn_prefill_mma256(device const half* q_h    [[buffer(0)]], // [
             bool ok0 = true, ok1 = true, ok2 = true, ok3 = true;
             if (!interior) {
                 const uint c0 = 0u + fn, c1 = 1u + fn, c2 = 8u + fn, c3 = 9u + fn;
-                ok0 = valid_q && (c0 < tile_k) && (kb + c0 <= q_pos) && (kb + c0 >= my_win_lo);
-                ok1 = valid_q && (c1 < tile_k) && (kb + c1 <= q_pos) && (kb + c1 >= my_win_lo);
-                ok2 = valid_q && (c2 < tile_k) && (kb + c2 <= q_pos) && (kb + c2 >= my_win_lo);
-                ok3 = valid_q && (c3 < tile_k) && (kb + c3 <= q_pos) && (kb + c3 >= my_win_lo);
+                ok0 = valid_q && (c0 < tile_k) && (kb + c0 <= q_hi) && (kb + c0 >= my_win_lo);
+                ok1 = valid_q && (c1 < tile_k) && (kb + c1 <= q_hi) && (kb + c1 >= my_win_lo);
+                ok2 = valid_q && (c2 < tile_k) && (kb + c2 <= q_hi) && (kb + c2 >= my_win_lo);
+                ok3 = valid_q && (c3 < tile_k) && (kb + c3 <= q_hi) && (kb + c3 >= my_win_lo);
                 if (!ok0) v0 = -INFINITY; if (!ok1) v1 = -INFINITY;
                 if (!ok2) v2 = -INFINITY; if (!ok3) v3 = -INFINITY;
             }
@@ -1000,13 +1001,14 @@ kernel void g4_attn_prefill_mma512(device const half* q_h    [[buffer(0)]], // [
     const uint my_t  = t0 + fm;
     const bool valid_q = (my_t < a.n_tok);
     const uint q_pos = a.pos0 + my_t;
+    const uint q_hi  = (a.part_size != 0u) ? (a.pos0 + a.n_tok - 1u) : q_pos;
     const uint my_win_lo = (a.is_swa && q_pos >= a.sliding_window) ? (q_pos + 1u - a.sliding_window) : 0u;
 
     const uint t_last = min(t0 + 7u, a.n_tok - 1u);
     const uint q_pos_min = a.pos0 + t0;
     const uint q_pos_max = a.pos0 + t_last;
     const uint kv_lo = (a.is_swa && q_pos_min >= a.sliding_window) ? (q_pos_min + 1u - a.sliding_window) : 0u;
-    const uint kv_hi = q_pos_max + 1u;
+    const uint kv_hi = (a.part_size != 0u) ? (a.pos0 + a.n_tok) : (q_pos_max + 1u);
     const uint win_lo_max = (a.is_swa && q_pos_max >= a.sliding_window) ? (q_pos_max + 1u - a.sliding_window) : 0u;
 
     simdgroup_float8x8 O0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1043,7 +1045,7 @@ kernel void g4_attn_prefill_mma512(device const half* q_h    [[buffer(0)]], // [
                        a.kv_cap, a.is_swa, a.n_head_kv, kh, a.kv_bits);
 
         if (sg == 0u) {
-            const bool interior = (kb + 16u <= q_pos_min) && (!a.is_swa || kb >= win_lo_max);
+            const bool interior = (a.part_size == 0u) && (kb + 16u <= q_pos_min) && (!a.is_swa || kb >= win_lo_max);
             float2 sv0 = float2(0.0f), sv1 = float2(0.0f);
             #pragma unroll
             for (uint s = 0u; s < 8u; ++s) {
@@ -1055,10 +1057,10 @@ kernel void g4_attn_prefill_mma512(device const half* q_h    [[buffer(0)]], // [
             bool ok0 = true, ok1 = true, ok2 = true, ok3 = true;
             if (!interior) {
                 const uint c0 = 0u + fn, c1 = 1u + fn, c2 = 8u + fn, c3 = 9u + fn;
-                ok0 = valid_q && (c0 < tile_k) && (kb + c0 <= q_pos) && (kb + c0 >= my_win_lo);
-                ok1 = valid_q && (c1 < tile_k) && (kb + c1 <= q_pos) && (kb + c1 >= my_win_lo);
-                ok2 = valid_q && (c2 < tile_k) && (kb + c2 <= q_pos) && (kb + c2 >= my_win_lo);
-                ok3 = valid_q && (c3 < tile_k) && (kb + c3 <= q_pos) && (kb + c3 >= my_win_lo);
+                ok0 = valid_q && (c0 < tile_k) && (kb + c0 <= q_hi) && (kb + c0 >= my_win_lo);
+                ok1 = valid_q && (c1 < tile_k) && (kb + c1 <= q_hi) && (kb + c1 >= my_win_lo);
+                ok2 = valid_q && (c2 < tile_k) && (kb + c2 <= q_hi) && (kb + c2 >= my_win_lo);
+                ok3 = valid_q && (c3 < tile_k) && (kb + c3 <= q_hi) && (kb + c3 >= my_win_lo);
                 if (!ok0) v0 = -INFINITY; if (!ok1) v1 = -INFINITY;
                 if (!ok2) v2 = -INFINITY; if (!ok3) v3 = -INFINITY;
             }
@@ -1142,12 +1144,13 @@ kernel void g4_attn_prefill(device const float* q_buf [[buffer(0)]],
     const uint my_t = t0 + sg;
     const bool valid_q = (my_t < a.n_tok);
     const uint q_pos = a.pos0 + my_t;
+    const uint q_hi  = (a.part_size != 0u) ? (a.pos0 + a.n_tok - 1u) : q_pos;
 
     const uint t_last = min(t0 + 7u, a.n_tok - 1u);
     const uint q_pos_min = a.pos0 + t0;
     const uint q_pos_max = a.pos0 + t_last;
     const uint kv_lo = (a.is_swa && q_pos_min >= a.sliding_window) ? (q_pos_min + 1u - a.sliding_window) : 0u;
-    const uint kv_hi = q_pos_max + 1u;
+    const uint kv_hi = (a.part_size != 0u) ? (a.pos0 + a.n_tok) : (q_pos_max + 1u);
 
     float qv[16], ov[16];
     const uint epl = hd >> 5;
@@ -1187,7 +1190,7 @@ kernel void g4_attn_prefill(device const float* q_buf [[buffer(0)]],
             const uint my_win_lo = (a.is_swa && q_pos >= a.sliding_window) ? (q_pos + 1u - a.sliding_window) : 0u;
             for (uint kk = 0u; kk < klen; ++kk) {
                 const uint kp = kb + kk;
-                if (kp > q_pos || kp < my_win_lo) continue;
+                if (kp > q_hi || kp < my_win_lo) continue;
                 float d = 0.0f;
                 for (uint e = 0u; e < epl; ++e) d = fma(qv[e], float(sk[kk][e * 32u + lane]), d);
                 const float score = simd_sum(d);

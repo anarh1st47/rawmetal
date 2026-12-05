@@ -1078,6 +1078,16 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     int64_t shared_kv_layers = 0;
     int64_t key_len_swa = 256;
     int64_t rope_dim_swa = 256;
+    // UniversalLLM extensions
+    int64_t val_len = 0;
+    int64_t q_lora_rank = 0;
+    int64_t kv_lora_rank = 0;
+    int64_t leading_dense_blocks = 0;
+    int64_t expert_gating_func = 0;
+    int64_t expert_group_count = 0;
+    int64_t expert_group_used_count = 0;
+    double  expert_weights_scale = 1.0;
+    double  rope_scaling_factor = 1.0;
     double  rope_freq_base_swa = 10000.0;
     double  final_logit_softcapping = 0.0;
     int64_t gemma4_ple_dim = 0;
@@ -1200,6 +1210,15 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
                     }
                 }
                 else if (ends_with(".attention.key_length"))               key_len = read_gguf_int(r, vt);
+                else if (ends_with(".attention.value_length"))             val_len = read_gguf_int(r, vt);
+                else if (ends_with(".attention.q_lora_rank"))              q_lora_rank = read_gguf_int(r, vt);
+                else if (ends_with(".attention.kv_lora_rank"))             kv_lora_rank = read_gguf_int(r, vt);
+                else if (ends_with(".leading_dense_block_count"))          leading_dense_blocks = read_gguf_int(r, vt);
+                else if (ends_with(".expert_gating_func"))                 expert_gating_func = read_gguf_int(r, vt);
+                else if (ends_with(".expert_group_count"))                 expert_group_count = read_gguf_int(r, vt);
+                else if (ends_with(".expert_group_used_count"))            expert_group_used_count = read_gguf_int(r, vt);
+                else if (ends_with(".expert_weights_scale"))               expert_weights_scale = read_gguf_double(r, vt);
+                else if (ends_with(".rope.scaling.factor"))                rope_scaling_factor = read_gguf_double(r, vt);
                 else if (ends_with(".attention.key_length_swa"))           key_len_swa = read_gguf_int(r, vt);
                 else if (ends_with(".attention.sliding_window"))           sliding_window = read_gguf_int(r, vt);
                 else if (ends_with(".attention.shared_kv_layers"))         shared_kv_layers = read_gguf_int(r, vt);
@@ -1285,10 +1304,15 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
 
     const bool is_qwen4exp = (arch == "qwen4exp");
     const bool is_gemma4 = (arch == "gemma4");
-    if (arch != "qwen35" && arch != "qwen35moe" && !is_qwen4exp && !is_gemma4) {
+    const bool is_univ_llm = (arch == "llama" || arch == "llama4" ||
+                              arch == "qwen2" || arch == "qwen2moe" ||
+                              arch == "qwen3" || arch == "qwen3moe" ||
+                              arch == "mistral" || arch == "mixtral" || arch == "ministral" ||
+                              arch == "deepseek2" || arch == "glm4" || arch == "glm4moe");
+    if (arch != "qwen35" && arch != "qwen35moe" && !is_qwen4exp && !is_gemma4 && !is_univ_llm) {
         throw std::runtime_error(
             "Unsupported GGUF architecture '" + arch + "'.\n"
-            "Supported GGUF architectures: gemma4, qwen4exp (Qwen4 / Flash-Next), qwen35, qwen35moe (Qwen3.5/3.6/3.8).\n"
+            "Supported GGUF architectures: gemma4, qwen4exp, qwen35/qwen35moe, llama/llama4, qwen2/qwen3, mistral/mixtral, deepseek2, glm4.\n"
             "Run 'rawmetal models' to discover compatible local models.");
     }
 
@@ -1330,9 +1354,22 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     meta.hc_low_rank = static_cast<int>(hc_low_rank);
     meta.full_attn_interval = static_cast<int>(full_attn_interval);
     meta.num_attn_heads = static_cast<int>(head_count);
-    meta.num_kv_heads = static_cast<int>(head_count_kv);
-    meta.head_dim = static_cast<int>(key_len);
-    meta.rope_dim = static_cast<int>(rope_dim);
+    meta.num_kv_heads = static_cast<int>(head_count_kv > 0 ? head_count_kv : head_count);
+    meta.head_dim = static_cast<int>((key_len > 0 && (!is_univ_llm || key_len != 256 || head_count == 0 || embd_len / head_count == 256))
+                                         ? key_len
+                                         : (head_count > 0 ? (embd_len / head_count) : 128));
+    meta.v_head_dim = static_cast<int>(val_len > 0 ? val_len : meta.head_dim);
+    meta.rope_dim = static_cast<int>((rope_dim > 0 && (!is_univ_llm || rope_dim != 64 || meta.head_dim == 64))
+                                         ? rope_dim
+                                         : meta.head_dim);
+    meta.q_lora_rank = static_cast<int>(q_lora_rank);
+    meta.kv_lora_rank = static_cast<int>(kv_lora_rank);
+    meta.leading_dense_blocks = static_cast<int>(leading_dense_blocks);
+    meta.expert_gating_func = static_cast<int>(expert_gating_func);
+    meta.expert_group_count = static_cast<int>(expert_group_count);
+    meta.expert_group_used_count = static_cast<int>(expert_group_used_count);
+    meta.expert_weights_scale = static_cast<float>(expert_weights_scale);
+    meta.rope_scaling_factor = rope_scaling_factor;
     meta.rope_freq_base = rope_freq_base;
     meta.rms_eps = rms_eps;
     meta.idx_head_count = static_cast<int>(idx_head_count);
@@ -1381,7 +1418,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
         std::string canon;
         bool q4 = false, moe3d = false, router = false, ssm_a = false;
         GgufVHeadPerm vperm = GgufVHeadPerm::NONE;
-        if (is_qwen4exp || is_gemma4) {
+        if (is_qwen4exp || is_gemma4 || is_univ_llm) {
             canon = rt.name;
             moe3d = (rt.name.find("_exps.weight") != std::string::npos);
             router = (rt.name.find("ffn_gate_inp") != std::string::npos);
@@ -1438,7 +1475,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
             const std::string tmp = mdir + "/config.json.tmp." + std::to_string(::getpid());
             std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
             os << "{\n";
-            os << "  \"model_type\": \"" << (is_gemma4 ? "gemma4" : (is_qwen4exp ? "qwen4exp" : (is_moe ? "qwen3_5_moe" : "qwen3_5"))) << "\",\n";
+            os << "  \"model_type\": \"" << (is_gemma4 ? "gemma4" : (is_qwen4exp ? "qwen4exp" : (is_univ_llm ? arch : (is_moe ? "qwen3_5_moe" : "qwen3_5")))) << "\",\n";
             os << "  \"hidden_size\": " << meta.hidden_size << ",\n";
             os << "  \"intermediate_size\": " << meta.intermediate_size << ",\n";
             os << "  \"num_hidden_layers\": " << meta.num_layers << ",\n";
@@ -1631,7 +1668,12 @@ GgufQuickInfo peek_gguf_model_info(const std::string& spec) {
         info.supported = !info.is_mtp_sidecar &&
                          (info.arch == "qwen35" || info.arch == "qwen35moe" ||
                           info.arch == "qwen3_5" || info.arch == "qwen3_5_moe" ||
-                          info.arch == "qwen4exp" || info.arch == "gemma4");
+                          info.arch == "qwen4exp" || info.arch == "gemma4" ||
+                          info.arch == "llama" || info.arch == "llama4" ||
+                          info.arch == "qwen2" || info.arch == "qwen2moe" ||
+                          info.arch == "qwen3" || info.arch == "qwen3moe" ||
+                          info.arch == "mistral" || info.arch == "mixtral" || info.arch == "ministral" ||
+                          info.arch == "deepseek2" || info.arch == "glm4" || info.arch == "glm4moe");
         info.valid = true;
     } catch (...) {
         info.valid = false;

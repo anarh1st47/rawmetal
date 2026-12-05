@@ -5,6 +5,7 @@
 #include "flashnext.hpp"
 #include "gemma4.hpp"
 #include "qwen35_universal.hpp"
+#include "universal_llm.hpp"
 #include "inkling2.hpp"
 #include "json.hpp"
 #include "metal_ctx.hpp"
@@ -67,6 +68,8 @@ static void print_usage() {
         "  --seed N               RNG seed for stochastic sampling (default: 42)\n"
         "  --effort LEVEL         Reasoning effort: none|minimal|low|medium|high|xhigh (default: none)\n"
         "  --system TEXT          System prompt\n"
+        "  --image PATH|URL       Attach image(s) to prompt in run mode (repeatable; Vision models)\n"
+        "  --mmproj PATH          Explicit GGUF vision projector (*mmproj*.gguf; auto-detected by default)\n"
         "  --raw                  Skip chat template, tokenize prompt directly\n"
         "  --synthetic            Use uniform random token IDs in bench mode (opt-in legacy synthetic prompt)\n"
         "  --mtp MODE             MTP speculative decoding: auto|off|<path> (default: auto)\n"
@@ -182,7 +185,7 @@ static std::unique_ptr<Model> load_model(
         mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text") {
         if (should_use_universal_qwen35(dir, cfg)) {
             int q35_kv_bits = kv_bits_explicit ? kv_bits : 16;
-            return std::make_unique<UniversalQwen35Model>(ctx, dir, max_seq, enable_pld, q35_kv_bits);
+            return std::make_unique<UniversalQwen35Model>(ctx, dir, max_seq, enable_pld, q35_kv_bits, mtp_dir, mtp_depth);
         }
         int q_depth = (mtp_depth > 0) ? mtp_depth : 5;
         return std::make_unique<Qwen38Model>(ctx, dir, max_seq, mtp_dir, q_depth, enable_pld, ane_models_dir, ane_tag,
@@ -213,9 +216,13 @@ static std::unique_ptr<Model> load_model(
         int i_depth = (mtp_depth > 0) ? mtp_depth : 3;
         return std::make_unique<Inkling2Model>(ctx, dir, max_seq, exact_nvfp4_act, mtp_dir, i_depth);
     }
+    if (is_universal_llm_arch(mtype)) {
+        int u_kv_bits = kv_bits_explicit ? kv_bits : 16;
+        return std::make_unique<UniversalLLM>(ctx, dir, max_seq, enable_pld, u_kv_bits);
+    }
     throw std::runtime_error(
         "Unsupported model_type '" + mtype + "' in config.json.\n"
-        "Supported architectures: gemma4, qwen4exp (Qwen4 / Flash-Next), qwen3_5 / qwen3_5_moe (Qwen3.5/3.6/3.8), inkling2_loop.\n"
+        "Supported architectures: gemma4, qwen4exp/qwen4_moe, qwen3_5/qwen3_5_moe, llama/llama4, qwen2/qwen3, mistral/mixtral, deepseek_v2/v3, glm4/glm4_moe, inkling2_loop.\n"
         "Run 'rawmetal models' to discover compatible local models.");
 }
 
@@ -310,6 +317,8 @@ int main(int argc, char** argv) {
     int min_disk_cache_tokens = 1024;
     std::vector<std::string> suffix_dirs;
     std::vector<std::string> scan_dirs;
+    std::vector<std::string> image_paths;
+    std::string mmproj_path;
     int mtp_depth = 0; // 0 = auto per arch (5 Qwen, 3 Inkling)
     int port = 8089;
     int max_tokens = 256;
@@ -412,6 +421,8 @@ int main(int argc, char** argv) {
             else if (a == "--no-keep-warm") enable_keep_warm = false;
             else if (a == "--suffix-dir") suffix_dirs.push_back(next());
             else if (a == "--scan") scan_dirs.push_back(next());
+            else if (a == "--image") image_paths.push_back(next());
+            else if (a == "--mmproj") { mmproj_path = next(); ::setenv("RAWMETAL_MMPROJ", mmproj_path.c_str(), 1); }
             else if (a == "--raw") raw_prompt = true;
             else if (a == "--no-nvfp4-act") exact_nvfp4_act = false;
             else {
@@ -505,6 +516,19 @@ int main(int argc, char** argv) {
                         std::snprintf(sb, sizeof(sb), "READY (FlashNext SSD-Stream, %.0f GiB arena)", arena_gb);
                         dm.status = sb;
                         dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto --dflash auto";
+                    }
+                } else if (is_universal_llm_arch(dm.arch)) {
+                    if (dm.is_moe && dm.size_gb + 3.0 > safe_gb) {
+                        double arena_gb = std::max(2.0, safe_gb - 4.0);
+                        char sb[96];
+                        std::snprintf(sb, sizeof(sb), "READY (UniversalLLM SSD-Stream, %.0f GiB arena)", arena_gb);
+                        dm.status = sb;
+                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto";
+                    } else if (dm.size_gb + 2.0 <= ws_gb) {
+                        dm.status = dm.is_moe ? "READY (UniversalLLM MoE ZeroCopy-mmap)" : "READY (UniversalLLM ZeroCopy-mmap)";
+                        dm.launch_cmd = "rawmetal chat --model " + dm.spec;
+                    } else {
+                        dm.status = "TOO LARGE (> GPU working set)";
                     }
                 } else if (dm.is_moe) {
                     if (dm.size_gb + 3.5 <= safe_gb) {
@@ -651,7 +675,8 @@ int main(int argc, char** argv) {
                                         dm.arch == "qwen3_5_moe" || dm.arch == "qwen3_5_moe_text" ||
                                         dm.arch == "qwen4_moe" || dm.arch == "qwen4_moe_text" ||
                                         dm.arch == "gemma4" || dm.arch == "gemma4_text" ||
-                                        dm.arch == "inkling2_loop" || dm.arch == "inkling2_loop_text");
+                                        dm.arch == "inkling2_loop" || dm.arch == "inkling2_loop_text" ||
+                                        is_universal_llm_arch(dm.arch));
                         classify_supported(dm, d.filename().string(), false);
                         found.push_back(std::move(dm));
                     } catch (...) {}
@@ -978,6 +1003,7 @@ int main(int argc, char** argv) {
                         mtype == "qwen4exp" || mtype == "qwen4_moe" || mtype == "qwen4_moe_text") pre_arch = "qwen38";
                     else if (mtype == "gemma4" || mtype == "gemma4_text") pre_arch = "gemma4";
                     else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
+                    else if (is_universal_llm_arch(mtype)) pre_arch = mtype;
                 }
             } catch (...) {}
             if (!pre_arch.empty()) {
@@ -1760,11 +1786,41 @@ int main(int argc, char** argv) {
 
         if (cmd == "run") {
             @autoreleasepool {
+                std::vector<EncodedImage> encoded_images;
+                if (!image_paths.empty()) {
+                    if (!model->has_vision()) {
+                        std::fprintf(stderr, "Error: --image specified, but loaded model does not have a vision tower.\n");
+                        return 1;
+                    }
+                    for (const auto& ip : image_paths) {
+                        std::string url = ip;
+                        if (url.rfind("data:", 0) != 0 && url.rfind("file://", 0) != 0 &&
+                            url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+                            url = "file://" + std::filesystem::absolute(ip).string();
+                        }
+                        encoded_images.push_back(model->encode_image_url(url));
+                    }
+                }
                 std::vector<int> ids;
                 if (!raw_prompt) {
                     std::vector<ChatMessage> msgs;
                     if (!system_prompt.empty()) msgs.push_back(ChatMessage{"system", system_prompt, {}, {}, {}, {}, {}});
-                    msgs.push_back(ChatMessage{"user", prompt, {}, {}, {}, {}, {}});
+                    ChatMessage umsg{"user", prompt, {}, {}, {}, {}, {}};
+                    if (!encoded_images.empty()) {
+                        for (const auto& ei : encoded_images) {
+                            ContentPart ip{};
+                            ip.is_image = true;
+                            ip.image_tokens = ei.num_tokens();
+                            umsg.parts.push_back(std::move(ip));
+                        }
+                        if (!prompt.empty()) {
+                            ContentPart tp{};
+                            tp.is_image = false;
+                            tp.text = prompt;
+                            umsg.parts.push_back(std::move(tp));
+                        }
+                    }
+                    msgs.push_back(std::move(umsg));
                     ids = tok.encode_chat_template(msgs, true, effort);
                 } else {
                     ids = tok.encode(prompt, true);
@@ -1782,7 +1838,7 @@ int main(int argc, char** argv) {
                 PrefixCacheManager disk_cache(cache_dir, cache_max_bytes);
                 int start_idx = 0;
                 double restore_ms = 0.0;
-                if (disk_cache.enabled()) {
+                if (disk_cache.enabled() && encoded_images.empty()) {
                     auto tr0 = std::chrono::steady_clock::now();
                     std::vector<int> restored;
                     start_idx = disk_cache.try_restore(*model, ids, restored);
@@ -1797,7 +1853,12 @@ int main(int argc, char** argv) {
                 int argmax_tok = 0;
                 const float* logits = nullptr;
                 const size_t min_save_toks = std::max<size_t>(32u, static_cast<size_t>(min_disk_cache_tokens));
-                if (disk_cache.enabled() && ids.size() >= min_save_toks && start_idx < static_cast<int>(ids.size()) - 1) {
+                if (!encoded_images.empty()) {
+                    logits = model->forward_multimodal(
+                        ids.data(), static_cast<int>(ids.size()), encoded_images,
+                        sampler.is_greedy() ? &argmax_tok : nullptr, &pf
+                    );
+                } else if (disk_cache.enabled() && ids.size() >= min_save_toks && start_idx < static_cast<int>(ids.size()) - 1) {
                     int save_len = static_cast<int>(ids.size()) - 1;
                     model->forward(ids.data() + start_idx, save_len - start_idx, nullptr, &pf);
                     std::vector<int> prefix_toks(ids.begin(), ids.begin() + save_len);
