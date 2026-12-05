@@ -74,6 +74,8 @@ struct GgufModelMeta {
     int shared_expert_intermediate_size = 0;
     int num_experts = 0;
     int num_experts_per_tok = 0;
+    int dense_intermediate_size = 0; // raw feed_forward_length (shared MLP in Gemma4 MoE, dense FFN in Gemma4 Dense)
+    int bos_token_id = -1;
     int lin_num_k_heads = 16;
     int lin_num_v_heads = 32;
     int lin_head_k_dim = 128;
@@ -105,6 +107,17 @@ struct GgufModelMeta {
     std::vector<uint64_t> ple_head_offsets;
     std::vector<int> eos_token_ids;
 
+    // Gemma 4 extensions: per-layer SWA/full KV heads, sliding window, KV sharing, proportional RoPE, logit softcap
+    std::vector<int> kv_heads_per_layer;
+    std::vector<uint8_t> swa_pattern;
+    int sliding_window = 0;
+    int shared_kv_layers = 0;
+    int head_dim_swa = 256;
+    int rope_dim_swa = 256;
+    double rope_freq_base_swa = 10000.0;
+    float final_logit_softcapping = 0.0f;
+    int gemma4_ple_dim = 0;
+
     std::vector<GgufTensorEntry> tensors;
     std::unordered_map<std::string, size_t> by_canonical; // canonical_name -> index in tensors
 };
@@ -122,6 +135,7 @@ struct GgufQuickInfo {
     bool valid = false;
     bool supported = false;
     bool is_moe = false;
+    bool is_mtp_sidecar = false;
     std::string arch;
     std::string display_name;
     uint64_t total_bytes = 0;

@@ -33,6 +33,7 @@ add_library(mometal_core STATIC
     src/sampler.cpp
     src/qwen38.mm
     src/flashnext.mm
+    src/gemma4.mm
     src/inkling2.mm
     src/server.cpp
 )
@@ -191,6 +192,7 @@ if(MOMETAL_HAS_METAL_RC EQUAL 0 AND MOMETAL_HAS_METALLIB_RC EQUAL 0)
     mometal_add_metallib("qwen38"       "qwen38.metal"       "metal3.0" "m30")
     mometal_add_metallib("moe"          "moe.metal"          "metal3.0" "m30")
     mometal_add_metallib("flashnext"    "flashnext.metal"    "metal3.2" "m32")
+    mometal_add_metallib("gemma4"       "gemma4.metal"       "metal3.2" "m32")
     mometal_add_metallib("fnx_df2"      "flashnext_dflash2.metal" "metal3.0" "m30")
     mometal_add_metallib("dflash"       "dflash.metal"       "metal3.0" "m30")
     mometal_add_metallib("inkling2"     "inkling2.metal"     "metal3.0" "m30")
@@ -280,6 +282,26 @@ if(BUILD_TESTING)
         add_test(
             NAME flashnext_e2e
             COMMAND $<TARGET_FILE:test_flashnext_e2e>
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        )
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/test_gemma4.mm")
+        add_executable(test_gemma4 tests/test_gemma4.mm)
+        target_link_libraries(test_gemma4 PRIVATE mometal_core)
+        target_compile_options(test_gemma4 PRIVATE
+            $<$<CONFIG:Release>:-O2>
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -Wno-unused-function
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+        )
+        if(TARGET mometal_shaders)
+            add_dependencies(test_gemma4 mometal_shaders)
+        endif()
+        add_test(
+            NAME gemma4_e2e
+            COMMAND $<TARGET_FILE:test_gemma4>
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         )
     endif()

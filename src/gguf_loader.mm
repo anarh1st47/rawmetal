@@ -1071,6 +1071,16 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     std::vector<uint64_t> ple_multipliers;
     std::vector<uint64_t> ple_head_vocab_sizes;
     std::vector<uint64_t> ple_head_offsets;
+    // Gemma 4 extensions
+    std::vector<int> kv_heads_per_layer;
+    std::vector<uint8_t> swa_pattern;
+    int64_t sliding_window = 0;
+    int64_t shared_kv_layers = 0;
+    int64_t key_len_swa = 256;
+    int64_t rope_dim_swa = 256;
+    double  rope_freq_base_swa = 10000.0;
+    double  final_logit_softcapping = 0.0;
+    int64_t gemma4_ple_dim = 0;
 
     std::vector<std::string> vocab_tokens;
     std::vector<int32_t>     token_types;
@@ -1125,6 +1135,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
                 fp_hash = fnv1a_update(fp_hash, arch.data(), arch.size());
             } else if (k == "tokenizer.ggml.model" && vt == GGUF_TYPE_STRING) {
                 tok_model = r.read_string();
+                fp_hash = fnv1a_update(fp_hash, tok_model.data(), tok_model.size());
             } else if (k == "tokenizer.ggml.pre" && vt == GGUF_TYPE_STRING) {
                 tok_pre = r.read_string();
                 fp_hash = fnv1a_update(fp_hash, tok_pre.data(), tok_pre.size());
@@ -1175,12 +1186,38 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
                 else if (ends_with(".expert_count"))                       exp_count = read_gguf_int(r, vt);
                 else if (ends_with(".expert_used_count"))                  exp_used = read_gguf_int(r, vt);
                 else if (ends_with(".attention.head_count"))               head_count = read_gguf_int(r, vt);
-                else if (ends_with(".attention.head_count_kv"))            head_count_kv = read_gguf_int(r, vt);
+                else if (ends_with(".attention.head_count_kv")) {
+                    if (vt == GGUF_TYPE_ARRAY) {
+                        uint32_t et = r.read_pod<uint32_t>();
+                        uint64_t cnt = r.read_pod<uint64_t>();
+                        kv_heads_per_layer.reserve(static_cast<size_t>(cnt));
+                        for (uint64_t j = 0; j < cnt; ++j) {
+                            kv_heads_per_layer.push_back(static_cast<int>(read_gguf_int(r, et)));
+                        }
+                        if (!kv_heads_per_layer.empty()) head_count_kv = kv_heads_per_layer[0];
+                    } else {
+                        head_count_kv = read_gguf_int(r, vt);
+                    }
+                }
                 else if (ends_with(".attention.key_length"))               key_len = read_gguf_int(r, vt);
+                else if (ends_with(".attention.key_length_swa"))           key_len_swa = read_gguf_int(r, vt);
+                else if (ends_with(".attention.sliding_window"))           sliding_window = read_gguf_int(r, vt);
+                else if (ends_with(".attention.shared_kv_layers"))         shared_kv_layers = read_gguf_int(r, vt);
+                else if (ends_with(".attention.sliding_window_pattern") && vt == GGUF_TYPE_ARRAY) {
+                    uint32_t et = r.read_pod<uint32_t>();
+                    uint64_t cnt = r.read_pod<uint64_t>();
+                    swa_pattern.reserve(static_cast<size_t>(cnt));
+                    for (uint64_t j = 0; j < cnt; ++j) {
+                        swa_pattern.push_back(read_gguf_int(r, et) != 0 ? 1u : 0u);
+                    }
+                }
                 else if (ends_with(".attention.layer_norm_rms_epsilon"))   rms_eps = read_gguf_double(r, vt);
                 else if (ends_with(".full_attention_interval"))            full_attn_interval = read_gguf_int(r, vt);
                 else if (ends_with(".rope.dimension_count"))               rope_dim = read_gguf_int(r, vt);
+                else if (ends_with(".rope.dimension_count_swa"))           rope_dim_swa = read_gguf_int(r, vt);
                 else if (ends_with(".rope.freq_base"))                     rope_freq_base = read_gguf_double(r, vt);
+                else if (ends_with(".rope.freq_base_swa"))                 rope_freq_base_swa = read_gguf_double(r, vt);
+                else if (ends_with(".final_logit_softcapping"))            final_logit_softcapping = read_gguf_double(r, vt);
                 else if (ends_with(".ssm.group_count"))                    ssm_group_count = read_gguf_int(r, vt);
                 else if (ends_with(".ssm.inner_size"))                     ssm_inner_size = read_gguf_int(r, vt);
                 else if (ends_with(".ssm.state_size"))                     ssm_state_size = read_gguf_int(r, vt);
@@ -1190,7 +1227,11 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
                 else if (ends_with(".attention.indexer.head_count"))       idx_head_count = read_gguf_int(r, vt);
                 else if (ends_with(".attention.indexer.key_length"))       idx_key_dim = read_gguf_int(r, vt);
                 else if (ends_with(".attention.indexer.top_k"))            idx_top_k = read_gguf_int(r, vt);
-                else if (ends_with(".embedding_length_per_layer_input"))   ple_head_dim = read_gguf_int(r, vt);
+                else if (ends_with(".embedding_length_per_layer_input")) {
+                    int64_t v = read_gguf_int(r, vt);
+                    ple_head_dim = v;
+                    gemma4_ple_dim = v;
+                }
                 else if (ends_with(".ple.ngram_size"))                     ple_ngram_size = read_gguf_int(r, vt);
                 else if (ends_with(".ple.heads_per_ngram"))                ple_heads_per_ngram = read_gguf_int(r, vt);
                 else if (ends_with(".ple.conv_kernel"))                    ple_conv_kernel = read_gguf_int(r, vt);
@@ -1243,8 +1284,9 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     }
 
     const bool is_qwen4exp = (arch == "qwen4exp");
-    if (arch != "qwen35" && arch != "qwen35moe" && !is_qwen4exp) {
-        throw std::runtime_error("Unsupported GGUF architecture '" + arch + "' (supported: qwen35, qwen35moe, qwen4exp)");
+    const bool is_gemma4 = (arch == "gemma4");
+    if (arch != "qwen35" && arch != "qwen35moe" && !is_qwen4exp && !is_gemma4) {
+        throw std::runtime_error("Unsupported GGUF architecture '" + arch + "' (supported: qwen35, qwen35moe, qwen4exp, gemma4)");
     }
 
     const bool is_moe = (arch == "qwen35moe" || is_qwen4exp || exp_count > 0);
@@ -1269,11 +1311,13 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     meta.num_layers = actual_layers;
     meta.nextn_layers = actual_nextn;
     meta.hidden_size = static_cast<int>(embd_len);
+    meta.dense_intermediate_size = static_cast<int>(ffn_len);
     meta.intermediate_size = static_cast<int>(is_moe ? exp_ffn_len : ffn_len);
     meta.moe_intermediate_size = static_cast<int>(exp_ffn_len);
-    meta.shared_expert_intermediate_size = static_cast<int>(shexp_ffn_len > 0 ? shexp_ffn_len : exp_ffn_len);
+    meta.shared_expert_intermediate_size = static_cast<int>(is_gemma4 ? ffn_len : (shexp_ffn_len > 0 ? shexp_ffn_len : exp_ffn_len));
     meta.num_experts = static_cast<int>(exp_count);
     meta.num_experts_per_tok = static_cast<int>(exp_used > 0 ? exp_used : 8);
+    meta.bos_token_id = static_cast<int>(bos_id);
     meta.lin_num_k_heads = static_cast<int>(ssm_group_count);
     meta.lin_num_v_heads = static_cast<int>(ssm_time_step_rank);
     meta.lin_head_k_dim = static_cast<int>(ssm_state_size);
@@ -1299,8 +1343,26 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
     meta.ple_multipliers = std::move(ple_multipliers);
     meta.ple_head_vocab_sizes = std::move(ple_head_vocab_sizes);
     meta.ple_head_offsets = std::move(ple_head_offsets);
+    meta.kv_heads_per_layer = std::move(kv_heads_per_layer);
+    meta.swa_pattern = std::move(swa_pattern);
+    meta.sliding_window = static_cast<int>(sliding_window);
+    meta.shared_kv_layers = static_cast<int>(shared_kv_layers);
+    meta.head_dim_swa = static_cast<int>(key_len_swa);
+    meta.rope_dim_swa = static_cast<int>(rope_dim_swa);
+    meta.rope_freq_base_swa = rope_freq_base_swa;
+    meta.final_logit_softcapping = static_cast<float>(final_logit_softcapping);
+    meta.gemma4_ple_dim = static_cast<int>(gemma4_ple_dim);
     if (eos_id >= 0) meta.eos_token_ids.push_back(static_cast<int>(eos_id));
-    if (pad_id >= 0 && pad_id != eos_id) meta.eos_token_ids.push_back(static_cast<int>(pad_id));
+    if (is_gemma4) {
+        for (size_t i = 0; i < vocab_tokens.size(); ++i) {
+            if (vocab_tokens[i] == "<turn|>") {
+                if (static_cast<int>(i) != eos_id) meta.eos_token_ids.push_back(static_cast<int>(i));
+                break;
+            }
+        }
+    } else if (pad_id >= 0 && pad_id != eos_id) {
+        meta.eos_token_ids.push_back(static_cast<int>(pad_id));
+    }
 
     bool has_output_weight = false;
     for (const auto& rt : raw_tensors) {
@@ -1316,7 +1378,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
         std::string canon;
         bool q4 = false, moe3d = false, router = false, ssm_a = false;
         GgufVHeadPerm vperm = GgufVHeadPerm::NONE;
-        if (is_qwen4exp) {
+        if (is_qwen4exp || is_gemma4) {
             canon = rt.name;
             moe3d = (rt.name.find("_exps.weight") != std::string::npos);
             router = (rt.name.find("ffn_gate_inp") != std::string::npos);
@@ -1373,7 +1435,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
             const std::string tmp = mdir + "/config.json.tmp." + std::to_string(::getpid());
             std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
             os << "{\n";
-            os << "  \"model_type\": \"" << (is_qwen4exp ? "qwen4exp" : (is_moe ? "qwen3_5_moe" : "qwen3_5")) << "\",\n";
+            os << "  \"model_type\": \"" << (is_gemma4 ? "gemma4" : (is_qwen4exp ? "qwen4exp" : (is_moe ? "qwen3_5_moe" : "qwen3_5"))) << "\",\n";
             os << "  \"hidden_size\": " << meta.hidden_size << ",\n";
             os << "  \"intermediate_size\": " << meta.intermediate_size << ",\n";
             os << "  \"num_hidden_layers\": " << meta.num_layers << ",\n";
@@ -1440,16 +1502,24 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
         if (!vocab_tokens.empty()) {
             const std::string tmp = mdir + "/tokenizer.json.tmp." + std::to_string(::getpid());
             std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
+            const bool is_gemma4_tok = (is_gemma4 || tok_model == "gemma4" || tok_pre == "gemma4");
             const char* pat = kRegexQwen35;
             bool use_nfc = true;
-            if (tok_pre == "qwen2") { pat = kRegexQwen2; use_nfc = true; }
+            if (is_gemma4_tok) { pat = "[^\\n]+|[\\n]+"; use_nfc = false; }
+            else if (tok_pre == "qwen2") { pat = kRegexQwen2; use_nfc = true; }
             else if (tok_pre == "llama3" || tok_pre == "smaug-bpe") { pat = kRegexCl100k; use_nfc = false; }
 
             os << "{\n";
             if (use_nfc) os << "  \"normalizer\": {\"type\": \"NFC\"},\n";
-            os << "  \"pre_tokenizer\": {\"type\": \"Sequence\", \"pretokenizers\": [{\"type\": \"Split\", \"pattern\": {\"Regex\": ";
-            write_json_escaped(os, pat);
-            os << "}, \"behavior\": \"Isolated\", \"invert\": false}, {\"type\": \"ByteLevel\", \"add_prefix_space\": false, \"trim_offsets\": false, \"use_regex\": false}]},\n";
+            if (is_gemma4_tok) {
+                os << "  \"pre_tokenizer\": {\"type\": \"Split\", \"pattern\": {\"Regex\": ";
+                write_json_escaped(os, pat);
+                os << "}, \"behavior\": \"Isolated\", \"invert\": false},\n";
+            } else {
+                os << "  \"pre_tokenizer\": {\"type\": \"Sequence\", \"pretokenizers\": [{\"type\": \"Split\", \"pattern\": {\"Regex\": ";
+                write_json_escaped(os, pat);
+                os << "}, \"behavior\": \"Isolated\", \"invert\": false}, {\"type\": \"ByteLevel\", \"add_prefix_space\": false, \"trim_offsets\": false, \"use_regex\": false}]},\n";
+            }
 
             os << "  \"added_tokens\": [\n";
             bool first_at = true;
@@ -1467,6 +1537,7 @@ GgufModelMeta parse_gguf_model(const std::string& spec) {
 
             os << "  \"model\": {\n    \"type\": \"BPE\",\n";
             if (tok_pre == "qwen4") os << "    \"ignore_merges\": true,\n";
+            if (is_gemma4_tok) os << "    \"byte_fallback\": true,\n    \"spm_bpe\": true,\n";
             os << "    \"vocab\": {\n";
             for (size_t i = 0; i < vocab_tokens.size(); ++i) {
                 if (i > 0) os << ",\n";
@@ -1519,7 +1590,7 @@ GgufQuickInfo peek_gguf_model_info(const std::string& spec) {
         if (std::memcmp(magic, "GGUF", 4) != 0) return info;
         const uint32_t ver = r.read_pod<uint32_t>();
         if (ver < 2 || ver > 3) return info;
-        (void)r.read_pod<uint64_t>(); // n_tensors
+        const uint64_t n_tensors = r.read_pod<uint64_t>();
         const uint64_t n_kv = r.read_pod<uint64_t>();
         std::unordered_map<std::string, int64_t> ivals;
         for (uint64_t ki = 0; ki < n_kv; ++ki) {
@@ -1550,9 +1621,14 @@ GgufQuickInfo peek_gguf_model_info(const std::string& spec) {
         info.hidden_size = get_i("embedding_length");
         info.moe_intermediate_size = get_i("expert_feed_forward_length");
         info.is_moe = (info.num_experts > 0 || info.arch.find("moe") != std::string::npos);
-        info.supported = (info.arch == "qwen35" || info.arch == "qwen35moe" ||
+        // Standalone MTP sidecar GGUFs carry full base-model metadata (block_count=41, nextn=1)
+        // but only contain the MTP layer + optional embd/head (~15-40 tensors vs hundreds for full models).
+        info.is_mtp_sidecar = (shards.size() == 1 && info.num_layers > 4 &&
+                               n_tensors > 0 && n_tensors < static_cast<uint64_t>(info.num_layers) * 4u);
+        info.supported = !info.is_mtp_sidecar &&
+                         (info.arch == "qwen35" || info.arch == "qwen35moe" ||
                           info.arch == "qwen3_5" || info.arch == "qwen3_5_moe" ||
-                          info.arch == "qwen4exp");
+                          info.arch == "qwen4exp" || info.arch == "gemma4");
         info.valid = true;
     } catch (...) {
         info.valid = false;

@@ -128,7 +128,8 @@ private:
         QWEN35, // Qwen3.5 / Qwen3.8 regex ([\p{L}\p{M}]+, \p{N})
         QWEN2,  // Qwen2 / Qwen2.5 regex (\p{L}+, \p{N})
         CL100K, // cl100k_base / Llama-3 regex (\p{L}+, \p{N}{1,3})
-        O200K   // Inkling 2 / o200k_base regex
+        O200K,  // Inkling 2 / o200k_base regex
+        GEMMA4  // Gemma 4 SPM-style BPE (space->▁, split on \n runs, raw UTF-8 + <0xXX> fallback)
     };
 
     struct TokenSpan {
@@ -145,6 +146,7 @@ private:
     std::string arch_;
     bool use_nfc_ = false;
     bool ignore_merges_ = false;
+    bool is_spm_bpe_ = false;
     bool qwen_has_reasoning_effort_ = true;
     bool qwen_preserve_thinking_ = true;
     FastPreTok fast_pretok_ = FastPreTok::NONE;
@@ -172,6 +174,7 @@ private:
     // ByteLevel GPT-2 byte <-> unicode char tables
     std::string byte_to_utf8_[256];
     int byte_to_id_[256] = {};
+    int spm_byte_to_id_[256] = {};
     int16_t cp_to_byte_[512] = {};
 
     int find_token_id(std::string_view sv) const;
@@ -181,6 +184,7 @@ private:
     struct BpeScratch;
     BpeScratch& acquire_tls_scratch() const;
     void bpe_encode_piece_into(std::string_view raw_bytes, std::vector<int>& out, BpeScratch& scratch) const;
+    void bpe_encode_spm_piece_into(std::string_view raw_piece, std::vector<int>& out, BpeScratch& scratch) const;
     std::vector<int> bpe_encode_piece(const std::string& raw_bytes) const;
     void encode_ordinary(const std::string& text, std::vector<int>& out) const;
     void encode_ordinary_with_scratch(

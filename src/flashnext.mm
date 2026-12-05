@@ -2131,6 +2131,26 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
             [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q5_K) &&
+                   (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 176u && (w.offset & 3ull) == 0ull) {
+            const uint32_t n_th = ((w.rows * w.cols) / 256u) * 8u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_q5_k_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n_th + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q6_K) &&
+                   (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 210u && (w.offset & 1ull) == 0ull) {
+            const uint32_t n_th = ((w.rows * w.cols) / 256u) * 16u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_q6_k_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n_th + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             const std::string dq_fn = std::string("fnx_dq_f16_") + gemv_kernel_suffix(w.ggml_type);
             id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", dq_fn);
@@ -3941,8 +3961,11 @@ void FlashNextModel::mtp_encode_block(id enc_id, int ntok, int pos0, bool need_l
         [enc setBuffer:(id<MTLBuffer>)buf_moe_h_ offset:0 atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
         [enc setBytes:&ma length:sizeof(ma) atIndex:4];
-        [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_ indirectBufferOffset:P_IGU * 4u
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        // Use direct grid in concurrent encoder (MTLBarrierScopeBuffers does not order indirect-buffer
+        // command-processor reads inside MTLDispatchTypeConcurrent); kernels guard `g >= plan[P_NG]`.
+        const NSUInteger max_ng = static_cast<NSUInteger>(std::min(n_expert_, ntok * topk_));
+        [enc dispatchThreadgroups:MTLSizeMake(ma.gx_gu, max_ng, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         if (!can_fuse_shexp) {
             encode_gemv(enc, lw.shexp_down, buf_sh_h_, 0, buf_sh_y_, 0, ntok);
         }
@@ -3954,8 +3977,8 @@ void FlashNextModel::mtp_encode_block(id enc_id, int ntok, int pos0, bool need_l
         [enc setBuffer:(id<MTLBuffer>)buf_moe_ye_ offset:0 atIndex:2];
         [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
         [enc setBytes:&ma length:sizeof(ma) atIndex:4];
-        [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_ indirectBufferOffset:P_IDN * 4u
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(ma.gx_dn, max_ng, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         bar();
     }
 
@@ -4947,6 +4970,7 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
                 }
             };
 
+            const NSUInteger max_ng = static_cast<NSUInteger>(std::min(n_expert_, ntok * topk_));
             [enc setComputePipelineState:p_gu];
             [enc setBuffer:w0_buf offset:w0_off atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)buf_x_ffn_ offset:0 atIndex:1];
@@ -4954,9 +4978,15 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
             [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
             [enc setBytes:&ma length:sizeof(ma) atIndex:4];
             bind_arena_extras();
-            [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_
-                                   indirectBufferOffset:(P_IGU * 4)
-                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (streaming_) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_
+                                       indirectBufferOffset:(P_IGU * 4)
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                // Direct grid avoids MTLDispatchTypeConcurrent indirect-buffer hazard (kernels guard g >= plan[P_NG]).
+                [enc dispatchThreadgroups:MTLSizeMake(ma.gx_gu, max_ng, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             if (shexp_down_deferred) {
                 // Overlaps shexp_down directly behind moeGU on M=2..8!
                 encode_gemv(enc, lw.shexp_down, buf_sh_h_, 0, buf_sh_y_, 0, ntok);
@@ -4971,9 +5001,14 @@ void FlashNextModel::run_window(const int* tokens, int ntok, bool need_logits, b
             [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
             [enc setBytes:&ma length:sizeof(ma) atIndex:4];
             bind_arena_extras();
-            [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_
-                                   indirectBufferOffset:(P_IDN * 4)
-                                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (streaming_) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_
+                                       indirectBufferOffset:(P_IDN * 4)
+                                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(ma.gx_dn, max_ng, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
             bar(enc);
 
             const bool has_tap = (capture_taps && df2_loaded_ && tap_slot_[l] >= 0);

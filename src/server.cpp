@@ -3345,6 +3345,7 @@ void handle_connection(ServerState& st, int fd) {
                             // Streaming & non-streaming state machine for reasoning_content + content + tool_calls + stop sequences!
                             enum class OutMode { THINKING, CONTENT, TOOL_CALL };
                             const bool is_inkling = (st.model.info().arch == "inkling2");
+                            const bool is_gemma4  = (st.model.info().arch == "gemma4");
                             OutMode mode = (is_chat && thinking_enabled) ? OutMode::THINKING : OutMode::CONTENT;
                             std::string pending;
                             std::string tool_buf;
@@ -3736,16 +3737,18 @@ void handle_connection(ServerState& st, int fd) {
                             auto pump_qwen_pending = [&](bool flush_all) {
                                 while (!pending.empty() && conn_ok && !hit_stop) {
                                     if (mode == OutMode::THINKING) {
-                                        size_t pos = pending.find("</think>");
+                                        const char* close_tag = is_gemma4 ? "<channel|>" : "</think>";
+                                        const size_t close_len = is_gemma4 ? 10u : 8u;
+                                        size_t pos = pending.find(close_tag);
                                         if (pos != std::string::npos) {
                                             emit_reasoning(pending.substr(0, pos), true);
                                             if (hit_stop) break;
-                                            pending.erase(0, pos + 8);
+                                            pending.erase(0, pos + close_len);
                                             mode = OutMode::CONTENT;
-                                            strip_post_think_nl = true;
+                                            strip_post_think_nl = !is_gemma4;
                                             continue;
                                         }
-                                        size_t hold = flush_all ? 0 : partial_tag_overlap(pending, "</think>");
+                                        size_t hold = flush_all ? 0 : partial_tag_overlap(pending, close_tag);
                                         if (pending.size() > hold) {
                                             emit_reasoning(pending.substr(0, pending.size() - hold), flush_all);
                                             pending.erase(0, pending.size() - hold);
@@ -3869,7 +3872,10 @@ void handle_connection(ServerState& st, int fd) {
                                     if (!is_chat) {
                                         emit_content(piece);
                                     } else {
-                                        if (piece == "<|im_start|>" || piece == "<|im_end|>" || piece == "<|endoftext|>") {
+                                        if (piece == "<|im_start|>" || piece == "<|im_end|>" || piece == "<|endoftext|>" ||
+                                            (is_gemma4 && (piece == "<bos>" || piece == "<eos>" ||
+                                                           piece == "<|turn>" || piece == "<turn|>" ||
+                                                           piece == "<|channel>"))) {
                                             return conn_ok && !hit_stop && (gen_count < eff_max_tokens);
                                         }
                                         pending += piece;

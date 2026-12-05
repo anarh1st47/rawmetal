@@ -3,6 +3,7 @@
 #include "ane_builder.hpp"
 #include "gguf_loader.hpp"
 #include "flashnext.hpp"
+#include "gemma4.hpp"
 #include "inkling2.hpp"
 #include "json.hpp"
 #include "metal_ctx.hpp"
@@ -113,6 +114,12 @@ static std::unique_ptr<Model> load_model(
     }
     if (mtype == "qwen4exp") {
         return std::make_unique<FlashNextModel>(ctx, dir, max_seq, dflash_dir, -1.0, enable_pld, mtp_dir, mtp_depth, ane_models_dir);
+    }
+    if (mtype == "gemma4") {
+        // Gemma 4 uses unscaled (1.0f) attention and 5/6 SWA ring buffers (tiny FP16 KV: 0.35-1.42 GiB);
+        // default to FP16 KV when --kv-bits was not explicitly requested (matches llama.cpp & avoids Q8_0 KV drift).
+        int g4_kv_bits = kv_bits_explicit ? kv_bits : 16;
+        return std::make_unique<Gemma4Model>(ctx, dir, max_seq, g4_kv_bits, enable_pld);
     }
     if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") {
         std::vector<std::string> ignored;
@@ -363,6 +370,7 @@ int main(int argc, char** argv) {
                 bool supported = false;
                 bool is_moe = false;
                 bool has_mtp = false;
+                bool is_mtp_sidecar = false;
                 bool ane_cached = false;
                 bool q4_cached = false;
                 std::string status;
@@ -387,11 +395,22 @@ int main(int argc, char** argv) {
 
             auto classify_supported = [&](DiscoveredModel& dm, const std::string& disp, bool is_ollama_mlx) {
                 dm.ane_cached = !dm.is_moe && has_ane_cache(disp);
+                if (dm.is_mtp_sidecar) {
+                    dm.status = "MTP sidecar (use with --mtp)";
+                    return;
+                }
                 if (!dm.supported) {
                     dm.status = "unsupported (" + (dm.arch.empty() ? "unknown" : dm.arch) + ")";
                     return;
                 }
-                if (dm.arch == "qwen4exp") {
+                if (dm.arch == "gemma4") {
+                    if (dm.size_gb + 2.0 <= ws_gb) {
+                        dm.status = dm.is_moe ? "READY (Gemma4 MoE ZeroCopy-mmap)" : "READY (Gemma4 Dense ZeroCopy-mmap)";
+                        dm.launch_cmd = "mometal chat --model " + dm.spec;
+                    } else {
+                        dm.status = "TOO LARGE (> GPU working set)";
+                    }
+                } else if (dm.arch == "qwen4exp") {
                     const double w_gb = (dm.shard0_gb > 0.0) ? dm.shard0_gb : dm.size_gb;
                     if (w_gb + 2.0 <= ws_gb) {
                         dm.status = "READY (FlashNext ZeroCopy-mmap + DFlash2)";
@@ -454,6 +473,7 @@ int main(int argc, char** argv) {
                             dm.supported = qi.supported;
                             dm.is_moe = qi.is_moe;
                             dm.has_mtp = (qi.nextn_layers > 0);
+                            dm.is_mtp_sidecar = qi.is_mtp_sidecar;
                             classify_supported(dm, qi.display_name, false);
                         } else if (is_ollama_model_spec(spec)) {
                             try {
@@ -514,6 +534,7 @@ int main(int argc, char** argv) {
                             dm.supported = qi.supported;
                             dm.is_moe = qi.is_moe;
                             dm.has_mtp = (qi.nextn_layers > 0);
+                            dm.is_mtp_sidecar = qi.is_mtp_sidecar;
                             classify_supported(dm, qi.display_name, false);
                             found.push_back(std::move(dm));
                         }
@@ -566,14 +587,20 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            for (const auto& sd : scan_dirs) {
-                inspect_dir(sd);
+            std::function<void(const fs::path&, int)> scan_tree = [&](const fs::path& d, int depth) {
+                inspect_dir(d);
+                if (depth <= 0) return;
                 std::error_code ec;
-                if (fs::is_directory(sd, ec)) {
-                    for (const auto& sub : fs::directory_iterator(sd, ec)) {
-                        if (sub.is_directory(ec)) inspect_dir(sub.path());
-                    }
+                if (!fs::is_directory(d, ec)) return;
+                for (const auto& sub : fs::directory_iterator(d, ec)) {
+                    if (!sub.is_directory(ec)) continue;
+                    const std::string fn = sub.path().filename().string();
+                    if (!fn.empty() && fn[0] == '.') continue;
+                    scan_tree(sub.path(), depth - 1);
                 }
+            };
+            for (const auto& sd : scan_dirs) {
+                scan_tree(sd, 3);
             }
 
             std::sort(found.begin(), found.end(), [](const DiscoveredModel& a, const DiscoveredModel& b) {
@@ -862,6 +889,7 @@ int main(int argc, char** argv) {
                     if (mtype == "qwen3_5" || mtype == "qwen3_5_text" ||
                         mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text" ||
                         mtype == "qwen4exp") pre_arch = "qwen38";
+                    else if (mtype == "gemma4") pre_arch = "gemma4";
                     else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
                 }
             } catch (...) {}
@@ -2005,6 +2033,17 @@ int main(int argc, char** argv) {
                     if (is_inkling) {
                         clean_reasoning = std::move(inkling_reasoning);
                         clean_content = std::move(inkling_content);
+                    } else if (info.arch == "gemma4") {
+                        std::string s = std::move(reply_raw);
+                        size_t close_pos = s.find("<channel|>");
+                        if (thinking_enabled && close_pos != std::string::npos) {
+                            clean_reasoning = s.substr(0, close_pos);
+                            clean_content = s.substr(close_pos + 10);
+                        } else if (thinking_enabled) {
+                            clean_reasoning = std::move(s);
+                        } else {
+                            clean_content = std::move(s);
+                        }
                     } else {
                         std::string s = std::move(reply_raw);
                         if (s.rfind("<think>", 0) == 0) {

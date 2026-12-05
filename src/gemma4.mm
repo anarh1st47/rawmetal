@@ -1,0 +1,2218 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "gemma4.hpp"
+#include "sampler.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+namespace mi {
+
+namespace {
+
+constexpr uint64_t kPage16K = 16384ull;
+
+uint64_t align_up(uint64_t v, uint64_t a) {
+    return ((v + a - 1ull) / a) * a;
+}
+
+double now_ms() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+const char* g4_gemv_suffix(uint32_t t) {
+    switch (static_cast<GgmlType>(t)) {
+        case GgmlType::F32:     return "f32";
+        case GgmlType::BF16:    return "bf16";
+        case GgmlType::Q8_0:    return "q8_0";
+        case GgmlType::Q4_0:    return "q4_0";
+        case GgmlType::Q5_0:    return "q5_0";
+        case GgmlType::Q5_1:    return "q5_1";
+        case GgmlType::Q2_0:    return "q2_0";
+        case GgmlType::IQ4_NL:  return "iq4_nl";
+        case GgmlType::IQ4_XS:  return "iq4_xs";
+        case GgmlType::Q4_K:    return "q4_k";
+        case GgmlType::Q5_K:    return "q5_k";
+        case GgmlType::Q6_K:    return "q6_k";
+        case GgmlType::IQ2_XXS: return "iq2_xxs";
+        case GgmlType::IQ2_XS:  return "iq2_xs";
+        case GgmlType::IQ2_S:   return "iq2_s";
+        case GgmlType::IQ3_XXS: return "iq3_xxs";
+        case GgmlType::IQ3_S:   return "iq3_s";
+        default:
+            throw std::runtime_error("Gemma4: unsupported GGML type " + std::to_string(t));
+    }
+}
+
+uint32_t g4_gemv_rows_per_tg(uint32_t t) {
+    switch (static_cast<GgmlType>(t)) {
+        case GgmlType::F32:
+        case GgmlType::BF16:
+        case GgmlType::Q2_0:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ2_S:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+            return 16u;
+        default:
+            return 32u;
+    }
+}
+
+bool g4_fused_gu_supported(uint32_t t) {
+    switch (static_cast<GgmlType>(t)) {
+        case GgmlType::Q8_0:
+        case GgmlType::Q6_K:
+        case GgmlType::Q5_K:
+        case GgmlType::Q4_K:
+        case GgmlType::Q4_0:
+        case GgmlType::BF16:
+        case GgmlType::F32:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool g4_m4_dq_supported(uint32_t t) {
+    switch (static_cast<GgmlType>(t)) {
+        case GgmlType::F32: case GgmlType::BF16: case GgmlType::Q8_0: case GgmlType::Q4_0:
+        case GgmlType::Q2_0: case GgmlType::Q4_K: case GgmlType::Q5_K: case GgmlType::Q6_K:
+        case GgmlType::IQ4_NL: case GgmlType::IQ4_XS: case GgmlType::IQ3_XXS: case GgmlType::IQ3_S:
+        case GgmlType::IQ2_XXS: case GgmlType::IQ2_XS: case GgmlType::IQ2_S:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Mirror structs matching shaders/flashnext.metal & shaders/gemma4.metal
+struct FnxGemvArgs {
+    uint32_t n_in, n_out, row_bytes, x_stride, y_stride, n_tok, hc;
+    float eps;
+};
+
+struct G4RmsArgs {
+    uint32_t n_embd, n_tok;
+    float eps, scale;
+    uint32_t has_weight, has_out_scale, has_next_norm, topk;
+};
+
+struct G4QkvArgs {
+    uint32_t pos0, n_tok, n_head, n_head_kv, head_dim, n_rot, kv_cap;
+    uint32_t is_swa, write_kv, has_v, kv_bits;
+    float eps;
+    uint32_t q_layout_pf, q_stride_pf, pad0, pad1;
+};
+
+struct G4AttnArgs {
+    uint32_t pos0, n_tok, n_head, n_head_kv, head_dim, kv_cap;
+    uint32_t is_swa, sliding_window, kv_bits, n_parts, part_size, q_stride_pf;
+};
+
+struct G4FfnGuArgs {
+    uint32_t n_in, n_ff, row_bytes, pad;
+};
+
+struct G4MoeArgs {
+    uint64_t gate_off, up_off, gu_stride, d_stride;
+    uint32_t gu_row, d_row, n_embd, n_ff_exp, n_tok, topk, n_expert;
+    uint32_t gx_gu, gx_dn, has_down_scale, separate_up, tile_m;
+};
+
+struct G4LogitArgs {
+    uint32_t vocab_size, n_tok, n_parts;
+    float softcap;
+};
+
+struct G4PleArgs {
+    uint32_t ple_dim, n_layers, n_tok, layer_idx;
+    float eps, proj_scale, inp_scale;
+    uint32_t pad;
+};
+
+constexpr uint32_t G4_P_IGU = 1u;
+constexpr uint32_t G4_P_IDN = 4u;
+constexpr uint32_t G4_PLAN_UINTS = 5640u + 4096u; // up to 512 tile-split work items + 4096 pairs
+
+} // namespace
+
+Gemma4Model::Gemma4Model(MetalContext& ctx,
+                         const std::string& model_spec,
+                         int max_seq_len,
+                         int kv_bits,
+                         bool enable_pld)
+    : ctx_(ctx),
+      enable_pld_(enable_pld),
+      max_seq_len_(std::max(1024, max_seq_len)),
+      kv_bits_((kv_bits == 16) ? 16 : 8) {
+    const double t0 = now_ms();
+
+    // 1. Parse GGUF metadata
+    GgufModelMeta meta = parse_gguf_model(model_spec);
+    if (meta.arch != "gemma4") {
+        throw std::runtime_error("Gemma4Model requires arch 'gemma4', got '" + meta.arch + "'");
+    }
+
+    n_layers_       = meta.num_layers;
+    n_embd_         = meta.hidden_size;
+    n_ff_           = meta.dense_intermediate_size > 0 ? meta.dense_intermediate_size : meta.intermediate_size;
+    n_ff_exp_       = meta.moe_intermediate_size;
+    n_expert_       = meta.num_experts;
+    topk_           = (n_expert_ > 0) ? meta.num_experts_per_tok : 0;
+    is_moe_         = (n_expert_ > 0);
+    n_head_         = meta.num_attn_heads;
+    head_dim_full_  = meta.head_dim > 0 ? meta.head_dim : 512;
+    head_dim_swa_   = meta.head_dim_swa > 0 ? meta.head_dim_swa : 256;
+    rope_dim_full_  = meta.rope_dim > 0 ? meta.rope_dim : head_dim_full_;
+    rope_dim_swa_   = meta.rope_dim_swa > 0 ? meta.rope_dim_swa : head_dim_swa_;
+    rope_base_full_ = meta.rope_freq_base > 0.0 ? meta.rope_freq_base : 1000000.0;
+    rope_base_swa_  = meta.rope_freq_base_swa > 0.0 ? meta.rope_freq_base_swa : 10000.0;
+    sliding_window_ = meta.sliding_window > 0 ? meta.sliding_window : 1024;
+    swa_kv_cap_     = sliding_window_ + MAX_WIN + 8; // slack so speculative verify never overwrites valid window
+    shared_kv_layers_ = std::max(0, meta.shared_kv_layers);
+    ple_dim_        = std::max(0, meta.gemma4_ple_dim);
+    vocab_size_     = meta.vocab_size;
+    rms_eps_        = static_cast<float>(meta.rms_eps > 0.0 ? meta.rms_eps : 1e-6);
+    softcap_        = meta.final_logit_softcapping;
+
+    if (n_layers_ <= 0 || n_embd_ <= 0 || n_head_ <= 0 || vocab_size_ <= 0) {
+        throw std::runtime_error("Gemma4Model: invalid dimensions in GGUF metadata");
+    }
+
+    // 2. Load Metal shader libraries (reuse flashnext GEMV/GEMM + flashnext_m4 MPP + dedicated gemma4 shaders)
+    ctx_.load_shader_file("flashnext", std::string(MOMETAL_SHADER_DIR) + "/flashnext.metal");
+    ctx_.load_shader_file("gemma4",    std::string(MOMETAL_SHADER_DIR) + "/gemma4.metal");
+    const char* no_m4 = std::getenv("MOMETAL_G4_NO_M4");
+    if (!no_m4 || std::atoi(no_m4) == 0) {
+        m4_loaded_ = ctx_.load_library_metal4("fnx_m4", std::string(MOMETAL_SHADER_DIR) + "/flashnext_m4.metal",
+                                              /*allow_all_apple_gpus=*/true);
+    }
+
+    // 3. Zero-copy mmap all GGUF shards into Metal buffers
+    shards_.resize(meta.shard_paths.size());
+    size_t total_mapped_bytes = 0;
+    for (size_t si = 0; si < meta.shard_paths.size(); ++si) {
+        ShardMap& sm = shards_[si];
+        sm.fd = ::open(meta.shard_paths[si].c_str(), O_RDONLY);
+        if (sm.fd < 0) throw std::runtime_error("Gemma4: failed to open " + meta.shard_paths[si]);
+        struct stat st{};
+        if (::fstat(sm.fd, &st) != 0 || st.st_size <= 0) {
+            throw std::runtime_error("Gemma4: failed to stat " + meta.shard_paths[si]);
+        }
+        const size_t raw_sz = static_cast<size_t>(st.st_size);
+        sm.mapped_len = static_cast<size_t>(align_up(raw_sz, kPage16K));
+        sm.addr = ::mmap(nullptr, sm.mapped_len, PROT_READ, MAP_PRIVATE, sm.fd, 0);
+        if (sm.addr == MAP_FAILED) {
+            sm.addr = nullptr;
+            throw std::runtime_error("Gemma4: mmap failed for " + meta.shard_paths[si]);
+        }
+        id<MTLDevice> dev = (id<MTLDevice>)ctx_.device();
+        id<MTLBuffer> mb = [dev newBufferWithBytesNoCopy:sm.addr
+                                                  length:sm.mapped_len
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
+        if (!mb) throw std::runtime_error("Gemma4: newBufferWithBytesNoCopy failed for " + meta.shard_paths[si]);
+        sm.buf = mb;
+        total_mapped_bytes += raw_sz;
+    }
+
+    auto bind_tensor = [&](const std::string& name, bool required) -> TensorRef {
+        TensorRef r{};
+        auto it = meta.by_canonical.find(name);
+        if (it == meta.by_canonical.end()) {
+            if (required) throw std::runtime_error("Gemma4: missing required tensor '" + name + "'");
+            return r;
+        }
+        const GgufTensorEntry& e = meta.tensors[it->second];
+        r.buf       = shards_[e.shard_idx].buf;
+        r.offset    = e.file_offset;
+        r.bytes     = e.nbytes;
+        r.ggml_type = e.ggml_type;
+        if (e.dims.size() == 1) {
+            r.rows = static_cast<uint32_t>(e.dims[0]);
+            r.cols = 1u;
+            r.row_bytes = static_cast<uint32_t>(ggml_row_bytes(e.ggml_type, r.rows));
+        } else if (e.dims.size() == 2) {
+            r.rows = static_cast<uint32_t>(e.dims[0]);
+            r.cols = static_cast<uint32_t>(e.dims[1]);
+            r.row_bytes = static_cast<uint32_t>(ggml_row_bytes(e.ggml_type, r.cols));
+        } else if (e.dims.size() == 3) {
+            // [n_expert, rows, cols]
+            r.rows = static_cast<uint32_t>(e.dims[1]);
+            r.cols = static_cast<uint32_t>(e.dims[2]);
+            r.row_bytes = static_cast<uint32_t>(ggml_row_bytes(e.ggml_type, r.cols));
+        }
+        return r;
+    };
+
+    // 4. Bind global & per-layer tensors
+    tok_embd_    = bind_tensor("token_embd.weight", true);
+    output_norm_ = bind_tensor("output_norm.weight", true);
+    lm_head_     = bind_tensor("output.weight", false);
+    if (lm_head_.buf == nil) lm_head_ = tok_embd_;
+    rope_freqs_  = bind_tensor("rope_freqs.weight", false);
+
+    if (ple_dim_ > 0) {
+        ple_tok_embd_   = bind_tensor("per_layer_token_embd.weight", false);
+        ple_model_proj_ = bind_tensor("per_layer_model_proj.weight", false);
+        ple_proj_norm_  = bind_tensor("per_layer_proj_norm.weight", false);
+        if (ple_tok_embd_.buf == nil) ple_dim_ = 0;
+    }
+
+    const int n_layer_kv = n_layers_ - shared_kv_layers_;
+    layers_.resize(static_cast<size_t>(n_layers_));
+    for (int il = 0; il < n_layers_; ++il) {
+        LayerWeights& lw = layers_[static_cast<size_t>(il)];
+        const std::string p = "blk." + std::to_string(il) + ".";
+
+        lw.is_swa = (il < static_cast<int>(meta.swa_pattern.size()))
+            ? (meta.swa_pattern[static_cast<size_t>(il)] != 0)
+            : ((il % 6) != 5);
+        lw.has_kv = (il < n_layer_kv);
+        if (lw.has_kv) {
+            lw.kv_source = il;
+        } else {
+            int src = std::max(0, n_layer_kv - 1);
+            for (int j = n_layer_kv - 1; j >= 0; --j) {
+                if (layers_[static_cast<size_t>(j)].is_swa == lw.is_swa) {
+                    src = j;
+                    break;
+                }
+            }
+            lw.kv_source = src;
+        }
+        lw.head_dim = lw.is_swa ? head_dim_swa_ : head_dim_full_;
+        lw.n_head_kv = (il < static_cast<int>(meta.kv_heads_per_layer.size()))
+            ? meta.kv_heads_per_layer[static_cast<size_t>(il)]
+            : (lw.is_swa ? std::max(1, n_head_ / 2) : std::max(1, n_head_ / 8));
+
+        lw.attn_norm      = bind_tensor(p + "attn_norm.weight", true);
+        lw.attn_q         = bind_tensor(p + "attn_q.weight", true);
+        lw.attn_k         = bind_tensor(p + "attn_k.weight", lw.has_kv);
+        lw.attn_v         = bind_tensor(p + "attn_v.weight", false);
+        lw.has_v          = (lw.attn_v.buf != nil);
+        lw.attn_output    = bind_tensor(p + "attn_output.weight", true);
+        lw.attn_q_norm    = bind_tensor(p + "attn_q_norm.weight", true);
+        lw.attn_k_norm    = bind_tensor(p + "attn_k_norm.weight", lw.has_kv);
+        lw.attn_post_norm = bind_tensor(p + "post_attention_norm.weight", true);
+
+        lw.ffn_norm       = bind_tensor(p + "ffn_norm.weight", true);
+        lw.ffn_gate       = bind_tensor(p + "ffn_gate.weight", true);
+        lw.ffn_up         = bind_tensor(p + "ffn_up.weight", true);
+        lw.ffn_down       = bind_tensor(p + "ffn_down.weight", true);
+        lw.ffn_post_norm  = bind_tensor(p + "post_ffw_norm.weight", true);
+
+        lw.router_w = bind_tensor(p + "ffn_gate_inp.weight", false);
+        lw.is_moe = (lw.router_w.buf != nil);
+        if (lw.is_moe) {
+            lw.router_scale    = bind_tensor(p + "ffn_gate_inp.scale", true);
+            lw.ffn_pre_norm_2  = bind_tensor(p + "pre_ffw_norm_2.weight", true);
+            lw.ffn_post_norm_1 = bind_tensor(p + "post_ffw_norm_1.weight", true);
+            lw.ffn_post_norm_2 = bind_tensor(p + "post_ffw_norm_2.weight", true);
+            lw.exp_gu          = bind_tensor(p + "ffn_gate_up_exps.weight", false);
+            if (lw.exp_gu.buf != nil) {
+                lw.separate_up_exps = false;
+                lw.exp_gu_stride = static_cast<uint64_t>(lw.exp_gu.rows) * static_cast<uint64_t>(lw.exp_gu.row_bytes);
+            } else {
+                lw.separate_up_exps = true;
+                lw.exp_gu = bind_tensor(p + "ffn_gate_exps.weight", true);
+                lw.exp_up = bind_tensor(p + "ffn_up_exps.weight", true);
+                lw.exp_gu_stride = static_cast<uint64_t>(lw.exp_gu.rows) * static_cast<uint64_t>(lw.exp_gu.row_bytes);
+            }
+            lw.exp_down       = bind_tensor(p + "ffn_down_exps.weight", true);
+            lw.exp_dn_stride  = static_cast<uint64_t>(lw.exp_down.rows) * static_cast<uint64_t>(lw.exp_down.row_bytes);
+            lw.exp_down_scale = bind_tensor(p + "ffn_down_exps.scale", false);
+        }
+
+        if (ple_dim_ > 0) {
+            lw.ple_inp_gate  = bind_tensor(p + "inp_gate.weight", true);
+            lw.ple_proj      = bind_tensor(p + "proj.weight", true);
+            lw.ple_post_norm = bind_tensor(p + "post_norm.weight", true);
+        }
+
+        lw.out_scale     = bind_tensor(p + "layer_output_scale.weight", false);
+        lw.has_out_scale = (lw.out_scale.buf != nil);
+    }
+
+    // 5. Compress F32 MoE routers -> BF16 & precompute RoPE inverse frequencies
+    build_routers_and_rope(meta);
+
+    // 6. Allocate KV caches & runtime scratch buffers
+    alloc_runtime_buffers();
+    reset();
+
+    // 7. Populate ModelInfo
+    info_.arch = "gemma4";
+    info_.model_dir = model_spec;
+    info_.vocab_size = vocab_size_;
+    info_.hidden_size = n_embd_;
+    info_.num_layers = n_layers_;
+    info_.num_visits = n_layers_;
+    info_.max_seq_len = max_seq_len_;
+    info_.eos_token_ids = meta.eos_token_ids.empty() ? std::vector<int>{1, 106} : meta.eos_token_ids;
+    info_.mapped_weight_bytes = total_mapped_bytes;
+
+    size_t kv_bytes = 0;
+    for (int il = 0; il < n_layers_; ++il) {
+        if (!layers_[static_cast<size_t>(il)].has_kv) continue;
+        const auto& kv = kv_[static_cast<size_t>(il)];
+        if (kv.k) kv_bytes += [(id<MTLBuffer>)kv.k length];
+        if (kv.v) kv_bytes += [(id<MTLBuffer>)kv.v length];
+        if (kv.ksc) kv_bytes += [(id<MTLBuffer>)kv.ksc length];
+        if (kv.vsc) kv_bytes += [(id<MTLBuffer>)kv.vsc length];
+    }
+    info_.kv_cache_bytes = kv_bytes;
+    info_.load_time_ms = now_ms() - t0;
+
+    std::string desc = is_moe_ ? "Gemma4-MoE" : "Gemma4-Dense";
+    desc += " (" + std::string(ggml_type_name(layers_[0].attn_q.ggml_type)) +
+            ", KV=" + (kv_bits_ == 16 ? "FP16" : "Q8_0") +
+            (m4_loaded_ ? ", MPP-PF" : ", MMA-PF") +
+            (enable_pld_ ? ", PLD" : "") + ")";
+    info_.quant_desc = desc;
+
+    int n_swa = 0, n_full = 0;
+    for (const auto& lw : layers_) { if (lw.is_swa) ++n_swa; else ++n_full; }
+    std::fprintf(stderr,
+                 "[gemma4] Loaded %s (%dL: %d SWA@%d + %d Full@%d, H=%d, FF=%d%s) | %s | weights=%.2f GiB | kv=%.2f GiB | load=%.1f ms\n",
+                 meta.display_name.c_str(), n_layers_, n_swa, head_dim_swa_, n_full, head_dim_full_,
+                 n_embd_, n_ff_,
+                 is_moe_ ? (", " + std::to_string(n_expert_) + " exp top-" + std::to_string(topk_) + " x " + std::to_string(n_ff_exp_)).c_str() : "",
+                 desc.c_str(),
+                 static_cast<double>(total_mapped_bytes) / double(1ull << 30),
+                 static_cast<double>(kv_bytes) / double(1ull << 30),
+                 info_.load_time_ms);
+}
+
+Gemma4Model::~Gemma4Model() {
+    clear_ram_snapshots();
+    for (auto& sm : shards_) {
+        sm.buf = nil;
+        if (sm.addr) { ::munmap(sm.addr, sm.mapped_len); sm.addr = nullptr; }
+        if (sm.fd >= 0) { ::close(sm.fd); sm.fd = -1; }
+    }
+}
+
+void Gemma4Model::build_routers_and_rope(const GgufModelMeta& /*meta*/) {
+    // A. Precompute RoPE inverse frequencies (eliminates pow() inside GPU kernels!)
+    const int half_swa  = rope_dim_swa_ / 2;
+    const int half_full = rope_dim_full_ / 2;
+    buf_inv_freq_swa_  = ctx_.alloc_shared(static_cast<size_t>(std::max(1, half_swa)) * sizeof(float));
+    buf_inv_freq_full_ = ctx_.alloc_shared(static_cast<size_t>(std::max(1, half_full)) * sizeof(float));
+    float* p_swa  = static_cast<float*>([(id<MTLBuffer>)buf_inv_freq_swa_ contents]);
+    float* p_full = static_cast<float*>([(id<MTLBuffer>)buf_inv_freq_full_ contents]);
+    for (int j = 0; j < half_swa; ++j) {
+        p_swa[j] = static_cast<float>(std::pow(rope_base_swa_, -2.0 * static_cast<double>(j) / static_cast<double>(rope_dim_swa_)));
+    }
+    const float* rf = (rope_freqs_.buf != nil)
+        ? reinterpret_cast<const float*>(static_cast<const uint8_t*>([(id<MTLBuffer>)rope_freqs_.buf contents]) + rope_freqs_.offset)
+        : nullptr;
+    const uint32_t rf_len = (rf != nullptr) ? rope_freqs_.rows : 0u;
+    for (int j = 0; j < half_full; ++j) {
+        const double base_f = std::pow(rope_base_full_, -2.0 * static_cast<double>(j) / static_cast<double>(rope_dim_full_));
+        const float fac = (rf && static_cast<uint32_t>(j) < rf_len) ? rf[j] : 1.0f;
+        p_full[j] = (fac >= 1e20f || fac == 0.0f) ? 0.0f : static_cast<float>(base_f / static_cast<double>(fac));
+    }
+
+    // B. Compress F32 MoE routers -> BF16 (2x less BW & RAM, lossless RNE; opt-out via MOMETAL_G4_F32_ROUTER=1)
+    const char* keep_f32 = std::getenv("MOMETAL_G4_F32_ROUTER");
+    if (is_moe_ && !(keep_f32 && std::atoi(keep_f32) != 0)) {
+        uint64_t total_b = 0;
+        std::vector<int> r_layers;
+        for (int il = 0; il < n_layers_; ++il) {
+            auto& rw = layers_[static_cast<size_t>(il)].router_w;
+            if (rw.buf != nil && rw.ggml_type == static_cast<uint32_t>(GgmlType::F32) && (rw.cols % 16u) == 0u) {
+                r_layers.push_back(il);
+                total_b = align_up(total_b + static_cast<uint64_t>(rw.rows) * rw.cols * 2ull, 256ull);
+            }
+        }
+        if (!r_layers.empty()) {
+            router_bf16_buf_ = ctx_.alloc_shared_uninit(static_cast<size_t>(align_up(total_b, kPage16K)));
+            uint8_t* dst_base = static_cast<uint8_t*>([(id<MTLBuffer>)router_bf16_buf_ contents]);
+            uint64_t cur_off = 0;
+            for (int il : r_layers) {
+                auto& rw = layers_[static_cast<size_t>(il)].router_w;
+                const uint8_t* src_base = static_cast<const uint8_t*>([(id<MTLBuffer>)rw.buf contents]) + rw.offset;
+                const uint32_t brb = rw.cols * 2u;
+                for (uint32_t r = 0; r < rw.rows; ++r) {
+                    const uint32_t* srow = reinterpret_cast<const uint32_t*>(src_base + static_cast<uint64_t>(r) * rw.row_bytes);
+                    uint16_t* drow = reinterpret_cast<uint16_t*>(dst_base + cur_off + static_cast<uint64_t>(r) * brb);
+                    for (uint32_t c = 0; c < rw.cols; ++c) {
+                        const uint32_t u = srow[c];
+                        const uint32_t rnd = 0x7FFFu + ((u >> 16) & 1u);
+                        drow[c] = static_cast<uint16_t>((u + rnd) >> 16);
+                    }
+                }
+                rw.buf       = router_bf16_buf_;
+                rw.offset    = cur_off;
+                rw.ggml_type = static_cast<uint32_t>(GgmlType::BF16);
+                rw.row_bytes = brb;
+                rw.bytes     = static_cast<uint64_t>(rw.rows) * brb;
+                cur_off      = align_up(cur_off + rw.bytes, 256ull);
+            }
+        }
+    }
+}
+
+void Gemma4Model::alloc_runtime_buffers() {
+    buf_dummy_f32_ = ctx_.alloc_shared(64);
+
+    // Per-layer KV caches
+    kv_.resize(static_cast<size_t>(n_layers_));
+    for (int il = 0; il < n_layers_; ++il) {
+        const auto& lw = layers_[static_cast<size_t>(il)];
+        if (!lw.has_kv) continue;
+        auto& kvl = kv_[static_cast<size_t>(il)];
+        kvl.kv_cap = static_cast<uint32_t>(lw.is_swa ? std::min(max_seq_len_, swa_kv_cap_) : max_seq_len_);
+        const size_t elems = static_cast<size_t>(kvl.kv_cap) * static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
+        if (kv_bits_ == 16) {
+            kvl.k = ctx_.alloc_shared_uninit(elems * 2u);
+            kvl.v = ctx_.alloc_shared_uninit(elems * 2u);
+        } else {
+            kvl.k   = ctx_.alloc_shared_uninit(elems);
+            kvl.v   = ctx_.alloc_shared_uninit(elems);
+            kvl.ksc = ctx_.alloc_shared_uninit((elems / 32u) * 2u);
+            kvl.vsc = ctx_.alloc_shared_uninit((elems / 32u) * 2u);
+        }
+    }
+
+    int max_q_dim = 0, max_kv_dim = 0, max_hd = 256;
+    for (const auto& lw : layers_) {
+        max_q_dim  = std::max(max_q_dim,  n_head_ * lw.head_dim);
+        max_kv_dim = std::max(max_kv_dim, lw.n_head_kv * lw.head_dim);
+        max_hd     = std::max(max_hd,     lw.head_dim);
+    }
+
+    const size_t W = static_cast<size_t>(MAX_WIN);
+    const size_t H = static_cast<size_t>(n_embd_);
+    const size_t F = static_cast<size_t>(n_ff_);
+
+    buf_x_         = ctx_.alloc_shared(W * H * 4u);
+    buf_h_         = ctx_.alloc_private(W * H * 4u);
+    buf_attn_out_  = ctx_.alloc_private(W * H * 4u);
+    buf_q_         = ctx_.alloc_private(W * static_cast<size_t>(max_q_dim) * 4u);
+    buf_q_rot_     = ctx_.alloc_private(W * static_cast<size_t>(max_q_dim) * 4u);
+    buf_k_         = ctx_.alloc_private(W * static_cast<size_t>(max_kv_dim) * 4u);
+    buf_v_         = ctx_.alloc_private(W * static_cast<size_t>(max_kv_dim) * 4u);
+    buf_attn_y_    = ctx_.alloc_private(W * static_cast<size_t>(max_q_dim) * 4u);
+    buf_attn_po_   = ctx_.alloc_private(W * static_cast<size_t>(n_head_) * 32u * static_cast<size_t>(max_hd) * 4u);
+    buf_attn_pml_  = ctx_.alloc_private(W * static_cast<size_t>(n_head_) * 32u * 2u * 4u);
+    buf_attn_proj_ = ctx_.alloc_private(W * H * 4u);
+    buf_ffn_gate_  = ctx_.alloc_private(W * F * 4u);
+    buf_ffn_up_    = ctx_.alloc_private(W * F * 4u);
+    buf_ffn_mid_   = ctx_.alloc_private(W * F * 4u);
+    buf_ffn_y_     = ctx_.alloc_private(W * H * 4u);
+
+    if (is_moe_) {
+        buf_h_moe_     = ctx_.alloc_private(W * H * 4u);
+        buf_r_in_      = ctx_.alloc_private(W * H * 4u);
+        buf_rt_logits_ = ctx_.alloc_private(W * static_cast<size_t>(n_expert_) * 4u);
+        buf_rt_ids_    = ctx_.alloc_private(W * static_cast<size_t>(topk_) * 4u);
+        buf_rt_wts_    = ctx_.alloc_private(W * static_cast<size_t>(topk_) * 4u);
+        buf_moe_plan_  = ctx_.alloc_private(static_cast<size_t>(G4_PLAN_UINTS) * 4u);
+        buf_moe_h_     = ctx_.alloc_private(W * static_cast<size_t>(topk_) * static_cast<size_t>(n_ff_exp_) * 4u);
+        buf_moe_ye_    = ctx_.alloc_private(W * static_cast<size_t>(topk_) * H * 4u);
+    }
+
+    if (ple_dim_ > 0) {
+        const size_t PD = static_cast<size_t>(ple_dim_);
+        const size_t NL = static_cast<size_t>(n_layers_);
+        buf_ple_tok_  = ctx_.alloc_shared(W * NL * PD * 4u);
+        buf_ple_proj_ = ctx_.alloc_private(W * NL * PD * 4u);
+        buf_ple_all_  = ctx_.alloc_private(W * NL * PD * 4u);
+        buf_ple_gate_ = ctx_.alloc_private(W * PD * 4u);
+        buf_ple_y_    = ctx_.alloc_private(W * H * 4u);
+    }
+
+    buf_logits_     = ctx_.alloc_shared(W * static_cast<size_t>(vocab_size_) * 4u);
+    buf_argmax_v_   = ctx_.alloc_private(W * 128u * 4u);
+    buf_argmax_i_   = ctx_.alloc_private(W * 128u * 4u);
+    buf_argmax_out_ = ctx_.alloc_shared(W * 4u);
+}
+
+void Gemma4Model::ensure_pf_buffers(int chunk_cap) {
+    chunk_cap = ((chunk_cap + 63) & ~63);
+    if (pf_.cap >= chunk_cap) return;
+    const size_t C = static_cast<size_t>(chunk_cap);
+    const size_t H = static_cast<size_t>(n_embd_);
+    const size_t F = static_cast<size_t>(n_ff_);
+    int max_q_dim = 0, max_kv_dim = 0;
+    uint64_t max_w_elems = 0;
+    for (const auto& lw : layers_) {
+        max_q_dim  = std::max(max_q_dim,  n_head_ * lw.head_dim);
+        max_kv_dim = std::max(max_kv_dim, lw.n_head_kv * lw.head_dim);
+        auto chk = [&](const TensorRef& t) {
+            if (t.buf != nil) max_w_elems = std::max(max_w_elems, static_cast<uint64_t>(t.rows) * t.cols);
+        };
+        chk(lw.attn_q); chk(lw.attn_k); chk(lw.attn_v); chk(lw.attn_output);
+        chk(lw.ffn_gate); chk(lw.ffn_up); chk(lw.ffn_down);
+        chk(lw.router_w);
+    }
+    if (ple_dim_ > 0 && ple_model_proj_.buf != nil) {
+        max_w_elems = std::max(max_w_elems, static_cast<uint64_t>(ple_model_proj_.rows) * ple_model_proj_.cols);
+    }
+
+    pf_.cap       = chunk_cap;
+    pf_.x         = ctx_.alloc_shared(C * H * 4u);
+    pf_.h         = ctx_.alloc_private(C * H * 4u);
+    pf_.attn_out  = ctx_.alloc_private(C * H * 4u);
+    pf_.q         = ctx_.alloc_private(C * static_cast<size_t>(max_q_dim) * 4u);
+    pf_.q_rot     = ctx_.alloc_private(C * static_cast<size_t>(max_q_dim) * 4u);
+    pf_.k         = ctx_.alloc_private(C * static_cast<size_t>(max_kv_dim) * 4u);
+    pf_.v         = ctx_.alloc_private(C * static_cast<size_t>(max_kv_dim) * 4u);
+    pf_.attn_y    = ctx_.alloc_private(C * static_cast<size_t>(max_q_dim) * 4u);
+    pf_.attn_proj = ctx_.alloc_private(C * H * 4u);
+    pf_.ffn_gate  = ctx_.alloc_private(C * F * 4u);
+    pf_.ffn_up    = ctx_.alloc_private(C * F * 4u);
+    pf_.ffn_mid   = ctx_.alloc_private(C * F * 4u);
+    pf_.ffn_y     = ctx_.alloc_private(C * H * 4u);
+
+    if (is_moe_) {
+        pf_.h_moe     = ctx_.alloc_private(C * H * 4u);
+        pf_.r_in      = ctx_.alloc_private(C * H * 4u);
+        pf_.rt_logits = ctx_.alloc_private(C * static_cast<size_t>(n_expert_) * 4u);
+        pf_.rt_ids    = ctx_.alloc_private(C * static_cast<size_t>(topk_) * 4u);
+        pf_.rt_wts    = ctx_.alloc_private(C * static_cast<size_t>(topk_) * 4u);
+        pf_.moe_h     = ctx_.alloc_private(C * static_cast<size_t>(topk_) * static_cast<size_t>(n_ff_exp_) * 4u);
+        pf_.moe_ye    = ctx_.alloc_private(C * static_cast<size_t>(topk_) * H * 4u);
+    }
+    if (ple_dim_ > 0) {
+        const size_t PD = static_cast<size_t>(ple_dim_);
+        const size_t NL = static_cast<size_t>(n_layers_);
+        pf_.ple_tok  = ctx_.alloc_shared(C * NL * PD * 4u);
+        pf_.ple_proj = ctx_.alloc_private(C * NL * PD * 4u);
+        pf_.ple_all  = ctx_.alloc_private(C * NL * PD * 4u);
+        pf_.ple_gate = ctx_.alloc_private(C * PD * 4u);
+        pf_.ple_y    = ctx_.alloc_private(C * H * 4u);
+    }
+    if (m4_loaded_) {
+        const size_t max_in = std::max<size_t>({H, F, static_cast<size_t>(max_q_dim)});
+        pf_.xh = ctx_.alloc_private(C * max_in * 2u);
+        pf_.wh = ctx_.alloc_private(static_cast<size_t>(max_w_elems) * 2u);
+    }
+}
+
+void Gemma4Model::reset() {
+    pos_ = 0;
+    token_history_.clear();
+    suffix_cache_.begin_turn();
+    pld_cursor_ = -1;
+    pld_cursor_sess_ = true;
+}
+
+void Gemma4Model::fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_ple_tok) {
+    const uint8_t* emb_base = static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.buf contents]) + tok_embd_.offset;
+    float* x_ptr = static_cast<float*>([(id<MTLBuffer>)dst_x contents]);
+    const float emb_scale = std::sqrt(static_cast<float>(n_embd_));
+    const size_t H = static_cast<size_t>(n_embd_);
+    for (int t = 0; t < ntok; ++t) {
+        const int tok = std::clamp(tokens[t], 0, vocab_size_ - 1);
+        float* row = x_ptr + static_cast<size_t>(t) * H;
+        gguf_dequantize_row_to_f32(tok_embd_.ggml_type,
+                                   emb_base + static_cast<uint64_t>(tok) * tok_embd_.row_bytes,
+                                   row, H);
+        for (size_t i = 0; i < H; ++i) row[i] *= emb_scale;
+    }
+    if (ple_dim_ > 0 && dst_ple_tok != nil && ple_tok_embd_.buf != nil) {
+        const uint8_t* pbase = static_cast<const uint8_t*>([(id<MTLBuffer>)ple_tok_embd_.buf contents]) + ple_tok_embd_.offset;
+        float* pdst = static_cast<float*>([(id<MTLBuffer>)dst_ple_tok contents]);
+        const size_t row_elems = static_cast<size_t>(n_layers_) * static_cast<size_t>(ple_dim_);
+        for (int t = 0; t < ntok; ++t) {
+            const int tok = std::clamp(tokens[t], 0, static_cast<int>(ple_tok_embd_.rows) - 1);
+            gguf_dequantize_row_to_f32(ple_tok_embd_.ggml_type,
+                                       pbase + static_cast<uint64_t>(tok) * ple_tok_embd_.row_bytes,
+                                       pdst + static_cast<size_t>(t) * row_elems,
+                                       row_elems);
+        }
+    }
+}
+
+void Gemma4Model::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64_t x_off,
+                              id y_buf, uint64_t y_off, int ntok, bool use_nr1) {
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    const char* suf = g4_gemv_suffix(w.ggml_type);
+    std::string fn;
+    uint32_t rows_per_tg = 32u;
+    NSUInteger tg_threads = 256;
+    if (ntok == 1) {
+        fn = std::string(use_nr1 ? "fnx_gemv1_" : "fnx_gemv_") + suf;
+        rows_per_tg = use_nr1 ? 4u : g4_gemv_rows_per_tg(w.ggml_type);
+        tg_threads = use_nr1 ? 128 : 256;
+    } else {
+        const bool fast_mma_q = (w.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0) ||
+                                 w.ggml_type == static_cast<uint32_t>(GgmlType::Q6_K) ||
+                                 w.ggml_type == static_cast<uint32_t>(GgmlType::Q5_K) ||
+                                 w.ggml_type == static_cast<uint32_t>(GgmlType::Q4_K));
+        if (((fast_mma_q && ntok >= 4 && ntok <= 8 && w.rows >= 512u) ||
+             (ntok >= 6 && ntok <= 8 && w.rows >= 2048u)) &&
+            (w.cols & 31u) == 0u) {
+            fn = std::string("fnx_gemv_mma8_") + suf;
+            rows_per_tg = 32u;
+            tg_threads = 128;
+        } else {
+            fn = "fnx_gemv" + std::to_string(ntok) + "_" + suf;
+            rows_per_tg = g4_gemv_rows_per_tg(w.ggml_type);
+            tg_threads = 256;
+        }
+    }
+    id<MTLComputePipelineState> pso = ctx_.pipeline("flashnext", fn);
+    FnxGemvArgs a{w.cols, w.rows, w.row_bytes, w.cols, w.rows, static_cast<uint32_t>(ntok), 1u, rms_eps_};
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)x_buf offset:static_cast<NSUInteger>(x_off) atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)y_buf offset:static_cast<NSUInteger>(y_off) atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((w.rows + rows_per_tg - 1u) / rows_per_tg, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+}
+
+void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64_t x_off,
+                                 id y_buf, uint64_t y_off, int ntok, id xh_ready) {
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    FnxGemvArgs a{w.cols, w.rows, w.row_bytes, w.cols, w.rows, static_cast<uint32_t>(ntok), 1u, rms_eps_};
+
+    if (w.ggml_type == static_cast<uint32_t>(GgmlType::BF16) &&
+        (w.rows <= 64u || (w.rows <= 128u && ntok <= 64)) &&
+        w.row_bytes == w.cols * 2u && (w.cols & 7u) == 0u &&
+        (w.offset & 15ull) == 0ull && (x_off & 15ull) == 0ull) {
+        const uint32_t t4 = (static_cast<uint32_t>(ntok) + 3u) / 4u;
+        const bool use_mt1 = (w.rows * t4 < 32u);
+        id<MTLComputePipelineState> p_sk = ctx_.pipeline("flashnext", use_mt1 ? "fnx_gemm_skinny1_bf16" : "fnx_gemm_skinny4_bf16");
+        [enc setComputePipelineState:p_sk];
+        [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)x_buf offset:static_cast<NSUInteger>(x_off) atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)y_buf offset:static_cast<NSUInteger>(y_off) atIndex:2];
+        [enc setBytes:&a length:sizeof(a) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(w.rows),
+                                              static_cast<NSUInteger>(use_mt1 ? static_cast<uint32_t>(ntok) : t4), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
+
+    if (m4_loaded_ && ntok >= 16 && g4_m4_dq_supported(w.ggml_type)) {
+        id xh_use = xh_ready;
+        if (xh_use == nil) {
+            const uint32_t n_elems = static_cast<uint32_t>(ntok) * w.cols;
+            id<MTLComputePipelineState> p_act = ctx_.pipeline("flashnext", "fnx_act_f16");
+            [enc setComputePipelineState:p_act];
+            [enc setBuffer:(id<MTLBuffer>)x_buf offset:static_cast<NSUInteger>(x_off) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.xh offset:0 atIndex:1];
+            [enc setBytes:&n_elems length:sizeof(n_elems) atIndex:2];
+            const uint32_t n4 = (n_elems + 3u) / 4u;
+            [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            xh_use = pf_.xh;
+        }
+        if (w.ggml_type == static_cast<uint32_t>(GgmlType::BF16) &&
+            w.row_bytes == w.cols * 2u && ((w.rows * w.cols) & 7u) == 0u && (w.offset & 15ull) == 0ull) {
+            const uint32_t n8 = (w.rows * w.cols) / 8u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_bf16_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n8 length:sizeof(n8) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n8 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+                   (w.cols & 31u) == 0u && w.row_bytes == (w.cols / 32u) * 34u && (w.offset & 1ull) == 0ull) {
+            const uint32_t n4 = (w.rows * w.cols) / 4u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_q8_0_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q5_K) &&
+                   (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 176u && (w.offset & 3ull) == 0ull) {
+            const uint32_t n_th = ((w.rows * w.cols) / 256u) * 8u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_q5_k_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n_th + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (w.ggml_type == static_cast<uint32_t>(GgmlType::Q6_K) &&
+                   (w.cols & 255u) == 0u && w.row_bytes == (w.cols / 256u) * 210u && (w.offset & 1ull) == 0ull) {
+            const uint32_t n_th = ((w.rows * w.cols) / 256u) * 16u;
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", "fnx_dq_f16_q6_k_flat");
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&n_th length:sizeof(n_th) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n_th + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            const std::string dq_fn = std::string("fnx_dq_f16_") + g4_gemv_suffix(w.ggml_type);
+            id<MTLComputePipelineState> p_dq = ctx_.pipeline("flashnext", dq_fn);
+            [enc setComputePipelineState:p_dq];
+            [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+            [enc setBytes:&a length:sizeof(a) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((w.rows + 7u) / 8u), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        const char* mpp_fn = "fnx_mpp_64_64_4";
+        uint32_t tm = 64u, tn = 64u, sg = 4u;
+        if (ntok <= 32) {
+            if (w.rows <= 1024u) { mpp_fn = "fnx_mpp_16_32_4"; tm = 16u; tn = 32u; }
+            else { mpp_fn = "fnx_mpp_32_64_4"; tm = 32u; tn = 64u; }
+        } else if (ntok <= 64) {
+            if (w.rows <= 1024u) { mpp_fn = "fnx_mpp_16_32_4"; tm = 16u; tn = 32u; }
+            else { mpp_fn = "fnx_mpp_64_64_4"; tm = 64u; tn = 64u; }
+        } else if (ntok <= 128 && w.rows <= 1024u) {
+            mpp_fn = "fnx_mpp_32_32_4"; tm = 32u; tn = 32u;
+        } else if (w.rows <= 512u) {
+            mpp_fn = "fnx_mpp_64_32_4"; tm = 64u; tn = 32u;
+        }
+        struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), 0};
+        id<MTLComputePipelineState> p_mm = ctx_.pipeline("fnx_m4", mpp_fn);
+        [enc setComputePipelineState:p_mm];
+        [enc setBuffer:(id<MTLBuffer>)xh_use offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)y_buf offset:static_cast<NSUInteger>(y_off) atIndex:2];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((w.rows + tn - 1u) / tn, (static_cast<uint32_t>(ntok) + tm - 1u) / tm, 1)
+            threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(sg * 32u), 1, 1)];
+        return;
+    }
+
+    const std::string fn = std::string("fnx_gemm_pf_") + g4_gemv_suffix(w.ggml_type);
+    id<MTLComputePipelineState> pso = ctx_.pipeline("flashnext", fn);
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(id<MTLBuffer>)w.buf offset:static_cast<NSUInteger>(w.offset) atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)x_buf offset:static_cast<NSUInteger>(x_off) atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)y_buf offset:static_cast<NSUInteger>(y_off) atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((w.rows + 31u) / 32u, (static_cast<uint32_t>(ntok) + 63u) / 64u, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void Gemma4Model::encode_ffn_gu1(id enc_id, const TensorRef& w_gate, const TensorRef& w_up,
+                                 id x_buf, id out_buf) {
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    const std::string fn = std::string("g4_ffn_gu1_") + g4_gemv_suffix(w_gate.ggml_type);
+    id<MTLComputePipelineState> pso = ctx_.pipeline("gemma4", fn);
+    G4FfnGuArgs fa{w_gate.cols, w_gate.rows, w_gate.row_bytes, 0u};
+    const uint32_t rpt = (w_gate.ggml_type == static_cast<uint32_t>(GgmlType::Q5_K)) ? 32u : 16u;
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:(id<MTLBuffer>)w_gate.buf offset:static_cast<NSUInteger>(w_gate.offset) atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)w_up.buf   offset:static_cast<NSUInteger>(w_up.offset)   atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)x_buf      offset:0 atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)out_buf    offset:0 atIndex:3];
+    [enc setBytes:&fa length:sizeof(fa) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((w_gate.rows + rpt - 1u) / rpt, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void Gemma4Model::run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
+                             bool head_last_only, int commit_n, StepStats* stats) {
+    const double t0 = now_ms();
+    static const bool kG4Prof = [] {
+        const char* e = std::getenv("MOMETAL_G4_PROFILE");
+        return e && std::atoi(e) != 0;
+    }();
+    static int prof_cnt = 0;
+
+    fill_embeddings(tokens, ntok, buf_x_, buf_ple_tok_);
+
+    const uint32_t H = static_cast<uint32_t>(n_embd_);
+    const uint32_t T = static_cast<uint32_t>(ntok);
+    const float inv_sqrt_H = 1.0f / std::sqrt(static_cast<float>(n_embd_));
+
+    auto run_body = [&](id<MTLCommandBuffer> cb) {
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        auto bar = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+
+        // Optional PLE pre-projection before layer 0
+        if (ple_dim_ > 0 && ple_model_proj_.buf != nil) {
+            encode_gemv(enc, ple_model_proj_, buf_x_, 0, buf_ple_proj_, 0, ntok);
+            bar();
+            G4PleArgs pa{static_cast<uint32_t>(ple_dim_), static_cast<uint32_t>(n_layers_), T, 0u,
+                         rms_eps_, inv_sqrt_H, 0.70710678f, 0u};
+            [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_ple_combine")];
+            [enc setBuffer:(id<MTLBuffer>)buf_ple_proj_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)buf_ple_tok_  offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)ple_proj_norm_.buf offset:static_cast<NSUInteger>(ple_proj_norm_.offset) atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)buf_ple_all_  offset:0 atIndex:3];
+            [enc setBytes:&pa length:sizeof(pa) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_layers_), T, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // Initial attn_norm for layer 0
+        {
+            G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, 0u, 0u};
+            [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_rmsnorm")];
+            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)layers_[0].attn_norm.buf offset:static_cast<NSUInteger>(layers_[0].attn_norm.offset) atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:2];
+            [enc setBytes:&ra length:sizeof(ra) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        bar();
+
+        for (int il = 0; il < n_layers_; ++il) {
+            const LayerWeights& lw = layers_[static_cast<size_t>(il)];
+            const KvLayerBuf& kv   = kv_[static_cast<size_t>(lw.kv_source)];
+
+            // 1. Q / K / V projections concurrently
+            encode_gemv(enc, lw.attn_q, buf_h_, 0, buf_q_, 0, ntok);
+            if (lw.has_kv) {
+                encode_gemv(enc, lw.attn_k, buf_h_, 0, buf_k_, 0, ntok);
+                if (lw.has_v) encode_gemv(enc, lw.attn_v, buf_h_, 0, buf_v_, 0, ntok);
+            }
+            bar();
+
+            // 2. Q/K RMSNorm + NEOX/Proportional RoPE + V unit RMSNorm + KV cache write
+            {
+                G4QkvArgs qa{
+                    static_cast<uint32_t>(pos_), T,
+                    static_cast<uint32_t>(n_head_), static_cast<uint32_t>(lw.n_head_kv),
+                    static_cast<uint32_t>(lw.head_dim),
+                    static_cast<uint32_t>(lw.is_swa ? rope_dim_swa_ : rope_dim_full_),
+                    kv.kv_cap, lw.is_swa ? 1u : 0u, lw.has_kv ? 1u : 0u,
+                    lw.has_v ? 1u : 0u, static_cast<uint32_t>(kv_bits_), rms_eps_,
+                    0u, 0u, 0u, 0u
+                };
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_qkv_prep_kv")];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_v ? buf_v_ : buf_k_) offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.attn_q_norm.buf offset:static_cast<NSUInteger>(lw.attn_q_norm.offset) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_kv ? lw.attn_k_norm.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_kv ? lw.attn_k_norm.offset : 0ull) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)(lw.is_swa ? buf_inv_freq_swa_ : buf_inv_freq_full_) offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_rot_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)kv.v offset:0 atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.ksc : buf_dummy_f32_) offset:0 atIndex:9];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.vsc : buf_dummy_f32_) offset:0 atIndex:10];
+                [enc setBytes:&qa length:sizeof(qa) atIndex:11];
+                const uint32_t n_h_tot = static_cast<uint32_t>(n_head_ + (lw.has_kv ? 2 * lw.n_head_kv : 0));
+                [enc dispatchThreadgroups:MTLSizeMake(n_h_tot, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            bar();
+
+            // 3. Zero-Barrier 4-SG Vectorized Split-KV FlashDecoding (scale = 1.0f)
+            {
+                const uint32_t eff_len = lw.is_swa
+                    ? static_cast<uint32_t>(std::min(pos_ + ntok, sliding_window_))
+                    : static_cast<uint32_t>(pos_ + ntok);
+                uint32_t n_parts = 1u;
+                if (eff_len > 128u) {
+                    const uint32_t want_tgs = 64u;
+                    const uint32_t base_tgs = static_cast<uint32_t>(n_head_) * T;
+                    n_parts = std::clamp((want_tgs + base_tgs - 1u) / std::max(1u, base_tgs), 1u, 32u);
+                    const uint32_t max_p = std::max(1u, (eff_len + 31u) / 32u);
+                    n_parts = std::min(n_parts, max_p);
+                }
+                const uint32_t part_size = (eff_len + n_parts - 1u) / n_parts;
+                G4AttnArgs aa{
+                    static_cast<uint32_t>(pos_), T,
+                    static_cast<uint32_t>(n_head_), static_cast<uint32_t>(lw.n_head_kv),
+                    static_cast<uint32_t>(lw.head_dim), kv.kv_cap,
+                    lw.is_swa ? 1u : 0u, static_cast<uint32_t>(sliding_window_),
+                    static_cast<uint32_t>(kv_bits_), n_parts, part_size, 0u
+                };
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_attn_decode_part")];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_rot_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)kv.v offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.ksc : buf_dummy_f32_) offset:0 atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.vsc : buf_dummy_f32_) offset:0 atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_po_  offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_pml_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_y_   offset:0 atIndex:7];
+                [enc setBytes:&aa length:sizeof(aa) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(n_parts, static_cast<NSUInteger>(n_head_), T)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                bar();
+
+                if (n_parts > 1u) {
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_attn_decode_merge")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_po_  offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_pml_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_y_   offset:0 atIndex:2];
+                    [enc setBytes:&aa length:sizeof(aa) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_), T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    bar();
+                }
+            }
+
+            // 4. Attention Output projection
+            encode_gemv(enc, lw.attn_output, buf_attn_y_, 0, buf_attn_proj_, 0, ntok);
+            bar();
+
+            // 5. Super-fused Post-Attention norm + residual + FFN/MoE/Router pre-norms
+            const TensorRef& next_norm = (il + 1 < n_layers_) ? layers_[static_cast<size_t>(il + 1)].attn_norm : output_norm_;
+            const bool layer_has_ple = (ple_dim_ > 0);
+            if (!lw.is_moe) {
+                G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, 0u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_dense")];
+                [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_proj_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.attn_post_norm.buf offset:static_cast<NSUInteger>(lw.attn_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_norm.buf offset:static_cast<NSUInteger>(lw.ffn_norm.offset) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:5];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
+
+                // Dense FFN: fused gate+up+GEGLU at M=1 (single input read!), or separate at M>=2
+                const bool can_fuse_gu = (ntok == 1) &&
+                    (lw.ffn_gate.ggml_type == lw.ffn_up.ggml_type) &&
+                    (lw.ffn_gate.row_bytes == lw.ffn_up.row_bytes) &&
+                    g4_fused_gu_supported(lw.ffn_gate.ggml_type);
+                if (can_fuse_gu) {
+                    encode_ffn_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_h_, buf_ffn_mid_);
+                } else {
+                    encode_gemv(enc, lw.ffn_gate, buf_h_, 0, buf_ffn_gate_, 0, ntok);
+                    encode_gemv(enc, lw.ffn_up,   buf_h_, 0, buf_ffn_up_,   0, ntok);
+                    bar();
+                    const uint32_t ne = static_cast<uint32_t>(n_ff_) * T;
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_geglu")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_gate_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_up_   offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_mid_  offset:0 atIndex:2];
+                    [enc setBytes:&ne length:sizeof(ne) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((ne + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                bar();
+                encode_gemv(enc, lw.ffn_down, buf_ffn_mid_, 0, buf_ffn_y_, 0, ntok);
+                bar();
+
+                // Super-fused Post-FFN norm + residual + layer_output_scale + next attn_norm
+                G4RmsArgs ra2{H, T, rms_eps_, 1.0f, 1u,
+                              (!layer_has_ple && lw.has_out_scale) ? 1u : 0u,
+                              layer_has_ple ? 0u : 1u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_dense")];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_ffn_y_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_out_scale ? lw.out_scale.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_out_scale ? lw.out_scale.offset : 0ull) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)next_norm.buf offset:static_cast<NSUInteger>(next_norm.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:6];
+                [enc setBytes:&ra2 length:sizeof(ra2) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
+            } else {
+                // MoE layer: 4-in-1 post-attn + norms (attn_out, h_mlp, h_moe, r_in)
+                G4RmsArgs ra{H, T, rms_eps_, inv_sqrt_H, 1u, 0u, 0u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_moe")];
+                [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_proj_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.attn_post_norm.buf offset:static_cast<NSUInteger>(lw.attn_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_norm.buf offset:static_cast<NSUInteger>(lw.ffn_norm.offset) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_pre_norm_2.buf offset:static_cast<NSUInteger>(lw.ffn_pre_norm_2.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)lw.router_scale.buf offset:static_cast<NSUInteger>(lw.router_scale.offset) atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)buf_h_moe_ offset:0 atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)buf_r_in_ offset:0 atIndex:9];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
+
+                // Wave 1 (CONCURRENT): Router GEMV || Shared MLP gate+up (+GEGLU when M=1)
+                const bool rt_nr1 = (ntok == 1 && lw.router_w.rows <= 512u);
+                encode_gemv(enc, lw.router_w, buf_r_in_, 0, buf_rt_logits_, 0, ntok, rt_nr1);
+                const bool can_fuse_gu = (ntok == 1) &&
+                    (lw.ffn_gate.ggml_type == lw.ffn_up.ggml_type) &&
+                    (lw.ffn_gate.row_bytes == lw.ffn_up.row_bytes) &&
+                    g4_fused_gu_supported(lw.ffn_gate.ggml_type);
+                if (can_fuse_gu) {
+                    encode_ffn_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_h_, buf_ffn_mid_);
+                } else {
+                    encode_gemv(enc, lw.ffn_gate, buf_h_, 0, buf_ffn_gate_, 0, ntok);
+                    encode_gemv(enc, lw.ffn_up,   buf_h_, 0, buf_ffn_up_,   0, ntok);
+                }
+                bar();
+
+                // Wave 2 (CONCURRENT): g4_moe_route || (Shared MLP down [if M=1] or g4_geglu [if M>=2])
+                G4MoeArgs ma{};
+                ma.gate_off       = 0ull;
+                ma.up_off         = lw.separate_up_exps ? 0ull : (static_cast<uint64_t>(n_ff_exp_) * static_cast<uint64_t>(lw.exp_gu.row_bytes));
+                ma.gu_stride      = lw.exp_gu_stride;
+                ma.d_stride       = lw.exp_dn_stride;
+                ma.gu_row         = lw.exp_gu.row_bytes;
+                ma.d_row          = lw.exp_down.row_bytes;
+                ma.n_embd         = H;
+                ma.n_ff_exp       = static_cast<uint32_t>(n_ff_exp_);
+                ma.n_tok          = T;
+                ma.topk           = static_cast<uint32_t>(topk_);
+                ma.n_expert       = static_cast<uint32_t>(n_expert_);
+                ma.gx_gu          = static_cast<uint32_t>((n_ff_exp_ + 15) / 16);
+                ma.gx_dn          = static_cast<uint32_t>((n_embd_ + 31) / 32);
+                ma.has_down_scale = (lw.exp_down_scale.buf != nil) ? 1u : 0u;
+                ma.separate_up    = lw.separate_up_exps ? 1u : 0u;
+                ma.tile_m         = 0u;
+
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_route_topk")];
+                [enc setBuffer:(id<MTLBuffer>)buf_rt_logits_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)(lw.exp_down_scale.buf != nil ? lw.exp_down_scale.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.exp_down_scale.buf != nil ? lw.exp_down_scale.offset : 0ull) atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_rt_ids_ offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)buf_rt_wts_ offset:0 atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:4];
+                [enc setBytes:&ma length:sizeof(ma) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                if (can_fuse_gu) {
+                    encode_gemv(enc, lw.ffn_down, buf_ffn_mid_, 0, buf_ffn_y_, 0, ntok);
+                } else {
+                    const uint32_t ne = static_cast<uint32_t>(n_ff_) * T;
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_geglu")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_gate_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_up_   offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_mid_  offset:0 atIndex:2];
+                    [enc setBytes:&ne length:sizeof(ne) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((ne + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                bar();
+
+                if (ntok >= 2) {
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_plan_build")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_rt_ids_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:1];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (!can_fuse_gu) {
+                        encode_gemv(enc, lw.ffn_down, buf_ffn_mid_, 0, buf_ffn_y_, 0, ntok);
+                    }
+                    bar();
+                }
+
+                // Wave 3 (CONCURRENT): MoE GU (direct grid avoids concurrent-encoder indirect-buffer hazard!)
+                const uint32_t max_act = static_cast<uint32_t>(std::min(n_expert_, ntok * topk_));
+                const std::string gu_fn = std::string(ntok == 1 ? "g4_moe_gu1_" : "g4_moe_gu_") + g4_gemv_suffix(lw.exp_gu.ggml_type);
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", gu_fn)];
+                [enc setBuffer:(id<MTLBuffer>)lw.exp_gu.buf offset:static_cast<NSUInteger>(lw.exp_gu.offset) atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_h_moe_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_h_ offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
+                [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)(lw.separate_up_exps ? lw.exp_up.buf : lw.exp_gu.buf)
+                        offset:static_cast<NSUInteger>(lw.separate_up_exps ? lw.exp_up.offset : lw.exp_gu.offset) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(ma.gx_gu, max_act, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (ntok == 1 && !can_fuse_gu) {
+                    encode_gemv(enc, lw.ffn_down, buf_ffn_mid_, 0, buf_ffn_y_, 0, ntok);
+                }
+                bar();
+
+                // Wave 4: MoE Down (direct grid)
+                const std::string dn_fn = std::string(ntok == 1 ? "g4_moe_dn1_" : "g4_moe_dn_") + g4_gemv_suffix(lw.exp_down.ggml_type);
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", dn_fn)];
+                [enc setBuffer:(id<MTLBuffer>)lw.exp_down.buf offset:static_cast<NSUInteger>(lw.exp_down.offset) atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_h_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_ye_ offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
+                [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(ma.gx_dn, max_act, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
+
+                // Wave 5: Super-fused MoE combine + 3 post-norms + residual + layer_scale + next attn_norm
+                G4RmsArgs ra2{H, T, rms_eps_, 1.0f, 1u,
+                              (!layer_has_ple && lw.has_out_scale) ? 1u : 0u,
+                              layer_has_ple ? 0u : 1u, static_cast<uint32_t>(topk_)};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_moe")];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_ffn_y_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_ye_ offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)buf_rt_wts_ offset:0 atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm_1.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm_1.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm_2.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm_2.offset) atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm.buf   offset:static_cast<NSUInteger>(lw.ffn_post_norm.offset)   atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_out_scale ? lw.out_scale.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_out_scale ? lw.out_scale.offset : 0ull) atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)next_norm.buf offset:static_cast<NSUInteger>(next_norm.offset) atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:9];
+                [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:10];
+                [enc setBytes:&ra2 length:sizeof(ra2) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
+            }
+
+            // Optional Per-Layer Embedding (E2B/E4B/12B): pe_in is in buf_x_
+            if (layer_has_ple) {
+                encode_gemv(enc, lw.ple_inp_gate, buf_x_, 0, buf_ple_gate_, 0, ntok);
+                bar();
+                G4PleArgs pa{static_cast<uint32_t>(ple_dim_), static_cast<uint32_t>(n_layers_), T,
+                             static_cast<uint32_t>(il), rms_eps_, inv_sqrt_H, 0.70710678f, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_ple_gate_mul")];
+                [enc setBuffer:(id<MTLBuffer>)buf_ple_gate_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_ple_all_  offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_ple_gate_ offset:0 atIndex:2];
+                [enc setBytes:&pa length:sizeof(pa) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((static_cast<uint32_t>(ple_dim_) + 15u) / 16u, T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+                bar();
+                encode_gemv(enc, lw.ple_proj, buf_ple_gate_, 0, buf_ple_y_, 0, ntok);
+                bar();
+                G4RmsArgs ra3{H, T, rms_eps_, 1.0f, 1u, lw.has_out_scale ? 1u : 0u, 1u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_dense")];
+                [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_ple_y_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.ple_post_norm.buf offset:static_cast<NSUInteger>(lw.ple_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_out_scale ? lw.out_scale.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_out_scale ? lw.out_scale.offset : 0ull) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)next_norm.buf offset:static_cast<NSUInteger>(next_norm.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:6];
+                [enc setBytes:&ra3 length:sizeof(ra3) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
+            }
+        }
+
+        // 6. LM Head (buf_h_ already holds final output_norm(x)!)
+        if (need_logits || need_argmax) {
+            const int head_n = head_last_only ? 1 : ntok;
+            const uint64_t x_off = head_last_only ? (static_cast<uint64_t>(ntok - 1) * H * 4ull) : 0ull;
+            encode_gemv(enc, lm_head_, buf_h_, x_off, buf_logits_, 0, head_n);
+            bar();
+
+            G4LogitArgs la{static_cast<uint32_t>(vocab_size_), static_cast<uint32_t>(head_n), 128u, softcap_};
+            if (need_logits && softcap_ > 0.0f) {
+                const uint32_t tot = la.vocab_size * la.n_tok;
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_softcap")];
+                [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
+                [enc setBytes:&la length:sizeof(la) atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
+            }
+            if (need_argmax) {
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_argmax_part")];
+                [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_v_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_i_ offset:0 atIndex:2];
+                [enc setBytes:&la length:sizeof(la) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(128, static_cast<NSUInteger>(head_n), 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                bar();
+
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_argmax_final")];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_v_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_i_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_out_ offset:0 atIndex:2];
+                [enc setBytes:&la length:sizeof(la) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, static_cast<NSUInteger>(head_n), 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+        [enc endEncoding];
+    };
+
+    if (!kG4Prof) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+            run_body(cb);
+            ctx_.commit_and_wait(cb, "g4_win");
+        }
+    } else {
+        // Fine-grained per-phase GPU profiler (MOMETAL_G4_PROFILE=1)
+        double ms_qkv = 0, ms_prep = 0, ms_attn = 0, ms_ao = 0, ms_norm = 0;
+        double ms_ffn_gu = 0, ms_ffn_dn = 0, ms_rt = 0, ms_moe_gu = 0, ms_moe_dn = 0, ms_head = 0;
+        auto run_timed = [&](double& acc, auto&& fn) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                fn(e);
+                [e endEncoding];
+                ctx_.commit_and_wait(cb, "g4_prof");
+                acc += ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
+            }
+        };
+        run_timed(ms_norm, [&](id<MTLComputeCommandEncoder> enc) {
+            G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, 0u, 0u};
+            [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_rmsnorm")];
+            [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)layers_[0].attn_norm.buf offset:static_cast<NSUInteger>(layers_[0].attn_norm.offset) atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:2];
+            [enc setBytes:&ra length:sizeof(ra) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        for (int il = 0; il < n_layers_; ++il) {
+            const LayerWeights& lw = layers_[static_cast<size_t>(il)];
+            const KvLayerBuf& kv   = kv_[static_cast<size_t>(lw.kv_source)];
+            run_timed(ms_qkv, [&](id<MTLComputeCommandEncoder> enc) {
+                encode_gemv(enc, lw.attn_q, buf_h_, 0, buf_q_, 0, ntok);
+                if (lw.has_kv) {
+                    encode_gemv(enc, lw.attn_k, buf_h_, 0, buf_k_, 0, ntok);
+                    if (lw.has_v) encode_gemv(enc, lw.attn_v, buf_h_, 0, buf_v_, 0, ntok);
+                }
+            });
+            run_timed(ms_prep, [&](id<MTLComputeCommandEncoder> enc) {
+                G4QkvArgs qa{static_cast<uint32_t>(pos_), T, static_cast<uint32_t>(n_head_), static_cast<uint32_t>(lw.n_head_kv),
+                             static_cast<uint32_t>(lw.head_dim), static_cast<uint32_t>(lw.is_swa ? rope_dim_swa_ : rope_dim_full_),
+                             kv.kv_cap, lw.is_swa ? 1u : 0u, lw.has_kv ? 1u : 0u, lw.has_v ? 1u : 0u, static_cast<uint32_t>(kv_bits_), rms_eps_,
+                             0u, 0u, 0u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_qkv_prep_kv")];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_k_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_v ? buf_v_ : buf_k_) offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.attn_q_norm.buf offset:static_cast<NSUInteger>(lw.attn_q_norm.offset) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_kv ? lw.attn_k_norm.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_kv ? lw.attn_k_norm.offset : 0ull) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)(lw.is_swa ? buf_inv_freq_swa_ : buf_inv_freq_full_) offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_rot_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)kv.v offset:0 atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.ksc : buf_dummy_f32_) offset:0 atIndex:9];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.vsc : buf_dummy_f32_) offset:0 atIndex:10];
+                [enc setBytes:&qa length:sizeof(qa) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_ + (lw.has_kv ? 2 * lw.n_head_kv : 0)), T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            });
+            run_timed(ms_attn, [&](id<MTLComputeCommandEncoder> enc) {
+                const uint32_t eff_len = lw.is_swa ? static_cast<uint32_t>(std::min(pos_ + ntok, sliding_window_))
+                                                   : static_cast<uint32_t>(pos_ + ntok);
+                uint32_t n_parts = (eff_len > 128u) ? std::min(std::clamp((64u + static_cast<uint32_t>(n_head_) * T - 1u) / std::max(1u, static_cast<uint32_t>(n_head_) * T), 1u, 32u),
+                                                               std::max(1u, (eff_len + 31u) / 32u)) : 1u;
+                G4AttnArgs aa{static_cast<uint32_t>(pos_), T, static_cast<uint32_t>(n_head_), static_cast<uint32_t>(lw.n_head_kv),
+                              static_cast<uint32_t>(lw.head_dim), kv.kv_cap, lw.is_swa ? 1u : 0u, static_cast<uint32_t>(sliding_window_),
+                              static_cast<uint32_t>(kv_bits_), n_parts, (eff_len + n_parts - 1u) / n_parts, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_attn_decode_part")];
+                [enc setBuffer:(id<MTLBuffer>)buf_q_rot_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)kv.v offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.ksc : buf_dummy_f32_) offset:0 atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.vsc : buf_dummy_f32_) offset:0 atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_po_ offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_pml_ offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)buf_attn_y_ offset:0 atIndex:7];
+                [enc setBytes:&aa length:sizeof(aa) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(n_parts, static_cast<NSUInteger>(n_head_), T)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (n_parts > 1u) {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_attn_decode_merge")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_po_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_pml_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_y_ offset:0 atIndex:2];
+                    [enc setBytes:&aa length:sizeof(aa) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_), T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+            });
+            run_timed(ms_ao, [&](id<MTLComputeCommandEncoder> enc) {
+                encode_gemv(enc, lw.attn_output, buf_attn_y_, 0, buf_attn_proj_, 0, ntok);
+            });
+            const TensorRef& next_norm = (il + 1 < n_layers_) ? layers_[static_cast<size_t>(il + 1)].attn_norm : output_norm_;
+            if (!lw.is_moe) {
+                run_timed(ms_norm, [&](id<MTLComputeCommandEncoder> enc) {
+                    G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, 0u, 0u};
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_dense")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_proj_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)lw.attn_post_norm.buf offset:static_cast<NSUInteger>(lw.attn_post_norm.offset) atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ffn_norm.buf offset:static_cast<NSUInteger>(lw.ffn_norm.offset) atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:5];
+                    [enc setBytes:&ra length:sizeof(ra) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                run_timed(ms_ffn_gu, [&](id<MTLComputeCommandEncoder> enc) {
+                    if (ntok == 1 && lw.ffn_gate.ggml_type == lw.ffn_up.ggml_type && g4_fused_gu_supported(lw.ffn_gate.ggml_type)) {
+                        encode_ffn_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_h_, buf_ffn_mid_);
+                    } else {
+                        encode_gemv(enc, lw.ffn_gate, buf_h_, 0, buf_ffn_gate_, 0, ntok);
+                        encode_gemv(enc, lw.ffn_up, buf_h_, 0, buf_ffn_up_, 0, ntok);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        const uint32_t ne = static_cast<uint32_t>(n_ff_) * T;
+                        [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_geglu")];
+                        [enc setBuffer:(id<MTLBuffer>)buf_ffn_gate_ offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_ffn_up_ offset:0 atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)buf_ffn_mid_ offset:0 atIndex:2];
+                        [enc setBytes:&ne length:sizeof(ne) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake((ne + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                });
+                run_timed(ms_ffn_dn, [&](id<MTLComputeCommandEncoder> enc) {
+                    encode_gemv(enc, lw.ffn_down, buf_ffn_mid_, 0, buf_ffn_y_, 0, ntok);
+                });
+                run_timed(ms_norm, [&](id<MTLComputeCommandEncoder> enc) {
+                    G4RmsArgs ra2{H, T, rms_eps_, 1.0f, 1u, lw.has_out_scale ? 1u : 0u, 1u, 0u};
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_dense")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_y_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm.offset) atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)(lw.has_out_scale ? lw.out_scale.buf : buf_dummy_f32_)
+                            offset:static_cast<NSUInteger>(lw.has_out_scale ? lw.out_scale.offset : 0ull) atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)next_norm.buf offset:static_cast<NSUInteger>(next_norm.offset) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:6];
+                    [enc setBytes:&ra2 length:sizeof(ra2) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+            } else {
+                run_timed(ms_norm, [&](id<MTLComputeCommandEncoder> enc) {
+                    G4RmsArgs ra{H, T, rms_eps_, inv_sqrt_H, 1u, 0u, 0u, 0u};
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_moe")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_proj_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)lw.attn_post_norm.buf offset:static_cast<NSUInteger>(lw.attn_post_norm.offset) atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ffn_norm.buf offset:static_cast<NSUInteger>(lw.ffn_norm.offset) atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ffn_pre_norm_2.buf offset:static_cast<NSUInteger>(lw.ffn_pre_norm_2.offset) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)lw.router_scale.buf offset:static_cast<NSUInteger>(lw.router_scale.offset) atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:6];
+                    [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:7];
+                    [enc setBuffer:(id<MTLBuffer>)buf_h_moe_ offset:0 atIndex:8];
+                    [enc setBuffer:(id<MTLBuffer>)buf_r_in_ offset:0 atIndex:9];
+                    [enc setBytes:&ra length:sizeof(ra) atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                G4MoeArgs ma{};
+                ma.up_off = lw.separate_up_exps ? 0ull : (static_cast<uint64_t>(n_ff_exp_) * static_cast<uint64_t>(lw.exp_gu.row_bytes));
+                ma.gu_stride = lw.exp_gu_stride; ma.d_stride = lw.exp_dn_stride;
+                ma.gu_row = lw.exp_gu.row_bytes; ma.d_row = lw.exp_down.row_bytes;
+                ma.n_embd = H; ma.n_ff_exp = static_cast<uint32_t>(n_ff_exp_); ma.n_tok = T;
+                ma.topk = static_cast<uint32_t>(topk_); ma.n_expert = static_cast<uint32_t>(n_expert_);
+                ma.gx_gu = static_cast<uint32_t>((n_ff_exp_ + 15) / 16); ma.gx_dn = static_cast<uint32_t>((n_embd_ + 31) / 32);
+                ma.has_down_scale = (lw.exp_down_scale.buf != nil) ? 1u : 0u; ma.separate_up = lw.separate_up_exps ? 1u : 0u;
+                run_timed(ms_rt, [&](id<MTLComputeCommandEncoder> enc) {
+                    encode_gemv(enc, lw.router_w, buf_r_in_, 0, buf_rt_logits_, 0, ntok, ntok == 1);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_route_topk")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_rt_logits_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)(lw.exp_down_scale.buf != nil ? lw.exp_down_scale.buf : buf_dummy_f32_)
+                            offset:static_cast<NSUInteger>(lw.exp_down_scale.buf != nil ? lw.exp_down_scale.offset : 0ull) atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_rt_ids_ offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_rt_wts_ offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:4];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (ntok >= 2) {
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_plan_build")];
+                        [enc setBuffer:(id<MTLBuffer>)buf_rt_ids_ offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:1];
+                        [enc setBytes:&ma length:sizeof(ma) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                });
+                run_timed(ms_ffn_gu, [&](id<MTLComputeCommandEncoder> enc) {
+                    if (ntok == 1 && g4_fused_gu_supported(lw.ffn_gate.ggml_type)) {
+                        encode_ffn_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_h_, buf_ffn_mid_);
+                    } else {
+                        encode_gemv(enc, lw.ffn_gate, buf_h_, 0, buf_ffn_gate_, 0, ntok);
+                        encode_gemv(enc, lw.ffn_up, buf_h_, 0, buf_ffn_up_, 0, ntok);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        const uint32_t ne = static_cast<uint32_t>(n_ff_) * T;
+                        [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_geglu")];
+                        [enc setBuffer:(id<MTLBuffer>)buf_ffn_gate_ offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_ffn_up_ offset:0 atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)buf_ffn_mid_ offset:0 atIndex:2];
+                        [enc setBytes:&ne length:sizeof(ne) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake((ne + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                });
+                run_timed(ms_ffn_dn, [&](id<MTLComputeCommandEncoder> enc) {
+                    encode_gemv(enc, lw.ffn_down, buf_ffn_mid_, 0, buf_ffn_y_, 0, ntok);
+                });
+                run_timed(ms_moe_gu, [&](id<MTLComputeCommandEncoder> enc) {
+                    const std::string gu_fn = std::string(ntok == 1 ? "g4_moe_gu1_" : "g4_moe_gu_") + g4_gemv_suffix(lw.exp_gu.ggml_type);
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", gu_fn)];
+                    [enc setBuffer:(id<MTLBuffer>)lw.exp_gu.buf offset:static_cast<NSUInteger>(lw.exp_gu.offset) atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_h_moe_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_h_ offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)(lw.separate_up_exps ? lw.exp_up.buf : lw.exp_gu.buf)
+                            offset:static_cast<NSUInteger>(lw.separate_up_exps ? lw.exp_up.offset : lw.exp_gu.offset) atIndex:5];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_ indirectBufferOffset:G4_P_IGU * 4u
+                                          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                run_timed(ms_moe_dn, [&](id<MTLComputeCommandEncoder> enc) {
+                    const std::string dn_fn = std::string(ntok == 1 ? "g4_moe_dn1_" : "g4_moe_dn_") + g4_gemv_suffix(lw.exp_down.ggml_type);
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", dn_fn)];
+                    [enc setBuffer:(id<MTLBuffer>)lw.exp_down.buf offset:static_cast<NSUInteger>(lw.exp_down.offset) atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_h_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_ye_ offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_ indirectBufferOffset:G4_P_IDN * 4u
+                                          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+                run_timed(ms_norm, [&](id<MTLComputeCommandEncoder> enc) {
+                    G4RmsArgs ra2{H, T, rms_eps_, 1.0f, 1u, lw.has_out_scale ? 1u : 0u, 1u, static_cast<uint32_t>(topk_)};
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_moe")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_attn_out_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_ffn_y_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_ye_ offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_rt_wts_ offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm_1.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm_1.offset) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm_2.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm_2.offset) atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm.offset) atIndex:6];
+                    [enc setBuffer:(id<MTLBuffer>)(lw.has_out_scale ? lw.out_scale.buf : buf_dummy_f32_)
+                            offset:static_cast<NSUInteger>(lw.has_out_scale ? lw.out_scale.offset : 0ull) atIndex:7];
+                    [enc setBuffer:(id<MTLBuffer>)next_norm.buf offset:static_cast<NSUInteger>(next_norm.offset) atIndex:8];
+                    [enc setBuffer:(id<MTLBuffer>)buf_x_ offset:0 atIndex:9];
+                    [enc setBuffer:(id<MTLBuffer>)buf_h_ offset:0 atIndex:10];
+                    [enc setBytes:&ra2 length:sizeof(ra2) atIndex:11];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                });
+            }
+        }
+        if (need_logits || need_argmax) {
+            run_timed(ms_head, [&](id<MTLComputeCommandEncoder> enc) {
+                const int head_n = head_last_only ? 1 : ntok;
+                const uint64_t x_off = head_last_only ? (static_cast<uint64_t>(ntok - 1) * H * 4ull) : 0ull;
+                encode_gemv(enc, lm_head_, buf_h_, x_off, buf_logits_, 0, head_n);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                G4LogitArgs la{static_cast<uint32_t>(vocab_size_), static_cast<uint32_t>(head_n), 128u, softcap_};
+                if (need_logits && softcap_ > 0.0f) {
+                    const uint32_t tot = la.vocab_size * la.n_tok;
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_softcap")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
+                    [enc setBytes:&la length:sizeof(la) atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+                if (need_argmax) {
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_argmax_part")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_argmax_v_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_argmax_i_ offset:0 atIndex:2];
+                    [enc setBytes:&la length:sizeof(la) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(128, static_cast<NSUInteger>(head_n), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_argmax_final")];
+                    [enc setBuffer:(id<MTLBuffer>)buf_argmax_v_ offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_argmax_i_ offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_argmax_out_ offset:0 atIndex:2];
+                    [enc setBytes:&la length:sizeof(la) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, static_cast<NSUInteger>(head_n), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            });
+        }
+        ++prof_cnt;
+        if (prof_cnt <= 8 || (prof_cnt % 16) == 0) {
+            const double sum = ms_qkv + ms_prep + ms_attn + ms_ao + ms_norm + ms_ffn_gu + ms_ffn_dn + ms_rt + ms_moe_gu + ms_moe_dn + ms_head;
+            std::fprintf(stderr,
+                         "[g4_prof M=%d pos=%d] qkv=%.2f prep=%.2f attn=%.2f ao=%.2f norm=%.2f ffnGU=%.2f ffnDN=%.2f rt=%.2f moeGU=%.2f moeDN=%.2f head=%.2f | sum=%.2f ms\n",
+                         ntok, pos_, ms_qkv, ms_prep, ms_attn, ms_ao, ms_norm, ms_ffn_gu, ms_ffn_dn, ms_rt, ms_moe_gu, ms_moe_dn, ms_head, sum);
+        }
+    }
+
+    if (commit_n > 0) pos_ += commit_n;
+    if (stats) {
+        stats->gpu_ms += now_ms() - t0;
+        stats->tokens_processed += (commit_n > 0 ? commit_n : ntok);
+    }
+}
+
+void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats) {
+    const double t0 = now_ms();
+    ensure_pf_buffers(std::min(PF_CHUNK, std::max(ntok, 64)));
+    fill_embeddings(tokens, ntok, pf_.x, pf_.ple_tok);
+
+    const uint32_t H = static_cast<uint32_t>(n_embd_);
+    const uint32_t T = static_cast<uint32_t>(ntok);
+    const float inv_sqrt_H = 1.0f / std::sqrt(static_cast<float>(n_embd_));
+
+    // Helper: cast FP32 x_buf -> FP16 pf_.xh once so Q/K/V or gate/up share pf_.xh!
+    auto encode_act_f16 = [&](id<MTLComputeCommandEncoder> enc, id x_buf, uint32_t cols) {
+        const uint32_t n_elems = T * cols;
+        [enc setComputePipelineState:ctx_.pipeline("flashnext", "fnx_act_f16")];
+        [enc setBuffer:(id<MTLBuffer>)x_buf offset:0 atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)pf_.xh offset:0 atIndex:1];
+        [enc setBytes:&n_elems length:sizeof(n_elems) atIndex:2];
+        const uint32_t n4 = (n_elems + 3u) / 4u;
+        [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    };
+
+    static const bool kPfProf = [] {
+        const char* e = std::getenv("MOMETAL_G4_PF_PROFILE");
+        return e && std::atoi(e) != 0;
+    }();
+    double ms_qkv = 0, ms_prep = 0, ms_attn = 0, ms_ao = 0, ms_norm = 0;
+    double ms_ffn = 0, ms_rt = 0, ms_moe_gu = 0, ms_moe_dn = 0, ms_head = 0;
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+        // Serial encoder cleanly protects shared pf_.wh scratch across MPP matmuls!
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        auto pf_flush = [&](double& acc) {
+            if (!kPfProf) return;
+            [enc endEncoding];
+            ctx_.commit_and_wait(cb, "g4_pf_p");
+            acc += ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
+            cb = ctx_.new_command_buffer();
+            enc = [cb computeCommandEncoder];
+        };
+
+        if (ple_dim_ > 0 && ple_model_proj_.buf != nil) {
+            encode_gemm_pf(enc, ple_model_proj_, pf_.x, 0, pf_.ple_proj, 0, ntok);
+            G4PleArgs pa{static_cast<uint32_t>(ple_dim_), static_cast<uint32_t>(n_layers_), T, 0u,
+                         rms_eps_, inv_sqrt_H, 0.70710678f, 0u};
+            [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_ple_combine")];
+            [enc setBuffer:(id<MTLBuffer>)pf_.ple_proj offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)pf_.ple_tok  offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)ple_proj_norm_.buf offset:static_cast<NSUInteger>(ple_proj_norm_.offset) atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)pf_.ple_all  offset:0 atIndex:3];
+            [enc setBytes:&pa length:sizeof(pa) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_layers_), T, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        // Layer 0 initial attn_norm
+        {
+            G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, 0u, 0u};
+            [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_rmsnorm")];
+            [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)layers_[0].attn_norm.buf offset:static_cast<NSUInteger>(layers_[0].attn_norm.offset) atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)pf_.h offset:0 atIndex:2];
+            [enc setBytes:&ra length:sizeof(ra) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        for (int il = 0; il < n_layers_; ++il) {
+            const LayerWeights& lw = layers_[static_cast<size_t>(il)];
+            const KvLayerBuf& kv   = kv_[static_cast<size_t>(lw.kv_source)];
+
+            // 1. Q / K / V projections (share pf_.xh cast once!)
+            id xh_h = nil;
+            if (m4_loaded_ && ntok >= 16) {
+                encode_act_f16(enc, pf_.h, H);
+                xh_h = pf_.xh;
+            }
+            encode_gemm_pf(enc, lw.attn_q, pf_.h, 0, pf_.q, 0, ntok, xh_h);
+            if (lw.has_kv) {
+                encode_gemm_pf(enc, lw.attn_k, pf_.h, 0, pf_.k, 0, ntok, xh_h);
+                if (lw.has_v) encode_gemm_pf(enc, lw.attn_v, pf_.h, 0, pf_.v, 0, ntok, xh_h);
+            }
+            pf_flush(ms_qkv);
+
+            // 2. Q/K RMSNorm + RoPE + V unit RMSNorm + KV cache write (FP16 transposed Q for hardware MMA FlashAttention!)
+            const bool use_attn_mma = (lw.head_dim == 256 || lw.head_dim == 512);
+            const uint32_t M_pad = (T + 63u) & ~63u;
+            {
+                G4QkvArgs qa{
+                    static_cast<uint32_t>(pos_), T,
+                    static_cast<uint32_t>(n_head_), static_cast<uint32_t>(lw.n_head_kv),
+                    static_cast<uint32_t>(lw.head_dim),
+                    static_cast<uint32_t>(lw.is_swa ? rope_dim_swa_ : rope_dim_full_),
+                    kv.kv_cap, lw.is_swa ? 1u : 0u, lw.has_kv ? 1u : 0u,
+                    lw.has_v ? 1u : 0u, static_cast<uint32_t>(kv_bits_), rms_eps_,
+                    use_attn_mma ? 1u : 0u, M_pad, 0u, 0u
+                };
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_qkv_prep_kv")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.q offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.k offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_v ? pf_.v : pf_.k) offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.attn_q_norm.buf offset:static_cast<NSUInteger>(lw.attn_q_norm.offset) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_kv ? lw.attn_k_norm.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_kv ? lw.attn_k_norm.offset : 0ull) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)(lw.is_swa ? buf_inv_freq_swa_ : buf_inv_freq_full_) offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)pf_.q_rot offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)kv.v offset:0 atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.ksc : buf_dummy_f32_) offset:0 atIndex:9];
+                [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.vsc : buf_dummy_f32_) offset:0 atIndex:10];
+                [enc setBytes:&qa length:sizeof(qa) atIndex:11];
+                const uint32_t n_h_tot = static_cast<uint32_t>(n_head_ + (lw.has_kv ? 2 * lw.n_head_kv : 0));
+                [enc dispatchThreadgroups:MTLSizeMake(n_h_tot, use_attn_mma ? M_pad : T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            pf_flush(ms_prep);
+
+            // 3. Hardware MMA FlashAttention Prefill (SWA hd=256 / Full hd=512; fallback for custom dims)
+            {
+                G4AttnArgs aa{
+                    static_cast<uint32_t>(pos_), T,
+                    static_cast<uint32_t>(n_head_), static_cast<uint32_t>(lw.n_head_kv),
+                    static_cast<uint32_t>(lw.head_dim), kv.kv_cap,
+                    lw.is_swa ? 1u : 0u, static_cast<uint32_t>(sliding_window_),
+                    static_cast<uint32_t>(kv_bits_), 1u, 0u, M_pad
+                };
+                if (lw.head_dim == 256) {
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_attn_prefill_mma256")];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.q_rot offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)kv.v offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.ksc : buf_dummy_f32_) offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.vsc : buf_dummy_f32_) offset:0 atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.attn_y offset:0 atIndex:5];
+                    [enc setBytes:&aa length:sizeof(aa) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((T + 31u) / 32u, static_cast<NSUInteger>(n_head_), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else if (lw.head_dim == 512) {
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_attn_prefill_mma512")];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.q_rot offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)kv.v offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.ksc : buf_dummy_f32_) offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.vsc : buf_dummy_f32_) offset:0 atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.attn_y offset:0 atIndex:5];
+                    [enc setBytes:&aa length:sizeof(aa) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((T + 15u) / 16u, static_cast<NSUInteger>(n_head_), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_attn_prefill")];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.q_rot offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)kv.v offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.ksc : buf_dummy_f32_) offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)(kv_bits_ == 8 ? kv.vsc : buf_dummy_f32_) offset:0 atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.attn_y offset:0 atIndex:5];
+                    [enc setBytes:&aa length:sizeof(aa) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((T + 7u) / 8u, static_cast<NSUInteger>(n_head_), 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+            pf_flush(ms_attn);
+
+            // 4. Attention output projection
+            encode_gemm_pf(enc, lw.attn_output, pf_.attn_y, 0, pf_.attn_proj, 0, ntok);
+            pf_flush(ms_ao);
+
+            // 5. Post-attention norm + FFN / MoE + Post-FFN norm
+            const TensorRef& next_norm = (il + 1 < n_layers_) ? layers_[static_cast<size_t>(il + 1)].attn_norm : output_norm_;
+            const bool layer_has_ple = (ple_dim_ > 0);
+            if (!lw.is_moe) {
+                G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, 0u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_dense")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.attn_proj offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.attn_post_norm.buf offset:static_cast<NSUInteger>(lw.attn_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_norm.buf offset:static_cast<NSUInteger>(lw.ffn_norm.offset) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)pf_.attn_out offset:0 atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)pf_.h offset:0 atIndex:5];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                pf_flush(ms_norm);
+
+                id xh_f = nil;
+                if (m4_loaded_ && ntok >= 16) {
+                    encode_act_f16(enc, pf_.h, H);
+                    xh_f = pf_.xh;
+                }
+                encode_gemm_pf(enc, lw.ffn_gate, pf_.h, 0, pf_.ffn_gate, 0, ntok, xh_f);
+                encode_gemm_pf(enc, lw.ffn_up,   pf_.h, 0, pf_.ffn_up,   0, ntok, xh_f);
+                const uint32_t ne = static_cast<uint32_t>(n_ff_) * T;
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_geglu")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_gate offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_up   offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_mid  offset:0 atIndex:2];
+                [enc setBytes:&ne length:sizeof(ne) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((ne + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_gemm_pf(enc, lw.ffn_down, pf_.ffn_mid, 0, pf_.ffn_y, 0, ntok);
+                pf_flush(ms_ffn);
+
+                G4RmsArgs ra2{H, T, rms_eps_, 1.0f, 1u,
+                              (!layer_has_ple && lw.has_out_scale) ? 1u : 0u,
+                              layer_has_ple ? 0u : 1u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_dense")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.attn_out offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_y offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_out_scale ? lw.out_scale.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_out_scale ? lw.out_scale.offset : 0ull) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)next_norm.buf offset:static_cast<NSUInteger>(next_norm.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)pf_.h offset:0 atIndex:6];
+                [enc setBytes:&ra2 length:sizeof(ra2) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                pf_flush(ms_norm);
+            } else {
+                G4RmsArgs ra{H, T, rms_eps_, inv_sqrt_H, 1u, 0u, 0u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_moe")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.attn_proj offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.attn_post_norm.buf offset:static_cast<NSUInteger>(lw.attn_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_norm.buf offset:static_cast<NSUInteger>(lw.ffn_norm.offset) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_pre_norm_2.buf offset:static_cast<NSUInteger>(lw.ffn_pre_norm_2.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)lw.router_scale.buf offset:static_cast<NSUInteger>(lw.router_scale.offset) atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)pf_.attn_out offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)pf_.h offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)pf_.h_moe offset:0 atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)pf_.r_in offset:0 atIndex:9];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                pf_flush(ms_norm);
+
+                // Shared MLP
+                id xh_f = nil;
+                if (m4_loaded_ && ntok >= 16) {
+                    encode_act_f16(enc, pf_.h, H);
+                    xh_f = pf_.xh;
+                }
+                encode_gemm_pf(enc, lw.ffn_gate, pf_.h, 0, pf_.ffn_gate, 0, ntok, xh_f);
+                encode_gemm_pf(enc, lw.ffn_up,   pf_.h, 0, pf_.ffn_up,   0, ntok, xh_f);
+                const uint32_t ne = static_cast<uint32_t>(n_ff_) * T;
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_geglu")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_gate offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_up   offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_mid  offset:0 atIndex:2];
+                [enc setBytes:&ne length:sizeof(ne) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((ne + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_gemm_pf(enc, lw.ffn_down, pf_.ffn_mid, 0, pf_.ffn_y, 0, ntok);
+                pf_flush(ms_ffn);
+
+                // MoE router + deduplicated grouped GU + Down (Metal 4 MPP 128-thr fast path, or Apple7 MMA fallback!)
+                encode_gemm_pf(enc, lw.router_w, pf_.r_in, 0, pf_.rt_logits, 0, ntok);
+                const bool use_m4_moe = m4_loaded_ && (ntok >= 16) &&
+                                        g4_fused_gu_supported(lw.exp_gu.ggml_type) &&
+                                        g4_fused_gu_supported(lw.exp_down.ggml_type) &&
+                                        ((H & 31u) == 0u) && ((static_cast<uint32_t>(n_ff_exp_) & 31u) == 0u);
+                const bool use_moe_mma = !use_m4_moe &&
+                                         (lw.exp_gu.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0)) &&
+                                         (lw.exp_down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0)) &&
+                                         ((H & 31u) == 0u) && ((static_cast<uint32_t>(n_ff_exp_) & 31u) == 0u) &&
+                                         (ntok >= 16);
+                G4MoeArgs ma{};
+                ma.up_off         = lw.separate_up_exps ? 0ull : (static_cast<uint64_t>(n_ff_exp_) * static_cast<uint64_t>(lw.exp_gu.row_bytes));
+                ma.gu_stride      = lw.exp_gu_stride;
+                ma.d_stride       = lw.exp_dn_stride;
+                ma.gu_row         = lw.exp_gu.row_bytes;
+                ma.d_row          = lw.exp_down.row_bytes;
+                ma.n_embd         = H;
+                ma.n_ff_exp       = static_cast<uint32_t>(n_ff_exp_);
+                ma.n_tok          = T;
+                ma.topk           = static_cast<uint32_t>(topk_);
+                ma.n_expert       = static_cast<uint32_t>(n_expert_);
+                ma.gx_gu          = (use_m4_moe || use_moe_mma) ? static_cast<uint32_t>((n_ff_exp_ + 31) / 32)
+                                                                : static_cast<uint32_t>((n_ff_exp_ + 15) / 16);
+                ma.gx_dn          = (use_m4_moe || use_moe_mma) ? static_cast<uint32_t>((n_embd_ + 63) / 64)
+                                                                : static_cast<uint32_t>((n_embd_ + 31) / 32);
+                ma.has_down_scale = (lw.exp_down_scale.buf != nil) ? 1u : 0u;
+                ma.separate_up    = lw.separate_up_exps ? 1u : 0u;
+                ma.tile_m         = use_m4_moe ? 32u : (use_moe_mma ? 64u : 0u);
+
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_route_topk")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.rt_logits offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)(lw.exp_down_scale.buf != nil ? lw.exp_down_scale.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.exp_down_scale.buf != nil ? lw.exp_down_scale.offset : 0ull) atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)pf_.rt_ids offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)pf_.rt_wts offset:0 atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:4];
+                [enc setBytes:&ma length:sizeof(ma) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_plan_build")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.rt_ids offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:1];
+                [enc setBytes:&ma length:sizeof(ma) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                pf_flush(ms_rt);
+
+                if (use_m4_moe) {
+                    encode_act_f16(enc, pf_.h_moe, H);
+                    const std::string gu_fn = std::string("g4_m4_moe_gu_pf_") + g4_gemv_suffix(lw.exp_gu.ggml_type);
+                    [enc setComputePipelineState:ctx_.pipeline("fnx_m4", gu_fn)];
+                    [enc setBuffer:(id<MTLBuffer>)lw.exp_gu.buf offset:static_cast<NSUInteger>(lw.exp_gu.offset) atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.xh offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.moe_h offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)(lw.separate_up_exps ? lw.exp_up.buf : lw.exp_gu.buf)
+                            offset:static_cast<NSUInteger>(lw.separate_up_exps ? lw.exp_up.offset : lw.exp_gu.offset) atIndex:5];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_ indirectBufferOffset:G4_P_IGU * 4u
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    pf_flush(ms_moe_gu);
+
+                    const std::string dn_fn = std::string("g4_m4_moe_down_pf_") + g4_gemv_suffix(lw.exp_down.ggml_type);
+                    [enc setComputePipelineState:ctx_.pipeline("fnx_m4", dn_fn)];
+                    [enc setBuffer:(id<MTLBuffer>)lw.exp_down.buf offset:static_cast<NSUInteger>(lw.exp_down.offset) atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.moe_h offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.moe_ye offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_ indirectBufferOffset:G4_P_IDN * 4u
+                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    pf_flush(ms_moe_dn);
+                } else {
+                    const std::string gu_fn = use_moe_mma
+                        ? std::string("g4_moe_gu_mma_q8_0")
+                        : (std::string("g4_moe_gu_") + g4_gemv_suffix(lw.exp_gu.ggml_type));
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", gu_fn)];
+                    [enc setBuffer:(id<MTLBuffer>)lw.exp_gu.buf offset:static_cast<NSUInteger>(lw.exp_gu.offset) atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.h_moe offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.moe_h offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)(lw.separate_up_exps ? lw.exp_up.buf : lw.exp_gu.buf)
+                            offset:static_cast<NSUInteger>(lw.separate_up_exps ? lw.exp_up.offset : lw.exp_gu.offset) atIndex:5];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_ indirectBufferOffset:G4_P_IGU * 4u
+                                          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    pf_flush(ms_moe_gu);
+
+                    const std::string dn_fn = use_moe_mma
+                        ? std::string("g4_moe_dn_mma_q8_0")
+                        : (std::string("g4_moe_dn_") + g4_gemv_suffix(lw.exp_down.ggml_type));
+                    [enc setComputePipelineState:ctx_.pipeline("gemma4", dn_fn)];
+                    [enc setBuffer:(id<MTLBuffer>)lw.exp_down.buf offset:static_cast<NSUInteger>(lw.exp_down.offset) atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.moe_h offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.moe_ye offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
+                    [enc setBytes:&ma length:sizeof(ma) atIndex:4];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buf_moe_plan_ indirectBufferOffset:G4_P_IDN * 4u
+                                          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    pf_flush(ms_moe_dn);
+                }
+
+                G4RmsArgs ra2{H, T, rms_eps_, 1.0f, 1u,
+                              (!layer_has_ple && lw.has_out_scale) ? 1u : 0u,
+                              layer_has_ple ? 0u : 1u, static_cast<uint32_t>(topk_)};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_moe")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.attn_out offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_y offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)pf_.moe_ye offset:0 atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)pf_.rt_wts offset:0 atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm_1.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm_1.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm_2.buf offset:static_cast<NSUInteger>(lw.ffn_post_norm_2.offset) atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_post_norm.buf   offset:static_cast<NSUInteger>(lw.ffn_post_norm.offset)   atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_out_scale ? lw.out_scale.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_out_scale ? lw.out_scale.offset : 0ull) atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)next_norm.buf offset:static_cast<NSUInteger>(next_norm.offset) atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:9];
+                [enc setBuffer:(id<MTLBuffer>)pf_.h offset:0 atIndex:10];
+                [enc setBytes:&ra2 length:sizeof(ra2) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                pf_flush(ms_norm);
+            }
+
+            if (layer_has_ple) {
+                encode_gemm_pf(enc, lw.ple_inp_gate, pf_.x, 0, pf_.ple_gate, 0, ntok);
+                G4PleArgs pa{static_cast<uint32_t>(ple_dim_), static_cast<uint32_t>(n_layers_), T,
+                             static_cast<uint32_t>(il), rms_eps_, inv_sqrt_H, 0.70710678f, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_ple_gate_mul")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ple_gate offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ple_all  offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ple_gate offset:0 atIndex:2];
+                [enc setBytes:&pa length:sizeof(pa) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((static_cast<uint32_t>(ple_dim_) + 15u) / 16u, T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+                encode_gemm_pf(enc, lw.ple_proj, pf_.ple_gate, 0, pf_.ple_y, 0, ntok);
+                G4RmsArgs ra3{H, T, rms_eps_, 1.0f, 1u, lw.has_out_scale ? 1u : 0u, 1u, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_dense")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ple_y offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.ple_post_norm.buf offset:static_cast<NSUInteger>(lw.ple_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)(lw.has_out_scale ? lw.out_scale.buf : buf_dummy_f32_)
+                        offset:static_cast<NSUInteger>(lw.has_out_scale ? lw.out_scale.offset : 0ull) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)next_norm.buf offset:static_cast<NSUInteger>(next_norm.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)pf_.h offset:0 atIndex:6];
+                [enc setBytes:&ra3 length:sizeof(ra3) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+
+        if (need_logits || need_argmax) {
+            const uint64_t x_off = static_cast<uint64_t>(ntok - 1) * H * 4ull;
+            encode_gemv(enc, lm_head_, pf_.h, x_off, buf_logits_, 0, 1);
+            G4LogitArgs la{static_cast<uint32_t>(vocab_size_), 1u, 128u, softcap_};
+            if (need_logits && softcap_ > 0.0f) {
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_softcap")];
+                [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
+                [enc setBytes:&la length:sizeof(la) atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake((la.vocab_size + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            if (need_argmax) {
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_argmax_part")];
+                [enc setBuffer:(id<MTLBuffer>)buf_logits_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_v_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_i_ offset:0 atIndex:2];
+                [enc setBytes:&la length:sizeof(la) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_argmax_final")];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_v_ offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_i_ offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)buf_argmax_out_ offset:0 atIndex:2];
+                [enc setBytes:&la length:sizeof(la) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+        [enc endEncoding];
+        ctx_.commit_and_wait(cb, "g4_pf");
+        if (kPfProf) {
+            ms_head += ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
+            const double sum = ms_qkv + ms_prep + ms_attn + ms_ao + ms_norm + ms_ffn + ms_rt + ms_moe_gu + ms_moe_dn + ms_head;
+            std::fprintf(stderr,
+                         "[g4_pf_prof T=%d pos=%d] qkv=%.1f prep=%.1f attn=%.1f ao=%.1f norm=%.1f ffn=%.1f rt=%.1f moeGU=%.1f moeDN=%.1f head=%.1f | sum=%.1f ms\n",
+                         ntok, pos_, ms_qkv, ms_prep, ms_attn, ms_ao, ms_norm, ms_ffn, ms_rt, ms_moe_gu, ms_moe_dn, ms_head, sum);
+        }
+    }
+
+    pos_ += ntok;
+    if (stats) {
+        stats->gpu_ms += now_ms() - t0;
+        stats->tokens_processed += ntok;
+    }
+}
+
+const float* Gemma4Model::forward(const int* tokens, int n_tokens, int* out_argmax, StepStats* stats) {
+    if (!tokens || n_tokens <= 0) throw std::runtime_error("Gemma4::forward: empty tokens");
+    if (pos_ + n_tokens > max_seq_len_) {
+        throw std::runtime_error("Gemma4: sequence length exceeds max_seq_len (" + std::to_string(max_seq_len_) + ")");
+    }
+    static const bool kNoPf = [] {
+        const char* e = std::getenv("MOMETAL_G4_NO_PF");
+        return e && std::atoi(e) != 0;
+    }();
+
+    int off = 0;
+    while (off < n_tokens) {
+        const int rem = n_tokens - off;
+        if (!kNoPf && rem >= 16) {
+            const int take = std::min(PF_CHUNK, rem);
+            const bool is_last = (off + take == n_tokens);
+            run_prefill_chunk(tokens + off, take, is_last, is_last && (out_argmax != nullptr), stats);
+            token_history_.insert(token_history_.end(), tokens + off, tokens + off + take);
+            if (enable_pld_) suffix_cache_.push_session_tokens(tokens + off, static_cast<size_t>(take));
+            off += take;
+        } else {
+            const int take = std::min(MAX_WIN, rem);
+            const bool is_last = (off + take == n_tokens);
+            run_window(tokens + off, take, is_last, is_last && (out_argmax != nullptr),
+                       /*head_last_only=*/true, /*commit_n=*/take, stats);
+            token_history_.insert(token_history_.end(), tokens + off, tokens + off + take);
+            if (enable_pld_) suffix_cache_.push_session_tokens(tokens + off, static_cast<size_t>(take));
+            off += take;
+        }
+    }
+    if (out_argmax) {
+        *out_argmax = static_cast<int>(static_cast<const int32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents])[0]);
+    }
+    return static_cast<const float*>([(id<MTLBuffer>)buf_logits_ contents]);
+}
+
+int Gemma4Model::forward_greedy(int token, StepStats* stats) {
+    if (pos_ + 1 > max_seq_len_) {
+        throw std::runtime_error("Gemma4: sequence length exceeds max_seq_len");
+    }
+    run_window(&token, 1, /*need_logits=*/false, /*need_argmax=*/true, /*head_last_only=*/true, /*commit_n=*/1, stats);
+    token_history_.push_back(token);
+    if (enable_pld_) suffix_cache_.push_session_token(token);
+    return static_cast<int>(static_cast<const int32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents])[0]);
+}
+
+void Gemma4Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats) {
+    if (!enable_pld_ || pos_ + 2 > max_seq_len_) {
+        out_tokens.push_back(forward_greedy(anchor_token, stats));
+        return;
+    }
+    int cap = std::min(MAX_WIN - 1, max_seq_len_ - pos_ - 1);
+    if (max_spec_tokens_ > 0) cap = std::min(cap, std::max(0, max_spec_tokens_ - 1));
+
+    SuffixResult sr{};
+    if (cap >= 2) {
+        sr = suffix_cache_.lookup(token_history_, anchor_token, -1, cap, pld_cursor_, pld_cursor_sess_);
+    }
+    const int min_match = is_moe_ ? 4 : 3;
+    const bool strong_hit = (sr.n_branches > 0 && sr.b[0].match_len >= min_match && sr.b[0].cont_len >= 2);
+    if (!strong_hit) {
+        pld_cursor_ = -1;
+        out_tokens.push_back(forward_greedy(anchor_token, stats));
+        return;
+    }
+
+    const int nd = std::min(cap, sr.b[0].cont_len);
+    int win[MAX_WIN];
+    win[0] = anchor_token;
+    for (int i = 0; i < nd; ++i) win[1 + i] = sr.b[0].cont[i];
+    const int T = 1 + nd;
+
+    const double t0 = now_ms();
+    run_window(win, T, /*need_logits=*/false, /*need_argmax=*/true, /*head_last_only=*/false, /*commit_n=*/0, nullptr);
+    const int32_t* ao = static_cast<const int32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents]);
+
+    int n_acc = 0;
+    for (int i = 0; i < T; ++i) {
+        const int pred = static_cast<int>(ao[i]);
+        out_tokens.push_back(pred);
+        if (i < nd && pred == win[1 + i]) ++n_acc;
+        else break;
+    }
+    const int n_keep = n_acc + 1;
+    // SWA ring-buffer has +16 slack and Full KV is linear, so advancing pos_ by n_keep cleanly commits exact prefix!
+    pos_ += n_keep;
+    token_history_.insert(token_history_.end(), win, win + n_keep);
+    suffix_cache_.push_session_tokens(win, static_cast<size_t>(n_keep));
+    if (n_acc > 0 && sr.b[0].best_pos >= 0) {
+        pld_cursor_ = sr.b[0].best_pos + n_acc;
+        pld_cursor_sess_ = sr.b[0].from_session;
+    } else {
+        pld_cursor_ = -1;
+    }
+    if (stats) {
+        stats->gpu_ms += now_ms() - t0;
+        stats->tokens_processed += n_keep;
+        stats->mtp_drafted += nd;
+        stats->mtp_accepted += n_acc;
+        stats->pld_hits += n_acc;
+    }
+}
+
+void Gemma4Model::forward_mtp_sampled(int anchor_token, Sampler& sampler, std::vector<int>& out_tokens, StepStats* stats) {
+    if (!enable_pld_ || pos_ + 2 > max_seq_len_) {
+        const float* lg = forward(&anchor_token, 1, nullptr, stats);
+        out_tokens.push_back(sampler.sample(lg, vocab_size_));
+        return;
+    }
+    int cap = std::min(MAX_WIN - 1, max_seq_len_ - pos_ - 1);
+    if (max_spec_tokens_ > 0) cap = std::min(cap, std::max(0, max_spec_tokens_ - 1));
+
+    SuffixResult sr{};
+    if (cap >= 2) {
+        sr = suffix_cache_.lookup(token_history_, anchor_token, -1, cap, pld_cursor_, pld_cursor_sess_);
+    }
+    const int min_match = is_moe_ ? 5 : 4;
+    if (!(sr.n_branches > 0 && sr.b[0].match_len >= min_match && sr.b[0].cont_len >= 2)) {
+        pld_cursor_ = -1;
+        const float* lg = forward(&anchor_token, 1, nullptr, stats);
+        out_tokens.push_back(sampler.sample(lg, vocab_size_));
+        return;
+    }
+
+    const int nd = std::min(cap, sr.b[0].cont_len);
+    int win[MAX_WIN];
+    win[0] = anchor_token;
+    for (int i = 0; i < nd; ++i) win[1 + i] = sr.b[0].cont[i];
+    const int T = 1 + nd;
+
+    const double t0 = now_ms();
+    run_window(win, T, /*need_logits=*/true, /*need_argmax=*/false, /*head_last_only=*/false, /*commit_n=*/0, nullptr);
+    const float* lg_base = static_cast<const float*>([(id<MTLBuffer>)buf_logits_ contents]);
+
+    int n_acc = 0;
+    for (int i = 0; i < T; ++i) {
+        const float* lg = lg_base + static_cast<size_t>(i) * static_cast<size_t>(vocab_size_);
+        const int tok = sampler.sample(lg, vocab_size_);
+        out_tokens.push_back(tok);
+        if (i < nd && tok == win[1 + i]) ++n_acc;
+        else break;
+    }
+    const int n_keep = n_acc + 1;
+    pos_ += n_keep;
+    token_history_.insert(token_history_.end(), win, win + n_keep);
+    suffix_cache_.push_session_tokens(win, static_cast<size_t>(n_keep));
+    if (n_acc > 0 && sr.b[0].best_pos >= 0) {
+        pld_cursor_ = sr.b[0].best_pos + n_acc;
+        pld_cursor_sess_ = sr.b[0].from_session;
+    } else {
+        pld_cursor_ = -1;
+    }
+    if (stats) {
+        stats->gpu_ms += now_ms() - t0;
+        stats->tokens_processed += n_keep;
+        stats->mtp_drafted += nd;
+        stats->mtp_accepted += n_acc;
+        stats->pld_hits += n_acc;
+    }
+}
+
+bool Gemma4Model::save_ram_snapshot(const std::vector<int>& tokens,
+                                    const std::vector<uint64_t>& image_hashes,
+                                    int pin_priority) {
+    if (!image_hashes.empty() || pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
+    RamSnapshot snap;
+    snap.tokens = tokens;
+    snap.pos = pos_;
+    snap.pin_priority = pin_priority;
+    snap.lru_tick = ++ram_snap_tick_;
+    snap.k_bytes.resize(static_cast<size_t>(n_layers_));
+    snap.v_bytes.resize(static_cast<size_t>(n_layers_));
+    snap.ksc_bytes.resize(static_cast<size_t>(n_layers_));
+    snap.vsc_bytes.resize(static_cast<size_t>(n_layers_));
+
+    for (int il = 0; il < n_layers_; ++il) {
+        const auto& lw = layers_[static_cast<size_t>(il)];
+        if (!lw.has_kv) continue;
+        const auto& kv = kv_[static_cast<size_t>(il)];
+        const size_t n_slots = lw.is_swa ? std::min<size_t>(kv.kv_cap, static_cast<size_t>(pos_)) : static_cast<size_t>(pos_);
+        const size_t elems = n_slots * static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
+        const size_t bsz = (kv_bits_ == 16) ? (elems * 2u) : elems;
+        snap.k_bytes[static_cast<size_t>(il)].resize(bsz);
+        snap.v_bytes[static_cast<size_t>(il)].resize(bsz);
+        std::memcpy(snap.k_bytes[static_cast<size_t>(il)].data(), [(id<MTLBuffer>)kv.k contents], bsz);
+        std::memcpy(snap.v_bytes[static_cast<size_t>(il)].data(), [(id<MTLBuffer>)kv.v contents], bsz);
+        if (kv_bits_ == 8) {
+            const size_t ssz = (elems / 32u) * 2u;
+            snap.ksc_bytes[static_cast<size_t>(il)].resize(ssz);
+            snap.vsc_bytes[static_cast<size_t>(il)].resize(ssz);
+            std::memcpy(snap.ksc_bytes[static_cast<size_t>(il)].data(), [(id<MTLBuffer>)kv.ksc contents], ssz);
+            std::memcpy(snap.vsc_bytes[static_cast<size_t>(il)].data(), [(id<MTLBuffer>)kv.vsc contents], ssz);
+        }
+    }
+
+    constexpr size_t kMaxSnaps = 4;
+    if (ram_snaps_.size() >= kMaxSnaps) {
+        auto victim = std::min_element(ram_snaps_.begin(), ram_snaps_.end(), [](const RamSnapshot& a, const RamSnapshot& b) {
+            if (a.pin_priority != b.pin_priority) return a.pin_priority < b.pin_priority;
+            return a.lru_tick < b.lru_tick;
+        });
+        *victim = std::move(snap);
+    } else {
+        ram_snaps_.push_back(std::move(snap));
+    }
+    return true;
+}
+
+int Gemma4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens,
+                                           std::vector<int>& out_tokens,
+                                           const std::vector<uint64_t>& target_image_hashes,
+                                           std::vector<uint64_t>* out_image_hashes) {
+    if (out_image_hashes) out_image_hashes->clear();
+    if (!target_image_hashes.empty() || ram_snaps_.empty()) return 0;
+    int best_idx = -1;
+    int best_len = 0;
+    for (int i = 0; i < static_cast<int>(ram_snaps_.size()); ++i) {
+        const auto& s = ram_snaps_[static_cast<size_t>(i)];
+        if (s.pos > static_cast<int>(target_tokens.size())) continue;
+        if (s.pos <= best_len) continue;
+        if (std::equal(s.tokens.begin(), s.tokens.end(), target_tokens.begin())) {
+            best_len = s.pos;
+            best_idx = i;
+        }
+    }
+    if (best_idx < 0) return 0;
+    auto& s = ram_snaps_[static_cast<size_t>(best_idx)];
+    s.lru_tick = ++ram_snap_tick_;
+
+    for (int il = 0; il < n_layers_; ++il) {
+        if (!layers_[static_cast<size_t>(il)].has_kv) continue;
+        const auto& kv = kv_[static_cast<size_t>(il)];
+        if (!s.k_bytes[static_cast<size_t>(il)].empty()) {
+            std::memcpy([(id<MTLBuffer>)kv.k contents], s.k_bytes[static_cast<size_t>(il)].data(), s.k_bytes[static_cast<size_t>(il)].size());
+            std::memcpy([(id<MTLBuffer>)kv.v contents], s.v_bytes[static_cast<size_t>(il)].data(), s.v_bytes[static_cast<size_t>(il)].size());
+        }
+        if (kv_bits_ == 8 && !s.ksc_bytes[static_cast<size_t>(il)].empty()) {
+            std::memcpy([(id<MTLBuffer>)kv.ksc contents], s.ksc_bytes[static_cast<size_t>(il)].data(), s.ksc_bytes[static_cast<size_t>(il)].size());
+            std::memcpy([(id<MTLBuffer>)kv.vsc contents], s.vsc_bytes[static_cast<size_t>(il)].data(), s.vsc_bytes[static_cast<size_t>(il)].size());
+        }
+    }
+    pos_ = s.pos;
+    out_tokens = s.tokens;
+    token_history_ = s.tokens;
+    suffix_cache_.begin_turn();
+    if (enable_pld_) suffix_cache_.push_session_tokens(s.tokens.data(), s.tokens.size());
+    pld_cursor_ = -1;
+    return pos_;
+}
+
+void Gemma4Model::clear_ram_snapshots() {
+    ram_snaps_.clear();
+}
+
+} // namespace mi
