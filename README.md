@@ -207,6 +207,12 @@ Key tuning flags:
 
 ---
 
+## Acknowledgments
+
+Built and performance-engineered by Dmitrii Nikolaev in collaboration with **Antigravity** (Google DeepMind).
+
+---
+
 ## License
 
 Copyright 2026 Dmitrii Nikolaev. Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
