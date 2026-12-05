@@ -441,18 +441,22 @@ uint64_t query_phys_mem_bytes() {
 }
 
 uint64_t query_available_ram_bytes() {
+    const uint64_t phys = query_phys_mem_bytes();
     vm_statistics64_data_t vm{};
     mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &cnt) != KERN_SUCCESS) {
-        return query_phys_mem_bytes() / 2ull;
+        return phys / 2ull;
     }
     vm_size_t pg = 16384;
     host_page_size(mach_host_self(), &pg);
-    const uint64_t free_b = static_cast<uint64_t>(vm.free_count) * pg;
-    const uint64_t purge_b = static_cast<uint64_t>(vm.purgeable_count) * pg;
-    const uint64_t inact_b = static_cast<uint64_t>(vm.inactive_count + vm.speculative_count) * pg;
-    const uint64_t file_b = static_cast<uint64_t>(vm.external_page_count) * pg;
-    return free_b + purge_b + std::min(inact_b, file_b);
+    // Compute truly reclaimable RAM = phys - wired - non-purgeable anonymous app memory - compressor.
+    // Unlike min(inactive, external), this stays accurate immediately after another large mmap'd model exits
+    // while still respecting real active anonymous memory (Chrome/IDEs/Docker) to prevent OOM.
+    const uint64_t wired_b = static_cast<uint64_t>(vm.wire_count) * pg;
+    const uint64_t anon_pg = (vm.internal_page_count > vm.purgeable_count)
+                           ? (vm.internal_page_count - vm.purgeable_count) : 0ull;
+    const uint64_t used_b  = wired_b + anon_pg * pg + static_cast<uint64_t>(vm.compressor_page_count) * pg;
+    return (phys > used_b) ? (phys - used_b) : 0ull;
 }
 
 } // namespace
@@ -537,9 +541,15 @@ FlashNextModel::FlashNextModel(MetalContext& ctx,
         throw std::runtime_error("FlashNextModel supports n_head=16 or 24, got " + std::to_string(n_head_));
     }
     if (n_layers_ <= 40 && n_embd_ <= 2048) {
-        // Calibrated verify curve for Qwen4-35B-A3B (40L, H=2048, top-8) on Apple7
-        const double q4_35b_ms[9] = {0.0, 15.2, 21.2, 27.4, 36.2, 42.5, 49.0, 55.5, 62.0};
-        for (int i = 0; i < 9; ++i) verify_ema_ms_[i] = q4_35b_ms[i];
+        if (ctx_.is_apple10_m5()) {
+            // Calibrated verify curve for Qwen4-35B-A3B (40L, H=2048, top-8) on Apple10 (M5 Max)
+            const double q4_35b_m5[9] = {0.0, 9.5, 13.3, 15.4, 19.2, 24.0, 29.0, 34.0, 39.0};
+            for (int i = 0; i < 9; ++i) verify_ema_ms_[i] = q4_35b_m5[i];
+        } else {
+            // Calibrated verify curve for Qwen4-35B-A3B (40L, H=2048, top-8) on Apple7
+            const double q4_35b_ms[9] = {0.0, 15.2, 21.2, 27.4, 36.2, 42.5, 49.0, 55.5, 62.0};
+            for (int i = 0; i < 9; ++i) verify_ema_ms_[i] = q4_35b_ms[i];
+        }
     }
 
     // Default-ON NEON BF16 -> Q8_0 mHC compression (~600 MB/token saved, -596 MB physical RSS; opt-out MOMETAL_FNX_HC_Q8=0)
@@ -1209,9 +1219,11 @@ void FlashNextModel::load_weights_streaming(const GgufModelMeta& meta, double ca
         budget_bytes = static_cast<uint64_t>(cache_gb * double(1ull << 30));
         budget_bytes = std::max<uint64_t>(budget_bytes, 64ull << 20);
     } else {
-        const uint64_t cap_phys = static_cast<uint64_t>(0.58 * static_cast<double>(phys));
+        // Keep wired arena <= 54% of physical RAM (e.g. ~26 GiB on 48 GB Macs) so macOS compressor never
+        // thrashes when desktop apps + dense weights + DFlash2 share RAM; power users can override via --expert-cache-gb.
+        const uint64_t cap_phys = static_cast<uint64_t>(0.54 * static_cast<double>(phys));
         const uint64_t cap_ws = (ws > dense_tot + (4ull << 30)) ? (ws - dense_tot - (4ull << 30)) : (2ull << 30);
-        const uint64_t cap_avail = (avail > (8ull << 30)) ? (avail - (8ull << 30)) : (2ull << 30);
+        const uint64_t cap_avail = (avail > (7ull << 30)) ? (avail - (7ull << 30)) : (2ull << 30);
         budget_bytes = std::min({cap_phys, cap_ws, cap_avail});
         budget_bytes = std::max<uint64_t>(budget_bytes, 2ull << 30);
     }
@@ -1298,9 +1310,9 @@ size_t FlashNextModel::warm_profile_experts(const std::string& model_spec) {
         cands.push_back((mp.parent_path() / "expert-profile.bin").string());
         cands.push_back((mp.parent_path().parent_path() / "expert-profile.bin").string());
     }
-    cands.push_back("/Users/da/Downloads/llm-gpu-npu/strata-data/expert-profile.bin");
-    cands.push_back("/Users/da/Downloads/llm-gpu-npu/repos/Strata/terminal/data/expert-profile.bin");
-    cands.push_back("repos/Strata/terminal/data/expert-profile.bin");
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        cands.push_back((fs::path(home) / ".cache" / "mometal" / "expert-profile.bin").string());
+    }
 
     std::string chosen;
     std::vector<uint16_t> raw;
@@ -2566,7 +2578,7 @@ std::string df2_resolve_pack_path(const std::string& req, const std::string& mod
         if (fs::is_directory(req, ec)) return df2_find_pack_in_dir(req);
         return "";
     }
-    // Auto-discover DF2P pack beside model or inside strata-data/dflash2
+    // Auto-discover DF2P pack beside model or inside ~/.cache/mometal/dflash2
     std::vector<std::string> dirs;
     std::error_code ec;
     fs::path mp(model_spec);
@@ -2576,7 +2588,9 @@ std::string df2_resolve_pack_path(const std::string& req, const std::string& mod
         dirs.push_back((mp.parent_path() / "dflash2").string());
         dirs.push_back((mp.parent_path().parent_path() / "dflash2").string());
     }
-    dirs.push_back("/Users/da/Downloads/llm-gpu-npu/strata-data/dflash2");
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        dirs.push_back((fs::path(home) / ".cache" / "mometal" / "dflash2").string());
+    }
     for (const auto& d : dirs) {
         std::string found = df2_find_pack_in_dir(d);
         if (!found.empty()) return found;
@@ -2602,9 +2616,12 @@ std::string df2_find_draft_vocab(const std::string& pack_path, const std::string
     cands.push_back(pp.parent_path() / "draft_vocab.bin");
     cands.push_back(mp / "draft_vocab_cyrillic.bin");
     cands.push_back(mp / "draft_vocab.bin");
+    cands.push_back(mp.parent_path().parent_path() / "draft_vocab_cyrillic.bin");
     cands.push_back(mp.parent_path().parent_path() / "draft_vocab.bin");
-    cands.push_back(fs::path("/Users/da/Downloads/llm-gpu-npu/repos/Strata/terminal/data/draft_vocab_cyrillic.bin"));
-    cands.push_back(fs::path("/Users/da/Downloads/llm-gpu-npu/repos/Strata/terminal/data/draft_vocab.bin"));
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        cands.push_back(fs::path(home) / ".cache" / "mometal" / "dflash2" / "draft_vocab_cyrillic.bin");
+        cands.push_back(fs::path(home) / ".cache" / "mometal" / "dflash2" / "draft_vocab.bin");
+    }
     for (const auto& c : cands) {
         if (!c.empty() && fs::is_regular_file(c, ec)) return c.string();
     }
@@ -3760,7 +3777,9 @@ void FlashNextModel::init_mtp(const GgufModelMeta& meta, const std::string& mtp_
         m->conf = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 0.99f);
         m->conf_override = true;
     }
-    m->step_ema_ms = (m->buf_q4_head != nil) ? 1.4 : ((m->layer.exp_gu_type == static_cast<uint32_t>(GgmlType::Q8_0)) ? 1.8 : 2.1);
+    m->step_ema_ms = ctx_.is_apple10_m5()
+        ? ((m->buf_q4_head != nil) ? 0.85 : 1.1)
+        : ((m->buf_q4_head != nil) ? 1.4 : ((m->layer.exp_gu_type == static_cast<uint32_t>(GgmlType::Q8_0)) ? 1.8 : 2.1));
 
     mtp_depth_ = m->depth;
     mtp_ = std::move(m);
@@ -4226,7 +4245,8 @@ void FlashNextModel::mtp_draft(int anchor_tok, int cap, int* out_toks, float* ou
 
         // Early stop BEFORE launching autoregressive step s+1 if even an optimistic next token cannot raise tok/ms!
         if (s + 1 < n_steps && out_n + 2 <= MAX_WIN) {
-            const double opt_eacc = eacc + prod * 0.68;
+            const double opt_p = (s == 0) ? 0.78 : 0.68;
+            const double opt_eacc = eacc + prod * opt_p;
             const double opt_t = draft_ms + m.step_ema_ms + verify_ema_ms_[out_n + 2] + kFoldMs;
             if (opt_eacc / opt_t <= eacc / t_new) break;
         }

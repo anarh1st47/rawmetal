@@ -1,4 +1,8 @@
 build/
+build-release/
+dist/
+*.tar.gz
+*.sha256
 __pycache__/
 *.pyc
 .DS_Store
