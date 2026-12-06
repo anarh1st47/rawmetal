@@ -344,11 +344,11 @@ struct FnxG4MoeArgs {
     uint32_t gx_gu, gx_dn, has_down_scale, separate_up, tile_m;
 };
 
-constexpr uint32_t FNX_G4_PLAN_UINTS = 45064u; // up to 4096 tile-split work items (<=512 experts) + 16384 pairs
+constexpr uint32_t FNX_G4_PLAN_UINTS = 90120u; // up to 8192 tile-split work items (<=512 experts) + 32768 pairs
 constexpr uint32_t FNX_G4_P_IGU = 1u;
 constexpr uint32_t FNX_G4_P_IDN = 4u;
-constexpr uint32_t FNX_PF_PLAN_CNT_OFF = 50196u; // PF_INTS = 16 + 512 + 516 + 3 * 16384
-constexpr uint32_t FNX_PF_PLAN_INTS    = 52224u; // PF_INTS + 512 cnt + 512 cur + padding
+constexpr uint32_t FNX_PF_PLAN_CNT_OFF = 99348u; // PF_INTS = 16 + 512 + 516 + 3 * 32768
+constexpr uint32_t FNX_PF_PLAN_INTS    = 101376u; // PF_INTS + 512 cnt + 512 cur + padding
 
 inline float fnx_bf16_to_f32(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -2309,14 +2309,28 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             ple_row_bytes_ = max_row_b;
             ple_is_mlx_ = true;
             ple_on_ = true;
-            size_t n_sets = (n_layers_ > 8) ? 262144u : 32768u;
-            if (const char* mb_env = std::getenv("RAWMETAL_FNX_PLE_CACHE_MB"); mb_env && *mb_env) {
-                const size_t mb = static_cast<size_t>(std::max(1, std::atoi(mb_env)));
-                size_t want = (mb * 1024u * 1024u) / sizeof(PleCacheSet);
-                n_sets = 1024u;
-                while (n_sets * 2u <= want && n_sets < (1u << 21)) n_sets *= 2u;
+            bool all_mm = true;
+            if (ple_is_mlx_sharded_) {
+                for (const auto& s : ple_mlx_shards_) {
+                    if (!s.hf.ptr_w || (s.hf.is_mlx && (!s.hf.ptr_s || !s.hf.ptr_b))) { all_mm = false; break; }
+                }
+            } else {
+                for (int h = 0; h < 16; ++h) {
+                    const auto& hf = ple_mlx_heads_[h];
+                    if (!hf.ptr_w || (hf.is_mlx && (!hf.ptr_s || !hf.ptr_b))) { all_mm = false; break; }
+                }
             }
-            ple_cache_.resize(n_sets);
+            ple_all_mmapped_ = all_mm;
+            if (!ple_all_mmapped_) {
+                size_t n_sets = (n_layers_ > 8) ? 262144u : 32768u;
+                if (const char* mb_env = std::getenv("RAWMETAL_FNX_PLE_CACHE_MB"); mb_env && *mb_env) {
+                    const size_t mb = static_cast<size_t>(std::max(1, std::atoi(mb_env)));
+                    size_t want = (mb * 1024u * 1024u) / sizeof(PleCacheSet);
+                    n_sets = 1024u;
+                    while (n_sets * 2u <= want && n_sets < (1u << 21)) n_sets *= 2u;
+                }
+                ple_cache_.resize(n_sets);
+            }
         }
     }
 
@@ -2611,15 +2625,18 @@ void FlashNextModel::init_ple_reader(const GgufModelMeta& meta) {
         ple_conv1d_.ggml_type = static_cast<uint32_t>(GgmlType::F16);
     }
 
-    // 4-way set-associative raw row cache (default 1M entries / ~194 MB on full models; 131K / 24 MB on tiny synthetic tests)
-    size_t n_sets = (n_layers_ > 8) ? 262144u : 32768u;
-    if (const char* mb_env = std::getenv("RAWMETAL_FNX_PLE_CACHE_MB"); mb_env && *mb_env) {
-        const size_t mb = static_cast<size_t>(std::max(1, std::atoi(mb_env)));
-        size_t want = (mb * 1024u * 1024u) / sizeof(PleCacheSet);
-        n_sets = 1024u;
-        while (n_sets * 2u <= want && n_sets < (1u << 21)) n_sets *= 2u;
+    ple_all_mmapped_ = (ple_mmap_base_ != nullptr);
+    if (!ple_all_mmapped_) {
+        // 4-way set-associative raw row cache (default 1M entries / ~194 MB on full models; 131K / 24 MB on tiny synthetic tests)
+        size_t n_sets = (n_layers_ > 8) ? 262144u : 32768u;
+        if (const char* mb_env = std::getenv("RAWMETAL_FNX_PLE_CACHE_MB"); mb_env && *mb_env) {
+            const size_t mb = static_cast<size_t>(std::max(1, std::atoi(mb_env)));
+            size_t want = (mb * 1024u * 1024u) / sizeof(PleCacheSet);
+            n_sets = 1024u;
+            while (n_sets * 2u <= want && n_sets < (1u << 21)) n_sets *= 2u;
+        }
+        ple_cache_.resize(n_sets);
     }
-    ple_cache_.resize(n_sets);
     ple_on_ = true;
 }
 
@@ -2656,8 +2673,98 @@ void FlashNextModel::gather_ple_rows_with_prev(const int* tokens, int ntok, cons
         }
     }
 
-    const uint32_t mask = static_cast<uint32_t>(ple_cache_.size() - 1u);
     const int i0 = start_t * 16;
+    if (ple_all_mmapped_) {
+        // Zero-overhead direct mmap -> dequant path: skips ple_cache_, raw_vec alloc, sort & dedup completely!
+        const size_t hd = static_cast<size_t>(ple_head_dim_);
+        const float wscale = ple_weight_scale_;
+        auto deq_mm_tok = [&](int t) {
+            uint32_t w_stk[128];
+            uint16_t s_stk[32], b_stk[32];
+            const int base_i = t * 16;
+            for (int h = 0; h < 16; ++h) {
+                const int i = base_i + h;
+                const uint64_t r = static_cast<uint64_t>(row_ids[i]);
+                float* dst = out_emb + static_cast<size_t>(i) * hd;
+                if (ple_is_mlx_sharded_) {
+                    auto it = std::upper_bound(ple_mlx_shards_.begin(), ple_mlx_shards_.end(), r,
+                                               [](uint64_t rv, const MlxPleShard& s) { return rv < s.row_end; });
+                    if (it == ple_mlx_shards_.end()) {
+                        std::memset(dst, 0, hd * sizeof(float));
+                    } else {
+                        const MlxPleHeadFile& hf = it->hf;
+                        const uint64_t lrow = r - it->row_start;
+                        const uint8_t* pw = hf.ptr_w + hf.off_w + lrow * hf.w_row_bytes;
+                        if (hf.is_mlx) {
+                            const uint8_t* ps = hf.ptr_s + hf.off_s + lrow * hf.sb_row_bytes;
+                            const uint8_t* pb = hf.ptr_b + hf.off_b + lrow * hf.sb_row_bytes;
+                            const uint32_t* wr = reinterpret_cast<const uint32_t*>(pw);
+                            const uint16_t* sr = reinterpret_cast<const uint16_t*>(ps);
+                            const uint16_t* br = reinterpret_cast<const uint16_t*>(pb);
+                            if ((reinterpret_cast<uintptr_t>(pw) & 3u) && hf.w_row_bytes <= sizeof(w_stk)) {
+                                std::memcpy(w_stk, pw, hf.w_row_bytes); wr = w_stk;
+                            }
+                            if ((reinterpret_cast<uintptr_t>(ps) & 1u) && hf.sb_row_bytes <= sizeof(s_stk)) {
+                                std::memcpy(s_stk, ps, hf.sb_row_bytes); sr = s_stk;
+                            }
+                            if ((reinterpret_cast<uintptr_t>(pb) & 1u) && hf.sb_row_bytes <= sizeof(b_stk)) {
+                                std::memcpy(b_stk, pb, hf.sb_row_bytes); br = b_stk;
+                            }
+                            fnx_dequant_mlx_bits_row(wr, sr, br, hf.bits, hf.group_size, hf.sb_is_f16, dst, hd);
+                        } else {
+                            gguf_dequantize_row_to_f32(hf.ggml_type, pw, dst, hd);
+                        }
+                        if (wscale != 1.0f) {
+                            for (size_t d = 0; d < hd; ++d) dst[d] *= wscale;
+                        }
+                    }
+                } else if (ple_is_mlx_) {
+                    const MlxPleHeadFile& hf = ple_mlx_heads_[h];
+                    const uint64_t lrow = r - ple_offset_[h];
+                    const uint8_t* pw = hf.ptr_w + hf.off_w + lrow * hf.w_row_bytes;
+                    if (hf.is_mlx) {
+                        const uint8_t* ps = hf.ptr_s + hf.off_s + lrow * hf.sb_row_bytes;
+                        const uint8_t* pb = hf.ptr_b + hf.off_b + lrow * hf.sb_row_bytes;
+                        const uint32_t* wr = reinterpret_cast<const uint32_t*>(pw);
+                        const uint16_t* sr = reinterpret_cast<const uint16_t*>(ps);
+                        const uint16_t* br = reinterpret_cast<const uint16_t*>(pb);
+                        if ((reinterpret_cast<uintptr_t>(pw) & 3u) && hf.w_row_bytes <= sizeof(w_stk)) {
+                            std::memcpy(w_stk, pw, hf.w_row_bytes); wr = w_stk;
+                        }
+                        if ((reinterpret_cast<uintptr_t>(ps) & 1u) && hf.sb_row_bytes <= sizeof(s_stk)) {
+                            std::memcpy(s_stk, ps, hf.sb_row_bytes); sr = s_stk;
+                        }
+                        if ((reinterpret_cast<uintptr_t>(pb) & 1u) && hf.sb_row_bytes <= sizeof(b_stk)) {
+                            std::memcpy(b_stk, pb, hf.sb_row_bytes); br = b_stk;
+                        }
+                        fnx_dequant_mlx_bits_row(wr, sr, br, hf.bits, hf.group_size, hf.sb_is_f16, dst, hd);
+                    } else {
+                        gguf_dequantize_row_to_f32(hf.ggml_type, pw, dst, hd);
+                    }
+                    if (wscale != 1.0f) {
+                        for (size_t d = 0; d < hd; ++d) dst[d] *= wscale;
+                    }
+                } else {
+                    const uint64_t off = ple_data_off_ + r * static_cast<uint64_t>(ple_row_bytes_);
+                    gguf_dequantize_row_to_f32(ple_type_, ple_mmap_base_ + off, dst, hd);
+                }
+            }
+        };
+        const int n_t = ntok - start_t;
+        if (n_t >= 8) {
+            const int n_blk = (n_t + 3) / 4;
+            parallel_for_io(n_blk, [&](int bi) {
+                const int ta = start_t + bi * 4;
+                const int tb = std::min(ntok, ta + 4);
+                for (int t = ta; t < tb; ++t) deq_mm_tok(t);
+            });
+        } else {
+            for (int t = start_t; t < ntok; ++t) deq_mm_tok(t);
+        }
+        return;
+    }
+
+    const uint32_t mask = static_cast<uint32_t>(ple_cache_.size() - 1u);
     struct Miss { int idx; uint32_t row; };
     std::vector<Miss> misses_vec;
     Miss misses_stk[MAX_WIN * 16];
@@ -3374,14 +3481,17 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
         pick_mpp(mpp_fn, tm, tn);
         const uint32_t gx = (w.rows + tn - 1u) / tn;
         const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
-        const int32_t swap_xy = (!ctx_.is_apple10_m5() && gy >= 2u && gx >= 4u) ? 1 : 0;
+        const uint64_t wh_bytes = static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * 2ull;
+        const int32_t swap_xy = ctx_.is_apple10_m5()
+            ? ((wh_bytes >= (32ull << 20) && gx >= 8u && gy >= 8u) ? 2 : 0)
+            : ((gy >= 2u && gx >= 4u) ? 1 : 0);
         struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         [enc setComputePipelineState:ctx_.pipeline("fnx_m4", mpp_fn)];
         [enc setBuffer:(id<MTLBuffer>)xh_use offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)y_buf  offset:static_cast<NSUInteger>(y_off) atIndex:2];
         [enc setBytes:&ma length:sizeof(ma) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gy : gx, swap_xy ? gx : gy, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(swap_xy == 1 ? gy : gx, swap_xy == 1 ? gx : gy, 1)
             threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(sg * 32u), 1, 1)];
         return;
     }
@@ -3654,7 +3764,11 @@ bool FlashNextModel::encode_gr_read_pf(id enc_id, const TensorRef& norm, const T
 
 void FlashNextModel::alloc_prefill_scratch(int need_ntok) {
     int target_cap = 32;
-    while (target_cap < need_ntok && target_cap < MAX_PF) target_cap <<= 1;
+    if (need_ntok <= 2048) {
+        while (target_cap < need_ntok && target_cap < 2048) target_cap <<= 1;
+    } else {
+        target_cap = ((need_ntok + 511) / 512) * 512;
+    }
     if (target_cap > MAX_PF) target_cap = MAX_PF;
     if (pf_.cap >= target_cap) return;
 
@@ -3726,13 +3840,13 @@ void FlashNextModel::alloc_prefill_scratch(int need_ntok) {
     pf_.sh_sg      = ctx_.alloc_private(CAP * 4u);
     pf_.ple_emb    = ctx_.alloc_shared(CAP * static_cast<size_t>(n_embd_) * 4u);
     pf_.ple_emb_bg = ctx_.alloc_shared(CAP * static_cast<size_t>(n_embd_) * 4u);
-    pf_.ple_pkey   = ctx_.alloc_private(CAP * HCD * 4u);
-    pf_.ple_pval   = ctx_.alloc_private(CAP * static_cast<size_t>(n_embd_) * 4u);
-    pf_.ple_kn     = ctx_.alloc_private(CAP * HCD * 4u);
-    pf_.ple_qn     = ctx_.alloc_private(CAP * HCD * 4u);
-    pf_.ple_gated  = ctx_.alloc_private(CAP * HCD * 4u);
-    pf_.ple_normw  = ctx_.alloc_shared(CAP * HCD * 4u);
-    pf_.taps       = ctx_.alloc_shared(CAP * 5u * static_cast<size_t>(n_embd_) * 4u);
+    pf_.ple_kn     = (ple_on_ || mtp_loaded_) ? ctx_.alloc_private(CAP * HCD * 4u) : ctx_.alloc_private(64u);
+    pf_.ple_pkey   = ple_on_ ? ctx_.alloc_private(CAP * HCD * 4u) : ctx_.alloc_private(64u);
+    pf_.ple_pval   = ple_on_ ? ctx_.alloc_private(CAP * static_cast<size_t>(n_embd_) * 4u) : ctx_.alloc_private(64u);
+    pf_.ple_qn     = ple_on_ ? ctx_.alloc_private(CAP * HCD * 4u) : ctx_.alloc_private(64u);
+    pf_.ple_gated  = ple_on_ ? ctx_.alloc_private(CAP * HCD * 4u) : ctx_.alloc_private(64u);
+    pf_.ple_normw  = ple_on_ ? ctx_.alloc_shared(CAP * HCD * 4u) : ctx_.alloc_shared(64u);
+    pf_.taps       = df2_loaded_ ? ctx_.alloc_shared(CAP * 5u * static_cast<size_t>(n_embd_) * 4u) : ctx_.alloc_shared(64u);
     pf_.cap        = target_cap;
 }
 
@@ -7730,94 +7844,142 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_ + 2 * n_head_kv_ + 4 + 1), static_cast<NSUInteger>(ntok), 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                if (pos_ + ntok > 2051) {
-                    id<MTLComputePipelineState> p_sc = ctx_.pipeline("flashnext", "fnx_qsa_score");
-                    [enc setComputePipelineState:p_sc];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qidx offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_pooled_[qi] offset:0 atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_dead_[qi] offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_scores offset:0 atIndex:3];
-                    [enc setBytes:&qa length:sizeof(qa) atIndex:4];
-                    const uint32_t n_blk_tg = static_cast<uint32_t>(((pos_ + ntok) / 4 + 1 + 7) / 8);
-                    [enc dispatchThreadgroups:MTLSizeMake(n_blk_tg, static_cast<NSUInteger>(ntok), 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                    id<MTLComputePipelineState> p_tk = ctx_.pipeline("flashnext", "fnx_qsa_topk");
-                    [enc setComputePipelineState:p_tk];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_scores offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_ids offset:0 atIndex:1];
-                    [enc setBytes:&qa length:sizeof(qa) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ntok), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-                }
-
                 static const bool kDisableQsaM4 = [] {
                     const char* e = std::getenv("RAWMETAL_FNX_NO_QSA_M4");
                     return e && std::atoi(e) != 0;
                 }();
-                if (m4_loaded_ && !kDisableQsaM4 && ntok >= 16 && (pos_ + ntok) <= 2051 &&
-                    n_head_kv_ == 2 && head_dim_ == 256) {
-                    // Single-pass Metal 4 MPP/NAX FlashAttention2 QSA prefill with fused Q-gate epilogue!
-                    id<MTLComputePipelineState> p_qfa = ctx_.pipeline("fnx_m4", "fnx_qsa_pf_m4");
-                    [enc setComputePipelineState:p_qfa];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qcur          offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi]   offset:0 atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi]   offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi]  offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi]  offset:0 atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qfull         offset:0 atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y         offset:0 atIndex:6];
-                    [enc setBytes:&qa length:sizeof(qa) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_),
-                                                          static_cast<NSUInteger>((ntok + 15) / 16), 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else if (m4_loaded_ && !kDisableQsaM4 && ntok >= 16 && (pos_ + ntok) > 2051 &&
-                           n_head_kv_ == 2 && head_dim_ == 256 && (n_head_ / 2) <= 16) {
-                    // Single-pass Metal 4 MPP/NAX Sparse Top-2051 QSA prefill (HPG=8..12 heads/TG)!
-                    id<MTLComputePipelineState> p_qsp = ctx_.pipeline("fnx_m4", "fnx_qsa_sparse_pf_m4");
-                    [enc setComputePipelineState:p_qsp];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qcur          offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi]   offset:0 atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi]   offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi]  offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi]  offset:0 atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_ids       offset:0 atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qfull         offset:0 atIndex:6];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y         offset:0 atIndex:7];
-                    [enc setBytes:&qa length:sizeof(qa) atIndex:8];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_kv_),
-                                                          static_cast<NSUInteger>(ntok), 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else {
-                id<MTLComputePipelineState> p_at = ctx_.pipeline("flashnext", (n_head_ == 16) ? "fnx_qsa_attn_h16" : "fnx_qsa_attn");
-                id<MTLComputePipelineState> p_mg = ctx_.pipeline("flashnext", "fnx_qsa_merge");
-                const size_t QOUT_B  = static_cast<size_t>(n_head_ * head_dim_) * 4u;
-                const size_t QFULL_B = static_cast<size_t>(n_head_ * 2 * head_dim_) * 4u;
-                const size_t QIDS_B  = 2051u * 4u;
-                for (int t0 = 0; t0 < ntok; t0 += PF_QSA_SUB) {
-                    const int sub = std::min(PF_QSA_SUB, ntok - t0);
-                    FnxQsaArgs sqa{static_cast<uint32_t>(pos_ + t0), static_cast<uint32_t>(max_seq_len_),
-                                   static_cast<uint32_t>(sub), rms_eps_, static_cast<uint32_t>(n_head_)};
-                    [enc setComputePipelineState:p_at];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qcur offset:static_cast<NSUInteger>(t0 * QOUT_B) atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:2];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:3];
-                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:4];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_ids offset:static_cast<NSUInteger>(t0 * QIDS_B) atIndex:5];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_part offset:0 atIndex:6];
-                    [enc setBytes:&sqa length:sizeof(sqa) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(33, static_cast<NSUInteger>(n_head_kv_), static_cast<NSUInteger>(sub))
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                const bool can_qsa_m4 = m4_loaded_ && !kDisableQsaM4 && n_head_kv_ == 2 && head_dim_ == 256;
+                int qsa_t0 = 0;
+                if (can_qsa_m4 && pos_ < 2051) {
+                    const int n_dense = std::min(ntok, 2051 - pos_);
+                    const uint32_t q_stride = static_cast<uint32_t>((n_dense + 31) & ~31);
+                    const size_t xh_cap_h = static_cast<size_t>(pf_.cap) *
+                        std::max({static_cast<size_t>(hc_ * n_embd_),
+                                  static_cast<size_t>(ssm_v_heads_ * ssm_state_size_),
+                                  static_cast<size_t>(n_head_ * head_dim_),
+                                  static_cast<size_t>(n_embd_)});
+                    const bool can_bq32 = (n_dense >= 64) &&
+                        (static_cast<size_t>(n_head_) * static_cast<size_t>(q_stride) * 256u <= xh_cap_h);
+                    if (can_bq32) {
+                        // Single-pass BQ=32, BK=32, 8-SG, 0-KB Q_s reverse-tiled NAX QSA prefill!
+                        FnxQsaArgs qa_dn{static_cast<uint32_t>(pos_), q_stride,
+                                         static_cast<uint32_t>(n_dense), rms_eps_, static_cast<uint32_t>(n_head_)};
+                        id<MTLComputePipelineState> p_q2h = ctx_.pipeline("fnx_m4", "fnx_qsa_q_to_f16");
+                        [enc setComputePipelineState:p_q2h];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qcur offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.xh   offset:0 atIndex:1];
+                        [enc setBytes:&qa_dn length:sizeof(qa_dn) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(q_stride),
+                                                              static_cast<NSUInteger>(n_head_), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                    [enc setComputePipelineState:p_mg];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_part offset:0 atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qfull offset:static_cast<NSUInteger>(t0 * QFULL_B) atIndex:1];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y offset:static_cast<NSUInteger>(t0 * QOUT_B) atIndex:2];
-                    [enc setBytes:&sqa length:sizeof(sqa) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_), static_cast<NSUInteger>(sub), 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        id<MTLComputePipelineState> p_q32 = ctx_.pipeline("fnx_m4", "fnx_qsa_pf_m4_32");
+                        [enc setComputePipelineState:p_q32];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.xh            offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi]   offset:0 atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi]   offset:0 atIndex:2];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi]  offset:0 atIndex:3];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi]  offset:0 atIndex:4];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qfull         offset:0 atIndex:5];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y         offset:0 atIndex:6];
+                        [enc setBytes:&qa_dn length:sizeof(qa_dn) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(q_stride / 32u),
+                                                              static_cast<NSUInteger>(n_head_), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        qsa_t0 = n_dense;
+                    } else if (n_dense >= 16) {
+                        // Single-pass Metal 4 MPP/NAX Dense Causal FlashAttention2 QSA prefill (0 score/topk work!)
+                        FnxQsaArgs qa_dn{static_cast<uint32_t>(pos_), static_cast<uint32_t>(max_seq_len_),
+                                         static_cast<uint32_t>(n_dense), rms_eps_, static_cast<uint32_t>(n_head_)};
+                        id<MTLComputePipelineState> p_qfa = ctx_.pipeline("fnx_m4", "fnx_qsa_pf_m4");
+                        [enc setComputePipelineState:p_qfa];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qcur          offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi]   offset:0 atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi]   offset:0 atIndex:2];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi]  offset:0 atIndex:3];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi]  offset:0 atIndex:4];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qfull         offset:0 atIndex:5];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y         offset:0 atIndex:6];
+                        [enc setBytes:&qa_dn length:sizeof(qa_dn) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_),
+                                                              static_cast<NSUInteger>((n_dense + 15) / 16), 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        qsa_t0 = n_dense;
+                    }
                 }
+                const int qsa_rem = ntok - qsa_t0;
+                if (qsa_rem > 0) {
+                    const size_t QOUT_B  = static_cast<size_t>(n_head_ * head_dim_) * 4u;
+                    const size_t QFULL_B = static_cast<size_t>(n_head_ * 2 * head_dim_) * 4u;
+                    const size_t QIDX_B  = 512u * 4u;
+                    const size_t QIDS_B  = 2051u * 4u;
+                    FnxQsaArgs qa_sp{static_cast<uint32_t>(pos_ + qsa_t0), static_cast<uint32_t>(max_seq_len_),
+                                     static_cast<uint32_t>(qsa_rem), rms_eps_, static_cast<uint32_t>(n_head_)};
+                    if (pos_ + ntok > 2051) {
+                        id<MTLComputePipelineState> p_sc = ctx_.pipeline("flashnext", "fnx_qsa_score");
+                        [enc setComputePipelineState:p_sc];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qidx offset:static_cast<NSUInteger>(qsa_t0 * QIDX_B) atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_pooled_[qi] offset:0 atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_dead_[qi] offset:0 atIndex:2];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qsa_scores offset:0 atIndex:3];
+                        [enc setBytes:&qa_sp length:sizeof(qa_sp) atIndex:4];
+                        const uint32_t n_blk_tg = static_cast<uint32_t>(((pos_ + ntok) / 4 + 1 + 7) / 8);
+                        [enc dispatchThreadgroups:MTLSizeMake(n_blk_tg, static_cast<NSUInteger>(qsa_rem), 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        id<MTLComputePipelineState> p_tk = ctx_.pipeline("flashnext", "fnx_qsa_topk");
+                        [enc setComputePipelineState:p_tk];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qsa_scores offset:0 atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qsa_ids offset:0 atIndex:1];
+                        [enc setBytes:&qa_sp length:sizeof(qa_sp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(qsa_rem), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                    }
+                    if (can_qsa_m4 && qsa_rem >= 16 && (pos_ + ntok) > 2051 && (n_head_ / 2) <= 16) {
+                        // Single-pass Metal 4 MPP/NAX Sparse Top-2051 QSA prefill (BQ=16 aligns with native Apple10 NAX tile!)
+                        id<MTLComputePipelineState> p_qsp = ctx_.pipeline("fnx_m4", "fnx_qsa_sparse_pf_m4_16");
+                        [enc setComputePipelineState:p_qsp];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qcur          offset:static_cast<NSUInteger>(qsa_t0 * QOUT_B) atIndex:0];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi]   offset:0 atIndex:1];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi]   offset:0 atIndex:2];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi]  offset:0 atIndex:3];
+                        [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi]  offset:0 atIndex:4];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qsa_ids       offset:0 atIndex:5];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qfull         offset:static_cast<NSUInteger>(qsa_t0 * QFULL_B) atIndex:6];
+                        [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y         offset:static_cast<NSUInteger>(qsa_t0 * QOUT_B) atIndex:7];
+                        [enc setBytes:&qa_sp length:sizeof(qa_sp) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_kv_),
+                                                              static_cast<NSUInteger>(qsa_rem), 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        id<MTLComputePipelineState> p_at = ctx_.pipeline("flashnext", (n_head_ == 16) ? "fnx_qsa_attn_h16" : "fnx_qsa_attn");
+                        id<MTLComputePipelineState> p_mg = ctx_.pipeline("flashnext", "fnx_qsa_merge");
+                        for (int t0 = 0; t0 < qsa_rem; t0 += PF_QSA_SUB) {
+                            const int sub = std::min(PF_QSA_SUB, qsa_rem - t0);
+                            const int abs_t0 = qsa_t0 + t0;
+                            FnxQsaArgs sqa{static_cast<uint32_t>(pos_ + abs_t0), static_cast<uint32_t>(max_seq_len_),
+                                           static_cast<uint32_t>(sub), rms_eps_, static_cast<uint32_t>(n_head_)};
+                            [enc setComputePipelineState:p_at];
+                            [enc setBuffer:(id<MTLBuffer>)pf_.qcur offset:static_cast<NSUInteger>(abs_t0 * QOUT_B) atIndex:0];
+                            [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi] offset:0 atIndex:1];
+                            [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi] offset:0 atIndex:2];
+                            [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi] offset:0 atIndex:3];
+                            [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi] offset:0 atIndex:4];
+                            [enc setBuffer:(id<MTLBuffer>)pf_.qsa_ids offset:static_cast<NSUInteger>(t0 * QIDS_B) atIndex:5];
+                            [enc setBuffer:(id<MTLBuffer>)pf_.qsa_part offset:0 atIndex:6];
+                            [enc setBytes:&sqa length:sizeof(sqa) atIndex:7];
+                            [enc dispatchThreadgroups:MTLSizeMake(33, static_cast<NSUInteger>(n_head_kv_), static_cast<NSUInteger>(sub))
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                            [enc setComputePipelineState:p_mg];
+                            [enc setBuffer:(id<MTLBuffer>)pf_.qsa_part offset:0 atIndex:0];
+                            [enc setBuffer:(id<MTLBuffer>)pf_.qfull offset:static_cast<NSUInteger>(abs_t0 * QFULL_B) atIndex:1];
+                            [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y offset:static_cast<NSUInteger>(abs_t0 * QOUT_B) atIndex:2];
+                            [enc setBytes:&sqa length:sizeof(sqa) atIndex:3];
+                            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_), static_cast<NSUInteger>(sub), 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                    }
                 }
 
                 encode_gemm_pf(enc, lw.attn_output, pf_.qsa_y, 0, pf_.bo, 0, ntok);
@@ -8261,18 +8423,19 @@ const float* FlashNextModel::forward(const int* tokens, int n_tokens, int* out_a
         const char* e = std::getenv("RAWMETAL_FNX_MAX_PF");
         return (e && *e) ? std::clamp(std::atoi(e), 32, MAX_PF) : -1;
     }();
-    // On >=32 GB Macs running H<=2048 resident models (e.g. Qwen4-35B-A3B), 2048-tok chunks cut MoE/dense
-    // weight passes in HALF (full BM=64 saturation @ 64 tok/expert on 256E top-8!) with ~425 MB extra lazy scratch.
-    const bool allow_pf2048 = !mlx_ssd_moe_ && !streaming_ && (n_embd_ <= 2048) &&
-                              (ctx_.recommended_max_working_set_size() >= (24ull << 30)) &&
-                              (!ane_);
-    const int def_pf = allow_pf2048 ? MAX_PF : std::min(1024, MAX_PF);
+    // On >=48 GB Macs (working set >= 32 GiB) running H<=2048 resident models, allow up to 4096-tok single-pass chunks
+    // (cuts 2.5K-4K prompts from 2 weight sweeps to 1 with lazy 512-tok scratch growth!); >=32 GB uses 2048.
+    const bool res_small = !mlx_ssd_moe_ && !streaming_ && (n_embd_ <= 2048) && (!ane_);
+    const uint64_t ws_bytes = ctx_.recommended_max_working_set_size();
+    const int def_pf = (res_small && ws_bytes >= (32ull << 30)) ? MAX_PF
+                     : (res_small && ws_bytes >= (24ull << 30)) ? std::min(2048, MAX_PF)
+                     : std::min(1024, MAX_PF);
     int max_pf_chunk = kDisablePf ? MAX_WIN : ((kMaxPfEnv > 0) ? kMaxPfEnv : def_pf);
     if (is_mlx_safetensors_) {
-        max_pf_chunk = std::min(max_pf_chunk, 16384 / std::max(1, topk_));
+        max_pf_chunk = std::min(max_pf_chunk, 32768 / std::max(1, topk_));
         if (mlx_ssd_moe_) max_pf_chunk = std::min(max_pf_chunk, 512);
     } else {
-        max_pf_chunk = std::min(max_pf_chunk, 16384 / std::max(1, topk_));
+        max_pf_chunk = std::min(max_pf_chunk, 32768 / std::max(1, topk_));
     }
     if (streaming_ && !arena_classes_.empty()) {
         size_t min_slots = arena_classes_[0].slots.size();

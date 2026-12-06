@@ -424,6 +424,7 @@ private:
     id buf_dummy_f32_ = nil;
     bool ple_is_mlx_ = false;
     bool ple_is_mlx_sharded_ = false;
+    bool ple_all_mmapped_ = false;
     std::vector<int> ple_shard_fds_;
     std::vector<std::pair<void*, size_t>> ple_mmaps_;
     MlxPleHeadFile ple_mlx_heads_[16];
@@ -463,7 +464,7 @@ private:
 
     // Per-window scratch buffers (MAX_WIN = 8)
     static constexpr int MAX_WIN    = 8;
-    static constexpr int MAX_PF     = 2048;
+    static constexpr int MAX_PF     = 4096;
     static constexpr int PF_QSA_SUB = 64;
 
     // Lazily allocated size-adaptive chunked prefill scratch (cap grows 32 -> 64 -> 128 -> 256 -> 512)

@@ -161,7 +161,7 @@ static bool is_mlx_safetensors_dir(const std::string& spec) {
 
 constexpr uint32_t G4_P_IGU = 1u;
 constexpr uint32_t G4_P_IDN = 4u;
-constexpr uint32_t G4_PLAN_UINTS = 28680u + 16384u; // up to 4096 tile-split work items (<=512 experts) + 16384 pairs
+constexpr uint32_t G4_PLAN_UINTS = 57352u + 32768u; // up to 8192 tile-split work items (<=512 experts) + 32768 pairs
 
 } // namespace
 

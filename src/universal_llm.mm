@@ -33,7 +33,7 @@ bool is_universal_llm_arch(const std::string& a) {
 
 namespace {
 
-constexpr uint32_t kPlanUints = 45064u; // matches G4_P_* 4096-work-item + 16384-pair plan
+constexpr uint32_t kPlanUints = 90120u; // matches G4_P_* 8192-work-item + 32768-pair plan
 
 inline double now_ms() {
     using clk = std::chrono::steady_clock;

@@ -73,8 +73,8 @@ struct FnxMoeArgs {
 #define PF_GEXP    16
 #define PF_GSTART  (PF_GEXP + 512)
 #define PF_ETOK    (PF_GSTART + 516)
-#define PF_EW      (PF_ETOK + 16384)
-#define PF_TOKENT  (PF_EW + 16384)
+#define PF_EW      (PF_ETOK + 32768)
+#define PF_TOKENT  (PF_EW + 32768)
 
 static inline device const uchar* fnx_arena_slot(uint v, device const uchar* W0, device const uchar* W1,
                                                  device const uchar* W2, device const uchar* W3) {
@@ -1089,9 +1089,23 @@ kernel void fnx_mpp_gemm_f16(device half* A          [[buffer(0)]],
                              device OutT* Y          [[buffer(2)]],
                              constant FnxMppArgs& a  [[buffer(3)]],
                              uint3 tg [[threadgroup_position_in_grid]]) {
-    // a.pad != 0 swaps tg.x/tg.y -> sweeps M-tiles per N-tile so B stays hot in Apple7 SLC/L2 (up to 2.34x faster on large K!)
-    const int bx = a.pad ? int(tg.y) : int(tg.x);
-    const int by = a.pad ? int(tg.x) : int(tg.y);
+    // a.pad == 1 swaps tg.x/tg.y (1-N-tile SLC sweep); a.pad == 2 uses 4-N-tile SLC swizzle for large Wh on Apple10!
+    int bx, by;
+    if (a.pad == 2u) {
+        const uint gx = (a.N + uint(TN) - 1u) / uint(TN);
+        const uint gy = (a.M + uint(TM) - 1u) / uint(TM);
+        const uint gid = tg.y * gx + tg.x;
+        constexpr uint SW = 4u;
+        const uint tiles_per_strip = SW * gy;
+        const uint strip = gid / tiles_per_strip;
+        const uint rem   = gid - strip * tiles_per_strip;
+        const uint w = min(SW, gx - strip * SW);
+        by = int(rem / w);
+        bx = int(strip * SW + (rem - uint(by) * w));
+    } else {
+        bx = a.pad ? int(tg.y) : int(tg.x);
+        by = a.pad ? int(tg.x) : int(tg.y);
+    }
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(a.K, a.M));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(a.K, a.N));
     tensor<device OutT, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.N, a.M));
@@ -1149,10 +1163,10 @@ FNX_M4_MOE_INST(bf16,    FNX_BF16)
 // =================================================================================================
 #define G4_P_NACT 0u
 #define G4_P_EID  8u
-#define G4_P_OFF  4104u
-#define G4_P_CNT  8200u
-#define G4_P_TOK  12296u
-#define G4_P_SLT  28680u
+#define G4_P_OFF  8200u
+#define G4_P_CNT  16392u
+#define G4_P_TOK  24584u
+#define G4_P_SLT  57352u
 
 struct G4M4MoeArgs {
     ulong gate_off;
@@ -2719,49 +2733,261 @@ kernel void fnx_qsa_pf_m4(device const float* qcur  [[buffer(0)]],
 }
 
 // =================================================================================================
-// 7b. Flash-Next QSA Sparse Top-2051 Metal 4 MPP/NAX FlashAttention2 Prefill (pos0 + n_tok > 2051)
-//     Grid: (n_head_kv=2, n_tok, 1), 128 threads (4 SGs).
-//     Each TG holds all HPG (8 or 12 <= 16) GQA query heads of 1 token in Q_s[16, 256], reusing
-//     each gathered top-2051 K/V tile (BK=32, 1:1 g64 INT8 uint4 loads) across all HPG heads via
-//     NAX matmul2d — eliminating 33x split-K scalar sweeps, 274 MB qsa_part DRAM, and fnx_qsa_merge!
+// 7a2. Flash-Next QSA Dense Causal BQ=32, BK=32, 8-SG (256-thr), 0-KB Q_s Metal 4 NAX Prefill
+//      Halves INT8 K/V sweeps (2x token reuse), uses reverse causal tile order (zero wave tail),
+//      and 1:1 32-col thread-to-g64 KV unpack (only 2x uint4 loads per thread!).
 // =================================================================================================
-kernel void fnx_qsa_sparse_pf_m4(device const float* qcur  [[buffer(0)]],
-                                 device const char* kq     [[buffer(1)]],
-                                 device const char* vq     [[buffer(2)]],
-                                 device const half* ksc    [[buffer(3)]],
-                                 device const half* vsc    [[buffer(4)]],
-                                 device const int* ids     [[buffer(5)]],
-                                 device const float* qfull [[buffer(6)]],
-                                 device float* y           [[buffer(7)]],
-                                 constant FnxQsaM4Args& a  [[buffer(8)]],
-                                 uint3 tg                  [[threadgroup_position_in_grid]],
-                                 ushort tid                [[thread_index_in_threadgroup]],
-                                 ushort sg                 [[simdgroup_index_in_threadgroup]],
-                                 ushort lane               [[thread_index_in_simdgroup]]) {
+kernel void fnx_qsa_q_to_f16(device const float* qcur [[buffer(0)]], // [n_tok, n_head, 256]
+                             device half* q_h         [[buffer(1)]], // [n_head, q_stride, 256]
+                             constant FnxQsaM4Args& a [[buffer(2)]], // max_cells = q_stride
+                             uint2 tg                 [[threadgroup_position_in_grid]],
+                             ushort tid               [[thread_index_in_threadgroup]]) {
+    constexpr uint QD = 256u;
+    const uint t = tg.x;
+    const uint h = tg.y;
+    const uint q_stride = a.max_cells;
+    if (t >= q_stride || h >= a.n_head) return;
+    device half* dst = q_h + (ulong(h) * q_stride + t) * QD;
+    if (t < a.n_tok) {
+        const float v = qcur[(ulong(t) * a.n_head + h) * QD + tid];
+        dst[tid] = half(clamp(v, -65500.0f, 65500.0f));
+    } else {
+        dst[tid] = 0.0h;
+    }
+}
+
+kernel void fnx_qsa_pf_m4_32(device half* q_h          [[buffer(0)]], // [n_head, q_stride, 256]
+                             device const char* kq     [[buffer(1)]],
+                             device const char* vq     [[buffer(2)]],
+                             device const half* ksc    [[buffer(3)]],
+                             device const half* vsc    [[buffer(4)]],
+                             device const float* qfull [[buffer(5)]],
+                             device float* y           [[buffer(6)]],
+                             constant FnxQsaM4Args& a  [[buffer(7)]], // max_cells = q_stride
+                             uint2 tg                  [[threadgroup_position_in_grid]],
+                             ushort tid                [[thread_index_in_threadgroup]],
+                             ushort sg                 [[simdgroup_index_in_threadgroup]],
+                             ushort lane               [[thread_index_in_simdgroup]]) {
     constexpr uint QD = 256u;
     constexpr uint QKV = 2u;
-    constexpr uint BQ = 16u;
+    constexpr uint BQ = 32u;
+    constexpr uint BK = 32u;
+    constexpr uint ROWS_PER_SG = 4u; // 32 / 8 SGs
+    constexpr float kScaleL2 = 0.0625f * 1.4426950408889634f; // (1/sqrt(256)) * log2(e)
+
+    const uint n_tiles = (a.n_tok + BQ - 1u) / BQ;
+    if (tg.x >= n_tiles || tg.y >= a.n_head) return;
+    const uint q0 = (n_tiles - 1u - tg.x) * BQ; // reverse causal order -> balanced wave latency!
+    const uint h  = tg.y;
+
+    const uint gqa = max(1u, a.n_head / QKV);
+    const uint kvh = h / gqa;
+    const uint q_end = min(q0 + BQ, a.n_tok);
+    const uint q_pos_min = a.pos0 + q0;
+    const uint kv_hi = a.pos0 + q_end;
+
+    threadgroup half  KV_s[BK * QD]; // 16 KB
+    threadgroup float S_s[BQ * BK];  // 4 KB
+    threadgroup half  P_s[BQ * BK];  // 2 KB
+    threadgroup float row_aux[BQ];   // 128 B -> 22.1 KB total (0 KB Q_s!)
+
+    float m_reg[ROWS_PER_SG];
+    float l_reg[ROWS_PER_SG];
+    #pragma unroll
+    for (uint ri = 0u; ri < ROWS_PER_SG; ++ri) {
+        m_reg[ri] = -INFINITY;
+        l_reg[ri] = 0.0f;
+    }
+
+    using tQ_t = tensor<device half,      extents<int32_t, int(QD), int(BQ)>, tensor_inline>;
+    using tK_t = tensor<threadgroup half, extents<int32_t, int(QD), int(BK)>, tensor_inline>;
+    using tP_t = tensor<threadgroup half, extents<int32_t, int(BK), int(BQ)>, tensor_inline>;
+    using tV_t = tensor<threadgroup half, extents<int32_t, int(QD), int(BK)>, tensor_inline>;
+
+    device half* q_ptr = q_h + (ulong(h) * a.max_cells + q0) * QD;
+    tQ_t tQ(q_ptr, extents<int32_t, int(QD), int(BQ)>());
+    tK_t tK(KV_s,  extents<int32_t, int(QD), int(BK)>());
+    tP_t tP(P_s,   extents<int32_t, int(BK), int(BQ)>());
+    tV_t tV(KV_s,  extents<int32_t, int(QD), int(BK)>());
+
+    constexpr auto descQK = matmul2d_descriptor(
+        int(BQ), int(BK), int(QD), false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto descPV = matmul2d_descriptor(
+        int(BQ), int(QD), int(BK), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
+    matmul2d<descPV, execution_simdgroups<8>> opPV;
+
+    auto cO = opPV.template get_destination_cooperative_tensor<tP_t, tV_t, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) cO[i] = 0.0f;
+    }
+
+    // 256 threads == 32 rows * 8 chunks of 32 cols -> only 2x uint4 loads per thread!
+    const uint kv_r   = uint(tid) >> 3;      // 0..31
+    const uint kv_ch  = uint(tid) & 7u;      // 0..7 (32-col chunk)
+    const uint kv_grp = kv_ch >> 1;          // 0..3 (g64 scale group)
+    const ulong kv_col_off = ulong(kv_ch) * 32ul;
+    threadgroup half4* kv_dst = (threadgroup half4*)(KV_s + kv_r * QD + kv_ch * 32u);
+
+    for (uint k0 = 0u; k0 < kv_hi; k0 += BK) {
+        const uint p = k0 + kv_r;
+        const bool p_ok = (p < kv_hi);
+        const ulong rowi = ulong(p) * QKV + kvh;
+
+        if (p_ok) {
+            const half sc = ksc[rowi * 4ul + kv_grp];
+            device const uint4* kp = (device const uint4*)(kq + rowi * QD + kv_col_off);
+            const uint4 w0 = kp[0], w1 = kp[1];
+            kv_dst[0] = half4(as_type<char4>(w0.x)) * sc;
+            kv_dst[1] = half4(as_type<char4>(w0.y)) * sc;
+            kv_dst[2] = half4(as_type<char4>(w0.z)) * sc;
+            kv_dst[3] = half4(as_type<char4>(w0.w)) * sc;
+            kv_dst[4] = half4(as_type<char4>(w1.x)) * sc;
+            kv_dst[5] = half4(as_type<char4>(w1.y)) * sc;
+            kv_dst[6] = half4(as_type<char4>(w1.z)) * sc;
+            kv_dst[7] = half4(as_type<char4>(w1.w)) * sc;
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) kv_dst[j] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto cS = opQK.template get_destination_cooperative_tensor<tQ_t, tK_t, float>();
+        opQK.run(tQ, tK, cS);
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                S_s[uint(idx[1]) * BK + uint(idx[0])] = cS[i];
+            }
+        }
+        // Overlap V fetch behind softmax!
+        half v_sc = 0.0h;
+        uint4 v0 = uint4(0u), v1 = uint4(0u);
+        if (p_ok) {
+            v_sc = vsc[rowi * 4ul + kv_grp];
+            device const uint4* vp = (device const uint4*)(vq + rowi * QD + kv_col_off);
+            v0 = vp[0]; v1 = vp[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint kp_pos = k0 + uint(lane);
+        const bool interior = (k0 + BK <= q_pos_min);
+        #pragma unroll
+        for (uint ri = 0u; ri < ROWS_PER_SG; ++ri) {
+            const uint r  = uint(sg) * ROWS_PER_SG + ri;
+            const uint qt = q0 + r;
+            const bool ok = (qt < a.n_tok) && (interior || ((kp_pos <= a.pos0 + qt) && (kp_pos < kv_hi)));
+            float sv = ok ? (S_s[r * BK + uint(lane)] * kScaleL2) : -INFINITY;
+            const float lm = simd_max(sv);
+            const float mo = m_reg[ri];
+            const float mn = max(mo, lm);
+            const float al = (mo == -INFINITY) ? 0.0f : ((lm > mo) ? exp2(mo - mn) : 1.0f);
+            const float pv = ok ? exp2(sv - mn) : 0.0f;
+            const float ls = simd_sum(pv);
+            P_s[r * BK + uint(lane)] = half(pv);
+            m_reg[ri] = mn;
+            l_reg[ri] = fma(l_reg[ri], al, ls);
+            if (lane == 0u) row_aux[r] = al;
+        }
+
+        if (p_ok) {
+            kv_dst[0] = half4(as_type<char4>(v0.x)) * v_sc;
+            kv_dst[1] = half4(as_type<char4>(v0.y)) * v_sc;
+            kv_dst[2] = half4(as_type<char4>(v0.z)) * v_sc;
+            kv_dst[3] = half4(as_type<char4>(v0.w)) * v_sc;
+            kv_dst[4] = half4(as_type<char4>(v1.x)) * v_sc;
+            kv_dst[5] = half4(as_type<char4>(v1.y)) * v_sc;
+            kv_dst[6] = half4(as_type<char4>(v1.z)) * v_sc;
+            kv_dst[7] = half4(as_type<char4>(v1.w)) * v_sc;
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) kv_dst[j] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k0 > 0u) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+                if (cO.is_valid_element(i)) {
+                    auto idx = cO.get_multidimensional_index(i);
+                    const float al = row_aux[uint(idx[1])];
+                    cO[i] = (al == 0.0f) ? 0.0f : (cO[i] * al);
+                }
+            }
+        }
+        opPV.run(tP, tV, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint ri = 0u; ri < ROWS_PER_SG; ++ri) {
+            row_aux[uint(sg) * ROWS_PER_SG + ri] = l_reg[ri];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) {
+            auto idx = cO.get_multidimensional_index(i);
+            const uint r  = uint(idx[1]);
+            const uint qt = q0 + r;
+            if (qt < a.n_tok) {
+                const uint d = uint(idx[0]);
+                const float L = row_aux[r];
+                const float o = (L > 0.0f) ? (cO[i] / L) : 0.0f;
+                const float gate = qfull[(ulong(qt) * a.n_head + h) * (2ul * QD) + QD + d];
+                y[(ulong(qt) * a.n_head + h) * QD + d] = o * (1.0f / (1.0f + exp(-gate)));
+            }
+        }
+    }
+}
+
+// =================================================================================================
+// 7b. Flash-Next QSA Sparse Top-2051 Metal 4 MPP/NAX FlashAttention2 Prefill (pos0 + n_tok > 2051)
+//     Grid: (n_head_kv=2, n_tok, 1), 128 threads (4 SGs).
+//     Templated on BQ (8 for QH=16 / HPG=8 -> 21.6 KB TGSRAM, 2x less NAX/softmax work; 16 for QH=24 / HPG=12).
+// =================================================================================================
+template <uint BQ>
+kernel void fnx_qsa_sparse_pf_m4_t(device const float* qcur  [[buffer(0)]],
+                                   device const char* kq     [[buffer(1)]],
+                                   device const char* vq     [[buffer(2)]],
+                                   device const half* ksc    [[buffer(3)]],
+                                   device const half* vsc    [[buffer(4)]],
+                                   device const int* ids     [[buffer(5)]],
+                                   device const float* qfull [[buffer(6)]],
+                                   device float* y           [[buffer(7)]],
+                                   constant FnxQsaM4Args& a  [[buffer(8)]],
+                                   uint3 tg                  [[threadgroup_position_in_grid]],
+                                   ushort tid                [[thread_index_in_threadgroup]],
+                                   ushort sg                 [[simdgroup_index_in_threadgroup]],
+                                   ushort lane               [[thread_index_in_simdgroup]]) {
+    constexpr uint QD = 256u;
+    constexpr uint QKV = 2u;
     constexpr uint BK = 32u;
     constexpr uint BUD = 2051u;
     constexpr uint QD_V4 = QD >> 2;       // 64
-    constexpr uint TOT_Q4 = BQ * QD_V4;   // 1024
-    constexpr uint ROWS_PER_SG = BQ / 4u; // 4
+    constexpr uint TOT_Q4 = BQ * QD_V4;   // 512 (BQ=8) or 1024 (BQ=16)
+    constexpr uint ROWS_PER_SG = BQ / 4u; // 2 (BQ=8) or 4 (BQ=16)
     constexpr float kScaleL2 = 0.0625f * 1.4426950408889634f; // (1/sqrt(256)) * log2(e)
 
     const uint kvh = tg.x;
     const uint qt  = tg.y;
     if (kvh >= QKV || qt >= a.n_tok) return;
 
-    const uint hpg    = max(1u, a.n_head / QKV); // 8 (QH=16) or 12 (QH=24), <= BQ=16
+    const uint hpg    = max(1u, a.n_head / QKV); // 8 (QH=16) or 12 (QH=24), <= BQ
     const uint h_base = kvh * hpg;
     const uint n_kv   = a.pos0 + qt + 1u;
     const uint width  = min(n_kv, BUD);
 
-    threadgroup half  Q_s[BQ * QD];   // 8 KB
+    threadgroup half  Q_s[BQ * QD];   // 4 KB (BQ=8) or 8 KB (BQ=16)
     threadgroup half  KV_s[BK * QD];  // 16 KB
-    threadgroup float S_s[BQ * BK];   // 2 KB
-    threadgroup half  P_s[BQ * BK];   // 1 KB
-    threadgroup float row_aux[BQ];    // 64 B -> total 27.1 KB
+    threadgroup float S_s[BQ * BK];   // 1 KB or 2 KB
+    threadgroup half  P_s[BQ * BK];   // 512 B or 1 KB
+    threadgroup float row_aux[BQ];    // 32 B or 64 B -> 21.6 KB (BQ=8) / 27.1 KB (BQ=16)
 
     float m_reg[ROWS_PER_SG];
     float l_reg[ROWS_PER_SG];
@@ -2946,6 +3172,8 @@ kernel void fnx_qsa_sparse_pf_m4(device const float* qcur  [[buffer(0)]],
         }
     }
 }
+template [[host_name("fnx_qsa_sparse_pf_m4_8")]]  kernel decltype(fnx_qsa_sparse_pf_m4_t<8u>)  fnx_qsa_sparse_pf_m4_t<8u>;
+template [[host_name("fnx_qsa_sparse_pf_m4_16")]] kernel decltype(fnx_qsa_sparse_pf_m4_t<16u>) fnx_qsa_sparse_pf_m4_t<16u>;
 
 // =================================================================================================
 // 8. Gemma 4 Metal 4 MPP/NAX FlashAttention2 Prefill (SWA hd=256 & Full hd=512, FP16/INT8 KV)

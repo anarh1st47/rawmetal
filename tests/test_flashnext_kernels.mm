@@ -2223,8 +2223,8 @@ bool test_q4k_q5k_moe_and_shexp_parity(MetalContext& ctx) {
             __fp16 h = static_cast<__fp16>(x[i]);
             std::memcpy(&xh[i], &h, 2);
         }
-        // PF plan offsets: PF_NG=0, PF_GEXP=16, PF_GSTART=528, PF_ETOK=1044, PF_EW=17428
-        std::vector<int32_t> plan(20000, 0);
+        // PF plan offsets: PF_NG=0, PF_GEXP=16, PF_GSTART=528, PF_ETOK=1044, PF_EW=33812
+        std::vector<int32_t> plan(36000, 0);
         const uint32_t gexp[4] = {0, 1, 2, 3};
         const int gstart[5] = {0, 20, 21, 23, 24}; // ne = 20 (MPP has_hi!), 1 (small), 2 (small), 1 (small)
         plan[0] = 4;
@@ -2236,7 +2236,7 @@ bool test_q4k_q5k_moe_and_shexp_parity(MetalContext& ctx) {
                 plan[1044 + c] = c;
                 float ew = 0.25f + 0.02f * float(c);
                 int bits = 0; std::memcpy(&bits, &ew, 4);
-                plan[17428 + c] = bits;
+                plan[33812 + c] = bits;
                 cpu_moe_entry(gexp[g], &x[c * N], ew, &ref_h[c * NFF], &ref_ye[c * N]);
             }
         }

@@ -1309,7 +1309,7 @@ static void test_suite_f_blocks_fa_splitk_and_q4k(MetalContext& ctx) {
             id b_mx   = ctx.alloc_shared_copy(mx.data(), mx.size() * 4u);
             id b_mxh  = ctx.alloc_private(M * H * 2u);
             id b_rids = ctx.alloc_shared_copy(rids.data(), rids.size() * 4u);
-            id b_plan = ctx.alloc_private(45064u * 4u);
+            id b_plan = ctx.alloc_private(90120u * 4u);
             id b_mh   = ctx.alloc_private(M * TOPK * FF * 4u);
             id b_mye  = ctx.alloc_shared(M * TOPK * H * 4u);
 
@@ -1452,7 +1452,7 @@ static void test_suite_f_blocks_fa_splitk_and_q4k(MetalContext& ctx) {
                 id b_mx   = ctx.alloc_shared_copy(mx.data(), mx.size() * 4u);
                 id b_mxh  = ctx.alloc_private(M * H * 2u);
                 id b_rids = ctx.alloc_shared_copy(rids.data(), rids.size() * 4u);
-                id b_plan = ctx.alloc_shared(45064u * 4u);
+                id b_plan = ctx.alloc_shared(90120u * 4u);
                 id b_mh   = ctx.alloc_private(M * TOPK * FF * 4u);
                 id b_mye  = ctx.alloc_shared(M * TOPK * H * 4u);
 
