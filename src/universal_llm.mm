@@ -1552,8 +1552,8 @@ bool UniversalLLM::load_state_from_file(const std::string& path, std::vector<int
 
 bool UniversalLLM::save_ram_snapshot(const std::vector<int>& tokens,
                                      const std::vector<uint64_t>&,
-                                     int) {
-    return prefix_cache_.save_ram(tokens, state_descs_, pos_);
+                                     int pin_priority) {
+    return prefix_cache_.save_ram(tokens, state_descs_, pos_, pin_priority);
 }
 
 int UniversalLLM::restore_best_ram_snapshot(const std::vector<int>& target_tokens,

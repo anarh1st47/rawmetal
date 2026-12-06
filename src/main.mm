@@ -33,6 +33,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -58,7 +59,7 @@ static void print_usage() {
         "  rawmetal --version\n\n"
         "Options:\n"
         "  --max-tokens N         Max tokens to generate (default: 256 for run, 2048 for chat)\n"
-        "  --max-seq N            KV cache capacity for full-attention layers (default: 8192)\n"
+        "  --max-seq N            KV cache capacity for full-attention layers (default: 8192; serve auto: 32768 on >=32GB, 16384 on >=16GB)\n"
         "  --kv-bits N            Full-attention KV cache precision: 16|8|4 (default: 8)\n"
         "  --sparse-kv-budget N   Optional Quest query-aware block-sparse decode budget (0 = exact dense, e.g. 8192 or 12288)\n"
         "  --temp T               Sampling temperature, 0 = greedy (default: 0.0)\n"
@@ -324,6 +325,7 @@ int main(int argc, char** argv) {
     int max_tokens = 256;
     bool max_tokens_explicit = false;
     int max_seq = 8192;
+    bool max_seq_explicit = false;
     int kv_bits = 8;
     bool kv_bits_explicit = false;
     int ane_share_layers = 64;
@@ -358,7 +360,7 @@ int main(int argc, char** argv) {
             else if (a == "--prompt" || a == "-p") prompt = next();
             else if (a == "--system") system_prompt = next();
             else if (a == "--max-tokens" || a == "-n") { max_tokens = parse_strict_int(next(), a); max_tokens_explicit = true; }
-            else if (a == "--max-seq") max_seq = parse_strict_int(next(), a);
+            else if (a == "--max-seq") { max_seq = parse_strict_int(next(), a); max_seq_explicit = true; }
             else if (a == "--kv-bits") { kv_bits = parse_strict_int(next(), a); kv_bits_explicit = true; }
             else if (a == "--temp") sc.temperature = parse_strict_float(next(), a);
             else if (a == "--top-k") sc.top_k = parse_strict_int(next(), a);
@@ -740,6 +742,16 @@ int main(int argc, char** argv) {
     if (model_dir.empty()) {
         std::fprintf(stderr, "Error: --model <dir> is required.\n");
         return 1;
+    }
+    if (cmd == "serve" && !max_seq_explicit) {
+        uint64_t mem_bytes = 0;
+        size_t sz = sizeof(mem_bytes);
+        if (sysctlbyname("hw.memsize", &mem_bytes, &sz, nullptr, 0) == 0) {
+            const double mem_gib = static_cast<double>(mem_bytes) / (1024.0 * 1024.0 * 1024.0);
+            if (mem_gib >= 31.5) max_seq = 32768;
+            else if (mem_gib >= 15.5) max_seq = 16384;
+        }
+        std::fprintf(stderr, "[rawmetal] serve: auto --max-seq %d (override with --max-seq N)\n", max_seq);
     }
     if (max_seq <= 0) {
         std::fprintf(stderr, "Error: --max-seq must be > 0 (got %d).\n", max_seq);

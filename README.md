@@ -25,7 +25,7 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
   - `Qwen3.8-27B-MLX-4bit`: **`753.8 / 790.2 tok/s`** prefill with Metal 4 NAX + M5 ANE (**+35.4%**), **`26.6–27.7 tok/s`** decode (**+10%..+17%**), **`0.17–0.73 s`** load (**11–50× faster**).
 - **Faster decode than native `llama.cpp` (Metal 4 NAX, `-ngl 99 -fa 1`) on every tested GGUF model** across both **M1 Max (64 GB)** and **M5 Max (48 GB)** — including **`Qwen4-35B-A3B`** at **`96.5 tok/s` (`M=1`) / `146.3 tok/s` (built-in MTP, ~2× `llama.cpp`)** using only **`23 GiB` RAM** via `PLE(SSD+LRU)`.
 - **Zero-copy model discovery (`rawmetal models`):** Instantly scans your existing Ollama, LM Studio, HuggingFace Hub, and local `.gguf` directories and prints ready-to-run commands with zero weight duplication.
-- **OpenAI- and Anthropic-compatible HTTP server** (`rawmetal serve`) with SSE streaming, **multimodal vision** (`image_url` / Anthropic `image` blocks on Gemma 4 & Qwen 3.5/3.8), reasoning-channel splitting (`<channel|>` / `<think>`), RAM snapshot prefix caching, and disk-backed `MICACHE3` checkpoints.
+- **OpenAI- and Anthropic-compatible HTTP server** (`rawmetal serve`) supporting `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` with SSE streaming, **multimodal vision** (`image_url` / `input_image` / Anthropic `image` blocks on Gemma 4 & Qwen 3.5/3.8), reasoning-channel splitting (`<channel|>` / `<think>`), tiered RAM snapshot prefix caching, and disk-backed `MICACHE3` checkpoints.
 
 ---
 
@@ -191,7 +191,7 @@ rawmetal --version                                 # Print version & license
 rawmetal models                                    # Scan local Ollama/LM Studio/HF/GGUF models
 rawmetal chat   --model <path-or-ollama://...>     # Interactive chat
 rawmetal run    --model <path> --prompt "..."      # Single-turn generation (--temp 0 --max-tokens 256)
-rawmetal serve  --model <path> --port 8089         # OpenAI (/v1/chat/completions) & Anthropic (/v1/messages) API
+rawmetal serve  --model <path> --port 8089         # OpenAI (/v1/chat/completions, /v1/responses) & Anthropic (/v1/messages) API
 rawmetal bench  --model <path> --prompt-tokens 512 # Prefill & decode throughput benchmark
 rawmetal eval-ppl --model <path> --tokens-file ... # Perplexity & KL divergence verification
 rawmetal build-ane --model <path>                  # Build CoreML ANE prefill cache (SIP ON)
@@ -205,6 +205,81 @@ Key tuning flags:
 - `--expert-cache-gb auto|0|<N>` and `--expert-pack` (SSD MoE streaming arena)
 - `--ane-models auto|off|<dir>` and `--no-ane-share` (SIP-safe CoreML ANE prefill)
 - `--cache-dir <dir>` (disk-backed `MICACHE3` prefix/state cache)
+
+---
+
+## Using with Coding Agents
+
+Start the local server once (`serve` auto-selects `--max-seq 32768` on >=32 GB Macs / `16384` on >=16 GB Macs, emits OpenAI `context_length_exceeded` on overflow so harnesses auto-compact cleanly, and prioritizes long tool-calling sessions in the RAM prefix cache):
+
+```bash
+rawmetal serve --model /path/to/model --model-name qwen4-35b-a3b --port 8089 --cache-dir ~/.cache/rawmetal/prefix
+```
+
+### DeepSeek Harness (`dsh`)
+Add a local provider in `~/.dsh/cordis.patch.yml` (works with either `api: openai-completions` or `api: openai-responses`):
+
+```yaml
+- id: llm-pi-ai
+  config:
+    providers:
+      rawmetal:
+        displayName: RawMetal (Local Metal)
+        api: openai-responses
+        baseURL: http://127.0.0.1:8089/v1
+        headers:
+          Authorization: Bearer rawmetal
+        reasoning: high
+        defaultContextWindow: 32768
+        defaultMaxTokens: 8192
+        defaultInput:
+          - text
+        models:
+          - id: qwen4-35b-a3b
+            name: Qwen4-35B-A3B (RawMetal)
+            contextWindow: 32768
+            maxTokens: 8192
+            input:
+              - text
+            reasoningEfforts:
+              off: none
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+
+- id: agent-default-model
+  config:
+    provider: rawmetal
+    model: qwen4-35b-a3b
+```
+
+Then launch `dsh web` (or `dsh`) in your project folder.
+
+### Claude Code (`claude`)
+RawMetal natively serves the Anthropic Messages API (`/v1/messages` + `/v1/messages/count_tokens` + prompt caching):
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8089 ANTHROPIC_API_KEY=rawmetal claude --model qwen4-35b-a3b
+```
+
+### OpenAI Codex CLI (`codex`)
+RawMetal natively serves the OpenAI Responses API (`/v1/responses` with SSE streaming, reasoning summaries, `function_call` / `function_call_output`, and cached token reporting):
+
+```toml
+# ~/.codex/config.toml
+model = "qwen4-35b-a3b"
+model_provider = "rawmetal"
+
+[model_providers.rawmetal]
+name = "RawMetal"
+base_url = "http://127.0.0.1:8089/v1"
+wire_api = "responses"
+```
+
+```bash
+OPENAI_API_KEY=rawmetal codex
+```
 
 ---
 

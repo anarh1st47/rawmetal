@@ -251,14 +251,22 @@ void drain_and_halfclose_on_error(int fd) {
     }
 }
 
-std::string make_openai_error_json(const std::string& msg, const char* type = "invalid_request_error") {
+std::string make_openai_error_json(const std::string& msg, const char* type = "invalid_request_error",
+                                   const char* code = nullptr) {
     Json::Object inner;
     inner["message"] = msg;
     inner["type"] = type;
-    inner["code"] = nullptr;
+    if (code && *code) inner["code"] = code;
+    else inner["code"] = nullptr;
     Json::Object wrap;
     wrap["error"] = std::move(inner);
     return Json(std::move(wrap)).dump();
+}
+
+std::string make_context_exceeded_msg(size_t prompt_len, int max_seq_len) {
+    return "Prompt length (" + std::to_string(prompt_len) +
+           ") exceeds maximum context length (max_seq_len=" + std::to_string(max_seq_len) +
+           "). Pass --max-seq <N> to rawmetal serve to increase context capacity.";
 }
 
 bool send_json_response(int fd, int status, const std::string& status_text, const std::string& body,
@@ -1410,13 +1418,13 @@ struct PendingImageRef {
     std::string url;
 };
 
-enum class ApiMode { OPENAI_CHAT, OPENAI_COMPLETION, ANTHROPIC_MESSAGES };
+enum class ApiMode { OPENAI_CHAT, OPENAI_COMPLETION, ANTHROPIC_MESSAGES, OPENAI_RESPONSES };
 
 std::string extract_image_url_from_block(const Json& part) {
     if (!part.is_object()) return "";
     std::string ptype = (part.contains("type") && part["type"].is_string())
         ? part["type"].as_string() : "";
-    if (ptype == "image_url" && part.contains("image_url")) {
+    if ((ptype == "image_url" || ptype == "input_image") && part.contains("image_url")) {
         if (part["image_url"].is_string()) return part["image_url"].as_string();
         if (part["image_url"].is_object() &&
             part["image_url"].contains("url") &&
@@ -2006,6 +2014,358 @@ bool parse_openai_chat_payload(
     return true;
 }
 
+// Parse OpenAI Responses API (/v1/responses) request body into canonical ChatMessages + normalized tools.
+// Supports `instructions`, string or item-array `input` (`message`, `reasoning`, `function_call`,
+// `function_call_output`, `custom_tool_call`, `custom_tool_call_output`, `configuration_update`,
+// `additional_tools`), flat & nested function `tools`, `tool_choice`, and `reasoning.effort`.
+bool parse_openai_responses_payload(
+    const Json& req,
+    std::vector<ChatMessage>& msgs,
+    std::vector<PendingImageRef>& pending_images,
+    std::vector<std::string>& tools_json,
+    std::vector<size_t>& tool_breakpoint_indices,
+    std::string& effort,
+    bool& system_before_tools,
+    bool& suppress_tools,
+    std::string& err_msg
+) {
+    msgs.clear();
+    pending_images.clear();
+    tools_json.clear();
+    tool_breakpoint_indices.clear();
+    effort = "none";
+    system_before_tools = false;
+    suppress_tools = false;
+
+    if (req.contains("reasoning") && req["reasoning"].is_object()) {
+        const auto& r = req["reasoning"];
+        if (r.contains("effort") && r["effort"].is_string()) {
+            effort = normalize_effort_string(r["effort"].as_string());
+        }
+    } else if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+        effort = normalize_effort_string(req["reasoning_effort"].as_string());
+    }
+    if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+        const auto& ctk = req["chat_template_kwargs"];
+        if (ctk.contains("enable_thinking") && ctk["enable_thinking"].is_bool()) {
+            if (!ctk["enable_thinking"].as_bool()) effort = "none";
+            else if (effort == "none") effort = "medium";
+        }
+        if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+            effort = normalize_effort_string(ctk["reasoning_effort"].as_string());
+        }
+    }
+    effort = normalize_effort_string(effort);
+
+    // Honor Responses API tool_choice: "none" | "auto" | "required" | {"type": "function", "name": "..."}
+    std::string forced_tool_name;
+    if (req.contains("tool_choice") && !req["tool_choice"].is_null()) {
+        const Json& tc = req["tool_choice"];
+        if (tc.is_string()) {
+            if (to_lower_ascii(trim_ows(tc.as_string())) == "none") {
+                suppress_tools = true;
+            }
+        } else if (tc.is_object()) {
+            std::string ttype = (tc.contains("type") && tc["type"].is_string())
+                ? to_lower_ascii(trim_ows(tc["type"].as_string())) : "";
+            if (ttype == "none") {
+                suppress_tools = true;
+            } else if (ttype == "function" && tc.contains("name") && tc["name"].is_string()) {
+                forced_tool_name = tc["name"].as_string();
+            } else if (ttype == "function" && tc.contains("function") && tc["function"].is_object() &&
+                       tc["function"].contains("name") && tc["function"]["name"].is_string()) {
+                forced_tool_name = tc["function"]["name"].as_string();
+            } else if ((ttype == "tool" || ttype == "custom") && tc.contains("name") && tc["name"].is_string()) {
+                forced_tool_name = tc["name"].as_string();
+            }
+        }
+    }
+
+    struct ParsedRespTool {
+        std::string name;
+        std::string json_str;
+        bool cc = false;
+    };
+    std::vector<ParsedRespTool> parsed_tools;
+    auto append_tools_array = [&](const Json& arr) {
+        if (suppress_tools || !arr.is_array()) return;
+        for (const auto& t : arr.as_array()) {
+            if (!t.is_object()) continue;
+            bool t_cc = has_cache_control_field(t);
+            if (t.contains("function") && t["function"].is_object() &&
+                t["function"].contains("name") && t["function"]["name"].is_string()) {
+                std::string tname = t["function"]["name"].as_string();
+                std::string serialized;
+                if (t_cc) {
+                    Json::Object cleaned;
+                    for (const auto& [k, v] : t.as_object()) {
+                        if (k != "cache_control") cleaned[k] = v;
+                    }
+                    serialized = Json(std::move(cleaned)).dump();
+                } else {
+                    serialized = t.dump();
+                }
+                parsed_tools.push_back(ParsedRespTool{std::move(tname), std::move(serialized), t_cc});
+            } else if (t.contains("name") && t["name"].is_string()) {
+                std::string tname = t["name"].as_string();
+                Json::Object fn;
+                fn["name"] = tname;
+                if (t.contains("description") && t["description"].is_string()) {
+                    fn["description"] = t["description"];
+                }
+                if (t.contains("parameters") && t["parameters"].is_object()) {
+                    fn["parameters"] = t["parameters"];
+                } else if (t.contains("input_schema") && t["input_schema"].is_object()) {
+                    fn["parameters"] = t["input_schema"];
+                } else {
+                    Json::Object empty_p;
+                    empty_p["type"] = "object";
+                    empty_p["properties"] = Json::Object{};
+                    fn["parameters"] = std::move(empty_p);
+                }
+                Json::Object wrap;
+                wrap["type"] = "function";
+                wrap["function"] = std::move(fn);
+                parsed_tools.push_back(ParsedRespTool{std::move(tname), Json(std::move(wrap)).dump(), t_cc});
+            }
+        }
+    };
+
+    if (req.contains("tools")) {
+        append_tools_array(req["tools"]);
+    }
+
+    if (req.contains("instructions") && req["instructions"].is_string() && !req["instructions"].as_string().empty()) {
+        ChatMessage sys;
+        sys.role = "system";
+        sys.content = req["instructions"].as_string();
+        msgs.push_back(std::move(sys));
+    }
+
+    if (!req.contains("input") || req["input"].is_null()) {
+        err_msg = "input is required";
+        return false;
+    }
+
+    auto append_content_value = [&](size_t msg_idx, const Json& cval) {
+        ChatMessage& cm = msgs[msg_idx];
+        if (cval.is_string()) {
+            const std::string& s = cval.as_string();
+            if (cm.parts.empty()) {
+                if (cm.content.empty()) cm.content = s;
+                else if (!s.empty()) cm.content += "\n" + s;
+            } else if (!s.empty()) {
+                cm.parts.push_back(ContentPart{false, s, 0, false});
+            }
+            return;
+        }
+        if (cval.is_array()) {
+            // Migrate existing plain string content into parts if we now receive structured content
+            if (!cm.content.empty()) {
+                cm.parts.push_back(ContentPart{false, std::move(cm.content), 0, false});
+                cm.content.clear();
+            }
+            for (const auto& part : cval.as_array()) {
+                if (part.is_string()) {
+                    cm.parts.push_back(ContentPart{false, part.as_string(), 0, false});
+                } else if (part.is_object()) {
+                    const bool p_cc = has_cache_control_field(part);
+                    if (p_cc) cm.cache_breakpoint = true;
+                    std::string img_url = extract_image_url_from_block(part);
+                    if (!img_url.empty()) {
+                        size_t pidx = cm.parts.size();
+                        cm.parts.push_back(ContentPart{true, {}, 0, p_cc});
+                        pending_images.push_back(PendingImageRef{msg_idx, pidx, std::move(img_url)});
+                    } else if (part.contains("text") && part["text"].is_string()) {
+                        cm.parts.push_back(ContentPart{false, part["text"].as_string(), 0, p_cc});
+                    } else if (part.contains("refusal") && part["refusal"].is_string()) {
+                        cm.parts.push_back(ContentPart{false, part["refusal"].as_string(), 0, p_cc});
+                    }
+                }
+            }
+            return;
+        }
+        if (!cval.is_null()) {
+            std::string dumped = cval.dump();
+            if (cm.parts.empty()) {
+                if (cm.content.empty()) cm.content = std::move(dumped);
+                else cm.content += "\n" + dumped;
+            } else {
+                cm.parts.push_back(ContentPart{false, std::move(dumped), 0, false});
+            }
+        }
+    };
+
+    const Json& jin = req["input"];
+    if (jin.is_string()) {
+        ChatMessage um;
+        um.role = "user";
+        um.content = jin.as_string();
+        msgs.push_back(std::move(um));
+    } else if (jin.is_array()) {
+        for (const auto& item : jin.as_array()) {
+            if (item.is_string()) {
+                ChatMessage um;
+                um.role = "user";
+                um.content = item.as_string();
+                msgs.push_back(std::move(um));
+                continue;
+            }
+            if (!item.is_object()) {
+                err_msg = "each input item must be a string or object";
+                return false;
+            }
+            const std::string itype = (item.contains("type") && item["type"].is_string())
+                ? item["type"].as_string() : "";
+
+            if (itype == "reasoning") {
+                std::string rtext;
+                auto gather_text_arr = [&](const char* key) {
+                    if (!item.contains(key) || !item[key].is_array()) return;
+                    for (const auto& el : item[key].as_array()) {
+                        if (el.is_object() && el.contains("text") && el["text"].is_string() && !el["text"].as_string().empty()) {
+                            if (!rtext.empty()) rtext += "\n\n";
+                            rtext += el["text"].as_string();
+                        }
+                    }
+                };
+                gather_text_arr("summary");
+                if (rtext.empty()) gather_text_arr("content");
+                if (rtext.empty() && item.contains("text") && item["text"].is_string()) {
+                    rtext = item["text"].as_string();
+                }
+                if (!rtext.empty()) {
+                    if (!msgs.empty() && msgs.back().role == "assistant" &&
+                        msgs.back().content.empty() && msgs.back().parts.empty() && msgs.back().tool_calls.empty()) {
+                        if (!msgs.back().reasoning_content.empty()) msgs.back().reasoning_content += "\n\n";
+                        msgs.back().reasoning_content += rtext;
+                    } else {
+                        ChatMessage am;
+                        am.role = "assistant";
+                        am.reasoning_content = std::move(rtext);
+                        msgs.push_back(std::move(am));
+                    }
+                }
+                continue;
+            }
+
+            if (itype == "function_call" || itype == "custom_tool_call") {
+                ToolCall tc;
+                if (item.contains("call_id") && item["call_id"].is_string()) tc.id = item["call_id"].as_string();
+                else if (item.contains("id") && item["id"].is_string()) tc.id = item["id"].as_string();
+                if (item.contains("name") && item["name"].is_string()) tc.name = item["name"].as_string();
+                if (itype == "custom_tool_call" && item.contains("input")) {
+                    if (item["input"].is_string()) {
+                        Json::Object wrap;
+                        wrap["input"] = item["input"];
+                        tc.arguments_json = Json(std::move(wrap)).dump();
+                    } else {
+                        tc.arguments_json = item["input"].dump();
+                    }
+                } else if (item.contains("arguments")) {
+                    tc.arguments_json = item["arguments"].is_string()
+                        ? item["arguments"].as_string()
+                        : item["arguments"].dump();
+                } else {
+                    tc.arguments_json = "{}";
+                }
+                if (!msgs.empty() && msgs.back().role == "assistant") {
+                    msgs.back().tool_calls.push_back(std::move(tc));
+                } else {
+                    ChatMessage am;
+                    am.role = "assistant";
+                    am.tool_calls.push_back(std::move(tc));
+                    msgs.push_back(std::move(am));
+                }
+                continue;
+            }
+
+            if (itype == "function_call_output" || itype == "custom_tool_call_output") {
+                ChatMessage tm;
+                tm.role = "tool";
+                if (item.contains("call_id") && item["call_id"].is_string()) tm.tool_call_id = item["call_id"].as_string();
+                else if (item.contains("id") && item["id"].is_string()) tm.tool_call_id = item["id"].as_string();
+                msgs.push_back(std::move(tm));
+                if (item.contains("output")) {
+                    append_content_value(msgs.size() - 1, item["output"]);
+                }
+                continue;
+            }
+
+            if (itype == "configuration_update") {
+                if (item.contains("reasoning") && item["reasoning"].is_object() &&
+                    item["reasoning"].contains("effort") && item["reasoning"]["effort"].is_string()) {
+                    effort = normalize_effort_string(item["reasoning"]["effort"].as_string());
+                }
+                continue;
+            }
+
+            if (itype == "additional_tools") {
+                if (item.contains("tools")) {
+                    append_tools_array(item["tools"]);
+                }
+                continue;
+            }
+
+            if (itype == "message" || itype.empty()) {
+                if (!item.contains("role") || !item["role"].is_string()) {
+                    err_msg = "message input item must have string role";
+                    return false;
+                }
+                std::string role = item["role"].as_string();
+                if (role == "developer") role = "system";
+                if (role != "system" && role != "user" && role != "assistant" && role != "tool") {
+                    err_msg = "Unsupported message role: " + role;
+                    return false;
+                }
+                // Merge a preceding assistant reasoning item with its corresponding assistant message item
+                const bool merge_prev_assistant = (role == "assistant" && !msgs.empty() &&
+                                                   msgs.back().role == "assistant" &&
+                                                   msgs.back().content.empty() &&
+                                                   msgs.back().parts.empty() &&
+                                                   msgs.back().tool_calls.empty());
+                if (!merge_prev_assistant) {
+                    ChatMessage cm;
+                    cm.role = std::move(role);
+                    if (has_cache_control_field(item)) cm.cache_breakpoint = true;
+                    if (item.contains("name") && item["name"].is_string()) cm.name = item["name"].as_string();
+                    msgs.push_back(std::move(cm));
+                } else if (has_cache_control_field(item)) {
+                    msgs.back().cache_breakpoint = true;
+                }
+                if (item.contains("content")) {
+                    append_content_value(msgs.size() - 1, item["content"]);
+                }
+                continue;
+            }
+            // Gracefully skip unrecognized metadata-only input item types (e.g. item_reference)
+        }
+    } else {
+        err_msg = "input must be a string or array";
+        return false;
+    }
+
+    if (!parsed_tools.empty()) {
+        bool filter_forced = false;
+        if (!forced_tool_name.empty()) {
+            for (const auto& pt : parsed_tools) {
+                if (pt.name == forced_tool_name) { filter_forced = true; break; }
+            }
+        }
+        for (auto& pt : parsed_tools) {
+            if (filter_forced && pt.name != forced_tool_name) continue;
+            tools_json.push_back(std::move(pt.json_str));
+            if (pt.cc) tool_breakpoint_indices.push_back(tools_json.size() - 1);
+        }
+    }
+
+    if (msgs.empty()) {
+        err_msg = "input must contain at least one message";
+        return false;
+    }
+    return true;
+}
+
 struct PrefixRestoreResult {
     int start_idx = 0;
     size_t reused_images = 0;
@@ -2311,7 +2671,8 @@ const float* run_prefill_segment(Model& model, const int* toks, int n,
 // saving the resulting (full or partial) prefix into the 6-slot RAM snapshot ring without evicting pinned system prefixes.
 void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bool is_anthropic,
                             bool client_keep_alive = false) {
-    auto send_err = [&](int status, const char* status_text, const char* anth_type, const std::string& msg) {
+    auto send_err = [&](int status, const char* status_text, const char* anth_type, const std::string& msg,
+                        const char* oai_code = nullptr) {
         if (is_anthropic) {
             Json::Object eo;
             eo["type"] = anth_type;
@@ -2322,7 +2683,7 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
             send_json_response(fd, status, status_text, Json(std::move(wrap)).dump(), st.cfg.cors_origin);
         } else {
             const char* oai_type = (status >= 500) ? "server_error" : "invalid_request_error";
-            send_json_response(fd, status, status_text, make_openai_error_json(msg, oai_type), st.cfg.cors_origin);
+            send_json_response(fd, status, status_text, make_openai_error_json(msg, oai_type, oai_code), st.cfg.cors_origin);
         }
     };
 
@@ -2407,8 +2768,8 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
         }
         if (pre_prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
             send_err(400, "Bad Request", "invalid_request_error",
-                     "Prompt length (" + std::to_string(pre_prompt_ids.size()) +
-                     ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
+                     make_context_exceeded_msg(pre_prompt_ids.size(), st.model.info().max_seq_len),
+                     "context_length_exceeded");
             return;
         }
         if (should_cancel()) {
@@ -2423,6 +2784,7 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
         int err_status = 500;
         const char* err_status_text = "Internal Server Error";
         const char* err_anth_type = "api_error";
+        const char* err_oai_code = nullptr;
         std::string err_msg;
         const char* status = "preempted";
         int prefilled = 0;
@@ -2486,8 +2848,8 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
                             outcome.err_status = 400;
                             outcome.err_status_text = "Bad Request";
                             outcome.err_anth_type = "invalid_request_error";
-                            outcome.err_msg = "Prompt length (" + std::to_string(prompt_ids.size()) +
-                                              ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")";
+                            outcome.err_oai_code = "context_length_exceeded";
+                            outcome.err_msg = make_context_exceeded_msg(prompt_ids.size(), st.model.info().max_seq_len);
                             prompt_ok = false;
                         }
                     }
@@ -2707,7 +3069,7 @@ void handle_prewarm_request(ServerState& st, int fd, const std::string& body, bo
     } // infer_lk RELEASED BEFORE JSON serialization & blocking TCP send()!
 
     if (outcome.is_error) {
-        send_err(outcome.err_status, outcome.err_status_text, outcome.err_anth_type, outcome.err_msg);
+        send_err(outcome.err_status, outcome.err_status_text, outcome.err_anth_type, outcome.err_msg, outcome.err_oai_code);
     } else {
         send_prewarm_ok(outcome.status, outcome.prefilled, outcome.cached, outcome.position);
     }
@@ -2867,18 +3229,22 @@ void handle_connection(ServerState& st, int fd) {
         return;
     }
 
-    if (method != "POST" || (route != "/v1/chat/completions" && route != "/v1/completions" && route != "/v1/messages")) {
+    if (method != "POST" || (route != "/v1/chat/completions" && route != "/v1/completions" &&
+                             route != "/v1/messages" && route != "/v1/responses")) {
         send_json_response(fd, 404, "Not Found", make_openai_error_json("not found", "invalid_request_error"), st.cfg.cors_origin);
         return;
     }
 
     const ApiMode api_mode = (route == "/v1/messages") ? ApiMode::ANTHROPIC_MESSAGES
+                           : ((route == "/v1/responses") ? ApiMode::OPENAI_RESPONSES
                            : ((route == "/v1/chat/completions") ? ApiMode::OPENAI_CHAT
-                                                                : ApiMode::OPENAI_COMPLETION);
+                                                                : ApiMode::OPENAI_COMPLETION));
     const bool is_chat = (api_mode != ApiMode::OPENAI_COMPLETION);
     const bool is_anthropic = (api_mode == ApiMode::ANTHROPIC_MESSAGES);
+    const bool is_responses = (api_mode == ApiMode::OPENAI_RESPONSES);
 
-    auto send_api_error = [&](int status, const char* status_text, const char* anth_type, const std::string& msg) {
+    auto send_api_error = [&](int status, const char* status_text, const char* anth_type, const std::string& msg,
+                              const char* oai_code = nullptr) {
         if (is_anthropic) {
             Json::Object eo;
             eo["type"] = anth_type;
@@ -2889,7 +3255,7 @@ void handle_connection(ServerState& st, int fd) {
             send_json_response(fd, status, status_text, Json(std::move(wrap)).dump(), st.cfg.cors_origin);
         } else {
             const char* oai_type = (status >= 500) ? "server_error" : "invalid_request_error";
-            send_json_response(fd, status, status_text, make_openai_error_json(msg, oai_type), st.cfg.cors_origin);
+            send_json_response(fd, status, status_text, make_openai_error_json(msg, oai_type, oai_code), st.cfg.cors_origin);
         }
     };
 
@@ -2909,7 +3275,7 @@ void handle_connection(ServerState& st, int fd) {
         return;
     }
 
-    const std::string resp_model_id = (is_anthropic && req.contains("model") && req["model"].is_string() && !req["model"].as_string().empty())
+    const std::string resp_model_id = ((is_anthropic || is_responses) && req.contains("model") && req["model"].is_string() && !req["model"].as_string().empty())
         ? req["model"].as_string() : st.model_id;
     const bool stream = req["stream"].as_bool(false);
     bool include_usage = false;
@@ -2919,7 +3285,9 @@ void handle_connection(ServerState& st, int fd) {
     }
 
     int64_t raw_max_tokens = 4096;
-    if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
+    if (req.contains("max_output_tokens") && req["max_output_tokens"].is_number()) {
+        raw_max_tokens = req["max_output_tokens"].as_int(4096);
+    } else if (req.contains("max_tokens") && req["max_tokens"].is_number()) {
         raw_max_tokens = req["max_tokens"].as_int(4096);
     } else if (req.contains("max_completion_tokens") && req["max_completion_tokens"].is_number()) {
         raw_max_tokens = req["max_completion_tokens"].as_int(4096);
@@ -2989,6 +3357,14 @@ void handle_connection(ServerState& st, int fd) {
         std::string parse_err;
         if (!parse_anthropic_messages_payload(req, msgs, pending_images, tools_json, tool_breakpoint_indices,
                                               effort, suppress_tools, parse_err)) {
+            send_api_error(400, "Bad Request", "invalid_request_error", parse_err);
+            return;
+        }
+        if (suppress_tools) tool_schemas.clear();
+    } else if (is_responses) {
+        std::string parse_err;
+        if (!parse_openai_responses_payload(req, msgs, pending_images, tools_json, tool_breakpoint_indices,
+                                            effort, system_before_tools, suppress_tools, parse_err)) {
             send_api_error(400, "Bad Request", "invalid_request_error", parse_err);
             return;
         }
@@ -3080,8 +3456,8 @@ void handle_connection(ServerState& st, int fd) {
         }
         if (pre_prompt_ids.size() > static_cast<size_t>(st.model.info().max_seq_len)) {
             send_api_error(400, "Bad Request", "invalid_request_error",
-                           "Prompt length (" + std::to_string(pre_prompt_ids.size()) +
-                           ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")");
+                           make_context_exceeded_msg(pre_prompt_ids.size(), st.model.info().max_seq_len),
+                           "context_length_exceeded");
             return;
         }
     }
@@ -3105,11 +3481,12 @@ void handle_connection(ServerState& st, int fd) {
         ~UrgentWaitGuard() { release(); }
     } urgent_guard(st.urgent_requests);
 
-    // Ordered Anthropic content block record so non-streaming preserves interleaved thinking/text/tool_use order
+    // Ordered output block record (shared by Anthropic /v1/messages & OpenAI /v1/responses)
     struct AnthOutBlock {
         enum class Kind { THINKING, TEXT, TOOL_USE } kind;
         std::string text;
         ToolCall tool;
+        std::string item_id;
     };
 
     // Outputs materialized under infer_mtx and serialized/sent AFTER releasing infer_mtx!
@@ -3117,6 +3494,7 @@ void handle_connection(ServerState& st, int fd) {
     int deferred_err_status = 500;
     const char* deferred_err_status_text = "Internal Server Error";
     const char* deferred_err_anth_type = "api_error";
+    const char* deferred_err_oai_code = nullptr;
     std::string deferred_err_msg;
     bool headers_sent = false;
     bool conn_ok = true;
@@ -3130,6 +3508,7 @@ void handle_connection(ServerState& st, int fd) {
     int start_idx_out = 0;
     int max_cache_created_pos_out = 0;
     int gen_count_out = 0;
+    int reasoning_gen_count_out = 0;
     std::string req_id_out;
     int64_t created_out = 0;
     std::string finish_reason_out = "length";
@@ -3145,6 +3524,14 @@ void handle_connection(ServerState& st, int fd) {
     enum class AnthBlock { NONE, THINKING, TEXT };
     AnthBlock anth_open_out = AnthBlock::NONE;
     int anth_block_idx_out = 0;
+
+    // OpenAI /v1/responses SSE item tracking shared across decode & unlocked final framing
+    enum class RespItemKind { NONE, REASONING, MESSAGE };
+    RespItemKind resp_open_out = RespItemKind::NONE;
+    int resp_output_idx_out = 0;
+    int resp_seq_out = 0;
+    std::string resp_open_item_id_out;
+    std::string resp_open_text_out;
 
     const bool detect_fin = (!stream && client_keep_alive);
 
@@ -3201,8 +3588,8 @@ void handle_connection(ServerState& st, int fd) {
                         deferred_err_status = 400;
                         deferred_err_status_text = "Bad Request";
                         deferred_err_anth_type = "invalid_request_error";
-                        deferred_err_msg = "Prompt length (" + std::to_string(prompt_ids.size()) +
-                                           ") exceeds max_seq_len (" + std::to_string(st.model.info().max_seq_len) + ")";
+                        deferred_err_oai_code = "context_length_exceeded";
+                        deferred_err_msg = make_context_exceeded_msg(prompt_ids.size(), st.model.info().max_seq_len);
                     }
                 }
 
@@ -3241,12 +3628,18 @@ void handle_connection(ServerState& st, int fd) {
                         const float* logits = nullptr;
 
                         // Collect mid-prefill snapshot cut points:
-                        // (a) leading system+tools prefix (pin_priority=2, + optional disk cache)
-                        // (b) explicit cache_control breakpoints (pin_priority=2)
+                        // (a) leading system+tools prefix (pin_priority=3, + optional disk cache)
+                        // (b) explicit cache_control breakpoints (pin_priority=3)
+                        // Tier turn snapshots so long agentic sessions (tools>0, >=1024 tok) keep priority=2
+                        // while short background utility calls (tools=0, <512 tok, e.g. title generation) get priority=0
+                        // and never evict active agentic session snapshots from the RAM ring.
+                        const int turn_pin_prio = ((!tools_json.empty() && prompt_ids.size() >= 1024) || prompt_ids.size() >= 4096)
+                            ? 2
+                            : ((tools_json.empty() && prompt_ids.size() < 512) ? 0 : 1);
                         struct PrefillCut {
                             int pos = 0;
                             bool save_disk = false;
-                            int pin_priority = 2;
+                            int pin_priority = 3;
                             bool explicit_cache_control = false;
                         };
                         std::vector<PrefillCut> cuts;
@@ -3254,11 +3647,11 @@ void handle_connection(ServerState& st, int fd) {
                             static_cast<int>(sys_prefix_len) > start_idx) {
                             bool save_sys_disk = st.disk_cache.enabled() &&
                                                  static_cast<int>(sys_prefix_len) >= st.cfg.min_disk_cache_tokens;
-                            cuts.push_back(PrefillCut{static_cast<int>(sys_prefix_len), save_sys_disk, 2, false});
+                            cuts.push_back(PrefillCut{static_cast<int>(sys_prefix_len), save_sys_disk, 3, false});
                         }
                         for (size_t bp : cache_breakpoints) {
                             if (bp >= 16 && bp < prompt_ids.size() && static_cast<int>(bp) > start_idx) {
-                                cuts.push_back(PrefillCut{static_cast<int>(bp), false, 2, true});
+                                cuts.push_back(PrefillCut{static_cast<int>(bp), false, 3, true});
                             }
                         }
                         std::sort(cuts.begin(), cuts.end(), [](const PrefillCut& a, const PrefillCut& b) { return a.pos < b.pos; });
@@ -3305,14 +3698,14 @@ void handle_connection(ServerState& st, int fd) {
                                 st.state_image_hashes.assign(req_image_hashes.begin(), req_image_hashes.begin() + done_imgs);
                                 st.cached_position.store(st.model.position(), std::memory_order_relaxed);
                                 if (done_pos >= 32 && done_pos == st.model.position()) {
-                                    st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
+                                    st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, turn_pin_prio);
                                 }
                                 salvaged_toks = done_pos;
                             }
                             model_dirty = false;
                             std::fprintf(stderr, "[req] prefill cancelled salvaged=%d tok (prompt=%zu, cached=%d[%s], api=%s)\n",
                                          salvaged_toks, prompt_ids.size(), start_idx, restore_src,
-                                         is_anthropic ? "anthropic" : (is_chat ? "openai" : "completions"));
+                                         is_anthropic ? "anthropic" : (is_responses ? "responses" : (is_chat ? "openai" : "completions")));
                             std::fflush(stderr);
                         };
 
@@ -3427,15 +3820,32 @@ void handle_connection(ServerState& st, int fd) {
                             const bool last_tok_is_img = (img_tok >= 0 && !prompt_ids.empty() && prompt_ids.back() == img_tok);
                             const size_t rem_imgs = (img_cursor < new_images.size()) ? (new_images.size() - img_cursor) : 0;
                             if (tail_len >= 256 && prompt_ids.size() >= 256 && !last_tok_is_img) {
-                                // Split long tail into [cur_pos .. N-2] + final token [N-1] so we pin an N-1
-                                // prefix snapshot. Both restore_best_ram_snapshot() and disk_cache.try_restore()
-                                // strictly require snap.len < prompt_ids.size(), so saving at N-1 guarantees an
-                                // immediate 1-token cache hit when the exact same prompt is replayed.
+                                // Split long tail into [cur_pos .. split_pos-1] + trailing [split_pos .. N-1] so we pin a
+                                // snapshot strictly before prompt_ids.size(). On chat models whose generation prompt appends
+                                // `<think>...` (Qwen 3/3.5/3.8/4) or `<|channel>thought` (Gemma 4), pinning right BEFORE
+                                // `<think>` / `<|channel>` guarantees ~99% RAM/disk prefix cache hits on follow-up user turns
+                                // (where Qwen strips `<think>` from earlier assistant messages) AND on effort toggles!
+                                int split_pos = static_cast<int>(prompt_ids.size()) - 1;
+                                if (is_chat) {
+                                    const int scan_from = std::max(cur_pos + 1, static_cast<int>(prompt_ids.size()) - 12);
+                                    for (int k = static_cast<int>(prompt_ids.size()) - 1; k >= scan_from; --k) {
+                                        std::string piece = st.tok.decode_token(prompt_ids[static_cast<size_t>(k)], false);
+                                        if (piece == "<think>" || piece == "<|channel>") {
+                                            if (!is_mid_image_cut(prompt_ids, img_tok, k) &&
+                                                count_images_in_span(prompt_ids, req_image_hashes, img_tok, k, static_cast<int>(prompt_ids.size())) == 0) {
+                                                split_pos = k;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                const int head_len = split_pos - cur_pos;
+                                const int rem_tail = static_cast<int>(prompt_ids.size()) - split_pos;
                                 StepStats tail_stats{};
                                 run_prefill_segment(
                                     st.model,
                                     prompt_ids.data() + cur_pos,
-                                    tail_len - 1,
+                                    head_len,
                                     new_images,
                                     img_cursor, rem_imgs,
                                     nullptr,
@@ -3446,9 +3856,9 @@ void handle_connection(ServerState& st, int fd) {
                                     salvage_prefill_prefix(st.model.position());
                                     prefill_aborted = true;
                                 } else {
-                                    if (static_cast<int>(prompt_ids.size() - 1) == st.model.position()) {
-                                        std::vector<int> pre_toks(prompt_ids.begin(), prompt_ids.end() - 1);
-                                        (void)st.model.save_ram_snapshot(pre_toks, req_image_hashes, /*pin_priority=*/1);
+                                    if (split_pos == st.model.position()) {
+                                        std::vector<int> pre_toks(prompt_ids.begin(), prompt_ids.begin() + split_pos);
+                                        (void)st.model.save_ram_snapshot(pre_toks, req_image_hashes, turn_pin_prio);
                                         if (st.disk_cache.enabled() && tail_len >= st.cfg.min_disk_cache_tokens) {
                                             (void)st.disk_cache.save(st.model, pre_toks, req_image_hashes,
                                                                      /*min_advance_tokens=*/512, /*skip_if_busy=*/true);
@@ -3458,8 +3868,8 @@ void handle_connection(ServerState& st, int fd) {
                                     StepStats last_stats{};
                                     logits = run_prefill_segment(
                                         st.model,
-                                        &prompt_ids.back(),
-                                        1,
+                                        prompt_ids.data() + split_pos,
+                                        rem_tail,
                                         new_images,
                                         new_images.size(), 0,
                                         sampler.is_greedy() ? &argmax_tok : nullptr,
@@ -3496,12 +3906,12 @@ void handle_connection(ServerState& st, int fd) {
                             st.state_image_hashes = req_image_hashes;
                             st.cached_position.store(st.model.position(), std::memory_order_relaxed);
 
-                            // (c) Pin RAM snapshot right after prefill / before assistant generation (pin_priority=1)
+                            // (c) Pin RAM snapshot right after prefill / before assistant generation
                             // so 1-token assistant re-tokenization drift rolls back in ~0.18 ms!
                             // Skip when we already pinned N-1 above (1 token earlier) to save a ring slot.
                             if (!saved_n_minus_1 && st.state_tokens.size() >= 32 &&
                                 static_cast<int>(st.state_tokens.size()) == st.model.position()) {
-                                st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
+                                st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, turn_pin_prio);
                             }
 
                             // Clamp max_tokens to remaining KV capacity so decode never overflows max_seq_len mid-stream
@@ -3516,8 +3926,9 @@ void handle_connection(ServerState& st, int fd) {
                             double ttft_ms = std::chrono::duration<double, std::milli>(t_first - t_req).count() + restore_ms + vis_ms;
 
                             const uint64_t rseq = st.req_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-                            std::string req_id = (is_anthropic ? "msg_" : "chatcmpl-") +
-                                                 std::to_string(st.server_epoch) + "_" + std::to_string(rseq);
+                            const std::string rseq_tag = std::to_string(st.server_epoch) + "_" + std::to_string(rseq);
+                            std::string req_id = (is_anthropic ? "msg_" : (is_responses ? "resp_" : (is_chat ? "chatcmpl-" : "cmpl-"))) +
+                                                 rseq_tag;
                             int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
                                 std::chrono::system_clock::now().time_since_epoch()).count();
 
@@ -3571,6 +3982,13 @@ void handle_connection(ServerState& st, int fd) {
                             AnthBlock anth_open = AnthBlock::NONE;
                             int anth_block_idx = 0;
 
+                            // OpenAI /v1/responses SSE state (strict sequential output_index & sequence_number)
+                            RespItemKind resp_open = RespItemKind::NONE;
+                            int resp_output_idx = 0;
+                            int resp_seq = 0;
+                            std::string resp_open_item_id;
+                            std::string resp_open_text;
+
                             // Reusable SSE output buffer: coalesces all frames emitted in a speculative batch into one send()
                             // and formats per-token text/thinking deltas directly without intermediate Json::Object allocations.
                             std::string sse_buf;
@@ -3579,7 +3997,7 @@ void handle_connection(ServerState& st, int fd) {
 
                             std::string oai_prefix;
                             std::string oai_suffix;
-                            if (stream && !is_anthropic) {
+                            if (stream && !is_anthropic && !is_responses) {
                                 oai_prefix.reserve(64);
                                 oai_prefix += "data: {\"choices\":[{\"";
                                 oai_prefix += is_chat ? "delta\":" : "text\":";
@@ -3628,6 +4046,94 @@ void handle_connection(ServerState& st, int fd) {
                                 Json(std::move(payload)).dump_into(sse_buf);
                                 sse_buf += "\n\n";
                                 return defer_sse_flush ? true : flush_sse();
+                            };
+
+                            auto send_resp_event = [&](const char* event_name, Json::Object payload) -> bool {
+                                if (!conn_ok) return false;
+                                if (!stream) {
+                                    if (is_client_disconnected(fd, detect_fin)) {
+                                        conn_ok = false;
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                payload["type"] = event_name;
+                                payload["sequence_number"] = static_cast<int64_t>(resp_seq++);
+                                sse_buf += "event: ";
+                                sse_buf += event_name;
+                                sse_buf += "\ndata: ";
+                                Json(std::move(payload)).dump_into(sse_buf);
+                                sse_buf += "\n\n";
+                                return defer_sse_flush ? true : flush_sse();
+                            };
+
+                            auto close_resp_item = [&]() {
+                                if (!is_responses || !stream || !conn_ok || resp_open == RespItemKind::NONE) return;
+                                if (resp_open == RespItemKind::REASONING) {
+                                    Json::Object td;
+                                    td["item_id"] = resp_open_item_id;
+                                    td["output_index"] = resp_output_idx;
+                                    td["summary_index"] = 0;
+                                    td["text"] = resp_open_text;
+                                    send_resp_event("response.reasoning_summary_text.done", std::move(td));
+
+                                    Json::Object part;
+                                    part["type"] = "summary_text";
+                                    part["text"] = resp_open_text;
+                                    Json::Object pd;
+                                    pd["item_id"] = resp_open_item_id;
+                                    pd["output_index"] = resp_output_idx;
+                                    pd["summary_index"] = 0;
+                                    pd["part"] = part;
+                                    send_resp_event("response.reasoning_summary_part.done", std::move(pd));
+
+                                    Json::Array summary;
+                                    summary.push_back(Json(std::move(part)));
+                                    Json::Object item;
+                                    item["id"] = resp_open_item_id;
+                                    item["type"] = "reasoning";
+                                    item["status"] = "completed";
+                                    item["summary"] = std::move(summary);
+                                    Json::Object od;
+                                    od["output_index"] = resp_output_idx;
+                                    od["item"] = std::move(item);
+                                    send_resp_event("response.output_item.done", std::move(od));
+                                } else if (resp_open == RespItemKind::MESSAGE) {
+                                    Json::Object td;
+                                    td["item_id"] = resp_open_item_id;
+                                    td["output_index"] = resp_output_idx;
+                                    td["content_index"] = 0;
+                                    td["text"] = resp_open_text;
+                                    send_resp_event("response.output_text.done", std::move(td));
+
+                                    Json::Object part;
+                                    part["type"] = "output_text";
+                                    part["text"] = resp_open_text;
+                                    part["annotations"] = Json::Array{};
+                                    Json::Object pd;
+                                    pd["item_id"] = resp_open_item_id;
+                                    pd["output_index"] = resp_output_idx;
+                                    pd["content_index"] = 0;
+                                    pd["part"] = part;
+                                    send_resp_event("response.content_part.done", std::move(pd));
+
+                                    Json::Array content;
+                                    content.push_back(Json(std::move(part)));
+                                    Json::Object item;
+                                    item["id"] = resp_open_item_id;
+                                    item["type"] = "message";
+                                    item["status"] = "completed";
+                                    item["role"] = "assistant";
+                                    item["content"] = std::move(content);
+                                    Json::Object od;
+                                    od["output_index"] = resp_output_idx;
+                                    od["item"] = std::move(item);
+                                    send_resp_event("response.output_item.done", std::move(od));
+                                }
+                                ++resp_output_idx;
+                                resp_open = RespItemKind::NONE;
+                                resp_open_item_id.clear();
+                                resp_open_text.clear();
                             };
 
                             auto close_anth_block = [&]() {
@@ -3706,6 +4212,28 @@ void handle_connection(ServerState& st, int fd) {
                                     start_ev["type"] = "message_start";
                                     start_ev["message"] = std::move(msg);
                                     send_anth_event("message_start", std::move(start_ev));
+                                } else if (is_responses) {
+                                    auto make_init_resp = [&]() {
+                                        Json::Object r;
+                                        r["id"] = req_id;
+                                        r["object"] = "response";
+                                        r["created_at"] = created;
+                                        r["status"] = "in_progress";
+                                        r["error"] = nullptr;
+                                        r["incomplete_details"] = nullptr;
+                                        r["model"] = resp_model_id;
+                                        r["output"] = Json::Array{};
+                                        r["output_text"] = "";
+                                        r["parallel_tool_calls"] = true;
+                                        r["usage"] = nullptr;
+                                        return r;
+                                    };
+                                    Json::Object ev_c;
+                                    ev_c["response"] = make_init_resp();
+                                    send_resp_event("response.created", std::move(ev_c));
+                                    Json::Object ev_p;
+                                    ev_p["response"] = make_init_resp();
+                                    send_resp_event("response.in_progress", std::move(ev_p));
                                 } else if (is_chat) {
                                     Json::Object init_d;
                                     init_d["role"] = "assistant";
@@ -3716,14 +4244,15 @@ void handle_connection(ServerState& st, int fd) {
                             auto emit_reasoning_final = [&](const std::string& r) {
                                 if (!conn_ok || r.empty()) return;
                                 full_reasoning += r;
-                                if (!stream) {
-                                    if (is_anthropic) {
-                                        if (!anth_blocks.empty() && anth_blocks.back().kind == AnthOutBlock::Kind::THINKING) {
-                                            anth_blocks.back().text += r;
-                                        } else {
-                                            anth_blocks.push_back(AnthOutBlock{AnthOutBlock::Kind::THINKING, r, {}});
-                                        }
+                                if (is_responses || (!stream && is_anthropic)) {
+                                    if (!anth_blocks.empty() && anth_blocks.back().kind == AnthOutBlock::Kind::THINKING) {
+                                        anth_blocks.back().text += r;
+                                    } else {
+                                        std::string iid = "rs_" + rseq_tag + "_" + std::to_string(anth_blocks.size());
+                                        anth_blocks.push_back(AnthOutBlock{AnthOutBlock::Kind::THINKING, r, {}, std::move(iid)});
                                     }
+                                }
+                                if (!stream) {
                                     return;
                                 }
                                 if (is_anthropic) {
@@ -3745,6 +4274,46 @@ void handle_connection(ServerState& st, int fd) {
                                     sse_buf += ",\"type\":\"thinking_delta\"},\"index\":";
                                     sse_buf += std::to_string(anth_block_idx);
                                     sse_buf += ",\"type\":\"content_block_delta\"}\n\n";
+                                    if (!defer_sse_flush) flush_sse();
+                                    return;
+                                }
+                                if (is_responses) {
+                                    if (resp_open != RespItemKind::REASONING) {
+                                        close_resp_item();
+                                        resp_open_item_id = anth_blocks.back().item_id;
+                                        resp_open_text.clear();
+                                        Json::Object item;
+                                        item["id"] = resp_open_item_id;
+                                        item["type"] = "reasoning";
+                                        item["status"] = "in_progress";
+                                        item["summary"] = Json::Array{};
+                                        Json::Object oa;
+                                        oa["output_index"] = resp_output_idx;
+                                        oa["item"] = std::move(item);
+                                        send_resp_event("response.output_item.added", std::move(oa));
+
+                                        Json::Object part;
+                                        part["type"] = "summary_text";
+                                        part["text"] = "";
+                                        Json::Object pa;
+                                        pa["item_id"] = resp_open_item_id;
+                                        pa["output_index"] = resp_output_idx;
+                                        pa["summary_index"] = 0;
+                                        pa["part"] = std::move(part);
+                                        send_resp_event("response.reasoning_summary_part.added", std::move(pa));
+                                        resp_open = RespItemKind::REASONING;
+                                    }
+                                    if (!conn_ok) return;
+                                    resp_open_text += r;
+                                    sse_buf += "event: response.reasoning_summary_text.delta\ndata: {\"delta\":";
+                                    Json::escape_string_into(sse_buf, r);
+                                    sse_buf += ",\"item_id\":";
+                                    Json::escape_string_into(sse_buf, resp_open_item_id);
+                                    sse_buf += ",\"output_index\":";
+                                    sse_buf += std::to_string(resp_output_idx);
+                                    sse_buf += ",\"sequence_number\":";
+                                    sse_buf += std::to_string(resp_seq++);
+                                    sse_buf += ",\"summary_index\":0,\"type\":\"response.reasoning_summary_text.delta\"}\n\n";
                                     if (!defer_sse_flush) flush_sse();
                                     return;
                                 }
@@ -3775,14 +4344,15 @@ void handle_connection(ServerState& st, int fd) {
                             auto emit_content_final = [&](const std::string& s) {
                                 if (!conn_ok || s.empty()) return;
                                 full_content += s;
-                                if (!stream) {
-                                    if (is_anthropic) {
-                                        if (!anth_blocks.empty() && anth_blocks.back().kind == AnthOutBlock::Kind::TEXT) {
-                                            anth_blocks.back().text += s;
-                                        } else {
-                                            anth_blocks.push_back(AnthOutBlock{AnthOutBlock::Kind::TEXT, s, {}});
-                                        }
+                                if (is_responses || (!stream && is_anthropic)) {
+                                    if (!anth_blocks.empty() && anth_blocks.back().kind == AnthOutBlock::Kind::TEXT) {
+                                        anth_blocks.back().text += s;
+                                    } else {
+                                        std::string iid = "msg_" + rseq_tag + "_" + std::to_string(anth_blocks.size());
+                                        anth_blocks.push_back(AnthOutBlock{AnthOutBlock::Kind::TEXT, s, {}, std::move(iid)});
                                     }
+                                }
+                                if (!stream) {
                                     return;
                                 }
                                 if (is_anthropic) {
@@ -3804,6 +4374,48 @@ void handle_connection(ServerState& st, int fd) {
                                     sse_buf += ",\"type\":\"text_delta\"},\"index\":";
                                     sse_buf += std::to_string(anth_block_idx);
                                     sse_buf += ",\"type\":\"content_block_delta\"}\n\n";
+                                    if (!defer_sse_flush) flush_sse();
+                                    return;
+                                }
+                                if (is_responses) {
+                                    if (resp_open != RespItemKind::MESSAGE) {
+                                        close_resp_item();
+                                        resp_open_item_id = anth_blocks.back().item_id;
+                                        resp_open_text.clear();
+                                        Json::Object item;
+                                        item["id"] = resp_open_item_id;
+                                        item["type"] = "message";
+                                        item["status"] = "in_progress";
+                                        item["role"] = "assistant";
+                                        item["content"] = Json::Array{};
+                                        Json::Object oa;
+                                        oa["output_index"] = resp_output_idx;
+                                        oa["item"] = std::move(item);
+                                        send_resp_event("response.output_item.added", std::move(oa));
+
+                                        Json::Object part;
+                                        part["type"] = "output_text";
+                                        part["text"] = "";
+                                        part["annotations"] = Json::Array{};
+                                        Json::Object pa;
+                                        pa["item_id"] = resp_open_item_id;
+                                        pa["output_index"] = resp_output_idx;
+                                        pa["content_index"] = 0;
+                                        pa["part"] = std::move(part);
+                                        send_resp_event("response.content_part.added", std::move(pa));
+                                        resp_open = RespItemKind::MESSAGE;
+                                    }
+                                    if (!conn_ok) return;
+                                    resp_open_text += s;
+                                    sse_buf += "event: response.output_text.delta\ndata: {\"content_index\":0,\"delta\":";
+                                    Json::escape_string_into(sse_buf, s);
+                                    sse_buf += ",\"item_id\":";
+                                    Json::escape_string_into(sse_buf, resp_open_item_id);
+                                    sse_buf += ",\"output_index\":";
+                                    sse_buf += std::to_string(resp_output_idx);
+                                    sse_buf += ",\"sequence_number\":";
+                                    sse_buf += std::to_string(resp_seq++);
+                                    sse_buf += ",\"type\":\"response.output_text.delta\"}\n\n";
                                     if (!defer_sse_flush) flush_sse();
                                     return;
                                 }
@@ -3885,13 +4497,14 @@ void handle_connection(ServerState& st, int fd) {
                                 std::string name = sanitize_utf8(raw_name);
                                 std::string args_json = sanitize_utf8(raw_args_json);
                                 int tc_idx = static_cast<int>(emitted_tools.size());
-                                std::string tc_id = (is_anthropic ? "toolu_" : "call_") + std::to_string(st.server_epoch) + "_" +
-                                                    std::to_string(rseq) + "_" + std::to_string(tc_idx);
+                                std::string tc_id = (is_anthropic ? "toolu_" : "call_") + rseq_tag + "_" + std::to_string(tc_idx);
                                 emitted_tools.push_back(ToolCall{tc_id, name, args_json});
+                                std::string fc_item_id;
+                                if (is_responses || (!stream && is_anthropic)) {
+                                    fc_item_id = "fc_" + rseq_tag + "_" + std::to_string(anth_blocks.size());
+                                    anth_blocks.push_back(AnthOutBlock{AnthOutBlock::Kind::TOOL_USE, {}, emitted_tools.back(), fc_item_id});
+                                }
                                 if (!stream) {
-                                    if (is_anthropic) {
-                                        anth_blocks.push_back(AnthOutBlock{AnthOutBlock::Kind::TOOL_USE, {}, emitted_tools.back()});
-                                    }
                                     return;
                                 }
                                 if (is_anthropic) {
@@ -3923,6 +4536,47 @@ void handle_connection(ServerState& st, int fd) {
                                     stop_ev["index"] = anth_block_idx;
                                     send_anth_event("content_block_stop", std::move(stop_ev));
                                     ++anth_block_idx;
+                                } else if (is_responses) {
+                                    close_resp_item();
+                                    Json::Object item_start;
+                                    item_start["id"] = fc_item_id;
+                                    item_start["type"] = "function_call";
+                                    item_start["status"] = "in_progress";
+                                    item_start["call_id"] = tc_id;
+                                    item_start["name"] = name;
+                                    item_start["arguments"] = "";
+                                    Json::Object oa;
+                                    oa["output_index"] = resp_output_idx;
+                                    oa["item"] = std::move(item_start);
+                                    send_resp_event("response.output_item.added", std::move(oa));
+
+                                    if (!args_json.empty()) {
+                                        Json::Object ad;
+                                        ad["item_id"] = fc_item_id;
+                                        ad["output_index"] = resp_output_idx;
+                                        ad["delta"] = args_json;
+                                        send_resp_event("response.function_call_arguments.delta", std::move(ad));
+                                    }
+
+                                    Json::Object done_args;
+                                    done_args["item_id"] = fc_item_id;
+                                    done_args["output_index"] = resp_output_idx;
+                                    done_args["name"] = name;
+                                    done_args["arguments"] = args_json;
+                                    send_resp_event("response.function_call_arguments.done", std::move(done_args));
+
+                                    Json::Object item_done;
+                                    item_done["id"] = fc_item_id;
+                                    item_done["type"] = "function_call";
+                                    item_done["status"] = "completed";
+                                    item_done["call_id"] = tc_id;
+                                    item_done["name"] = name;
+                                    item_done["arguments"] = args_json;
+                                    Json::Object od;
+                                    od["output_index"] = resp_output_idx;
+                                    od["item"] = std::move(item_done);
+                                    send_resp_event("response.output_item.done", std::move(od));
+                                    ++resp_output_idx;
                                 } else {
                                     Json::Object fn;
                                     fn["name"] = name;
@@ -4082,6 +4736,7 @@ void handle_connection(ServerState& st, int fd) {
                             };
 
                             int gen_count = 0;
+                            int reasoning_gen_count = 0;
                             int mtp_acc = 0, mtp_dft = 0, pld_hits = 0;
                             auto t_dec0 = std::chrono::steady_clock::now();
 
@@ -4092,6 +4747,7 @@ void handle_connection(ServerState& st, int fd) {
                                     return false;
                                 }
                                 ++gen_count;
+                                if (mode == OutMode::THINKING) ++reasoning_gen_count;
                                 was_emitted = true;
 
                                 if (is_inkling && is_chat) {
@@ -4303,7 +4959,10 @@ void handle_connection(ServerState& st, int fd) {
                             // (d) Pin post-generation end-of-turn RAM snapshot (~0.18ms async blit) BEFORE releasing infer_mtx
                             if (conn_ok && static_cast<int>(st.state_tokens.size()) == st.model.position()) {
                                 if (st.state_tokens.size() >= 32) {
-                                    st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, /*pin_priority=*/1);
+                                    const int end_pin_prio = ((!tools_json.empty() && st.state_tokens.size() >= 1024) || st.state_tokens.size() >= 4096)
+                                        ? 2
+                                        : ((tools_json.empty() && st.state_tokens.size() < 512) ? 0 : 1);
+                                    st.model.save_ram_snapshot(st.state_tokens, st.state_image_hashes, end_pin_prio);
                                 }
                                 want_disk_save = st.disk_cache.enabled() &&
                                                  static_cast<int>(st.state_tokens.size()) >= st.cfg.min_disk_cache_tokens;
@@ -4323,6 +4982,7 @@ void handle_connection(ServerState& st, int fd) {
                                 start_idx_out = start_idx;
                                 max_cache_created_pos_out = max_cache_created_pos;
                                 gen_count_out = gen_count;
+                                reasoning_gen_count_out = std::min(reasoning_gen_count, gen_count);
                                 req_id_out = std::move(req_id);
                                 created_out = created;
                                 finish_reason_out = std::move(finish_reason);
@@ -4335,6 +4995,11 @@ void handle_connection(ServerState& st, int fd) {
                                 deferred_final_sse = std::move(sse_buf);
                                 anth_open_out = anth_open;
                                 anth_block_idx_out = anth_block_idx;
+                                resp_open_out = resp_open;
+                                resp_output_idx_out = resp_output_idx;
+                                resp_seq_out = resp_seq;
+                                resp_open_item_id_out = std::move(resp_open_item_id);
+                                resp_open_text_out = std::move(resp_open_text);
                             }
                         }
                     }
@@ -4378,6 +5043,20 @@ void handle_connection(ServerState& st, int fd) {
                 evt["type"] = "error";
                 evt["error"] = std::move(err_obj);
                 send_str(fd, "event: error\ndata: " + Json(std::move(evt)).dump() + "\n\n");
+            } else if (is_responses) {
+                Json::Object err_obj;
+                err_obj["code"] = (deferred_err_oai_code && *deferred_err_oai_code) ? deferred_err_oai_code : "server_error";
+                err_obj["message"] = deferred_err_msg;
+                Json::Object robj;
+                robj["id"] = req_id_out;
+                robj["object"] = "response";
+                robj["status"] = "failed";
+                robj["error"] = std::move(err_obj);
+                Json::Object evt;
+                evt["type"] = "response.failed";
+                evt["sequence_number"] = static_cast<int64_t>(resp_seq_out++);
+                evt["response"] = std::move(robj);
+                send_str(fd, "event: response.failed\ndata: " + Json(std::move(evt)).dump() + "\n\n");
             } else {
                 Json::Object err_obj;
                 err_obj["message"] = deferred_err_msg;
@@ -4388,7 +5067,7 @@ void handle_connection(ServerState& st, int fd) {
                 send_str(fd, "data: [DONE]\n\n");
             }
         } else {
-            send_api_error(deferred_err_status, deferred_err_status_text, deferred_err_anth_type, deferred_err_msg);
+            send_api_error(deferred_err_status, deferred_err_status_text, deferred_err_anth_type, deferred_err_msg, deferred_err_oai_code);
         }
         return;
     }
@@ -4515,6 +5194,170 @@ void handle_connection(ServerState& st, int fd) {
             }
             resp["usage"] = std::move(u);
             conn_ok = send_json_response(fd, 200, "OK", Json(std::move(resp)).dump(), st.cfg.cors_origin);
+        } else {
+            conn_ok = false;
+        }
+    } else if (is_responses) {
+        const bool is_incomplete = (finish_reason_out == "length");
+        auto build_final_responses_obj = [&]() -> Json::Object {
+            Json::Array out_items;
+            for (const auto& blk : anth_blocks_out) {
+                if (blk.kind == AnthOutBlock::Kind::THINKING) {
+                    if (blk.text.empty()) continue;
+                    Json::Object sp;
+                    sp["type"] = "summary_text";
+                    sp["text"] = blk.text;
+                    Json::Array summary;
+                    summary.push_back(Json(std::move(sp)));
+                    Json::Object item;
+                    item["id"] = blk.item_id;
+                    item["type"] = "reasoning";
+                    item["status"] = "completed";
+                    item["summary"] = std::move(summary);
+                    out_items.push_back(Json(std::move(item)));
+                } else if (blk.kind == AnthOutBlock::Kind::TEXT) {
+                    if (blk.text.empty()) continue;
+                    Json::Object cp;
+                    cp["type"] = "output_text";
+                    cp["text"] = blk.text;
+                    cp["annotations"] = Json::Array{};
+                    Json::Array content;
+                    content.push_back(Json(std::move(cp)));
+                    Json::Object item;
+                    item["id"] = blk.item_id;
+                    item["type"] = "message";
+                    item["status"] = "completed";
+                    item["role"] = "assistant";
+                    item["content"] = std::move(content);
+                    out_items.push_back(Json(std::move(item)));
+                } else {
+                    Json::Object item;
+                    item["id"] = blk.item_id;
+                    item["type"] = "function_call";
+                    item["status"] = "completed";
+                    item["call_id"] = blk.tool.id;
+                    item["name"] = blk.tool.name;
+                    item["arguments"] = blk.tool.arguments_json;
+                    out_items.push_back(Json(std::move(item)));
+                }
+            }
+
+            Json::Object in_details;
+            in_details["cached_tokens"] = static_cast<int64_t>(start_idx_out);
+            Json::Object out_details;
+            out_details["reasoning_tokens"] = static_cast<int64_t>(reasoning_gen_count_out);
+            Json::Object usage;
+            usage["input_tokens"] = static_cast<int64_t>(prompt_len_out);
+            usage["input_tokens_details"] = std::move(in_details);
+            usage["output_tokens"] = static_cast<int64_t>(gen_count_out);
+            usage["output_tokens_details"] = std::move(out_details);
+            usage["total_tokens"] = static_cast<int64_t>(prompt_len_out + static_cast<size_t>(gen_count_out));
+
+            Json::Object resp;
+            resp["id"] = req_id_out;
+            resp["object"] = "response";
+            resp["created_at"] = created_out;
+            resp["status"] = is_incomplete ? "incomplete" : "completed";
+            resp["error"] = nullptr;
+            if (is_incomplete) {
+                Json::Object inc;
+                inc["reason"] = "max_output_tokens";
+                resp["incomplete_details"] = std::move(inc);
+            } else {
+                resp["incomplete_details"] = nullptr;
+            }
+            resp["model"] = resp_model_id;
+            resp["output"] = std::move(out_items);
+            resp["output_text"] = full_content_out;
+            resp["parallel_tool_calls"] = true;
+            resp["usage"] = std::move(usage);
+            return resp;
+        };
+
+        if (stream) {
+            if (conn_ok) {
+                auto append_resp_evt = [&](const char* ev_name, Json::Object payload) {
+                    payload["type"] = ev_name;
+                    payload["sequence_number"] = static_cast<int64_t>(resp_seq_out++);
+                    deferred_final_sse += "event: ";
+                    deferred_final_sse += ev_name;
+                    deferred_final_sse += "\ndata: ";
+                    Json(std::move(payload)).dump_into(deferred_final_sse);
+                    deferred_final_sse += "\n\n";
+                };
+                if (resp_open_out == RespItemKind::REASONING) {
+                    Json::Object td;
+                    td["item_id"] = resp_open_item_id_out;
+                    td["output_index"] = resp_output_idx_out;
+                    td["summary_index"] = 0;
+                    td["text"] = resp_open_text_out;
+                    append_resp_evt("response.reasoning_summary_text.done", std::move(td));
+
+                    Json::Object part;
+                    part["type"] = "summary_text";
+                    part["text"] = resp_open_text_out;
+                    Json::Object pd;
+                    pd["item_id"] = resp_open_item_id_out;
+                    pd["output_index"] = resp_output_idx_out;
+                    pd["summary_index"] = 0;
+                    pd["part"] = part;
+                    append_resp_evt("response.reasoning_summary_part.done", std::move(pd));
+
+                    Json::Array summary;
+                    summary.push_back(Json(std::move(part)));
+                    Json::Object item;
+                    item["id"] = resp_open_item_id_out;
+                    item["type"] = "reasoning";
+                    item["status"] = "completed";
+                    item["summary"] = std::move(summary);
+                    Json::Object od;
+                    od["output_index"] = resp_output_idx_out;
+                    od["item"] = std::move(item);
+                    append_resp_evt("response.output_item.done", std::move(od));
+                    ++resp_output_idx_out;
+                    resp_open_out = RespItemKind::NONE;
+                } else if (resp_open_out == RespItemKind::MESSAGE) {
+                    Json::Object td;
+                    td["item_id"] = resp_open_item_id_out;
+                    td["output_index"] = resp_output_idx_out;
+                    td["content_index"] = 0;
+                    td["text"] = resp_open_text_out;
+                    append_resp_evt("response.output_text.done", std::move(td));
+
+                    Json::Object part;
+                    part["type"] = "output_text";
+                    part["text"] = resp_open_text_out;
+                    part["annotations"] = Json::Array{};
+                    Json::Object pd;
+                    pd["item_id"] = resp_open_item_id_out;
+                    pd["output_index"] = resp_output_idx_out;
+                    pd["content_index"] = 0;
+                    pd["part"] = part;
+                    append_resp_evt("response.content_part.done", std::move(pd));
+
+                    Json::Array content;
+                    content.push_back(Json(std::move(part)));
+                    Json::Object item;
+                    item["id"] = resp_open_item_id_out;
+                    item["type"] = "message";
+                    item["status"] = "completed";
+                    item["role"] = "assistant";
+                    item["content"] = std::move(content);
+                    Json::Object od;
+                    od["output_index"] = resp_output_idx_out;
+                    od["item"] = std::move(item);
+                    append_resp_evt("response.output_item.done", std::move(od));
+                    ++resp_output_idx_out;
+                    resp_open_out = RespItemKind::NONE;
+                }
+                const char* term_evt = is_incomplete ? "response.incomplete" : "response.completed";
+                Json::Object done_ev;
+                done_ev["response"] = build_final_responses_obj();
+                append_resp_evt(term_evt, std::move(done_ev));
+                conn_ok = send_str(fd, deferred_final_sse);
+            }
+        } else if (conn_ok && !is_client_disconnected(fd, detect_fin)) {
+            conn_ok = send_json_response(fd, 200, "OK", Json(build_final_responses_obj()).dump(), st.cfg.cors_origin);
         } else {
             conn_ok = false;
         }
@@ -4677,8 +5520,8 @@ void run_http_server(Model& model, const Tokenizer& tok, const ServerConfig& cfg
     }
 
     std::string model_id = cfg.model_id.empty() ? model.info().model_dir : cfg.model_id;
-    std::fprintf(stderr, "[rawmetal] Serving %s (%s) on http://%s:%d\n",
-                 model_id.c_str(), model.info().arch.c_str(), cfg.host.c_str(), cfg.port);
+    std::fprintf(stderr, "[rawmetal] Serving %s (%s, max_seq=%d) on http://%s:%d (/v1/chat/completions, /v1/responses, /v1/messages)\n",
+                 model_id.c_str(), model.info().arch.c_str(), model.info().max_seq_len, cfg.host.c_str(), cfg.port);
 
     struct WorkerGate {
         std::mutex mtx;

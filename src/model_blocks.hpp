@@ -106,7 +106,8 @@ public:
     void clear_ram();
     bool save_ram(const std::vector<int>& tokens,
                   const std::vector<StateBufferDesc>& state_bufs,
-                  int extra_meta = 0);
+                  int extra_meta = 0,
+                  int pin_priority = 0);
     int restore_best_ram(const std::vector<int>& target_tokens,
                          std::vector<int>& out_tokens,
                          const std::vector<StateBufferDesc>& state_bufs,
@@ -130,6 +131,7 @@ private:
     struct RamSlot {
         std::vector<int> tokens;
         int extra_meta = 0;
+        int pin_priority = 0;
         std::vector<id> bufs;
         uint64_t stamp = 0;
     };

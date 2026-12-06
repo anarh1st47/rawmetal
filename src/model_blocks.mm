@@ -83,12 +83,15 @@ void BlockPrefixCache::clear_ram() {
 
 bool BlockPrefixCache::save_ram(const std::vector<int>& tokens,
                                 const std::vector<StateBufferDesc>& state_bufs,
-                                int extra_meta) {
+                                int extra_meta,
+                                int pin_priority) {
     if (tokens.empty() || state_bufs.empty()) return false;
     RamSlot* target = nullptr;
+    bool exact_hit = false;
     for (auto& s : slots_) {
         if (s.tokens == tokens) {
             target = &s;
+            exact_hit = true;
             break;
         }
     }
@@ -97,9 +100,12 @@ bool BlockPrefixCache::save_ram(const std::vector<int>& tokens,
             slots_.emplace_back();
             target = &slots_.back();
         } else {
-            auto oldest = std::min_element(slots_.begin(), slots_.end(),
-                                           [](const RamSlot& a, const RamSlot& b) { return a.stamp < b.stamp; });
-            target = &(*oldest);
+            auto victim = std::min_element(slots_.begin(), slots_.end(),
+                                           [](const RamSlot& a, const RamSlot& b) {
+                                               if (a.pin_priority != b.pin_priority) return a.pin_priority < b.pin_priority;
+                                               return a.stamp < b.stamp;
+                                           });
+            target = &(*victim);
         }
     }
     if (target->bufs.size() != state_bufs.size()) {
@@ -122,6 +128,7 @@ bool BlockPrefixCache::save_ram(const std::vector<int>& tokens,
     }
     target->tokens = tokens;
     target->extra_meta = extra_meta;
+    target->pin_priority = exact_hit ? std::max(target->pin_priority, pin_priority) : pin_priority;
     target->stamp = next_stamp_++;
     return true;
 }
