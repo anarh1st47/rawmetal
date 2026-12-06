@@ -129,34 +129,54 @@ Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, gree
 
 ### Apple M5 Max (48 GB · 40 GPU cores · macOS 26.5.1 · Metal 4 NAX)
 
-| Model | Format | Warm Load | Prefill (`pp512`) | Decode (`tok/s`) | vs Baseline |
+| Model | Format | Warm Load | Prefill (`tok/s`) | Decode (`tok/s`) | vs Baseline |
 |---|---|---:|---:|---:|---|
-| **`Qwen4-35B-A3B`** (`23 GiB` RAM) | GGUF `UD-Q4_K_XL` | `0.47 s` | **`2,090–2,150`** | **`96.5`** / **`135–146`** *(MTP)* | **1.96×** vs `llama.cpp` (`74.8`) |
-| **`Qwen4-35B-A3B`** (`20.95 GiB` RAM) | MLX `4-bit` *(mixed)* | **`0.07–0.26 s`** | **`1,945–2,236`** | **`111–116`** *(M=1)* | **+11% M=1 `tg` · 35× load** vs Saetta |
+| **`Qwen4-35B-A3B-oQ4e-mtp`** (`12–13 GiB` fp) | MLX `4/8-bit` *(+MTP)* | **`0.95 s`** | **`3,652–4,141`** *(`4,572` CLI)* | **`121.7`** *(M=1)* / **`163–171`** *(MTP)* / **`178–211`** *(+PLD)* | **Beats Sushi `1.9.2` (`STQ-4bpw`), Saetta & oMLX decode** |
+| **`Qwen4-35B-A3B`** (`23 GiB` mmap) | GGUF `UD-Q4_K_XL` | **`0.11–0.43 s`** | **`3,305–3,629`** *(`3,718 @4K`)* | **`110.3`** *(M=1)* / **`164–172`** *(MTP)* | **2.3×** vs `llama.cpp` (`74.8`) |
+| **`Qwen4-35B-A3B`** (`20.95 GiB` mmap) | MLX `4/5/8-bit` | **`0.09–0.27 s`** | **`3,604–4,090`** | **`113.6–116.9`** *(M=1)* | **+12% M=1 `tg` · +36–65% `pp`** vs Saetta |
 | **`Qwen3.8-Flash-Next 125B`** (`70.6 GiB`) | GGUF `IQ3_XXS` | `1.4 s` | **`402`** *(`pp2048`)* | **`36.3`** / **`47.3`** *(DFlash2)* | **Runs on 48 GB** (`llama.cpp` OOM) |
-| **`gemma-4-26B-A4B-it`** (`15.4 GiB`) | MLX `4-bit` | **`0.87 s`** | **`3,212–3,953`** | **`121.6–139.1`** | **+55.5% `pp2048` · +26% `tg`** vs LM Studio |
+| **`gemma-4-26B-A4B-it`** (`15.4 GiB`) | MLX `4-bit` | **`0.87 s`** | **`3,937–4,427`** *(`4,108 @4K`)* | **`121.6–139.1`** | **+124% `pp2048` · +26% `tg`** vs LM Studio |
 | **`ornith-1.5-35b`** (`20.2 GiB` MoE) | GGUF `Q4_K_M` | `0.4 s` | **`2,702`** *(`3,058 @2K`)* | **`149.9`** | **+24.7% `tg`** vs `llama.cpp` (`120.2`) |
-| **`Qwen3.8-27B`** (`13.4 GiB` Dense) | MLX `4-bit` | **`0.17–0.73 s`** | **`753.8`** *(+ANE `790 @2K`)* | **`33.8`** / **`36.6`** *(PLD)* | **+6–11% M=1 `tg`** vs oMLX & Saetta |
+| **`Qwen3.8-27B`** (`13.4 GiB` Dense) | MLX `4-bit` | **`0.17–0.73 s`** | **`873–972`** *(GPU NAX)* | **`33.8`** / **`77–125`** *(DFlash2)* | **2.5× `tg` (`DFlash2`)** vs oMLX & Saetta |
 | **`omnicoder-9b`** (`5.3 GiB` Dense) | GGUF `Q4_K_M` | `0.2 s` | **`2,585`** | **`87.0`** | **+15% `pp` · +18.4% `tg`** vs `llama.cpp` |
 | **`gemma-4-26b-a4b`** (`25.0 GiB` MoE) | GGUF `Q8_0` | `0.6 s` | **`3,216`** | **`88.0–99.6`** | **+8..+22% `tg`** vs `llama.cpp` |
-| **`gemma-4-31b`** (`20.4 GiB` Dense) | GGUF `Q5_K_M` | `0.5 s` | **`517`** *(`534 @2K`)* | **`18.9`** | **+8.1% `pp2048` · +5.1% `tg`** vs `llama.cpp` |
+| **`gemma-4-31b`** (`20.4 GiB` Dense) | GGUF `Q5_K_M` | `0.5 s` | **`751`** *(`pp2048`)* | **`18.9`** | **+52% `pp2048` · +5.1% `tg`** vs `llama.cpp` |
 
 <details>
-<summary><strong>Full M5 Max breakdown (vs Saetta 0.41.0, oMLX v0.8.5, LM Studio MLX-NAX &amp; <code>llama.cpp</code> NAX)</strong></summary>
+<summary><strong>Full M5 Max breakdown (4-Way Qwen4 vs Sushi 1.9.2, oMLX v0.8.5 &amp; Saetta 0.41.0 + 5-Arch UniversalLLM + LM Studio &amp; <code>llama.cpp</code>)</strong></summary>
 
-#### Apple Silicon Native Engines on Identical Local MLX Weights (HTTP SSE, `T=0`, Uncached Prefill)
+#### 4-Way `Qwen4-35B-A3B` HTTP SSE Showdown (M5 Max 48 GB, `T=0`, `thinking=false`, Uncached, `ctx=32768`)
+
+| Engine / Weights / Mode | Out-of-Box? | Ready + Warmup | RAM (`fp` / `rss`) | `pp~760` (`r1→r2`) | `pp~2550` (`r1→r2`) | `tg @760` (`r1/r2`) | `tg @2550` (`r1/r2`) |
+|---|---|---:|---|---:|---:|---:|---:|
+| **`RawMetal`** (`oQ4e-mtp`, Default MTP+PLD) | ✅ Native | **`0.95s + 0.05s`** | **`12–13 / 11.9 GB`** | **`3,407→3,652`** | **`3,952→4,104`** | **`160.3 / 210.8`** | **`176.3 / 178.1`** |
+| **`RawMetal`** (`oQ4e-mtp`, Pure MTP `--no-pld`) | ✅ Native | **`0.98s + 0.06s`** | **`12–13 / 11.9 GB`** | `2,725→3,583` | **`3,923→4,127`** | **`168.5 / 171.1`** | **`160.2 / 163.4`** |
+| **`RawMetal`** (`oQ4e-mtp`, M=1 `--mtp off --no-pld`) | ✅ Native | **`0.90s + 0.05s`** | **`12–13 / 11.8 GB`** | **`3,366→3,681`** | **`4,002→4,141`** | **`121.6 / 121.7`** | **`117.6 / 113.5`** |
+| **`Sushi 1.9.2`** (`STQ-4bpw` `56.8G`, Default, Warm) | ⚠️ Bespoke STQ\* | `1.89s` *(cold ~38s)* | `21.0 / 19.7 GB` | `2,770→2,744` | `4,020→4,018` | `167.6 / 161.3` | `150.0 / 148.1` |
+| **`Sushi 1.9.2`** (`STQ-4bpw`, Pure MTP `--no-mtp-lookup`) | ⚠️ Bespoke STQ\* | `16.48s + 0.09s` | `21.0 / 19.8 GB` | `2,759→2,758` | `4,060→4,017` | `154.3 / 159.3` | `143.6 / 147.2` |
+| **`Sushi 1.9.2`** (`STQ-4bpw`, M=1 `--no-mtp`) | ⚠️ Bespoke STQ\* | `15.93s + 0.09s` | `20.0 / 19.3 GB` | `2,677→2,701` | `3,865→3,899` | `113.2 / 113.1` | `108.3 / 108.1` |
+| **`oMLX v0.8.5`** (`oQ4e-mtp`, Tuned `ple_ssd_offload=True`) | ❌ `409`\*\* | `2.73s + 3.85s` | `22.0 / 9.0 GB` | `1,853→3,220` | `2,467→`**`4,675`** | `145.6 / 172.6` | `151.3 / 155.7` |
+| **`oMLX v0.8.5`** (`oQ4e-mtp`, Default PLE resident) | ❌ `409`\*\* | `10.11s + 17.51s` | `34.0 GB` *(guard)* | `458` / guard | `1,141` / guard | `43.4` | `73.3` |
+| **`Saetta 0.41.0`** (`oQ4e-mtp`, w/ symlinked `tokenizer.json`) | ❌ crash\*\*\* | `5.19s + 3.52s` | **`6.4 / 1.8 GB`** | `1,972→2,192` | `2,982→2,979` | `142.6 / 146.0` | `138.8 / 139.0` |
+
+<sub>*`Sushi 1.9.2` (`MLX 0.32.3`, NAX on) refuses standard MLX (`oQ4e-mtp`, Unsloth) and GGUF Qwen4 packs and requires its `56.8 GB` STQ-4bpw pack. **`oMLX v0.8.5` requires `trust_remote_code: true`, `xgrammar`, and manual `qwen4_ple_ssd_offload=True` on 48 GB Macs (otherwise trips memory guard). ***`Saetta 0.41.0` crashes (`FileNotFound`) without a symlinked `tokenizer.json`.</sub>
+
+#### Additional Native MLX Models vs `Saetta 0.41.0` & `oMLX v0.8.5` (Identical Weights, HTTP SSE, `T=0`, Uncached)
 
 | Model (Same Local Directory) | Metric | **Saetta `0.41.0`** | **oMLX `v0.8.5`** *(5/5 native)* | **`rawmetal`** |
 |---|---|---:|---:|---:|
-| **`Qwen4-35B-A3B-MLX-4bit`** *(33 GiB mixed)* | Warm Ready / RAM | `9.53 s` | ❌ `409` load error\* | **`0.26 s`** *(`20.95 GiB`)* |
-| | Prefill `pp738` / `pp2582` | `2,171` / **`3,006`** | ❌ | **`2,236`** / `2,202` |
-| | Decode **M=1** (`@738` / `@2582`) | `104.1` / `103.8`\*\* | ❌ | **`115.9`** / **`111.2`** |
+| **`Qwen4-35B-A3B-MLX-4bit`** *(32.5 GiB mixed)* | Warm Ready / RAM | `9.53 s` | ❌ `409` load error\* | **`0.27 s`** *(`1.6–2.4 GB` fp)* |
+| | Prefill `pp~760` / `pp~2550` | `2,171` / `3,006` | ❌ | **`3,604`** / **`4,090`** |
+| | Decode **M=1** (`@760` / `@2550`) | `104.1` / `103.8`\*\* | ❌ | **`116.9`** / **`113.6`** |
 | **`Qwen3.8-27B-MLX-4bit`** *(13.4 GiB dense)* | Warm Ready + Load / KV | `6.46 s` / `2.3 GB` | `23.10 s` / `~15.4 GB` | **`0.32–2.08 s`** / **`0.11 GB`** |
-| | Prefill `pp741` / `pp2617` *(GPU)* | `773` / `875` | **`933`** / **`980`** | `683` / `723` *(+ANE `790`)* |
-| | Decode **M=1** / **PLD** *(fresh prose)* | `32.1` / **`38.1`**\*\* | `31.8` / — | **`33.8`** / `36.6` *(`100–190` repeat)* |
-| **`gemma-4-26B-A4B-it-MLX-4bit`** *(15.4 GiB)* | Warm Ready + Load | ❌ unsupported | `7.08 s` | **`3.13 s`** *(`0.87 s` CLI)* |
-| | Prefill `pp775` / `pp2727` | ❌ | `876→`**`4,671`** / `1,665→`**`5,123`**\*\*\* | `3,212` / `3,212` |
+| | Prefill `pp512–741` / `pp2048–2617` *(GPU)* | `773` / `875` | **`933`** / **`980`** | `873` / **`972`** *(CLI)* |
+| | Decode **M=1** / **Spec** | `32.1` / `38.1`\*\* | `31.8` / — | **`33.8`** / **`77–125`** *(DFlash2)* |
+| **`gemma-4-26B-A4B-it-MLX-4bit`** *(15.4 GiB)* | Warm Ready + Load | ❌ unsupported | `7.08 s` | **`0.87 s`** *(CLI)* |
+| | Prefill `pp~775` / `pp2048–3551` | ❌ | `876→`**`4,671`** / `1,665→`**`5,123`**\*\*\* | `3,758` / `3,937–4,427` |
 | | Decode **M=1** (`@775` / `@2727`) | ❌ | `129.3` / **`117.9`** | **`131.2`** / `116.6` |
+| **`DeepSeek-V2-Lite-Chat-4bit`** *(MLA+64E)* | Load / `pp~650` / `tg` | ❌ | `0.87 s` / **`6,673`** / **`204.4`** | **`0.72 s`** / `5,112` / `191.8` *(`9.0 GB`)* |
+| **`gemma-3-4b-it-4bit`** *(5:1 SWA)* | Load / `pp~650` / `tg` | ❌ | `3.39 s` / **`6,055`** / **`168.6`** | **`0.36 s`** / `5,229` / `154.0` *(`4.0 GB`)* |
+| **`Qwen3-8B-4bit`** *(QK-norm)* | Load / `pp~650` / `tg` | ❌ | `1.04 s` / **`3,538`** / **`105.4`** | **`0.62 s`** / `2,684` / `103.3` |
 
 <sub>*`oMLX v0.8.5` (`mlx-vlm` `qwen4_exp`) fails to load Unsloth's mixed-precision `Qwen4-35B-A3B-MLX-4bit` (`ValueError` on Q8 `block_inject_weight` shape `(4, 2048)` vs expected `(4, 1024)`). **Saetta enables prompt-lookup by default (`115.9`/`112.1` on Qwen4, `36.1–38.1` on Qwen3.8-27B); M=1 shows exact pass rate from `saetta` server logs. ***oMLX run #1 pays MLX JIT compile (`876`/`1,665`); run #2 shows warm JIT throughput.</sub>
 
@@ -305,7 +325,7 @@ OPENAI_API_KEY=rawmetal codex
   <img src="docs/architecture.svg" alt="RawMetal Engine Architecture on Apple Silicon" width="100%">
 </p>
 
-- **Metal 3 & Metal 4 NAX/MPP Kernels:** Dedicated paths for Apple7–Apple9 (`simdgroup` MMA, coalesced 128-bit streaming dequant) and Apple10 / M5 Max (`128×64` 50.6 TFLOPS NAX GEMM, `BM=64` MLX MoE MPP) with persistent `MTLBinaryArchive` PSO caching.
+- **Metal 3 & Metal 4 NAX/MPP Kernels:** Dedicated paths for Apple7–Apple9 (`simdgroup` MMA, coalesced 128-bit streaming dequant) and Apple10 / M5 Max (`128×64` 63.6 TFLOPS SLC-swizzled NAX GEMM, `BM=64` MLX MoE MPP, Metal 4 NAX FlashAttention2, and Chunkwise Parallel GDN) with persistent `MTLBinaryArchive` PSO caching.
 - **Zero-Copy `mmap` Loader:** Maps GGUF shards, MLX safetensors, and Ollama blobs directly into unified-memory `MTLBuffer`s without Python or weight conversion.
 - **Wired NVMe SSD MoE Arena:** Pins shared layers and hot experts within a safe physical budget (`--expert-cache-gb auto`, below macOS VM compressor cliffs) while streaming cold experts and `PLE` tables directly from NVMe with `F_NOCACHE`.
 - **GPU + Apple Neural Engine (`h13g`–`h17g+`) Co-Execution:** Offloads dense MLP prefill to CoreML ANE via zero-copy `IOSurface` shared directly with Metal — up to **+35% prefill** with **SIP ON**.
@@ -319,8 +339,10 @@ Every fast path (Metal 4 NAX/MPP, `HC-Q8`, BF16 GDN, speculative verify, odd-off
 
 | Model / Fast Path | Reference | KL Divergence | Top-1 Parity |
 |---|---|---:|---|
-| **`gemma-4-26B-A4B-it-MLX-4bit`** (`BM=64` NAX-PF) | FP32 `NO_PF` | `mean 0.001257` · `med 0.000000` | **`100.00%`** (155 tok), exact `PLD == M=1` |
-| **`Qwen3.8-27B-MLX-4bit`** (50.6 TFLOPS NAX) | Metal 3 ref | `mean 0.000047` · `med 0.000003` | **`100.00%`**, `331/331` char-for-char exact |
+| **`Qwen4-35B-A3B-oQ4e-mtp`** (NAX Sparse QSA + PLE `mmap`) | Scalar QSA / `pread` | `mean 0.000004` (`0.000000` PLE) | **`100.00%`** top-1 & top-5 (`2560t`, `prefix=2304`) |
+| **`gemma-4-26B-A4B-it-MLX-4bit`** (NAX FA2 + `BM=64` MoE) | FP32 `NO_PF` | `mean 0.000979` · `med 0.000000` | **`100.00%`** (`1536t`, `prefix=1280`), exact `PLD == M=1` |
+| **`Qwen3.8-27B-MLX-4bit`** (63.6 TFLOPS NAX) | Metal 3 ref | `mean 0.000014` · `med 0.000000` | **`100.00%`**, `331/331` char-for-char exact |
+| **`DeepSeek-V2-Lite-Chat-4bit`** (MLA `192×128` + 64E MoE) | `mlx_lm` / `NO_PF` | `mean 0.000006` | **`99.7%`** top-1 · **`5/5`** top-5 logit match vs `mlx_lm` |
 | **`Qwen4-35B-A3B UD-Q4_K_XL`** (`kMoeH16` + `mHC`) | Baseline `M=1` | `med 0.000001` (`M=1`) · `0.000193` (PF) | **`98.96%`** top-1 · **`100%`** top-5 (`ppl 2.714`) |
 | **`Gemma 4 31B Dense` GGUF** | `llama.cpp` | `mean 0.000005` | **`100%`** greedy parity vs `llama.cpp` |
 | **`Gemma 4 26B-A4B MoE` GGUF** | `llama.cpp` | `med 0.000035` | **`100%`** greedy parity vs `llama.cpp` |
