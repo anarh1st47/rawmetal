@@ -455,7 +455,7 @@ private:
 
     // Per-window scratch buffers (MAX_WIN = 8)
     static constexpr int MAX_WIN    = 8;
-    static constexpr int MAX_PF     = 1024;
+    static constexpr int MAX_PF     = 2048;
     static constexpr int PF_QSA_SUB = 64;
 
     // Lazily allocated size-adaptive chunked prefill scratch (cap grows 32 -> 64 -> 128 -> 256 -> 512)

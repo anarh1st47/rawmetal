@@ -3138,9 +3138,21 @@ void FlashNextModel::encode_gemv(id enc_id, const TensorRef& w, id x_buf, uint64
                 tg_threads  = 256;
             }
         } else {
-            fn = std::string("g4_mlx_gemv_") + suf;
-            rows_per_tg = 16u;
-            tg_threads  = 256;
+            const bool has_m_spec = (ntok >= 2 && ntok <= 4) &&
+                                    (w.mlx_bits == 4u || w.mlx_bits == 6u || w.mlx_bits == 8u);
+            if (has_m_spec && (use_nr1 || w.rows <= 512u)) {
+                fn = "g4_mlx_gemv_s" + std::to_string(ntok) + "_" + suf;
+                rows_per_tg = 4u;
+                tg_threads  = 128;
+            } else if (has_m_spec) {
+                fn = "g4_mlx_gemv" + std::to_string(ntok) + "_" + suf;
+                rows_per_tg = 16u;
+                tg_threads  = 256;
+            } else {
+                fn = std::string("g4_mlx_gemv_") + suf;
+                rows_per_tg = 16u;
+                tg_threads  = 256;
+            }
         }
         FnxG4MlxArgs ma{w.cols, w.rows, w.row_bytes / 4u, w.sb_row_bytes / 2u,
                         static_cast<uint32_t>(ntok), fnx_mlx_group_shift(w.mlx_group), w.mlx_sb_f16, 0u};
@@ -3206,7 +3218,7 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
                                     id y_buf, uint64_t y_off, int ntok, id xh_ready_buf) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     if (w.is_mlx()) {
-        if (!m4_loaded_ || ntok < 16 || w.rows <= 8u) {
+        if (!m4_loaded_ || ntok < 16 || (w.rows <= 8u && (w.cols & 15u) != 0u)) {
             for (int off = 0; off < ntok; off += MAX_WIN) {
                 const int take = std::min(MAX_WIN, ntok - off);
                 encode_gemv(enc_id, w, x_buf, x_off + static_cast<uint64_t>(off) * w.cols * 4ull,
@@ -3225,6 +3237,23 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
             [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             xh_use = pf_.xh;
         }
+        // Single-dispatch skinny-N MLX GEMM (e.g. shexp_gate_inp [1, H]): 256 TGs in 1 launch vs 128 serial 1-TG GEMVs!
+        if (w.rows <= 8u) {
+            FnxG4MlxArgs ma_sk{w.cols, w.rows, w.row_bytes / 4u, w.sb_row_bytes / 2u,
+                               static_cast<uint32_t>(ntok), fnx_mlx_group_shift(w.mlx_group), w.mlx_sb_f16, 0u};
+            const std::string sk_fn = std::string("g4_mlx_gemm_skinny4_f16_") + fnx_mlx_suffix(w.mlx_bits);
+            [enc setComputePipelineState:ctx_.pipeline("gemma4", sk_fn)];
+            [enc setBuffer:(id<MTLBuffer>)w.buf        offset:static_cast<NSUInteger>(w.offset)     atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)w.scales_buf offset:static_cast<NSUInteger>(w.scales_off) atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)w.biases_buf offset:static_cast<NSUInteger>(w.biases_off) atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)xh_use       offset:0                                     atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)y_buf        offset:static_cast<NSUInteger>(y_off)        atIndex:4];
+            [enc setBytes:&ma_sk length:sizeof(ma_sk) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((ntok + 3) / 4),
+                                                  static_cast<NSUInteger>(w.rows), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         const std::string dq_fn = std::string("g4_mlx_dq_f16_") + fnx_mlx_suffix(w.mlx_bits);
         FnxG4MlxArgs ma_dq{w.cols, w.rows, w.row_bytes / 4u, w.sb_row_bytes / 2u,
                            static_cast<uint32_t>(ntok), fnx_mlx_group_shift(w.mlx_group), w.mlx_sb_f16, 0u};
@@ -3242,6 +3271,9 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
         if (ntok <= 64) {
             if (w.rows <= 1024u) { mpp_fn = "fnx_mpp_16_32_4"; tm = 16u; tn = 32u; }
             else { mpp_fn = "fnx_mpp_32_64_4"; tm = 32u; tn = 64u; }
+        } else if (w.rows <= 64u) {
+            // Small-N projections (e.g. in_proj_a/b [32, 2048]): tm=16 gives 64 TGs at M=1024 vs only 16 TGs!
+            mpp_fn = "fnx_mpp_16_32_4"; tm = 16u; tn = 32u;
         } else if (ntok <= 128 && w.rows <= 1024u) {
             mpp_fn = "fnx_mpp_32_32_4"; tm = 32u; tn = 32u;
         } else if (w.rows <= 512u) {
@@ -3626,14 +3658,11 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
                            inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
     const bool fast_up = is_fast_gr(up);
     const bool fast_dn_mlx = down.is_mlx() && (ntok >= 1 && ntok <= MAX_WIN) && ((down.cols & 31u) == 0u);
-    const bool fast_dn_mlx_inj_contig = (!has_inj || !inj_w ||
-         (inj_w->is_mlx() &&
-          inj_w->buf == down.buf && inj_w->scales_buf == down.scales_buf && inj_w->biases_buf == down.biases_buf &&
-          inj_w->offset == down.offset + static_cast<uint64_t>(hc_lr_) * down.row_bytes &&
-          inj_w->scales_off == down.scales_off + static_cast<uint64_t>(hc_lr_) * down.sb_row_bytes &&
-          inj_w->biases_off == down.biases_off + static_cast<uint64_t>(hc_lr_) * down.sb_row_bytes &&
+    const bool fast_dn_mlx_inj_ok = (!has_inj || !inj_w ||
+         (inj_w->is_mlx() && inj_w->cols == down.cols &&
           inj_w->mlx_bits == down.mlx_bits && inj_w->mlx_group == down.mlx_group &&
-          inj_w->mlx_sb_f16 == down.mlx_sb_f16));
+          inj_w->mlx_sb_f16 == down.mlx_sb_f16 &&
+          inj_w->row_bytes == down.row_bytes && inj_w->sb_row_bytes == down.sb_row_bytes));
     const bool fast_up_mlx = up.is_mlx() && (ntok >= 1 && ntok <= MAX_WIN) && ((up.cols & 31u) == 0u) &&
         (up.rows == static_cast<uint32_t>(hc_ * n_embd_));
     const bool dn_q8   = (down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
@@ -3702,14 +3731,19 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
         [enc setBytes:&a length:sizeof(a) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
     } else if (fast_dn_mlx) {
-        const bool fuse_inj = has_inj && inj_w && fast_dn_mlx_inj_contig;
+        const bool fuse_inj = has_inj && inj_w && fast_dn_mlx_inj_ok;
+        const TensorRef& iw = fuse_inj ? *inj_w : down;
         const uint32_t n_rows = static_cast<uint32_t>(hc_lr_ + (fuse_inj ? hc_ : 0));
         FnxG4MlxArgs ma{
             down.cols, n_rows, down.row_bytes / 4u, down.sb_row_bytes / 2u,
             static_cast<uint32_t>(ntok), fnx_mlx_group_shift(down.mlx_group), down.mlx_sb_f16,
             (static_cast<uint32_t>(hc_lr_) & 0xFFFFu) | ((static_cast<uint32_t>(hc_) & 0xFFu) << 16)
         };
-        const std::string dn_fn = std::string("g4_mlx_gr_down_") + fnx_mlx_suffix(down.mlx_bits);
+        const bool has_m_spec = (ntok >= 1 && ntok <= 4) &&
+                                (down.mlx_bits == 4u || down.mlx_bits == 6u || down.mlx_bits == 8u);
+        const std::string dn_fn = has_m_spec
+            ? ("g4_mlx_gr_down" + std::to_string(ntok) + "_" + fnx_mlx_suffix(down.mlx_bits))
+            : (std::string("g4_mlx_gr_down_") + fnx_mlx_suffix(down.mlx_bits));
         [enc setComputePipelineState:ctx_.pipeline("gemma4", dn_fn)];
         [enc setBuffer:(id<MTLBuffer>)down.buf        offset:static_cast<NSUInteger>(down.offset)     atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)down.scales_buf offset:static_cast<NSUInteger>(down.scales_off) atIndex:1];
@@ -3717,7 +3751,10 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
         [enc setBuffer:(id<MTLBuffer>)buf_xn_         offset:0                                        atIndex:3];
         [enc setBuffer:(id<MTLBuffer>)buf_lo_         offset:0                                        atIndex:4];
         [enc setBuffer:(id<MTLBuffer>)buf_inj_[1 - cur_inj_] offset:0                                 atIndex:5];
-        [enc setBytes:&ma length:sizeof(ma) atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)iw.buf          offset:static_cast<NSUInteger>(iw.offset)       atIndex:6];
+        [enc setBuffer:(id<MTLBuffer>)iw.scales_buf   offset:static_cast<NSUInteger>(iw.scales_off)   atIndex:7];
+        [enc setBuffer:(id<MTLBuffer>)iw.biases_buf   offset:static_cast<NSUInteger>(iw.biases_off)   atIndex:8];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n_rows + 1u) / 2u), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (has_inj && inj_w && !fuse_inj) {
@@ -3759,7 +3796,11 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
             static_cast<uint32_t>(ntok), fnx_mlx_group_shift(up.mlx_group), up.mlx_sb_f16,
             static_cast<uint32_t>(hc_)
         };
-        const std::string up_fn = std::string("g4_mlx_gr_up_") + fnx_mlx_suffix(up.mlx_bits);
+        const bool has_m_spec = (ntok >= 1 && ntok <= 4) &&
+                                (up.mlx_bits == 4u || up.mlx_bits == 6u || up.mlx_bits == 8u);
+        const std::string up_fn = has_m_spec
+            ? ("g4_mlx_gr_up" + std::to_string(ntok) + "_" + fnx_mlx_suffix(up.mlx_bits))
+            : (std::string("g4_mlx_gr_up_") + fnx_mlx_suffix(up.mlx_bits));
         [enc setComputePipelineState:ctx_.pipeline("gemma4", up_fn)];
         [enc setBuffer:(id<MTLBuffer>)up.buf        offset:static_cast<NSUInteger>(up.offset)     atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)up.scales_buf offset:static_cast<NSUInteger>(up.scales_off) atIndex:1];
@@ -3807,15 +3848,18 @@ void FlashNextModel::encode_g4_moe_window(G4MoeCmd& cmd, int layer_idx,
     // Wave 1 (CONCURRENT): Router GEMV || Shared Expert (fused M=1 MLX gate+up+SiLU or separate) + shexp scalar gate
     encode_gemv(enc, lw.router_w, buf_x_ffn_, 0, buf_rt_logits_, 0, ntok, rt_nr1);
     encode_gemv(enc, lw.shexp_gate_inp, buf_x_ffn_, 0, buf_sh_sg_, 0, ntok, true);
-    const bool can_fuse_sh_mlx = (ntok == 1) && lw.shexp_gate.is_mlx() && lw.shexp_up.is_mlx() &&
+    const bool sh_m_ok = (lw.shexp_gate.mlx_bits == 4u || lw.shexp_gate.mlx_bits == 6u || lw.shexp_gate.mlx_bits == 8u);
+    const bool can_fuse_sh_mlx = (ntok == 1 || (ntok >= 2 && ntok <= 4 && sh_m_ok)) &&
+                                 lw.shexp_gate.is_mlx() && lw.shexp_up.is_mlx() &&
                                  (lw.shexp_gate.mlx_bits == lw.shexp_up.mlx_bits) &&
                                  (lw.shexp_gate.mlx_group == lw.shexp_up.mlx_group) &&
                                  (lw.shexp_gate.mlx_sb_f16 == lw.shexp_up.mlx_sb_f16);
     if (can_fuse_sh_mlx) {
         FnxG4MlxArgs sa{lw.shexp_gate.cols, lw.shexp_gate.rows,
                         lw.shexp_gate.row_bytes / 4u, lw.shexp_gate.sb_row_bytes / 2u,
-                        1u, fnx_mlx_group_shift(lw.shexp_gate.mlx_group), lw.shexp_gate.mlx_sb_f16, 1u /*SiLU*/};
-        const std::string fn = std::string("g4_mlx_ffn_gu1_") + fnx_mlx_suffix(lw.shexp_gate.mlx_bits);
+                        static_cast<uint32_t>(ntok), fnx_mlx_group_shift(lw.shexp_gate.mlx_group),
+                        lw.shexp_gate.mlx_sb_f16, 1u /*SiLU*/};
+        const std::string fn = "g4_mlx_ffn_gu" + std::to_string(ntok) + "_" + fnx_mlx_suffix(lw.shexp_gate.mlx_bits);
         [enc setComputePipelineState:ctx_.pipeline("gemma4", fn)];
         [enc setBuffer:(id<MTLBuffer>)lw.shexp_gate.buf        offset:static_cast<NSUInteger>(lw.shexp_gate.offset)     atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)lw.shexp_gate.scales_buf offset:static_cast<NSUInteger>(lw.shexp_gate.scales_off) atIndex:1];
@@ -3826,7 +3870,11 @@ void FlashNextModel::encode_g4_moe_window(G4MoeCmd& cmd, int layer_idx,
         [enc setBuffer:(id<MTLBuffer>)buf_x_ffn_ offset:0 atIndex:6];
         [enc setBuffer:(id<MTLBuffer>)buf_sh_h_  offset:0 atIndex:7];
         [enc setBytes:&sa length:sizeof(sa) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake((FF + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (ntok == 1) {
+            [enc dispatchThreadgroups:MTLSizeMake((FF + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake((FF + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     } else {
         encode_gemv(enc, lw.shexp_gate, buf_x_ffn_, 0, buf_sh_gate_, 0, ntok);
         encode_gemv(enc, lw.shexp_up,   buf_x_ffn_, 0, buf_sh_up_,   0, ntok);
@@ -6289,7 +6337,7 @@ void FlashNextModel::init_ane(const std::string& ane_models_dir, const std::stri
 
     try {
         ane_ = std::make_unique<AneMlpEngine>(ctx_, resolved, n_layers_, n_embd_, want_tag,
-                                              /*defer_warmup=*/false, /*max_half_tokens=*/MAX_PF);
+                                              /*defer_warmup=*/false, /*max_half_tokens=*/std::min(1024, MAX_PF));
         if (!ane_ || !ane_->ready() || !ane_->has_mtl_buffers() || !ane_->is_conv4d()) {
             std::fprintf(stderr, "[flashnext] Warning: ANE pack %s lacks zero-copy conv4d MTLBuffers; falling back to GPU\n",
                          resolved.c_str());
@@ -7988,9 +8036,15 @@ const float* FlashNextModel::forward(const int* tokens, int n_tokens, int* out_a
     }();
     static const int kMaxPfEnv = [] {
         const char* e = std::getenv("RAWMETAL_FNX_MAX_PF");
-        return (e && *e) ? std::clamp(std::atoi(e), 32, MAX_PF) : MAX_PF;
+        return (e && *e) ? std::clamp(std::atoi(e), 32, MAX_PF) : -1;
     }();
-    int max_pf_chunk = kDisablePf ? MAX_WIN : kMaxPfEnv;
+    // On >=32 GB Macs running H<=2048 resident models (e.g. Qwen4-35B-A3B), 2048-tok chunks cut MoE/dense
+    // weight passes in HALF (full BM=64 saturation @ 64 tok/expert on 256E top-8!) with ~425 MB extra lazy scratch.
+    const bool allow_pf2048 = !mlx_ssd_moe_ && !streaming_ && (n_embd_ <= 2048) &&
+                              (ctx_.recommended_max_working_set_size() >= (24ull << 30)) &&
+                              (!ane_);
+    const int def_pf = allow_pf2048 ? MAX_PF : std::min(1024, MAX_PF);
+    int max_pf_chunk = kDisablePf ? MAX_WIN : ((kMaxPfEnv > 0) ? kMaxPfEnv : def_pf);
     if (is_mlx_safetensors_) {
         max_pf_chunk = std::min(max_pf_chunk, 16384 / std::max(1, topk_));
         if (mlx_ssd_moe_) max_pf_chunk = std::min(max_pf_chunk, 512);
