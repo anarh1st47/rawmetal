@@ -38,7 +38,7 @@ class Rawmetal < Formula
 
   test do
     assert_match "rawmetal", shell_output("#{bin}/rawmetal --version")
-    assert_match "rawmetal", shell_output("#{bin}/rawmetal --help")
+    assert_match "rawmetal", shell_output("#{bin}/rawmetal --help 2>&1")
     assert_predicate share/"rawmetal/shaders/gemma4.metal", :exist?
     assert_predicate share/"rawmetal/shaders/gemma4_vision.metal", :exist?
     assert_predicate share/"rawmetal/shaders/blocks.metal", :exist?

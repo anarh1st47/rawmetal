@@ -70,7 +70,10 @@ Drop-in **OpenAI** (`/v1/responses`, `/v1/chat/completions`) and **Anthropic** (
 ### Install
 
 ```bash
-# Prebuilt macOS arm64 binary (downloading via curl avoids Gatekeeper quarantine):
+# Homebrew (recommended — installs prebuilt binary + precompiled .metallib shaders)
+brew install anarh1st47/rawmetal/rawmetal
+
+# Or download the prebuilt macOS arm64 archive directly (curl avoids Gatekeeper quarantine):
 curl -fsSL https://github.com/anarh1st47/rawmetal/releases/download/v0.9.0-beta/rawmetal-v0.9.0-beta-macos-arm64.tar.gz \
   | tar -xz
 ./rawmetal-v0.9.0-beta-macos-arm64/bin/rawmetal --version
@@ -80,19 +83,19 @@ curl -fsSL https://github.com/anarh1st47/rawmetal/releases/download/v0.9.0-beta/
 > Release binaries are currently ad-hoc signed. If you download the archive via a web browser instead of `curl`, clear quarantine first: `xattr -dr com.apple.quarantine ./rawmetal-v0.9.0-beta-macos-arm64`.
 
 <details>
-<summary><strong>Build from source or install via Homebrew</strong></summary>
+<summary><strong>Build from source (or Homebrew <code>--HEAD</code>)</strong></summary>
 
 ```bash
-# Build from source (requires Xcode CLT + cmake)
+# Build latest main from source via Homebrew
+brew install --HEAD anarh1st47/rawmetal/rawmetal
+
+# Or build directly with CMake (requires Xcode CLT + cmake)
 git clone https://github.com/anarh1st47/rawmetal.git
 cd rawmetal
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure        # 8/8 Metal E2E suites (~20–35 s)
 cmake --install build --prefix /opt/homebrew      # Optional: put `rawmetal` on PATH
-
-# Or install latest main via local Homebrew formula
-brew install --HEAD ./Formula/rawmetal.rb
 ```
 
 </details>
