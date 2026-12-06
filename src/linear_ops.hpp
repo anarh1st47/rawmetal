@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -133,6 +134,22 @@ public:
                            uint32_t M,
                            id dq_buf = nil);
 
+    // True when M=1 FP16-input Q4_AFFINE_G64 BF16-scale QMV (common.metal qmv_q4_g64_f16x_unified) is supported.
+    bool supports_qmv_q4_f16x(const LinearWeight& w) const {
+        static const bool disabled = []() {
+            const char* e = std::getenv("RAWMETAL_NO_QMV_F16X");
+            return e && std::atoi(e) != 0;
+        }();
+        return !disabled && w.is_mlx() && w.mlx_bits == 4u && w.mlx_group == 64u &&
+               w.mlx_sb_f16 == 0u && ((w.cols & 63u) == 0u);
+    }
+
+    // Fused M=1 Gate + Up + SiLU with FP16 input & FP16 output via common.metal::qmv_q4_g64_swiglu_f16x.
+    // Returns true if dispatched (requires supports_qmv_q4_f16x on both weights).
+    bool encode_fused_gu1_f16x(id enc, const LinearWeight& w_gate, const LinearWeight& w_up,
+                               id x_f16_buf, uint64_t x_f16_off,
+                               id out_f16_buf, uint64_t out_f16_off);
+
     // Fused M=1 Gate + Up + (SiLU | GeGLU-tanh) for dense FFN / shared expert.
     // Falls back automatically to 2 separate matmuls + activation if formats differ or are non-fused.
     void encode_fused_gu1(id enc, const LinearWeight& w_gate, const LinearWeight& w_up,
@@ -183,12 +200,15 @@ private:
     id pso_fnx(const std::string& name);
     id pso_g4(const std::string& name);
     id pso_m4(const std::string& name);
+    id pso_qmv_q4_f16x(bool aligned16);
+    id pso_qmv_q4_swiglu_f16x(bool aligned16);
     void encode_mpp_f16(id enc, id a_f16, uint64_t a_off, id b_f16, uint64_t b_off,
                         id y_f32, uint64_t y_off, uint32_t M, uint32_t N, uint32_t K);
 
     MetalContext& ctx_;
     bool initialized_ = false;
     bool has_metal4_ = false;
+    bool common_loaded_ = false;
 
     std::unordered_map<std::string, id> pso_cache_;
     id dq_scratch_ = nil;

@@ -834,15 +834,18 @@ bool ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
         }
 
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk("blk_attn_decode_merge")];
+        BlkAttnArgsCPU am = a;
+        if (out_f16) am.n_part |= 0x80000000u;
         [enc setBuffer:(id<MTLBuffer>)buf_attn_part_ offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)out offset:0 atIndex:1];
-        [enc setBytes:&a length:sizeof(a) atIndex:2];
+        [enc setBytes:&am length:sizeof(am) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(cfg.n_head, n_tok, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        return false;
+        return out_f16;
     }
 
     // Fallback C: Vectorized single-stage causal attention
+    if (out_f16) a.n_part = 0x80000000u;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk("blk_attn_causal")];
     [enc setBuffer:(id<MTLBuffer>)q_in offset:0 atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)kv_k offset:0 atIndex:1];
@@ -853,7 +856,7 @@ bool ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
     [enc setBytes:&a length:sizeof(a) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(cfg.n_head, n_tok, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    return false;
+    return out_f16;
 }
 
 void ModelBlocks::encode_moe_route(id enc_id, id logits, const NormVec& e_bias,

@@ -1270,11 +1270,15 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
             const LayerWeights& lw = layers_[static_cast<size_t>(l)];
             const KvLayer& kvl = kv_[static_cast<size_t>(l)];
 
-            // 1. Pre-Attention RMSNorm (fused with deferred FFN residual from l-1 + zero-copy direct FP16 on prefill!)
-            const bool attn_f16 = shared_f16 && (lw.is_mla
+            // 1. Pre-Attention RMSNorm (fused with deferred FFN residual from l-1 + zero-copy direct FP16 on prefill & M=1 Q4 QMV!)
+            const bool attn_f16 = (shared_f16 && (lw.is_mla
                 ? (lw.q_a_proj.valid() ? (linear_uses_f16(lw.q_a_proj) && linear_uses_f16(lw.kv_a_proj))
                                        : (linear_uses_f16(lw.q_proj)   && linear_uses_f16(lw.kv_a_proj)))
-                : (linear_uses_f16(lw.q_proj) && linear_uses_f16(lw.k_proj) && linear_uses_f16(lw.v_proj)));
+                : (linear_uses_f16(lw.q_proj) && linear_uses_f16(lw.k_proj) && linear_uses_f16(lw.v_proj)))) ||
+                (T == 1u && (lw.is_mla
+                    ? (lw.q_a_proj.valid() ? (lin_.supports_qmv_q4_f16x(lw.q_a_proj) && lin_.supports_qmv_q4_f16x(lw.kv_a_proj))
+                                           : (lin_.supports_qmv_q4_f16x(lw.q_proj)   && lin_.supports_qmv_q4_f16x(lw.kv_a_proj)))
+                    : (lin_.supports_qmv_q4_f16x(lw.q_proj) && lin_.supports_qmv_q4_f16x(lw.k_proj) && lin_.supports_qmv_q4_f16x(lw.v_proj))));
             id norm_dst = attn_f16 ? buf_act_f16_ : buf_norm_;
             if (pending_res == 1) {
                 blk_.encode_add_rmsnorm(enc, buf_x_, 0, buf_proj_out_, 0, lw.attn_norm, norm_dst, 0, H, T, rms_eps_,
@@ -1297,7 +1301,8 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
             // 2. Attention (MLA or Standard GQA/MQA/SWA)
             if (lw.is_mla) {
                 const uint32_t kva_stride = static_cast<uint32_t>(kv_lora_rank_ + qk_rope_dim_);
-                const bool kvb_f16 = shared_f16 && linear_uses_f16(lw.kv_b_proj);
+                const bool kvb_f16 = (shared_f16 && linear_uses_f16(lw.kv_b_proj)) ||
+                                     (T == 1u && lin_.supports_qmv_q4_f16x(lw.kv_b_proj));
                 if (lw.q_a_proj.valid()) {
                     lin_.encode_linear(enc, lw.q_a_proj,  buf_norm_, 0, buf_qa_,  0, T, xh_attn);
                     lin_.encode_linear(enc, lw.kv_a_proj, buf_norm_, 0, buf_kva_, 0, T, xh_attn);
@@ -1381,7 +1386,8 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
             ac.kv_bits = static_cast<uint32_t>(kv_bits_);
             ac.scale = attn_scale_;
             ac.softcap = attn_softcap_;
-            const bool want_attn_f16 = shared_f16 && linear_uses_f16(lw.o_proj);
+            const bool want_attn_f16 = (shared_f16 && linear_uses_f16(lw.o_proj)) ||
+                                       (T == 1u && lin_.supports_qmv_q4_f16x(lw.o_proj));
             const bool attn_is_f16 = blk_.encode_attn_causal(
                 enc, buf_q_prep_, kvl.k, kvl.v, kvl.ksc, kvl.vsc, buf_attn_out_, T, pos0, ac, want_attn_f16);
             barrier();
@@ -1394,13 +1400,18 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
                 barrier();
             }
 
-            // 3. Attention residual + Pre-FFN RMSNorm (fused post-norm+rmsnorm + direct FP16 on prefill!)
+            // 3. Attention residual + Pre-FFN RMSNorm (fused post-norm+rmsnorm + direct FP16 on prefill & M=1 Q4 QMV!)
             const bool m4_moe = lw.is_moe && lin_.use_m4_moe(T, lw.exp_gate);
-            const bool ffn_f16 = shared_f16 && (!lw.is_moe
+            const bool ffn_m1_q4_f16x = (T == 1u) && !lw.is_moe && (ffn_act_mode_ == 0u) &&
+                                        lin_.supports_qmv_q4_f16x(lw.ffn_gate) &&
+                                        lin_.supports_qmv_q4_f16x(lw.ffn_up) &&
+                                        lin_.supports_qmv_q4_f16x(lw.ffn_down);
+            const bool ffn_f16 = (shared_f16 && (!lw.is_moe
                 ? (linear_uses_f16(lw.ffn_gate) && linear_uses_f16(lw.ffn_up))
                 : (m4_moe && linear_uses_f16(lw.router_w) &&
                    (!lw.has_shexp || (linear_uses_f16(lw.sh_gate) && linear_uses_f16(lw.sh_up) &&
-                                      (!lw.has_sh_gate || linear_uses_f16(lw.sh_gate_inp))))));
+                                      (!lw.has_sh_gate || linear_uses_f16(lw.sh_gate_inp))))))) ||
+                ffn_m1_q4_f16x;
             id ffn_norm_dst = ffn_f16 ? buf_act_f16_ : buf_norm_;
             if (lw.has_post_norms) {
                 blk_.encode_post_norm_add_rmsnorm(enc, buf_x_, 0, buf_proj_out_, 0,
@@ -1436,7 +1447,12 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
                                          (((T * lw.ffn_gate.rows) & 3u) == 0u) &&
                                          (lw.ffn_gate.is_mlx() || linear_ggml_suffix(lw.ffn_gate.type) != nullptr) &&
                                          (lw.ffn_up.is_mlx()   || linear_ggml_suffix(lw.ffn_up.type)   != nullptr);
-                if (can_fused) {
+                if (ffn_m1_q4_f16x && xh_ffn != nil) {
+                    lin_.encode_fused_gu1_f16x(enc, lw.ffn_gate, lw.ffn_up, xh_ffn, 0, buf_ffn_h_, 0);
+                    barrier();
+                    lin_.encode_linear(enc, lw.ffn_down, buf_ffn_h_, 0, buf_proj_out_, 0, 1u, buf_ffn_h_, 0);
+                    barrier();
+                } else if (can_fused) {
                     lin_.encode_fused_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_norm_, 0, buf_ffn_h_, 0,
                                           /*is_silu=*/ffn_act_mode_ == 0u, buf_ffn_g_, buf_ffn_u_);
                     barrier();
@@ -1596,17 +1612,21 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
 
         if (logits_mode == 1) {
             const uint64_t last_off = static_cast<uint64_t>(T - 1u) * static_cast<uint64_t>(H) * 4ull;
+            const bool lmh_f16x = lin_.supports_qmv_q4_f16x(lm_head_);
+            id out_norm_dst = lmh_f16x ? buf_act_f16_ : buf_norm_;
             if (pending_res == 1) {
                 blk_.encode_add_rmsnorm(enc, buf_x_, last_off, buf_proj_out_, last_off,
-                                        output_norm_, buf_norm_, 0, H, 1u, rms_eps_);
+                                        output_norm_, out_norm_dst, 0, H, 1u, rms_eps_, false, 1.0f, lmh_f16x);
             } else if (pending_res == 2) {
                 blk_.encode_post_norm_add_rmsnorm(enc, buf_x_, last_off, buf_proj_out_, last_off,
-                                                  pending_post_norm, output_norm_, buf_norm_, 0, H, 1u, rms_eps_);
+                                                  pending_post_norm, output_norm_, out_norm_dst, 0, H, 1u, rms_eps_,
+                                                  false, false, 1.0f, lmh_f16x);
             } else {
-                blk_.encode_rmsnorm(enc, buf_x_, last_off, output_norm_, buf_norm_, 0, H, 1u, rms_eps_);
+                blk_.encode_rmsnorm(enc, buf_x_, last_off, output_norm_, out_norm_dst, 0, H, 1u, rms_eps_,
+                                    false, 1.0f, 0u, 0u, lmh_f16x);
             }
             barrier();
-            lin_.encode_linear(enc, lm_head_, buf_norm_, 0, buf_logits_, 0, 1u);
+            lin_.encode_linear(enc, lm_head_, buf_norm_, 0, buf_logits_, 0, 1u, lmh_f16x ? buf_act_f16_ : nil, 0u);
             if (logit_softcap_ > 0.0f) {
                 barrier();
                 blk_.encode_softcap(enc, buf_logits_, 0, static_cast<uint32_t>(vocab_size_), logit_softcap_);

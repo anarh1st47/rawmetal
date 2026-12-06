@@ -486,6 +486,42 @@ id LinearOps::pso_m4(const std::string& name) {
     return p;
 }
 
+id LinearOps::pso_qmv_q4_f16x(bool aligned16) {
+    if (!common_loaded_) {
+        ctx_.load_shader_file("common", std::string(RAWMETAL_SHADER_DIR) + "/common.metal");
+        common_loaded_ = true;
+    }
+    const std::string key = aligned16 ? "common:qmv_q4_f16x_a16" : "common:qmv_q4_f16x";
+    auto it = pso_cache_.find(key);
+    if (it != pso_cache_.end()) return it->second;
+    const bool is_apple7 = (ctx_.gpu_tier() == GpuTier::APPLE7);
+    std::vector<std::pair<uint32_t, bool>> bc = {{1u, false}};
+    if (aligned16) bc.push_back({30u, true});
+    if (is_apple7 && aligned16) bc.push_back({8u, true});
+    PipelineHints h = PipelineHints::q4_weights(/*tg_mult32=*/true);
+    id p = ctx_.pipeline_u32_constants("common", "qmv_q4_g64_f16x_unified", "", {}, bc, h);
+    pso_cache_.emplace(key, p);
+    return p;
+}
+
+id LinearOps::pso_qmv_q4_swiglu_f16x(bool aligned16) {
+    if (!common_loaded_) {
+        ctx_.load_shader_file("common", std::string(RAWMETAL_SHADER_DIR) + "/common.metal");
+        common_loaded_ = true;
+    }
+    const std::string key = aligned16 ? "common:qmv_q4_swiglu_f16x_a16" : "common:qmv_q4_swiglu_f16x";
+    auto it = pso_cache_.find(key);
+    if (it != pso_cache_.end()) return it->second;
+    const bool is_apple7 = (ctx_.gpu_tier() == GpuTier::APPLE7);
+    std::vector<std::pair<uint32_t, bool>> bc;
+    if (aligned16) bc.push_back({30u, true});
+    if (is_apple7 && aligned16) bc.push_back({8u, true});
+    PipelineHints h = PipelineHints::immutable_buffers(0x3Fu, /*tg_mult32=*/true);
+    id p = ctx_.pipeline_u32_constants("common", "qmv_q4_g64_swiglu_f16x", "", {}, bc, h);
+    pso_cache_.emplace(key, p);
+    return p;
+}
+
 void LinearOps::ensure_scratch(size_t max_dq_elems, size_t max_act_f16_elems) {
     const size_t dq_need = static_cast<size_t>(align_up_u64(max_dq_elems * 2ull, 16384ull));
     if (dq_need > dq_scratch_bytes_) {
@@ -688,6 +724,22 @@ void LinearOps::encode_linear(id enc_id, const LinearWeight& w,
         a.flags       = 0u;
 
         if (M == 1u) {
+            if (x_f16_buf != nil && supports_qmv_q4_f16x(w)) {
+                struct QmmParamsCPU { uint32_t M, N, K, add_residual; };
+                const bool a16 = ((w.offset & 15ull) == 0ull) && ((w.scales_off & 15ull) == 0ull) &&
+                                 ((w.biases_off & 15ull) == 0ull) && ((x_f16_off & 15ull) == 0ull);
+                const QmmParamsCPU qp{1u, w.rows, w.cols, 0u};
+                [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_f16x(a16)];
+                [enc setBuffer:(id<MTLBuffer>)w.buf        offset:w.offset     atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)w.scales_buf offset:w.scales_off atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)w.biases_buf offset:w.biases_off atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)x_f16_buf    offset:x_f16_off    atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)y_buf        offset:y_off        atIndex:4];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((w.rows + 7u) / 8u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                return;
+            }
             std::string kname;
             uint32_t rows_per_tg = 32u, thr = 256u;
             if (w.rows <= 512u) {
@@ -1048,6 +1100,36 @@ bool LinearOps::encode_linear_f16(id enc_id, const LinearWeight& w,
     [enc setBytes:&a length:sizeof(a) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(sw_mode == 1 ? gm : gn, sw_mode == 1 ? gn : gm, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return true;
+}
+
+bool LinearOps::encode_fused_gu1_f16x(id enc_id, const LinearWeight& w_gate, const LinearWeight& w_up,
+                                      id x_f16_buf, uint64_t x_f16_off,
+                                      id out_f16_buf, uint64_t out_f16_off) {
+    if (x_f16_buf == nil || out_f16_buf == nil ||
+        !supports_qmv_q4_f16x(w_gate) || !supports_qmv_q4_f16x(w_up) ||
+        w_gate.rows != w_up.rows || w_gate.cols != w_up.cols) {
+        return false;
+    }
+    struct QmmParamsCPU { uint32_t M, N, K, add_residual; };
+    const bool a16 = ((w_gate.offset & 15ull) == 0ull) && ((w_gate.scales_off & 15ull) == 0ull) &&
+                     ((w_gate.biases_off & 15ull) == 0ull) &&
+                     ((w_up.offset & 15ull) == 0ull) && ((w_up.scales_off & 15ull) == 0ull) &&
+                     ((w_up.biases_off & 15ull) == 0ull) && ((x_f16_off & 15ull) == 0ull);
+    const QmmParamsCPU qp{1u, w_gate.rows, w_gate.cols, 0u};
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_qmv_q4_swiglu_f16x(a16)];
+    [enc setBuffer:(id<MTLBuffer>)w_gate.buf        offset:w_gate.offset     atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)w_gate.scales_buf offset:w_gate.scales_off atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)w_gate.biases_buf offset:w_gate.biases_off atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)w_up.buf          offset:w_up.offset       atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)w_up.scales_buf   offset:w_up.scales_off   atIndex:4];
+    [enc setBuffer:(id<MTLBuffer>)w_up.biases_buf   offset:w_up.biases_off   atIndex:5];
+    [enc setBuffer:(id<MTLBuffer>)x_f16_buf         offset:x_f16_off         atIndex:6];
+    [enc setBuffer:(id<MTLBuffer>)out_f16_buf       offset:out_f16_off       atIndex:7];
+    [enc setBytes:&qp length:sizeof(qp) atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake((w_gate.rows + 7u) / 8u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     return true;
 }
 

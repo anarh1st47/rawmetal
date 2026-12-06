@@ -1812,7 +1812,8 @@ kernel void blk_attn_decode_merge(device const float* part_buf [[buffer(0)]],
     if (h >= a.n_head || t >= a.n_tok) return;
 
     const uint vd = a.v_dim;
-    const uint np = a.n_part;
+    const bool out_f16 = (a.n_part & 0x80000000u) != 0u;
+    const uint np = a.n_part & 0x7FFFFFFFu;
     const ulong part_stride = ulong(vd) + 2ul;
     const ulong base_idx = (ulong(t) * a.n_head + h) * np;
     device const float* p_base = part_buf + base_idx * part_stride;
@@ -1829,10 +1830,13 @@ kernel void blk_attn_decode_merge(device const float* part_buf [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device float* op = out + (ulong(t) * a.n_head + h) * vd;
+    const ulong out_elem_off = (ulong(t) * a.n_head + h) * vd;
+    device float* op = out + out_elem_off;
+    device half*  oh = ((device half*)out) + out_elem_off;
     if ((vd & 3u) == 0u) {
         const uint vd4 = vd >> 2;
         device float4* op4 = (device float4*)op;
+        device half4*  oh4 = (device half4*)oh;
         for (uint d4 = tid; d4 < vd4; d4 += 128u) {
             float4 sum = float4(0.0f);
             for (uint p = 0u; p < np; ++p) {
@@ -1842,7 +1846,8 @@ kernel void blk_attn_decode_merge(device const float* part_buf [[buffer(0)]],
                     sum = fma(pv, wp, sum);
                 }
             }
-            op4[d4] = sum;
+            if (out_f16) oh4[d4] = half4(sum);
+            else         op4[d4] = sum;
         }
     } else {
         for (uint d = tid; d < vd; d += 128u) {
@@ -1853,7 +1858,8 @@ kernel void blk_attn_decode_merge(device const float* part_buf [[buffer(0)]],
                     sum = fma(p_base[ulong(p) * part_stride + d], wp, sum);
                 }
             }
-            op[d] = sum;
+            if (out_f16) oh[d] = half(sum);
+            else         op[d] = sum;
         }
     }
 }
@@ -2072,7 +2078,10 @@ kernel void blk_attn_causal(device const float* q_in  [[buffer(0)]],
     const float w3 = isfinite(sm_m[3]) ? exp(sm_m[3] - m_all) : 0.0f;
     const float inv_l = 1.0f / max(sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3, 1e-12f);
 
-    device float* op = out + (ulong(t) * a.n_head + h) * vd;
+    const bool out_f16 = (a.n_part & 0x80000000u) != 0u;
+    const ulong out_elem_off = (ulong(t) * a.n_head + h) * vd;
+    device float* op = out + out_elem_off;
+    device half*  oh = ((device half*)out) + out_elem_off;
     for (uint base = 0u; base < vd; base += 256u) {
         const uint lim = min(256u, vd - base);
         if (v_vec4) {
@@ -2103,8 +2112,9 @@ kernel void blk_attn_causal(device const float* q_in  [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint ld = tid; ld < lim; ld += 128u) {
-            const float v = sm_o[0][ld] * w0 + sm_o[1][ld] * w1 + sm_o[2][ld] * w2 + sm_o[3][ld] * w3;
-            op[base + ld] = v * inv_l;
+            const float v = (sm_o[0][ld] * w0 + sm_o[1][ld] * w1 + sm_o[2][ld] * w2 + sm_o[3][ld] * w3) * inv_l;
+            if (out_f16) oh[base + ld] = half(v);
+            else         op[base + ld] = v;
         }
         if (base + 256u < vd) threadgroup_barrier(mem_flags::mem_threadgroup);
     }

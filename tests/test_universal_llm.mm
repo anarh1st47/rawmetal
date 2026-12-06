@@ -1698,7 +1698,117 @@ static void test_suite_f_blocks_fa_splitk_and_q4k(MetalContext& ctx) {
             }
         }
         require(me_a / mm_a < 2e-3, "splitk_gqa2_d256 rel=" + std::to_string(me_a / mm_a));
-        std::fprintf(stderr, "  [PASS] 1-pass MLX M4 GEMM (Q4/Q8 FP32+FP16), M_pad (M=70->128), post_norm_add_rmsnorm (FP32+FP16), and GQA2 D=256 Split-K verified!\n");
+
+        // 5d. FP16-output decode attention (both blk_attn_causal seq<256 and blk_attn_decode_merge seq>=256)
+        //     + M=1 FP16-X Q4_AFFINE_G64 QMV & fused SwiGLU (aligned16 + unaligned byte-safe paths!)
+        {
+            id b_og_h = ctx.alloc_shared(NHg * Dg * 2u);
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                const bool ret_sk = blk.encode_attn_causal(enc, b_qg, b_kg, b_vg, nil, nil, b_og_h, 1u, SEQg - 1u, acg, /*out_f16=*/true);
+                require(ret_sk, "encode_attn_causal(splitk, out_f16=true) must return true");
+                [enc endEncoding];
+                ctx.commit_and_wait(cb, "t_splitk_f16_out");
+            }
+            const uint16_t* ogh = static_cast<const uint16_t*>([(id<MTLBuffer>)b_og_h contents]);
+            double me_skh = 0.0;
+            for (uint32_t i = 0; i < NHg * Dg; ++i) {
+                me_skh = std::max(me_skh, std::fabs(static_cast<double>(f16_to_f32(ogh[i])) - static_cast<double>(og[i])));
+            }
+            require(me_skh < 3e-3, "blk_attn_decode_merge out_f16 err=" + std::to_string(me_skh));
+
+            // Short seq=32 (< 256) hits blk_attn_causal single-stage kernel with out_f16=true
+            id b_oc_f = ctx.alloc_shared(NHg * Dg * 4u);
+            id b_oc_h = ctx.alloc_shared(NHg * Dg * 2u);
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                blk.encode_attn_causal(enc, b_qg, b_kg, b_vg, nil, nil, b_oc_f, 1u, 31u, acg, /*out_f16=*/false);
+                const bool ret_c = blk.encode_attn_causal(enc, b_qg, b_kg, b_vg, nil, nil, b_oc_h, 1u, 31u, acg, /*out_f16=*/true);
+                require(ret_c, "encode_attn_causal(causal, out_f16=true) must return true");
+                [enc endEncoding];
+                ctx.commit_and_wait(cb, "t_causal_f16_out");
+            }
+            const float* ocf = static_cast<const float*>([(id<MTLBuffer>)b_oc_f contents]);
+            const uint16_t* och = static_cast<const uint16_t*>([(id<MTLBuffer>)b_oc_h contents]);
+            double me_ch = 0.0;
+            for (uint32_t i = 0; i < NHg * Dg; ++i) {
+                me_ch = std::max(me_ch, std::fabs(static_cast<double>(f16_to_f32(och[i])) - static_cast<double>(ocf[i])));
+            }
+            require(me_ch < 3e-3, "blk_attn_causal out_f16 err=" + std::to_string(me_ch));
+
+            // M=1 FP16-X Q4_AFFINE_G64 QMV & SwiGLU parity vs FP32 g4_mlx_gemv1 / g4_mlx_ffn_gu1
+            // Test both 16B-aligned (off=0) and unaligned (off=2) tensor offsets!
+            const uint32_t Kq = 256u, Nq = 128u;
+            auto qg_w = quantize_mlx(rand_vec(Nq * Kq, seed++, 0.12f), Nq, Kq, 4u, 64u, false);
+            auto qu_w = quantize_mlx(rand_vec(Nq * Kq, seed++, 0.12f), Nq, Kq, 4u, 64u, false);
+            auto mk_lin = [&](const MlxPacked& pq, uint64_t pad_bytes) {
+                LinearWeight lw{};
+                auto alloc_off = [&](const void* src, size_t nbytes) -> id {
+                    std::vector<uint8_t> tmp(pad_bytes + nbytes, 0u);
+                    std::memcpy(tmp.data() + pad_bytes, src, nbytes);
+                    return ctx.alloc_shared_copy(tmp.data(), tmp.size());
+                };
+                lw.buf        = alloc_off(pq.w.data(), pq.w.size() * 4u);
+                lw.scales_buf = alloc_off(pq.s.data(), pq.s.size() * 2u);
+                lw.biases_buf = alloc_off(pq.b.data(), pq.b.size() * 2u);
+                lw.offset     = pad_bytes;
+                lw.scales_off = pad_bytes;
+                lw.biases_off = pad_bytes;
+                lw.rows = Nq; lw.cols = Kq;
+                lw.row_bytes = (Kq / 8u) * 4u;
+                lw.sb_row_bytes = (Kq / 64u) * 2u;
+                lw.type = 0x100u | 4u;
+                lw.mlx_bits = 4u; lw.mlx_group = 64u; lw.mlx_sb_f16 = 0u;
+                return lw;
+            };
+            auto xv_f = rand_vec(Kq, seed++, 0.6f);
+            std::vector<uint16_t> xv_h(Kq);
+            for (uint32_t i = 0; i < Kq; ++i) {
+                xv_h[i] = f32_to_f16(xv_f[i]);
+                xv_f[i] = f16_to_f32(xv_h[i]);
+            }
+            id b_xf = ctx.alloc_shared_copy(xv_f.data(), Kq * 4u);
+            id b_xh = ctx.alloc_shared_copy(xv_h.data(), Kq * 2u);
+            LinearWeight lw_g_ref = mk_lin(qg_w, 0ull), lw_u_ref = mk_lin(qu_w, 0ull);
+            id b_y_ref  = ctx.alloc_shared(Nq * 4u);
+            id b_gu_ref = ctx.alloc_shared(Nq * 4u);
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                lin.encode_linear(enc, lw_g_ref, b_xf, 0, b_y_ref, 0, 1u);
+                lin.encode_fused_gu1(enc, lw_g_ref, lw_u_ref, b_xf, 0, b_gu_ref, 0, /*is_silu=*/true);
+                [enc endEncoding];
+                ctx.commit_and_wait(cb, "t_qmv_q4_ref");
+            }
+            const float* y_ref  = static_cast<const float*>([(id<MTLBuffer>)b_y_ref contents]);
+            const float* gu_ref = static_cast<const float*>([(id<MTLBuffer>)b_gu_ref contents]);
+            for (uint64_t pad : {0ull, 2ull}) {
+                LinearWeight lw_g = mk_lin(qg_w, pad), lw_u = mk_lin(qu_w, pad);
+                id b_y_qmv  = ctx.alloc_shared(Nq * 4u);
+                id b_gu_f16 = ctx.alloc_shared(Nq * 2u);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    lin.encode_linear(enc, lw_g, b_xf, 0, b_y_qmv, 0, 1u, b_xh, 0);
+                    const bool ok_gu = lin.encode_fused_gu1_f16x(enc, lw_g, lw_u, b_xh, 0, b_gu_f16, 0);
+                    require(ok_gu, "encode_fused_gu1_f16x must dispatch for MLX Q4_G64 BF16");
+                    [enc endEncoding];
+                    ctx.commit_and_wait(cb, "t_qmv_q4_f16x");
+                }
+                const float* y_qmv = static_cast<const float*>([(id<MTLBuffer>)b_y_qmv contents]);
+                const uint16_t* gu_f16 = static_cast<const uint16_t*>([(id<MTLBuffer>)b_gu_f16 contents]);
+                double me_q = 0.0, me_gu = 0.0;
+                for (uint32_t i = 0; i < Nq; ++i) {
+                    me_q  = std::max(me_q,  std::fabs(static_cast<double>(y_qmv[i]) - static_cast<double>(y_ref[i])));
+                    me_gu = std::max(me_gu, std::fabs(static_cast<double>(f16_to_f32(gu_f16[i])) - static_cast<double>(gu_ref[i])));
+                }
+                require(me_q < 2e-3 && me_gu < 5e-3,
+                        "qmv_q4_f16x(pad=" + std::to_string(pad) + ") err y=" + std::to_string(me_q) + " gu=" + std::to_string(me_gu));
+            }
+        }
+        std::fprintf(stderr, "  [PASS] 1-pass MLX M4 GEMM, M_pad, post_norm_add_rmsnorm, GQA2 D=256 Split-K, FP16 decode attn & FP16-X Q4 QMV verified!\n");
     }
 }
 
