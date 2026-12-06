@@ -512,25 +512,23 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
             fd.reset();
 
             out.tensors.reserve(kept.size());
-            std::vector<bool> subrange_used(out.shard.sub_ranges.size(), false);
-            std::vector<PackedCopyItem> packed_items;
-            size_t packed_bytes = 0;
-            for (auto& pt : kept) {
+            const size_t n_sr = out.shard.sub_ranges.size();
+            std::vector<size_t> item_sr(kept.size(), n_sr);
+            std::vector<uint8_t> item_packed(kept.size(), 0);
+            std::vector<size_t> sr_direct_bytes(n_sr, 0);
+            std::vector<size_t> sr_packed_bytes(n_sr, 0);
+
+            for (size_t i = 0; i < kept.size(); ++i) {
+                auto& pt = kept[i];
                 TensorView tv;
                 tv.dtype = pt.dtype;
                 tv.shape = std::move(pt.shape);
                 tv.nbytes = pt.nbytes;
 
-                bool need_packed = false;
-                const uint8_t* copy_src = nullptr;
-                size_t copy_nbytes = 0;
-
-                if (pt.nbytes == 0 || out.shard.sub_ranges.empty()) {
-                    need_packed = true;
-                    copy_src = nullptr;
-                    copy_nbytes = 0;
+                if (pt.nbytes == 0 || n_sr == 0) {
+                    item_packed[i] = 1;
                 } else {
-                    size_t lo = 0, hi = out.shard.sub_ranges.size();
+                    size_t lo = 0, hi = n_sr;
                     while (lo + 1 < hi) {
                         size_t mid = (lo + hi) >> 1;
                         if (out.shard.sub_ranges[mid].offset <= pt.raw_off) lo = mid;
@@ -550,6 +548,7 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                     tv.offset = pt.raw_off - sr.offset;
                     tv.host_ptr = reinterpret_cast<const uint8_t*>(ptr) + pt.raw_off;
                     tv.buffer = sr.mtl_buffer;
+                    item_sr[i] = lo;
 
                     // Byte-element tensors (U8 / F8_E4M3) have 1-byte natural alignment and use byte-safe
                     // packed_uchar loads in kernels -> zero-copy MAP_SHARED without multi-GiB aligned_copies!
@@ -560,17 +559,36 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                                      (allow_unaligned_bf16 && (tv.dtype == DType::BF16 || tv.dtype == DType::F16) &&
                                       ((tv.offset & 1u) == 0u));
                     if (!skip_copy && (tv.offset % req_align != 0)) {
-                        need_packed = true;
-                        copy_src = tv.host_ptr;
-                        copy_nbytes = tv.nbytes;
+                        item_packed[i] = 1;
+                        sr_packed_bytes[lo] += tv.nbytes;
                     } else {
-                        subrange_used[lo] = true;
+                        sr_direct_bytes[lo] += tv.nbytes;
                     }
                 }
-                size_t tidx = out.tensors.size();
                 out.tensors.emplace_back(std::move(pt.full_key), std::move(tv));
+            }
+
+            // If a sub-range already copies more bytes into aligned_copies than stay direct (e.g. safetensors
+            // data_base % 4 == 2 where all U32 Q4 weights need 4B alignment while tiny BF16 scales stay direct),
+            // promote the remaining direct tensors too so the whole sub-range mmap is released instead of ~2x RAM!
+            std::vector<bool> subrange_used(n_sr, false);
+            std::vector<uint8_t> drop_sr(n_sr, 0);
+            for (size_t s = 0; s < n_sr; ++s) {
+                if (sr_packed_bytes[s] > 0 && sr_packed_bytes[s] > sr_direct_bytes[s]) {
+                    drop_sr[s] = 1;
+                }
+            }
+            std::vector<PackedCopyItem> packed_items;
+            size_t packed_bytes = 0;
+            for (size_t i = 0; i < out.tensors.size(); ++i) {
+                const size_t lo = item_sr[i];
+                const bool need_packed = item_packed[i] || (lo < n_sr && drop_sr[lo]);
                 if (need_packed) {
-                    enqueue_packed_copy(device, packed_items, packed_bytes, out, tidx, copy_src, copy_nbytes);
+                    const TensorView& tv = out.tensors[i].second;
+                    const uint8_t* copy_src = (tv.nbytes > 0) ? tv.host_ptr : nullptr;
+                    enqueue_packed_copy(device, packed_items, packed_bytes, out, i, copy_src, tv.nbytes);
+                } else if (lo < n_sr) {
+                    subrange_used[lo] = true;
                 }
             }
             materialize_packed_copies(device, packed_items, packed_bytes, out);
@@ -614,9 +632,9 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
         out.shard.mtl_buffer = mtl_buf;
         out.mapped_bytes = file_size;
 
-        bool any_direct = false;
-        std::vector<PackedCopyItem> packed_items;
-        size_t packed_bytes = 0;
+        std::vector<uint8_t> item_packed;
+        size_t total_packed_bytes = 0;
+        size_t total_direct_bytes = 0;
         for (const auto& [k, info] : hdr.as_object()) {
             if (k == "__metadata__") continue;
             std::string full_key = key_prefix.empty() ? k : (key_prefix + k);
@@ -637,13 +655,26 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                               ((tv.offset & 1u) == 0u));
             // 0-byte tensors at exact page-aligned EOF would have offset == [mtl_buf length] (invalid in Metal)
             bool need_packed = (tv.nbytes == 0) || (!skip_copy && (tv.offset % req_align != 0));
-            const uint8_t* copy_src = (tv.nbytes > 0) ? tv.host_ptr : nullptr;
-            size_t copy_nbytes = tv.nbytes;
-            if (!need_packed) any_direct = true;
-            size_t tidx = out.tensors.size();
+            if (need_packed) total_packed_bytes += tv.nbytes;
+            else             total_direct_bytes += tv.nbytes;
+            item_packed.push_back(need_packed ? 1u : 0u);
             out.tensors.emplace_back(std::move(full_key), std::move(tv));
+        }
+        // If >50% of tensor bytes already require aligned copies (e.g. data_base % 4 == 2 where all U32 Q4
+        // weights are copied while small BF16 scales/biases stayed direct), copy the small remainder too so
+        // the whole-shard mmap is released rather than retaining ~2x RAM!
+        const bool drop_whole_mmap = (total_packed_bytes > 0 && total_packed_bytes > total_direct_bytes);
+        bool any_direct = false;
+        std::vector<PackedCopyItem> packed_items;
+        size_t packed_bytes = 0;
+        for (size_t i = 0; i < out.tensors.size(); ++i) {
+            const bool need_packed = drop_whole_mmap || item_packed[i];
             if (need_packed) {
-                enqueue_packed_copy(device, packed_items, packed_bytes, out, tidx, copy_src, copy_nbytes);
+                const TensorView& tv = out.tensors[i].second;
+                const uint8_t* copy_src = (tv.nbytes > 0) ? tv.host_ptr : nullptr;
+                enqueue_packed_copy(device, packed_items, packed_bytes, out, i, copy_src, tv.nbytes);
+            } else {
+                any_direct = true;
             }
         }
         materialize_packed_copies(device, packed_items, packed_bytes, out);
@@ -891,15 +922,28 @@ void SafetensorsStore::load_dir(id device_id, const std::string& dir, const std:
     std::error_code ec_idx;
     if (fs::is_regular_file(index_path, ec_idx) && !ec_idx) {
         Json idx;
+        bool all_exist = true;
         for (const auto& [k, v] : parse_checked_weight_map(index_path, idx)) {
             if (!v.is_string()) {
                 throw std::runtime_error("Non-string shard path in weight_map for key '" + k + "' in " + index_path);
             }
             if (!matches_any_prefix(k, skip_prefixes)) {
-                shard_files.insert(resolve_safe_shard_path(dir, v.as_string()));
+                std::string sp = resolve_safe_shard_path(dir, v.as_string());
+                std::error_code ec_s;
+                if (!fs::is_regular_file(sp, ec_s) || ec_s) {
+                    all_exist = false;
+                    break;
+                }
+                shard_files.insert(std::move(sp));
             }
         }
-    } else {
+        if (!all_exist) {
+            // Some HF/MLX single-file conversions leave behind a stale multi-shard index.json:
+            // fall back cleanly to actual *.safetensors files on disk!
+            shard_files.clear();
+        }
+    }
+    if (shard_files.empty()) {
         for (const auto& entry : fs::directory_iterator(dir)) {
             std::error_code ec_e;
             if (!entry.is_regular_file(ec_e) || ec_e) continue;
@@ -957,15 +1001,24 @@ void SafetensorsStore::load_dir_only(id device_id, const std::string& dir,
     std::error_code ec_idx;
     if (fs::is_regular_file(index_path, ec_idx) && !ec_idx) {
         Json idx;
+        bool all_exist = true;
         for (const auto& [k, v] : parse_checked_weight_map(index_path, idx)) {
             if (!v.is_string()) {
                 throw std::runtime_error("Non-string shard path in weight_map for key '" + k + "' in " + index_path);
             }
             if (matches_any_prefix(k, include_prefixes)) {
-                shard_files.insert(resolve_safe_shard_path(dir, v.as_string()));
+                std::string sp = resolve_safe_shard_path(dir, v.as_string());
+                std::error_code ec_s;
+                if (!fs::is_regular_file(sp, ec_s) || ec_s) {
+                    all_exist = false;
+                    break;
+                }
+                shard_files.insert(std::move(sp));
             }
         }
-    } else {
+        if (!all_exist) shard_files.clear();
+    }
+    if (shard_files.empty()) {
         for (const auto& entry : fs::directory_iterator(dir)) {
             std::error_code ec_e;
             if (!entry.is_regular_file(ec_e) || ec_e) continue;
@@ -3082,14 +3135,22 @@ std::unordered_map<std::string, SafetensorsLoc> inspect_safetensors_dir(const st
         Json idx = parse_json(read_file_to_string(idx_p));
         if (idx.contains("weight_map") && idx["weight_map"].is_object()) {
             std::unordered_map<std::string, bool> seen;
+            bool all_exist = true;
             for (const auto& kv : idx["weight_map"].as_object()) {
                 if (!kv.second.is_string()) continue;
                 std::string fn = kv.second.as_string();
                 if (!seen[fn]) {
                     seen[fn] = true;
-                    files.push_back(dir + "/" + fn);
+                    std::string fp = dir + "/" + fn;
+                    std::error_code ec_s;
+                    if (!fs::is_regular_file(fp, ec_s) || ec_s) {
+                        all_exist = false;
+                        break;
+                    }
+                    files.push_back(std::move(fp));
                 }
             }
+            if (!all_exist) files.clear();
         }
     }
     if (files.empty() && fs::is_directory(dir, ec) && !ec) {

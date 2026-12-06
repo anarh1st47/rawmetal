@@ -2292,6 +2292,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     use_nfc_ = false;
     ignore_merges_ = false;
     is_spm_bpe_ = (arch == "gemma4" || arch == "gemma2" || arch == "gemma3");
+    spm_prepend_space_ = false;
     qwen_has_reasoning_effort_ = (arch != "qwen35" && arch != "qwen3_5" && arch != "qwen3_5_moe" &&
                                   arch != "qwen3" && arch != "qwen3_moe");
     qwen_preserve_thinking_ = (arch != "qwen35" && arch != "qwen3_5" && arch != "qwen3_5_moe");
@@ -2318,7 +2319,7 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     std::string_view src = mm.view();
 
     // 1. Zero-DOM top-level scan: locate tiny metadata slices + huge vocab/merges slices in-place
-    std::string_view norm_sv, pretok_sv, added_sv, vocab_sv, merges_sv;
+    std::string_view norm_sv, pretok_sv, dec_sv, added_sv, vocab_sv, merges_sv;
     {
         StreamCursor cur{src.data(), src.data() + src.size()};
         cur.skip_ws();
@@ -2340,6 +2341,8 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
                 norm_sv = cur.skip_value();
             } else if (key == "pre_tokenizer") {
                 pretok_sv = cur.skip_value();
+            } else if (key == "decoder") {
+                dec_sv = cur.skip_value();
             } else if (key == "added_tokens") {
                 added_sv = cur.skip_value();
             } else if (key == "model") {
@@ -2386,8 +2389,19 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
 
     std::string pattern;
     bool split_isolated_ok = true;
-    auto check_split_node = [&](const Json& node) -> bool {
-        if (node["type"].as_string() != "Split" || !node["pattern"].contains("Regex")) return false;
+    auto check_pretok_node = [&](const Json& node) -> bool {
+        if (!node.is_object()) return false;
+        const std::string t = node["type"].as_string();
+        if (t == "Metaspace") {
+            is_spm_bpe_ = true;
+            fast_pretok_ = FastPreTok::GEMMA4;
+            const std::string ps = (node.contains("prepend_scheme") && node["prepend_scheme"].is_string())
+                                       ? node["prepend_scheme"].as_string() : std::string("always");
+            const bool add_pfx = node.contains("add_prefix_space") ? node["add_prefix_space"].as_bool(true) : (ps != "never");
+            spm_prepend_space_ = add_pfx;
+            return false;
+        }
+        if (t != "Split" || !node["pattern"].contains("Regex")) return false;
         pattern = node["pattern"]["Regex"].as_string();
         bool isolated = (!node.contains("behavior") || node["behavior"].as_string() == "Isolated");
         bool invert = (node.contains("invert") && node["invert"].as_bool(false));
@@ -2399,10 +2413,33 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         if (pt.is_object()) {
             if (pt["type"].as_string() == "Sequence" && pt.contains("pretokenizers")) {
                 for (const auto& sub : pt["pretokenizers"].as_array()) {
-                    if (check_split_node(sub)) break;
+                    if (check_pretok_node(sub)) break;
                 }
             } else {
-                (void)check_split_node(pt);
+                (void)check_pretok_node(pt);
+            }
+        }
+    }
+    if (!is_spm_bpe_ && !dec_sv.empty()) {
+        Json dj = parse_json(dec_sv);
+        auto check_dec_node = [&](const Json& node) {
+            if (!node.is_object()) return;
+            const std::string t = node["type"].as_string();
+            if (t == "Metaspace") {
+                is_spm_bpe_ = true;
+                fast_pretok_ = FastPreTok::GEMMA4;
+            } else if (t == "Replace" && node.contains("pattern") && node["pattern"].is_object() &&
+                       node["pattern"].contains("String") &&
+                       node["pattern"]["String"].as_string() == "\xE2\x96\x81") {
+                is_spm_bpe_ = true;
+                fast_pretok_ = FastPreTok::GEMMA4;
+            }
+        };
+        if (dj.is_object()) {
+            if (dj["type"].as_string() == "Sequence" && dj.contains("decoders")) {
+                for (const auto& sub : dj["decoders"].as_array()) check_dec_node(sub);
+            } else {
+                check_dec_node(dj);
             }
         }
     }
@@ -3053,7 +3090,8 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
 
 static size_t valid_utf8_seq_len(const unsigned char* p, size_t avail);
 
-void Tokenizer::bpe_encode_spm_piece_into(std::string_view raw_piece, std::vector<int>& out, BpeScratch& scratch) const {
+void Tokenizer::bpe_encode_spm_piece_into(std::string_view raw_piece, std::vector<int>& out, BpeScratch& scratch,
+                                          bool prepend_space) const {
     if (raw_piece.empty()) return;
 
     // Exact Gemma 4 newline run rule (matches llama-vocab.cpp): whole-piece lookup before BPE
@@ -3071,7 +3109,14 @@ void Tokenizer::bpe_encode_spm_piece_into(std::string_view raw_piece, std::vecto
 
     // Escape ASCII space -> U+2581 (▁ = 0xE2 0x96 0x81)
     std::string esc;
-    esc.reserve(raw_piece.size() + raw_piece.size() / 4u + 8u);
+    esc.reserve(raw_piece.size() + raw_piece.size() / 4u + 12u);
+    if (prepend_space && !raw_piece.empty() && raw_piece[0] != ' ' && raw_piece[0] != '\n' &&
+        !(raw_piece.size() >= 3 &&
+          static_cast<unsigned char>(raw_piece[0]) == 0xE2u &&
+          static_cast<unsigned char>(raw_piece[1]) == 0x96u &&
+          static_cast<unsigned char>(raw_piece[2]) == 0x81u)) {
+        esc.append("\xE2\x96\x81", 3);
+    }
     for (char c : raw_piece) {
         if (c == ' ') esc.append("\xE2\x96\x81", 3);
         else esc.push_back(c);
@@ -3309,7 +3354,8 @@ void Tokenizer::encode_ordinary_with_scratch(
             const size_t p_end = i;
             while (mi < n_marks && mb_ptr[mi] <= p_start) mt_ptr[mi++] = out.size();
             const size_t tok_before = out.size();
-            bpe_encode_spm_piece_into(std::string_view(text.data() + p_start, p_end - p_start), out, scratch);
+            bpe_encode_spm_piece_into(std::string_view(text.data() + p_start, p_end - p_start), out, scratch,
+                                      spm_prepend_space_ && (p_start == 0));
             while (mi < n_marks && mb_ptr[mi] < p_end) mt_ptr[mi++] = tok_before;
             while (mi < n_marks && mb_ptr[mi] == p_end) mt_ptr[mi++] = out.size();
         }

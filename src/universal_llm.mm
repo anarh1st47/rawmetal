@@ -259,10 +259,10 @@ void UniversalLLM::load_safetensors(const std::string& dir,
     n_layers_   = static_cast<int>(tc["num_hidden_layers"].as_int(0));
     n_embd_     = static_cast<int>(tc["hidden_size"].as_int(0));
     n_ff_       = static_cast<int>(tc["intermediate_size"].as_int(0));
-    vocab_size_ = static_cast<int>(tc["vocab_size"].as_int(0));
-    n_head_     = static_cast<int>(tc["num_attention_heads"].as_int(0));
-    n_head_kv_  = static_cast<int>(tc["num_key_value_heads"].as_int(n_head_));
-    head_dim_   = static_cast<int>(tc["head_dim"].as_int(n_head_ > 0 ? (n_embd_ / n_head_) : 128));
+    vocab_size_ = static_cast<int>(tc["vocab_size"].as_int(is_gemma3 ? 262208 : 0));
+    n_head_     = static_cast<int>(tc["num_attention_heads"].as_int(is_gemma3 ? 8 : 0));
+    n_head_kv_  = static_cast<int>(tc["num_key_value_heads"].as_int(is_gemma3 ? 4 : n_head_));
+    head_dim_   = static_cast<int>(tc["head_dim"].as_int(is_gemma3 ? 256 : (n_head_ > 0 ? (n_embd_ / n_head_) : 128)));
     v_head_dim_ = head_dim_;
     rms_eps_    = static_cast<float>(tc["rms_norm_eps"].as_double(is_gemma23 ? 1e-6 : 1e-5));
     swa_win_    = tc.contains("sliding_window") && tc["sliding_window"].is_number()
@@ -618,6 +618,24 @@ void UniversalLLM::load_safetensors(const std::string& dir,
             defer_norm(lw.q_norm, lp + "self_attn.q_norm.weight", false, is_gemma23);
             defer_norm(lw.k_norm, lp + "self_attn.k_norm.weight", false, is_gemma23);
             if (lw.q_norm.valid() && lw.k_norm.valid()) has_qk_norm_ = true;
+            if (l == 0) {
+                // Infer omitted Gemma 3 / HF config dims directly from layer 0 weight shapes!
+                if (!tc.contains("head_dim") && lw.q_norm.count > 0u) {
+                    head_dim_ = v_head_dim_ = static_cast<int>(lw.q_norm.count);
+                    const double pr = tc["partial_rotary_factor"].as_double(1.0);
+                    rot_dim_ = std::max(2, (static_cast<int>(std::round(static_cast<double>(head_dim_) * pr)) / 2) * 2);
+                }
+                if (!tc.contains("num_attention_heads") && lw.q_proj.rows > 0u && head_dim_ > 0) {
+                    n_head_ = static_cast<int>(lw.q_proj.rows) / head_dim_;
+                }
+                if (!tc.contains("num_key_value_heads") && lw.k_proj.rows > 0u && head_dim_ > 0) {
+                    n_head_kv_ = static_cast<int>(lw.k_proj.rows) / head_dim_;
+                }
+                if (is_gemma3 && !tc.contains("query_pre_attn_scalar")) {
+                    const float qpas = (n_embd_ == 5376 && n_head_ == 32) ? 168.0f : static_cast<float>(head_dim_);
+                    attn_scale_ = 1.0f / std::sqrt(qpas);
+                }
+            }
         }
 
         // MoE vs Dense MLP

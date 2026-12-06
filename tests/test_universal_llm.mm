@@ -1737,6 +1737,130 @@ static void test_suite_h_chat_templates(const std::string& tmp) {
     std::fprintf(stderr, "  [PASS] Chat templates + <tool_call>/<tool_response> verified across gemma3/llama/mistral/deepseek_v3/glm4/qwen2!\n");
 }
 
+// =================================================================================================
+// Suite I: Real-World Safetensors + Tokenizer + Gemma3 Robustness Regressions
+//   1) Stale model.safetensors.index.json fallback + Gemma 3 omitted text_config dims
+//   2) Misaligned data_base % 4 == 2 (U32 + BF16) drops unused mmap (no ~2x RAM duplication)
+//   3) SentencePiece Metaspace auto-detection on Mistral tokenizer (no raw U+2581)
+// =================================================================================================
+static void test_suite_i_realworld_regressions(MetalContext& ctx, const std::string& tmp) {
+    std::fprintf(stderr, "[test_universal_llm] === Suite I: Safetensors Alignment/Stale-Index + Metaspace + Gemma3 Defaults ===\n");
+
+    // 1) Stale index.json fallback + omitted Gemma 3 text_config dims
+    {
+        const std::string g3_src = tmp + "/gemma3_mlx4";
+        const std::string g3_dst = tmp + "/gemma3_stale_idx";
+        std::filesystem::create_directories(g3_dst);
+        std::filesystem::copy_file(g3_src + "/model.safetensors", g3_dst + "/model.safetensors",
+                                   std::filesystem::copy_options::overwrite_existing);
+        // Write stale index pointing at non-existent shards (real mlx-community/gemma-3-4b-it-4bit quirk)
+        {
+            std::ofstream idxf(g3_dst + "/model.safetensors.index.json");
+            idxf << R"({"metadata":{},"weight_map":{"language_model.model.embed_tokens.weight":"model-00001-of-00002.safetensors"}})" << "\n";
+        }
+        // Omit vocab_size, num_attention_heads, num_key_value_heads, head_dim from text_config
+        {
+            std::ofstream cf(g3_dst + "/config.json");
+            cf << "{\n"
+               << "  \"model_type\": \"gemma3\",\n"
+               << "  \"quantization\": {\"group_size\": 64, \"bits\": 4},\n"
+               << "  \"text_config\": {\n"
+               << "    \"model_type\": \"gemma3_text\",\n"
+               << "    \"hidden_size\": 128, \"intermediate_size\": 128,\n"
+               << "    \"num_hidden_layers\": 2,\n"
+               << "    \"query_pre_attn_scalar\": 64, \"sliding_window\": 4, \"sliding_window_pattern\": 2,\n"
+               << "    \"rope_local_base_freq\": 10000.0, \"rope_theta\": 1000000.0,\n"
+               << "    \"rms_norm_eps\": 1e-6, \"final_logit_softcapping\": 30.0\n"
+               << "  }\n"
+               << "}\n";
+        }
+        auto locs = inspect_safetensors_dir(g3_dst);
+        require(!locs.empty(), "inspect_safetensors_dir failed to fall back from stale index.json");
+        UniversalLLM m(ctx, g3_dst, 128, true, 16);
+        int am = -1;
+        const int tok = 3;
+        const float* lg = m.forward(&tok, 1, &am);
+        require(lg != nullptr && am >= 0 && am < 128, "Gemma3 stale-index/inferred-dims forward failed");
+    }
+
+    // 2) Misaligned data_base % 4 == 2 (large U32 + tiny BF16) must drop unused mmap instead of ~2x RAM
+    {
+        const std::string adir = tmp + "/misaligned_st";
+        std::filesystem::create_directories(adir);
+        const std::string spath = adir + "/model.safetensors";
+        const size_t u32_bytes = 256u * 1024u; // 256 KiB U32 weight
+        const size_t bf16_bytes = 4u * 1024u;  // 4 KiB BF16 scales
+        const size_t skip_bytes = 64u * 1024u; // 64 KiB skipped vision tensor
+        // Craft header so (8 + hdr.size()) % 4 == 2!
+        auto make_hdr = [&](const std::string& pad) {
+            return std::string("{\"__metadata__\":{\"p\":\"") + pad + "\"},"
+                   "\"model.w.weight\":{\"dtype\":\"U32\",\"shape\":[65536],\"data_offsets\":[0," + std::to_string(u32_bytes) + "]},"
+                   "\"model.w.scales\":{\"dtype\":\"BF16\",\"shape\":[2048],\"data_offsets\":[" + std::to_string(u32_bytes) + "," + std::to_string(u32_bytes + bf16_bytes) + "]},"
+                   "\"vision_tower.x\":{\"dtype\":\"BF16\",\"shape\":[32768],\"data_offsets\":[" + std::to_string(u32_bytes + bf16_bytes) + "," + std::to_string(u32_bytes + bf16_bytes + skip_bytes) + "]}}";
+        };
+        std::string hdr = make_hdr("");
+        for (size_t pad = 1; ((8u + hdr.size()) % 4u) != 2u && pad <= 4; ++pad) {
+            hdr = make_hdr(std::string(pad, 'x'));
+        }
+        require(((8u + hdr.size()) % 4u) == 2u, "Failed to construct mod4==2 safetensors header");
+
+        std::ofstream f(spath, std::ios::binary);
+        uint64_t hlen = hdr.size();
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), hdr.size());
+        std::vector<uint8_t> payload(u32_bytes + bf16_bytes + skip_bytes, 0x5Au);
+        f.write(reinterpret_cast<const char*>(payload.data()), payload.size());
+        f.close();
+        const size_t fsz = std::filesystem::file_size(spath);
+
+        // Whole-shard load (no skip_prefixes)
+        {
+            SafetensorsStore st;
+            st.load_dir(ctx.device(), adir, {}, true, /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
+            const auto& tv = st.get("model.w.weight");
+            require((tv.offset % 4u) == 0u, "Misaligned U32 weight not 4-byte aligned after packed copy");
+            require(st.total_mapped_bytes() < fsz + 65536u,
+                    "Whole-shard misaligned load retained ~2x RAM: mapped=" + std::to_string(st.total_mapped_bytes()) + " fsz=" + std::to_string(fsz));
+        }
+        // Sub-range load (with skip_prefixes)
+        {
+            SafetensorsStore st;
+            st.load_dir(ctx.device(), adir, {"vision_tower."}, true, /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
+            const auto& tv = st.get("model.w.weight");
+            require((tv.offset % 4u) == 0u, "Subrange misaligned U32 weight not 4-byte aligned");
+            require(!st.has("vision_tower.x"), "Skipped vision tensor should not be loaded");
+            require(st.total_mapped_bytes() < (u32_bytes + bf16_bytes) + 65536u,
+                    "Subrange misaligned load retained ~2x RAM: mapped=" + std::to_string(st.total_mapped_bytes()));
+        }
+    }
+
+    // 3) Metaspace SPM BPE auto-detection (Mistral v0.3 style)
+    {
+        const std::string mdir = tmp + "/tok_mistral_spm";
+        std::filesystem::create_directories(mdir);
+        {
+            std::ofstream tf(mdir + "/tokenizer.json");
+            tf << "{\n"
+               << "  \"pre_tokenizer\": {\"type\": \"Metaspace\", \"replacement\": \"\xE2\x96\x81\", \"prepend_scheme\": \"first\", \"split\": false},\n"
+               << "  \"decoder\": {\"type\": \"Sequence\", \"decoders\": [{\"type\": \"Replace\", \"pattern\": {\"String\": \"\xE2\x96\x81\"}, \"content\": \" \"}]},\n"
+               << "  \"model\": {\"type\": \"BPE\", \"vocab\": {\"<s>\": 1, \"\xE2\x96\x81\": 2, \"\xE2\x96\x81hi\": 3, \"\xE2\x96\x81world\": 4, \"h\": 5, \"i\": 6, \"w\": 7, \"o\": 8, \"r\": 9, \"l\": 10, \"d\": 11, \"\xE2\x96\x81h\": 12, \"\xE2\x96\x81w\": 13, \"\xE2\x96\x81wo\": 14, \"\xE2\x96\x81wor\": 15, \"\xE2\x96\x81worl\": 16},\n"
+               << "             \"merges\": [\"\xE2\x96\x81 h\", \"\xE2\x96\x81h i\", \"\xE2\x96\x81 w\", \"\xE2\x96\x81w o\", \"\xE2\x96\x81wo r\", \"\xE2\x96\x81wor l\", \"\xE2\x96\x81worl d\"]},\n"
+               << "  \"added_tokens\": [{\"id\": 1, \"content\": \"<s>\", \"special\": true}]\n"
+               << "}\n";
+        }
+        Tokenizer tok;
+        tok.load(mdir, "mistral");
+        auto ids = tok.encode("hi world");
+        require(ids.size() == 2 && ids[0] == 3 && ids[1] == 4,
+                "Mistral Metaspace encode mismatch (got " + std::to_string(ids.size()) + " tokens)");
+        std::string dec = tok.decode(ids);
+        require(dec.find("\xE2\x96\x81") == std::string::npos && dec.find("hi world") != std::string::npos,
+                "Mistral Metaspace decode mismatch: '" + dec + "'");
+    }
+
+    std::fprintf(stderr, "  [PASS] Stale-index fallback, Gemma3 inferred dims, mod4==2 RAM-dedup, and Mistral Metaspace verified!\n");
+}
+
 } // namespace
 
 int main() {
@@ -1757,8 +1881,9 @@ int main() {
             test_suite_f_blocks_fa_splitk_and_q4k(ctx);
             test_suite_g_gemma3(ctx, tmp);
             test_suite_h_chat_templates(tmp);
+            test_suite_i_realworld_regressions(ctx, tmp);
         }
-        std::fprintf(stderr, "[test_universal_llm] ALL 8 SUITES PASSED!\n");
+        std::fprintf(stderr, "[test_universal_llm] ALL 9 SUITES PASSED!\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "[test_universal_llm] FAILED: %s\n", ex.what());

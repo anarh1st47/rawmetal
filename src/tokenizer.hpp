@@ -147,6 +147,7 @@ private:
     bool use_nfc_ = false;
     bool ignore_merges_ = false;
     bool is_spm_bpe_ = false;
+    bool spm_prepend_space_ = false;
     bool qwen_has_reasoning_effort_ = true;
     bool qwen_preserve_thinking_ = true;
     bool qwen4_tool_role_ = false;
@@ -185,7 +186,8 @@ private:
     struct BpeScratch;
     BpeScratch& acquire_tls_scratch() const;
     void bpe_encode_piece_into(std::string_view raw_bytes, std::vector<int>& out, BpeScratch& scratch) const;
-    void bpe_encode_spm_piece_into(std::string_view raw_piece, std::vector<int>& out, BpeScratch& scratch) const;
+    void bpe_encode_spm_piece_into(std::string_view raw_piece, std::vector<int>& out, BpeScratch& scratch,
+                                   bool prepend_space = false) const;
     std::vector<int> bpe_encode_piece(const std::string& raw_bytes) const;
     void encode_ordinary(const std::string& text, std::vector<int>& out) const;
     void encode_ordinary_with_scratch(
