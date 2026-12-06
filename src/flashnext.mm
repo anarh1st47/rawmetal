@@ -830,6 +830,17 @@ FlashNextModel::~FlashNextModel() {
                      100.0 * static_cast<double>(stream_hits_) / static_cast<double>(tot));
     }
     stop_io_pool();
+    for (auto& pm : ple_mmaps_) {
+        if (pm.first && pm.first != MAP_FAILED && pm.second > 0) {
+            ::munmap(pm.first, pm.second);
+        }
+    }
+    ple_mmaps_.clear();
+    if (ple_mmap_base_ && ple_mmap_base_ != MAP_FAILED && ple_mmap_size_ > 0) {
+        ::munmap(const_cast<uint8_t*>(ple_mmap_base_), ple_mmap_size_);
+        ple_mmap_base_ = nullptr;
+        ple_mmap_size_ = 0;
+    }
     for (int fd : ple_shard_fds_) {
         if (fd >= 0) ::close(fd);
     }
@@ -2123,9 +2134,12 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         // Keep F_NOCACHE=1 when model+PLE exceeds working set (zero weight eviction on 125B / <=32GB Macs),
         // while allowing clean OS page caching on >=48GB Macs where 35B+PLE fits cleanly with 0 process RSS!
         const char* nc_env = std::getenv("RAWMETAL_FNX_PLE_NOCACHE");
+        const char* nm_env = std::getenv("RAWMETAL_FNX_PLE_NO_MMAP");
         const bool ple_fits_ws = !mlx_ssd_moe_ && !streaming_ &&
                                  (total_weight_bytes + total_ple_tensor_bytes <= ctx_.recommended_max_working_set_size());
         const bool use_ple_nocache = (nc_env && *nc_env) ? (std::atoi(nc_env) != 0) : !ple_fits_ws;
+        const bool use_ple_mmap = !use_ple_nocache && !(nm_env && std::atoi(nm_env) != 0);
+        std::unordered_map<int, const uint8_t*> ple_fd_to_mmap;
         for (const auto& fp : used_ple_fds) {
             const int fd = fp.first;
             if (use_ple_nocache) fcntl(fd, F_NOCACHE, 1);
@@ -2138,6 +2152,16 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                     fcntl(sb, F_RDAHEAD, 0);
                     ple_shard_fds_.push_back(sb);
                     fd_sb = sb;
+                }
+            } else if (use_ple_mmap) {
+                struct stat st{};
+                if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+                    void* mp = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+                    if (mp != MAP_FAILED) {
+                        ::madvise(mp, static_cast<size_t>(st.st_size), MADV_RANDOM);
+                        ple_mmaps_.emplace_back(mp, static_cast<size_t>(st.st_size));
+                        ple_fd_to_mmap[fd] = static_cast<const uint8_t*>(mp);
+                    }
                 }
             }
             ple_fd_to_sb[fd] = fd_sb;
@@ -2184,6 +2208,9 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 hf.fd_w = mw.fd; hf.off_w = mw.off;
                 hf.fd_s = ple_fd_to_sb.count(ms.fd) ? ple_fd_to_sb[ms.fd] : ms.fd; hf.off_s = ms.off;
                 hf.fd_b = ple_fd_to_sb.count(mb.fd) ? ple_fd_to_sb[mb.fd] : mb.fd; hf.off_b = mb.off;
+                if (auto itm = ple_fd_to_mmap.find(mw.fd); itm != ple_fd_to_mmap.end()) hf.ptr_w = itm->second;
+                if (auto itm = ple_fd_to_mmap.find(ms.fd); itm != ple_fd_to_mmap.end()) hf.ptr_s = itm->second;
+                if (auto itm = ple_fd_to_mmap.find(mb.fd); itm != ple_fd_to_mmap.end()) hf.ptr_b = itm->second;
                 hf.w_row_bytes  = static_cast<uint32_t>(mw.shape[1]) * 4u;
                 hf.sb_row_bytes = static_cast<uint32_t>(ms.shape[1]) * 2u;
                 hf.sb_is_f16    = (ms.dtype == "F16") ? 1u : 0u;
@@ -2193,6 +2220,7 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             } else {
                 hf.is_mlx = false;
                 hf.fd_w = mw.fd; hf.off_w = mw.off;
+                if (auto itm = ple_fd_to_mmap.find(mw.fd); itm != ple_fd_to_mmap.end()) hf.ptr_w = itm->second;
                 if (mw.dtype == "BF16") {
                     hf.ggml_type = static_cast<uint32_t>(GgmlType::BF16);
                     hf.w_row_bytes = static_cast<uint32_t>(mw.shape[1]) * 2u;
@@ -2511,9 +2539,22 @@ void FlashNextModel::init_ple_reader(const GgufModelMeta& meta) {
     const bool ple_fits_ws = !streaming_ &&
                              (model_non_ple_bytes + te.nbytes <= ctx_.recommended_max_working_set_size());
     const char* nc_env = std::getenv("RAWMETAL_FNX_PLE_NOCACHE");
+    const char* nm_env = std::getenv("RAWMETAL_FNX_PLE_NO_MMAP");
     const bool use_ple_nocache = (nc_env && *nc_env) ? (std::atoi(nc_env) != 0) : !ple_fits_ws;
+    const bool use_ple_mmap = !use_ple_nocache && !(nm_env && std::atoi(nm_env) != 0);
     if (use_ple_nocache) fcntl(ple_fd_, F_NOCACHE, 1);
     fcntl(ple_fd_, F_RDAHEAD, 0);
+    if (use_ple_mmap) {
+        struct stat st{};
+        if (::fstat(ple_fd_, &st) == 0 && st.st_size > 0) {
+            void* mp = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, ple_fd_, 0);
+            if (mp != MAP_FAILED) {
+                ::madvise(mp, static_cast<size_t>(st.st_size), MADV_RANDOM);
+                ple_mmap_base_ = static_cast<const uint8_t*>(mp);
+                ple_mmap_size_ = static_cast<size_t>(st.st_size);
+            }
+        }
+    }
 
     ple_data_off_  = te.file_offset;
     ple_type_      = te.ggml_type;
@@ -2687,12 +2728,20 @@ void FlashNextModel::gather_ple_rows_with_prev(const int* tokens, int ntok, cons
                     const MlxPleHeadFile& hf = it->hf;
                     const uint64_t lrow = static_cast<uint64_t>(u.row) - it->row_start;
                     if (hf.is_mlx) {
-                        const bool ok1 = pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes);
-                        const bool ok2 = pread_all(hf.fd_s, dst0 + hf.w_row_bytes, hf.sb_row_bytes, hf.off_s + lrow * hf.sb_row_bytes);
-                        const bool ok3 = pread_all(hf.fd_b, dst0 + hf.w_row_bytes + hf.sb_row_bytes, hf.sb_row_bytes, hf.off_b + lrow * hf.sb_row_bytes);
-                        if (!ok1 || !ok2 || !ok3) std::memset(dst0, 0, ple_row_bytes_);
+                        if (hf.ptr_w && hf.ptr_s && hf.ptr_b) {
+                            std::memcpy(dst0, hf.ptr_w + hf.off_w + lrow * hf.w_row_bytes, hf.w_row_bytes);
+                            std::memcpy(dst0 + hf.w_row_bytes, hf.ptr_s + hf.off_s + lrow * hf.sb_row_bytes, hf.sb_row_bytes);
+                            std::memcpy(dst0 + hf.w_row_bytes + hf.sb_row_bytes, hf.ptr_b + hf.off_b + lrow * hf.sb_row_bytes, hf.sb_row_bytes);
+                        } else {
+                            const bool ok1 = pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes);
+                            const bool ok2 = pread_all(hf.fd_s, dst0 + hf.w_row_bytes, hf.sb_row_bytes, hf.off_s + lrow * hf.sb_row_bytes);
+                            const bool ok3 = pread_all(hf.fd_b, dst0 + hf.w_row_bytes + hf.sb_row_bytes, hf.sb_row_bytes, hf.off_b + lrow * hf.sb_row_bytes);
+                            if (!ok1 || !ok2 || !ok3) std::memset(dst0, 0, ple_row_bytes_);
+                        }
                     } else {
-                        if (!pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes)) {
+                        if (hf.ptr_w) {
+                            std::memcpy(dst0, hf.ptr_w + hf.off_w + lrow * hf.w_row_bytes, hf.w_row_bytes);
+                        } else if (!pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes)) {
                             std::memset(dst0, 0, ple_row_bytes_);
                         }
                     }
@@ -2708,18 +2757,28 @@ void FlashNextModel::gather_ple_rows_with_prev(const int* tokens, int ntok, cons
                 const MlxPleHeadFile& hf = ple_mlx_heads_[head];
                 const uint64_t lrow = static_cast<uint64_t>(u.row) - ple_offset_[head];
                 if (hf.is_mlx) {
-                    const bool ok1 = pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes);
-                    const bool ok2 = pread_all(hf.fd_s, dst0 + hf.w_row_bytes, hf.sb_row_bytes, hf.off_s + lrow * hf.sb_row_bytes);
-                    const bool ok3 = pread_all(hf.fd_b, dst0 + hf.w_row_bytes + hf.sb_row_bytes, hf.sb_row_bytes, hf.off_b + lrow * hf.sb_row_bytes);
-                    if (!ok1 || !ok2 || !ok3) std::memset(dst0, 0, ple_row_bytes_);
+                    if (hf.ptr_w && hf.ptr_s && hf.ptr_b) {
+                        std::memcpy(dst0, hf.ptr_w + hf.off_w + lrow * hf.w_row_bytes, hf.w_row_bytes);
+                        std::memcpy(dst0 + hf.w_row_bytes, hf.ptr_s + hf.off_s + lrow * hf.sb_row_bytes, hf.sb_row_bytes);
+                        std::memcpy(dst0 + hf.w_row_bytes + hf.sb_row_bytes, hf.ptr_b + hf.off_b + lrow * hf.sb_row_bytes, hf.sb_row_bytes);
+                    } else {
+                        const bool ok1 = pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes);
+                        const bool ok2 = pread_all(hf.fd_s, dst0 + hf.w_row_bytes, hf.sb_row_bytes, hf.off_s + lrow * hf.sb_row_bytes);
+                        const bool ok3 = pread_all(hf.fd_b, dst0 + hf.w_row_bytes + hf.sb_row_bytes, hf.sb_row_bytes, hf.off_b + lrow * hf.sb_row_bytes);
+                        if (!ok1 || !ok2 || !ok3) std::memset(dst0, 0, ple_row_bytes_);
+                    }
                 } else {
-                    if (!pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes)) {
+                    if (hf.ptr_w) {
+                        std::memcpy(dst0, hf.ptr_w + hf.off_w + lrow * hf.w_row_bytes, hf.w_row_bytes);
+                    } else if (!pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes)) {
                         std::memset(dst0, 0, ple_row_bytes_);
                     }
                 }
             } else {
                 const uint64_t off = ple_data_off_ + static_cast<uint64_t>(u.row) * static_cast<uint64_t>(ple_row_bytes_);
-                if (!pread_all(ple_fd_, dst0, ple_row_bytes_, off)) {
+                if (ple_mmap_base_) {
+                    std::memcpy(dst0, ple_mmap_base_ + off, ple_row_bytes_);
+                } else if (!pread_all(ple_fd_, dst0, ple_row_bytes_, off)) {
                     std::memset(dst0, 0, ple_row_bytes_);
                 }
             }
@@ -7710,6 +7769,23 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                     [enc setBytes:&qa length:sizeof(qa) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_),
                                                           static_cast<NSUInteger>((ntok + 15) / 16), 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (m4_loaded_ && !kDisableQsaM4 && ntok >= 16 && (pos_ + ntok) > 2051 &&
+                           n_head_kv_ == 2 && head_dim_ == 256 && (n_head_ / 2) <= 16) {
+                    // Single-pass Metal 4 MPP/NAX Sparse Top-2051 QSA prefill (HPG=8..12 heads/TG)!
+                    id<MTLComputePipelineState> p_qsp = ctx_.pipeline("fnx_m4", "fnx_qsa_sparse_pf_m4");
+                    [enc setComputePipelineState:p_qsp];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.qcur          offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi]   offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi]   offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi]  offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi]  offset:0 atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_ids       offset:0 atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.qfull         offset:0 atIndex:6];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y         offset:0 atIndex:7];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_kv_),
+                                                          static_cast<NSUInteger>(ntok), 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                 id<MTLComputePipelineState> p_at = ctx_.pipeline("flashnext", (n_head_ == 16) ? "fnx_qsa_attn_h16" : "fnx_qsa_attn");

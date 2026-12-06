@@ -402,6 +402,9 @@ private:
     // PLE state (shard 2 or direct-disk MLX ngram safetensors shards)
     struct MlxPleHeadFile {
         int fd_w = -1, fd_s = -1, fd_b = -1;
+        const uint8_t* ptr_w = nullptr;
+        const uint8_t* ptr_s = nullptr;
+        const uint8_t* ptr_b = nullptr;
         uint64_t off_w = 0, off_s = 0, off_b = 0;
         uint32_t w_row_bytes = 0, sb_row_bytes = 0;
         uint32_t bits = 0, group_size = 64, sb_is_f16 = 0;
@@ -422,11 +425,14 @@ private:
     bool ple_is_mlx_ = false;
     bool ple_is_mlx_sharded_ = false;
     std::vector<int> ple_shard_fds_;
+    std::vector<std::pair<void*, size_t>> ple_mmaps_;
     MlxPleHeadFile ple_mlx_heads_[16];
     std::vector<MlxPleShard> ple_mlx_shards_;
     float ple_weight_scale_ = 1.0f;
     bool ple_on_ = false;
     int ple_fd_ = -1;
+    const uint8_t* ple_mmap_base_ = nullptr;
+    size_t ple_mmap_size_ = 0;
     uint64_t ple_data_off_ = 0;
     uint32_t ple_type_ = 0;
     int ple_head_dim_ = 160;
