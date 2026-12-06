@@ -100,6 +100,9 @@ struct FlashNextModel::MtpState {
 
     LayerWeights layer; // single QSA + MoE + mHC block (resident zero-copy mmap)
     TensorRef eh_proj;
+    bool split_fc = false;
+    TensorRef fc_embedding;
+    TensorRef fc_hidden;
     TensorRef enorm;
     TensorRef hnorm;
     TensorRef hc_head_norm;
@@ -1715,7 +1718,8 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
     uint64_t st_exp_bytes = 0, st_res_bytes = 0, ssd_budget = 0;
     bool has_bundled_mtp = false;
     for (const auto& kv : st_locs) {
-        if (kv.first == "mtp.fc.weight" || kv.first == "mtp.eh_proj.weight") has_bundled_mtp = true;
+        if (kv.first == "mtp.fc.weight" || kv.first == "mtp.eh_proj.weight" ||
+            kv.first == "mtp.fc_embedding.weight") has_bundled_mtp = true;
         if (kv.first.rfind("mtp.", 0) != 0 &&
             kv.first.find(".layers.") != std::string::npos &&
             kv.first.find(".switch_mlp.") != std::string::npos) {
@@ -1760,11 +1764,13 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         TensorView tv;
         uint64_t f32_off;
         bool neg_exp;
+        bool is_rms;
     };
     std::vector<PendingF32> pending_f32;
     uint64_t f32_total_bytes = 0;
 
-    auto defer_f32 = [&](TensorRef& dst, const std::string& name, bool required, bool neg_exp = false) {
+    auto defer_f32 = [&](TensorRef& dst, const std::string& name, bool required,
+                         bool neg_exp = false, bool is_rms = false) {
         TensorView tv = st_store_.get_optional(name);
         if (!tv.valid()) {
             if (required) throw std::runtime_error("FlashNext MLX: missing required tensor '" + name + "'");
@@ -1777,7 +1783,7 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         dst.row_bytes = static_cast<uint32_t>(n * 4ull);
         dst.bytes     = n * 4ull;
         dst.offset    = f32_total_bytes;
-        pending_f32.push_back({&dst, tv, f32_total_bytes, neg_exp});
+        pending_f32.push_back({&dst, tv, f32_total_bytes, neg_exp, is_rms});
         f32_total_bytes = align_up(f32_total_bytes + n * 4ull, 64ull);
     };
 
@@ -1820,13 +1826,24 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         return s;
     };
 
+    auto bind_hc_down_inject = [&](const std::string& hc_pfx, TensorRef& down, TensorRef& inj) {
+        if (st_store_.has(hc_pfx + "block_inject_weight.weight")) {
+            down = bind_linear(hc_pfx + "input_mix_weight_down", true);
+            inj  = bind_linear(hc_pfx + "block_inject_weight", true);
+        } else {
+            TensorRef full = bind_linear(hc_pfx + "input_mix_weight_down", true);
+            down = slice_rows(full, 0u, static_cast<uint32_t>(hc_lr_));
+            inj  = slice_rows(full, static_cast<uint32_t>(hc_lr_), static_cast<uint32_t>(hc_));
+        }
+    };
+
     // Global weights
     tok_embd_ = bind_linear(pfx + "embed_tokens", true);
     if (tok_embd_.rows > 0u) vocab_size_ = static_cast<int>(tok_embd_.rows);
     lm_head_ = bind_linear(head_base, false);
     if (lm_head_.buf == nil) lm_head_ = tok_embd_;
 
-    defer_f32(out_hc_norm_, pfx + "hyper_connection_mixer.hc_norm.weight", true);
+    defer_f32(out_hc_norm_, pfx + "hyper_connection_mixer.hc_norm.weight", true, false, /*is_rms=*/true);
     out_hc_down_ = bind_linear(pfx + "hyper_connection_mixer.input_mix_weight_down", true);
     out_hc_up_   = bind_linear(pfx + "hyper_connection_mixer.input_mix_weight_up", true);
     if (out_hc_norm_.rows > 0u && n_embd_ > 0) hc_ = static_cast<int>(out_hc_norm_.rows) / n_embd_;
@@ -1902,10 +1919,8 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         lw.sub_idx = is_qsa ? qsa_idx++ : gdn_idx++;
 
         // Attention mHC
-        defer_f32(lw.hc_attn_norm, lp + "attn_hyper_connection.hc_norm.weight", true);
-        TensorRef attn_down_full = bind_linear(lp + "attn_hyper_connection.input_mix_weight_down", true);
-        lw.hc_attn_down   = slice_rows(attn_down_full, 0u, static_cast<uint32_t>(hc_lr_));
-        lw.hc_attn_inject = slice_rows(attn_down_full, static_cast<uint32_t>(hc_lr_), static_cast<uint32_t>(hc_));
+        defer_f32(lw.hc_attn_norm, lp + "attn_hyper_connection.hc_norm.weight", true, false, /*is_rms=*/true);
+        bind_hc_down_inject(lp + "attn_hyper_connection.", lw.hc_attn_down, lw.hc_attn_inject);
         lw.hc_attn_up     = bind_linear(lp + "attn_hyper_connection.input_mix_weight_up", true);
 
         if (!is_qsa) {
@@ -1917,7 +1932,8 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             defer_f32(lw.ssm_conv1d,  lp + "linear_attn.conv1d.weight", true);
             defer_f32(lw.ssm_dt_bias, lp + "linear_attn.dt_bias",       true);
             defer_f32(lw.ssm_a,       lp + "linear_attn.A_log",         true, /*neg_exp=*/true);
-            defer_f32(lw.ssm_norm,    lp + "linear_attn.norm.weight",   true);
+            // Qwen4ExpRMSNormGated is ALWAYS ones-centered (never add +1!)
+            defer_f32(lw.ssm_norm,    lp + "linear_attn.norm.weight",   true, false, /*is_rms=*/false);
         } else {
             lw.attn_q      = bind_linear(lp + "self_attn.q_proj", true);
             lw.attn_k      = bind_linear(lp + "self_attn.k_proj", true);
@@ -1931,17 +1947,15 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 lw.idx_q_proj = bind_linear(lp + "self_attn.indexer.q_proj", true);
                 lw.idx_k_proj = bind_linear(lp + "self_attn.indexer.k_proj", true);
             }
-            defer_f32(lw.attn_q_norm, lp + "self_attn.q_norm.weight", true);
-            defer_f32(lw.attn_k_norm, lp + "self_attn.k_norm.weight", true);
-            defer_f32(lw.idx_q_norm,  lp + "self_attn.indexer.q_layernorm.weight", true);
-            defer_f32(lw.idx_k_norm,  lp + "self_attn.indexer.k_layernorm.weight", true);
+            defer_f32(lw.attn_q_norm, lp + "self_attn.q_norm.weight", true, false, /*is_rms=*/true);
+            defer_f32(lw.attn_k_norm, lp + "self_attn.k_norm.weight", true, false, /*is_rms=*/true);
+            defer_f32(lw.idx_q_norm,  lp + "self_attn.indexer.q_layernorm.weight", true, false, /*is_rms=*/true);
+            defer_f32(lw.idx_k_norm,  lp + "self_attn.indexer.k_layernorm.weight", true, false, /*is_rms=*/true);
         }
 
         // FFN mHC
-        defer_f32(lw.hc_ffn_norm, lp + "mlp_hyper_connection.hc_norm.weight", true);
-        TensorRef ffn_down_full = bind_linear(lp + "mlp_hyper_connection.input_mix_weight_down", true);
-        lw.hc_ffn_down   = slice_rows(ffn_down_full, 0u, static_cast<uint32_t>(hc_lr_));
-        lw.hc_ffn_inject = slice_rows(ffn_down_full, static_cast<uint32_t>(hc_lr_), static_cast<uint32_t>(hc_));
+        defer_f32(lw.hc_ffn_norm, lp + "mlp_hyper_connection.hc_norm.weight", true, false, /*is_rms=*/true);
+        bind_hc_down_inject(lp + "mlp_hyper_connection.", lw.hc_ffn_down, lw.hc_ffn_inject);
         lw.hc_ffn_up     = bind_linear(lp + "mlp_hyper_connection.input_mix_weight_up", true);
 
         // MoE router + shared expert + 3D switch_mlp experts (zero-copy mmap!)
@@ -1991,16 +2005,19 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
     n_gdn_ = gdn_idx;
     n_qsa_ = qsa_idx;
 
-    // Optional PLE block at layer 1 (projections in GPU VRAM, 16 ngram tables read directly via F_NOCACHE pread!)
+    // Optional PLE block at layer 1 (projections in GPU VRAM, ngram tables read directly via F_NOCACHE pread!)
     ple_on_ = false;
     ple_is_mlx_ = false;
+    ple_is_mlx_sharded_ = false;
+    ple_mlx_shards_.clear();
+    ple_weight_scale_ = 1.0f;
     const std::string ple_pfx = pfx + "layers.1.ple.";
     if (n_layers_ > 1 && st_store_.has(ple_pfx + "key_proj.weight")) {
         ple_key_   = bind_linear(ple_pfx + "key_proj",   true);
         ple_value_ = bind_linear(ple_pfx + "value_proj", true);
-        defer_f32(ple_norm_key_,   ple_pfx + "norm_key.weight",   true);
-        defer_f32(ple_norm_query_, ple_pfx + "norm_query.weight", true);
-        defer_f32(ple_norm_conv_,  ple_pfx + "norm_conv.weight",  true);
+        defer_f32(ple_norm_key_,   ple_pfx + "norm_key.weight",   true, false, /*is_rms=*/true);
+        defer_f32(ple_norm_query_, ple_pfx + "norm_query.weight", true, false, /*is_rms=*/true);
+        defer_f32(ple_norm_conv_,  ple_pfx + "norm_conv.weight",  true, false, /*is_rms=*/true);
 
         // Convert ple.conv1d.weight -> F16 buffer for fnx_ple_conv_add
         TensorView cv = st_store_.get_optional(ple_pfx + "conv1d.weight");
@@ -2024,16 +2041,18 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         ple_conv1d_.bytes     = ne * 2u;
         ple_conv1d_.ggml_type = static_cast<uint32_t>(GgmlType::F16);
 
-        // Parse safetensors shard headers for ngram_embedding.{0..15} without mapping them into VRAM!
+        // Parse safetensors shard headers for ple_embedding.* (both 16-head & sharded 0..127!) without VRAM mmap!
         struct StMeta {
             int fd = -1;
             uint64_t off = 0;
+            uint64_t nbytes = 0;
             std::string dtype;
             std::vector<int64_t> shape;
         };
         std::unordered_map<std::string, StMeta> ple_entries;
         std::unordered_map<int, int> ple_fd_to_sb;
-        const std::string ng_pfx = ple_pfx + "ple_embedding.ngram_embedding.";
+        const std::string pe_pfx = ple_pfx + "ple_embedding.";
+        const std::string ng_pfx = pe_pfx + "ngram_embedding.";
 
         std::vector<std::string> candidate_files;
         const fs::path idx_path = fs::path(dir) / "model.safetensors.index.json";
@@ -2043,7 +2062,7 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             if (idx.contains("weight_map") && idx["weight_map"].is_object()) {
                 std::unordered_map<std::string, bool> seen;
                 for (const auto& kv : idx["weight_map"].as_object()) {
-                    if (kv.first.rfind(ng_pfx, 0) == 0) {
+                    if (kv.first.rfind(pe_pfx, 0) == 0) {
                         const std::string fname = kv.second.as_string();
                         if (!seen[fname]) {
                             seen[fname] = true;
@@ -2077,12 +2096,15 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             bool used = false;
             const uint64_t data_base = 8ull + hdr_len;
             for (const auto& kv : hdr.as_object()) {
-                if (kv.first.rfind(ng_pfx, 0) != 0) continue;
+                if (kv.first.rfind(pe_pfx, 0) != 0) continue;
                 const Json& ent = kv.second;
                 if (!ent.is_object() || !ent.contains("data_offsets")) continue;
+                const uint64_t d0 = static_cast<uint64_t>(ent["data_offsets"].as_array()[0].as_int());
+                const uint64_t d1 = static_cast<uint64_t>(ent["data_offsets"].as_array()[1].as_int());
                 StMeta sm;
                 sm.fd = fd;
-                sm.off = data_base + static_cast<uint64_t>(ent["data_offsets"].as_array()[0].as_int());
+                sm.off = data_base + d0;
+                sm.nbytes = (d1 > d0) ? (d1 - d0) : 0ull;
                 sm.dtype = ent["dtype"].as_string();
                 for (const auto& d : ent["shape"].as_array()) sm.shape.push_back(d.as_int());
                 ple_entries[kv.first] = std::move(sm);
@@ -2090,7 +2112,7 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             }
             if (used) {
                 // Keep F_NOCACHE=1 on weight fd so random 64B weight reads never pollute OS page cache,
-                // while opening a separate cached fd (F_RDAHEAD=0) for dense 4B scales/biases (4096 rows/page -> 3x fewer NVMe IOPS!).
+                // while opening a separate cached fd (F_RDAHEAD=0) for dense 4-8B scales/biases (3x fewer NVMe IOPS!).
                 const char* nc_env = std::getenv("RAWMETAL_FNX_PLE_NOCACHE");
                 const bool use_ple_nocache = (!nc_env || !*nc_env || std::atoi(nc_env) != 0);
                 if (use_ple_nocache) fcntl(fd, F_NOCACHE, 1);
@@ -2111,26 +2133,40 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             }
         }
 
-        bool all_heads_ok = true;
-        ple_head_dim_ = n_embd_ / 16;
-        uint64_t running_off = 0;
-        uint32_t max_row_b = 0;
-        for (int h = 0; h < 16; ++h) {
-            const std::string hb = ng_pfx + std::to_string(h);
-            auto it_w = ple_entries.find(hb + ".weight");
-            if (it_w == ple_entries.end() || it_w->second.shape.size() != 2) {
-                all_heads_ok = false;
-                break;
+        auto read_st_u64_vec = [&](const StMeta& m) -> std::vector<uint64_t> {
+            std::vector<uint64_t> out;
+            if (m.fd < 0 || m.nbytes == 0) return out;
+            std::vector<uint8_t> raw(static_cast<size_t>(m.nbytes));
+            if (!pread_all(m.fd, raw.data(), raw.size(), m.off)) return out;
+            if (m.dtype == "I64" || m.dtype == "U64") {
+                const size_t n = raw.size() / 8u;
+                out.resize(n);
+                std::memcpy(out.data(), raw.data(), n * 8u);
+            } else if (m.dtype == "I32" || m.dtype == "U32") {
+                const size_t n = raw.size() / 4u;
+                out.resize(n);
+                const uint32_t* p = reinterpret_cast<const uint32_t*>(raw.data());
+                for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint64_t>(p[i]);
             }
+            return out;
+        };
+        auto read_st_f32_scalar = [&](const StMeta& m, float fallback) -> float {
+            if (m.fd < 0 || m.nbytes == 0) return fallback;
+            uint8_t raw[8] = {};
+            const size_t nb = std::min<size_t>(sizeof(raw), static_cast<size_t>(m.nbytes));
+            if (!pread_all(m.fd, raw, nb, m.off)) return fallback;
+            if (m.dtype == "F32" && nb >= 4u) { float v = fallback; std::memcpy(&v, raw, 4); return v; }
+            if (m.dtype == "BF16" && nb >= 2u) { uint16_t u = 0; std::memcpy(&u, raw, 2); return fnx_bf16_to_f32(u); }
+            if (m.dtype == "F16" && nb >= 2u) { uint16_t u = 0; std::memcpy(&u, raw, 2); return fnx_f16_to_f32(u); }
+            return fallback;
+        };
+        auto fill_ple_hf = [&](const std::string& base, MlxPleHeadFile& hf, uint32_t& max_row_b) -> bool {
+            auto it_w = ple_entries.find(base + ".weight");
+            if (it_w == ple_entries.end() || it_w->second.shape.size() != 2) return false;
             const StMeta& mw = it_w->second;
-            ple_vocab_[h]  = static_cast<uint64_t>(mw.shape[0]);
-            ple_offset_[h] = running_off;
-            running_off   += ple_vocab_[h];
-
-            MlxPleHeadFile& hf = ple_mlx_heads_[h];
             hf = MlxPleHeadFile{};
-            auto it_s = ple_entries.find(hb + ".scales");
-            auto it_b = ple_entries.find(hb + ".biases");
+            auto it_s = ple_entries.find(base + ".scales");
+            auto it_b = ple_entries.find(base + ".biases");
             if (it_s != ple_entries.end() && it_b != ple_entries.end()) {
                 const StMeta& ms = it_s->second;
                 const StMeta& mb = it_b->second;
@@ -2161,8 +2197,76 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 }
                 max_row_b = std::max(max_row_b, hf.w_row_bytes);
             }
+            return true;
+        };
+
+        if (auto it_lm = ple_entries.find(pe_pfx + "layer_multipliers"); it_lm != ple_entries.end()) {
+            auto mv = read_st_u64_vec(it_lm->second);
+            for (size_t i = 0; i < std::min<size_t>(3u, mv.size()); ++i) ple_mult_[i] = mv[i];
         }
-        if (all_heads_ok) {
+        if (auto it_ws = ple_entries.find(ng_pfx + "weight_scale"); it_ws != ple_entries.end()) {
+            ple_weight_scale_ = read_st_f32_scalar(it_ws->second, 1.0f);
+        }
+
+        ple_head_dim_ = n_embd_ / 16;
+        uint32_t max_row_b = 0;
+        bool ple_ready = false;
+
+        // Variant A: Sharded global table (mlx-community oQ4e-mtp: ngram_embedding.shards.0..N-1)
+        const std::string sh_pfx = ng_pfx + "shards.";
+        if (ple_entries.count(sh_pfx + "0.weight")) {
+            std::vector<int> shard_ids;
+            for (const auto& kv : ple_entries) {
+                if (kv.first.rfind(sh_pfx, 0) == 0 && kv.first.size() > sh_pfx.size() + 7u &&
+                    kv.first.compare(kv.first.size() - 7u, 7u, ".weight") == 0) {
+                    const std::string num = kv.first.substr(sh_pfx.size(), kv.first.size() - sh_pfx.size() - 7u);
+                    shard_ids.push_back(std::atoi(num.c_str()));
+                }
+            }
+            std::sort(shard_ids.begin(), shard_ids.end());
+            uint64_t row_cur = 0;
+            bool shards_ok = !shard_ids.empty();
+            for (int sid : shard_ids) {
+                const std::string sb = sh_pfx + std::to_string(sid);
+                MlxPleShard sh{};
+                if (!fill_ple_hf(sb, sh.hf, max_row_b)) { shards_ok = false; break; }
+                const uint64_t nrows = static_cast<uint64_t>(ple_entries.at(sb + ".weight").shape[0]);
+                sh.row_start = row_cur;
+                sh.row_end   = row_cur + nrows;
+                row_cur     += nrows;
+                ple_mlx_shards_.push_back(sh);
+            }
+            auto it_off = ple_entries.find(pe_pfx + "ngram_heads_offsets");
+            auto it_voc = ple_entries.find(pe_pfx + "ngram_heads_vocab_sizes");
+            if (shards_ok && it_off != ple_entries.end() && it_voc != ple_entries.end()) {
+                auto ov = read_st_u64_vec(it_off->second);
+                auto vv = read_st_u64_vec(it_voc->second);
+                if (ov.size() >= 16u && vv.size() >= 16u) {
+                    for (int h = 0; h < 16; ++h) {
+                        ple_offset_[h] = ov[h];
+                        ple_vocab_[h]  = vv[h];
+                    }
+                    ple_is_mlx_sharded_ = true;
+                    ple_ready = true;
+                }
+            }
+        } else {
+            // Variant B: 16 per-head tables (unsloth: ngram_embedding.0..15)
+            bool all_heads_ok = true;
+            uint64_t running_off = 0;
+            for (int h = 0; h < 16; ++h) {
+                const std::string hb = ng_pfx + std::to_string(h);
+                if (!fill_ple_hf(hb, ple_mlx_heads_[h], max_row_b)) {
+                    all_heads_ok = false;
+                    break;
+                }
+                ple_vocab_[h]  = static_cast<uint64_t>(ple_entries.at(hb + ".weight").shape[0]);
+                ple_offset_[h] = running_off;
+                running_off   += ple_vocab_[h];
+            }
+            ple_ready = all_heads_ok;
+        }
+        if (ple_ready) {
             ple_row_bytes_ = max_row_b;
             ple_is_mlx_ = true;
             ple_on_ = true;
@@ -2187,25 +2291,31 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
         mlx_ssd_arena_.reset();
     }
 
-    // Optional bundled MLX MTP drafter (mtp.fc / mtp.eh_proj + mtp.layers.0.*)
+    // Optional bundled MLX MTP drafter (mtp.fc / mtp.eh_proj / split mtp.fc_embedding+fc_hidden + mtp.layers.0.*)
     if (want_mtp && has_bundled_mtp && st_store_.has("mtp.layers.0.self_attn.q_proj.weight")) {
         try {
             auto m = std::make_unique<MtpState>();
             m->source_path = dir + " (embedded mtp.*)";
-            const std::string eh_key = st_store_.has("mtp.eh_proj.weight") ? "mtp.eh_proj" : "mtp.fc";
             const std::string en_key = st_store_.has("mtp.enorm.weight") ? "mtp.enorm.weight" : "mtp.pre_fc_norm_embedding.weight";
             const std::string hn_key = st_store_.has("mtp.hnorm.weight") ? "mtp.hnorm.weight" : "mtp.pre_fc_norm_hidden.weight";
-            m->eh_proj = bind_linear(eh_key, true);
-            defer_f32(m->enorm, en_key, true);
-            defer_f32(m->hnorm, hn_key, true);
+            if (st_store_.has("mtp.fc_embedding.weight") && st_store_.has("mtp.fc_hidden.weight")) {
+                m->split_fc     = true;
+                m->fc_embedding = bind_linear("mtp.fc_embedding", true);
+                m->fc_hidden    = bind_linear("mtp.fc_hidden", true);
+            } else {
+                const std::string eh_key = st_store_.has("mtp.eh_proj.weight") ? "mtp.eh_proj" : "mtp.fc";
+                m->eh_proj = bind_linear(eh_key, true);
+            }
+            defer_f32(m->enorm, en_key, true, false, /*is_rms=*/true);
+            defer_f32(m->hnorm, hn_key, true, false, /*is_rms=*/true);
             const std::string hm_pfx = st_store_.has("mtp.hyper_connection_mixer.hc_norm.weight")
                                            ? "mtp.hyper_connection_mixer." : "mtp.";
             if (st_store_.has(hm_pfx + "hc_norm.weight")) {
-                defer_f32(m->hc_head_norm, hm_pfx + "hc_norm.weight", true);
+                defer_f32(m->hc_head_norm, hm_pfx + "hc_norm.weight", true, false, /*is_rms=*/true);
                 m->hc_head_down = bind_linear(hm_pfx + "input_mix_weight_down", true);
                 m->hc_head_up   = bind_linear(hm_pfx + "input_mix_weight_up", true);
             } else {
-                defer_f32(m->hc_head_norm, "mtp.hc_head_norm.weight", true);
+                defer_f32(m->hc_head_norm, "mtp.hc_head_norm.weight", true, false, /*is_rms=*/true);
                 m->hc_head_down = bind_linear("mtp.hc_head_down", true);
                 m->hc_head_up   = bind_linear("mtp.hc_head_up", true);
             }
@@ -2216,10 +2326,8 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             const std::string mp = "mtp.layers.0.";
             mlw.is_qsa = true;
             mlw.sub_idx = 0;
-            defer_f32(mlw.hc_attn_norm, mp + "attn_hyper_connection.hc_norm.weight", true);
-            TensorRef mad = bind_linear(mp + "attn_hyper_connection.input_mix_weight_down", true);
-            mlw.hc_attn_down   = slice_rows(mad, 0u, static_cast<uint32_t>(hc_lr_));
-            mlw.hc_attn_inject = slice_rows(mad, static_cast<uint32_t>(hc_lr_), static_cast<uint32_t>(hc_));
+            defer_f32(mlw.hc_attn_norm, mp + "attn_hyper_connection.hc_norm.weight", true, false, /*is_rms=*/true);
+            bind_hc_down_inject(mp + "attn_hyper_connection.", mlw.hc_attn_down, mlw.hc_attn_inject);
             mlw.hc_attn_up     = bind_linear(mp + "attn_hyper_connection.input_mix_weight_up", true);
 
             mlw.attn_q      = bind_linear(mp + "self_attn.q_proj", true);
@@ -2234,15 +2342,13 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 mlw.idx_q_proj = bind_linear(mp + "self_attn.indexer.q_proj", true);
                 mlw.idx_k_proj = bind_linear(mp + "self_attn.indexer.k_proj", true);
             }
-            defer_f32(mlw.attn_q_norm, mp + "self_attn.q_norm.weight", true);
-            defer_f32(mlw.attn_k_norm, mp + "self_attn.k_norm.weight", true);
-            defer_f32(mlw.idx_q_norm,  mp + "self_attn.indexer.q_layernorm.weight", true);
-            defer_f32(mlw.idx_k_norm,  mp + "self_attn.indexer.k_layernorm.weight", true);
+            defer_f32(mlw.attn_q_norm, mp + "self_attn.q_norm.weight", true, false, /*is_rms=*/true);
+            defer_f32(mlw.attn_k_norm, mp + "self_attn.k_norm.weight", true, false, /*is_rms=*/true);
+            defer_f32(mlw.idx_q_norm,  mp + "self_attn.indexer.q_layernorm.weight", true, false, /*is_rms=*/true);
+            defer_f32(mlw.idx_k_norm,  mp + "self_attn.indexer.k_layernorm.weight", true, false, /*is_rms=*/true);
 
-            defer_f32(mlw.hc_ffn_norm, mp + "mlp_hyper_connection.hc_norm.weight", true);
-            TensorRef mfd = bind_linear(mp + "mlp_hyper_connection.input_mix_weight_down", true);
-            mlw.hc_ffn_down   = slice_rows(mfd, 0u, static_cast<uint32_t>(hc_lr_));
-            mlw.hc_ffn_inject = slice_rows(mfd, static_cast<uint32_t>(hc_lr_), static_cast<uint32_t>(hc_));
+            defer_f32(mlw.hc_ffn_norm, mp + "mlp_hyper_connection.hc_norm.weight", true, false, /*is_rms=*/true);
+            bind_hc_down_inject(mp + "mlp_hyper_connection.", mlw.hc_ffn_down, mlw.hc_ffn_inject);
             mlw.hc_ffn_up     = bind_linear(mp + "mlp_hyper_connection.input_mix_weight_up", true);
 
             mlw.router_w       = bind_linear(mp + "mlp.gate", true);
@@ -2272,7 +2378,7 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             m->qsa_pooled     = ctx_.alloc_private(max_blocks * 128u * 2u);
             m->buf_tok_emb    = ctx_.alloc_shared(static_cast<size_t>(MAX_WIN + 1) * static_cast<size_t>(n_embd_) * 4u);
             m->buf_h_seq      = ctx_.alloc_shared(static_cast<size_t>(MAX_WIN) * HCD * 4u);
-            m->buf_eh_in      = ctx_.alloc_private(static_cast<size_t>(MAX_WIN) * HCD * 2u * 4u);
+            m->buf_eh_in      = ctx_.alloc_private(static_cast<size_t>(MAX_WIN) * std::max<size_t>(HCD * 2u, 2u * static_cast<size_t>(n_embd_) + HCD) * 4u);
             m->buf_pending_h  = ctx_.alloc_shared(HCD * 4u);
             m->buf_tgt_h_save = ctx_.alloc_shared(static_cast<size_t>(MAX_WIN) * HCD * 4u);
             m->buf_prob_part  = ctx_.alloc_private(128u * 4u);
@@ -2299,9 +2405,13 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
     }
 
     // Materialize single contiguous F32 buffer for all 1D norms, biases, conv1d, and -exp(A_log)
+    // Auto-detect zero-centered Qwen4ExpRMSNorm (mlx-vlm / oQ4e-mtp stores w around 0 and applies (1 + w);
+    // mlx-lm / Unsloth pre-adds +1.0 so median ~ 1.0). linear_attn.norm (Qwen4ExpRMSNormGated) is ALWAYS ones-centered!
+    bool zero_centered_rms = false;
     if (f32_total_bytes > 0) {
         mlx_f32_norms_buf_ = ctx_.alloc_shared_uninit(static_cast<size_t>(f32_total_bytes));
         uint8_t* base = static_cast<uint8_t*>([(id<MTLBuffer>)mlx_f32_norms_buf_ contents]);
+        bool checked_rms = false;
         for (const auto& pn : pending_f32) {
             float* dst = reinterpret_cast<float*>(base + pn.f32_off);
             const size_t n = static_cast<size_t>(pn.tv.numel());
@@ -2315,6 +2425,15 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 for (size_t i = 0; i < n; ++i) dst[i] = fnx_f16_to_f32(src[i]);
             } else {
                 throw std::runtime_error("FlashNext MLX: unsupported 1D F32-converted tensor dtype");
+            }
+            if (pn.is_rms && !checked_rms && n > 0) {
+                std::vector<float> tmp(dst, dst + n);
+                std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2u, tmp.end());
+                zero_centered_rms = (tmp[tmp.size() / 2u] < 0.5f);
+                checked_rms = true;
+            }
+            if (pn.is_rms && zero_centered_rms) {
+                for (size_t i = 0; i < n; ++i) dst[i] += 1.0f;
             }
             if (pn.neg_exp) {
                 for (size_t i = 0; i < n; ++i) dst[i] = -std::exp(dst[i]);
@@ -2335,10 +2454,14 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
     const std::string gu_lbl = layers_.empty() ? "?" : fmt_lbl(layers_[0].exp_gate_ref);
     const std::string dn_lbl = layers_.empty() ? "?" : fmt_lbl(layers_[0].exp_down_ref);
     const std::string qkv_lbl = layers_.empty() ? "?" : fmt_lbl(layers_[0].attn_qkv);
+    const std::string ple_lbl = !ple_on_ ? "off"
+        : (ple_is_mlx_sharded_ ? ("direct-NVMe(" + std::to_string(ple_mlx_shards_.size()) + "-shards)") : "direct-NVMe");
+    const std::string mtp_lbl = mtp_loaded_ ? (mtp_->split_fc ? ", MTP=split-fc" : ", MTP=eh-proj") : "";
+    const std::string rms_lbl = zero_centered_rms ? ", norm=zero+1" : "";
     std::fprintf(stderr,
-                 "[flashnext] Loaded MLX/HF safetensors %s (%dL=%d GDN+%d QSA, H=%d, hc=%d/%d, %dE top-%d, dense=%s, expGU=%s, expDN=%s, PLE=%s, %.2f GiB mmap)\n",
+                 "[flashnext] Loaded MLX/HF safetensors %s (%dL=%d GDN+%d QSA, H=%d, hc=%d/%d, %dE top-%d, dense=%s, expGU=%s, expDN=%s, PLE=%s%s%s, %.2f GiB mmap)\n",
                  display_name.c_str(), n_layers_, n_gdn_, n_qsa_, n_embd_, hc_, hc_lr_, n_expert_, topk_,
-                 qkv_lbl.c_str(), gu_lbl.c_str(), dn_lbl.c_str(), ple_on_ ? "direct-NVMe" : "off",
+                 qkv_lbl.c_str(), gu_lbl.c_str(), dn_lbl.c_str(), ple_lbl.c_str(), mtp_lbl.c_str(), rms_lbl.c_str(),
                  static_cast<double>(total_weight_bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
@@ -2530,7 +2653,27 @@ void FlashNextModel::gather_ple_rows_with_prev(const int* tokens, int ntok, cons
         parallel_for_io(n_uniq, [&](int ui) {
             const UniqMiss u = uniq[ui];
             uint8_t* dst0 = raw_bufs + static_cast<size_t>(misses[u.start].idx) * raw_stride;
-            if (ple_is_mlx_) {
+            if (ple_is_mlx_sharded_) {
+                auto it = std::upper_bound(ple_mlx_shards_.begin(), ple_mlx_shards_.end(),
+                                           static_cast<uint64_t>(u.row),
+                                           [](uint64_t r, const MlxPleShard& s) { return r < s.row_end; });
+                if (it == ple_mlx_shards_.end()) {
+                    std::memset(dst0, 0, ple_row_bytes_);
+                } else {
+                    const MlxPleHeadFile& hf = it->hf;
+                    const uint64_t lrow = static_cast<uint64_t>(u.row) - it->row_start;
+                    if (hf.is_mlx) {
+                        const bool ok1 = pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes);
+                        const bool ok2 = pread_all(hf.fd_s, dst0 + hf.w_row_bytes, hf.sb_row_bytes, hf.off_s + lrow * hf.sb_row_bytes);
+                        const bool ok3 = pread_all(hf.fd_b, dst0 + hf.w_row_bytes + hf.sb_row_bytes, hf.sb_row_bytes, hf.off_b + lrow * hf.sb_row_bytes);
+                        if (!ok1 || !ok2 || !ok3) std::memset(dst0, 0, ple_row_bytes_);
+                    } else {
+                        if (!pread_all(hf.fd_w, dst0, hf.w_row_bytes, hf.off_w + lrow * hf.w_row_bytes)) {
+                            std::memset(dst0, 0, ple_row_bytes_);
+                        }
+                    }
+                }
+            } else if (ple_is_mlx_) {
                 int head = 15;
                 for (int h = 0; h < 16; ++h) {
                     if (u.row >= ple_offset_[h] && u.row < ple_offset_[h] + ple_vocab_[h]) {
@@ -2582,10 +2725,31 @@ void FlashNextModel::gather_ple_rows_with_prev(const int* tokens, int ntok, cons
 
     // Dequantize each ple_head_dim_-dim head into out_emb [ntok, n_embd_] (parallelized on large prefill batches)
     const size_t hd = static_cast<size_t>(ple_head_dim_);
+    const float wscale = ple_weight_scale_;
     auto deq_one = [&](int i) {
         const uint8_t* src = raw_bufs + static_cast<size_t>(i) * raw_stride;
         float* dst = out_emb + static_cast<size_t>(i) * hd;
-        if (ple_is_mlx_) {
+        if (ple_is_mlx_sharded_) {
+            const uint64_t r = static_cast<uint64_t>(row_ids[i]);
+            auto it = std::upper_bound(ple_mlx_shards_.begin(), ple_mlx_shards_.end(), r,
+                                       [](uint64_t rv, const MlxPleShard& s) { return rv < s.row_end; });
+            if (it == ple_mlx_shards_.end()) {
+                std::memset(dst, 0, hd * sizeof(float));
+            } else {
+                const MlxPleHeadFile& hf = it->hf;
+                if (hf.is_mlx) {
+                    const uint32_t* wr = reinterpret_cast<const uint32_t*>(src);
+                    const uint16_t* sr = reinterpret_cast<const uint16_t*>(src + hf.w_row_bytes);
+                    const uint16_t* br = reinterpret_cast<const uint16_t*>(src + hf.w_row_bytes + hf.sb_row_bytes);
+                    fnx_dequant_mlx_bits_row(wr, sr, br, hf.bits, hf.group_size, hf.sb_is_f16, dst, hd);
+                } else {
+                    gguf_dequantize_row_to_f32(hf.ggml_type, src, dst, hd);
+                }
+                if (wscale != 1.0f) {
+                    for (size_t d = 0; d < hd; ++d) dst[d] *= wscale;
+                }
+            }
+        } else if (ple_is_mlx_) {
             const MlxPleHeadFile& hf = ple_mlx_heads_[i & 15];
             if (hf.is_mlx) {
                 const uint32_t* wr = reinterpret_cast<const uint32_t*>(src);
@@ -2594,6 +2758,9 @@ void FlashNextModel::gather_ple_rows_with_prev(const int* tokens, int ntok, cons
                 fnx_dequant_mlx_bits_row(wr, sr, br, hf.bits, hf.group_size, hf.sb_is_f16, dst, hd);
             } else {
                 gguf_dequantize_row_to_f32(hf.ggml_type, src, dst, hd);
+            }
+            if (wscale != 1.0f) {
+                for (size_t d = 0; d < hd; ++d) dst[d] *= wscale;
             }
         } else {
             gguf_dequantize_row_to_f32(ple_type_, src, dst, hd);
@@ -3450,8 +3617,8 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
                          !(down.ggml_type == static_cast<uint32_t>(GgmlType::BF16) && has_inj && inj_w &&
                            inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
     const bool fast_up = is_fast_gr(up);
-    const bool fast_dn_mlx = down.is_mlx() && (ntok >= 1 && ntok <= MAX_WIN) && ((down.cols & 31u) == 0u) &&
-        (!has_inj || !inj_w ||
+    const bool fast_dn_mlx = down.is_mlx() && (ntok >= 1 && ntok <= MAX_WIN) && ((down.cols & 31u) == 0u);
+    const bool fast_dn_mlx_inj_contig = (!has_inj || !inj_w ||
          (inj_w->is_mlx() &&
           inj_w->buf == down.buf && inj_w->scales_buf == down.scales_buf && inj_w->biases_buf == down.biases_buf &&
           inj_w->offset == down.offset + static_cast<uint64_t>(hc_lr_) * down.row_bytes &&
@@ -3527,7 +3694,8 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
         [enc setBytes:&a length:sizeof(a) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
     } else if (fast_dn_mlx) {
-        const uint32_t n_rows = static_cast<uint32_t>(hc_lr_ + (has_inj && inj_w ? hc_ : 0));
+        const bool fuse_inj = has_inj && inj_w && fast_dn_mlx_inj_contig;
+        const uint32_t n_rows = static_cast<uint32_t>(hc_lr_ + (fuse_inj ? hc_ : 0));
         FnxG4MlxArgs ma{
             down.cols, n_rows, down.row_bytes / 4u, down.sb_row_bytes / 2u,
             static_cast<uint32_t>(ntok), fnx_mlx_group_shift(down.mlx_group), down.mlx_sb_f16,
@@ -3544,6 +3712,9 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
         [enc setBytes:&ma length:sizeof(ma) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n_rows + 1u) / 2u), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (has_inj && inj_w && !fuse_inj) {
+            encode_gemv(enc, *inj_w, buf_xn_, 0, buf_inj_[1 - cur_inj_], 0, ntok, /*use_nr1=*/true);
+        }
     } else {
         encode_gemv(enc, down, buf_xn_, 0, buf_lo_, 0, ntok);
         if (has_inj && inj_w) {
@@ -5413,6 +5584,65 @@ void FlashNextModel::init_mtp(const GgufModelMeta& meta, const std::string& mtp_
                  mtp_->conf_override ? "fixed-conf" : "adaptive-tok/ms", now_ms() - t0);
 }
 
+void FlashNextModel::encode_mtp_fuse_eh(id enc_id, id tok_emb_buf, uint64_t tok_emb_off,
+                                        id h_buf, uint64_t h_off, id dst_R_buf, uint64_t dst_R_off,
+                                        int sub, bool concurrent) {
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    auto bar = [&]() {
+        if (concurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    };
+    MtpState& m = *mtp_;
+    const uint32_t en_bf16 = (m.enorm.ggml_type == static_cast<uint32_t>(GgmlType::BF16)) ? 1u : 0u;
+    const uint32_t hn_bf16 = (m.hnorm.ggml_type == static_cast<uint32_t>(GgmlType::BF16)) ? 1u : 0u;
+    FnxMtpEhArgs ea{static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_),
+                    static_cast<uint32_t>(sub), rms_eps_, en_bf16, hn_bf16};
+    if (m.split_fc) {
+        const uint64_t H_B        = static_cast<uint64_t>(n_embd_) * 4ull;
+        const uint64_t norm_e_off = 0ull;
+        const uint64_t proj_e_off = static_cast<uint64_t>(MAX_WIN) * H_B;
+        const uint64_t norm_h_off = 2ull * static_cast<uint64_t>(MAX_WIN) * H_B;
+
+        id<MTLComputePipelineState> p_sn = ctx_.pipeline("flashnext", "fnx_mtp_eh_split_norm");
+        [enc setComputePipelineState:p_sn];
+        [enc setBuffer:(id<MTLBuffer>)tok_emb_buf   offset:static_cast<NSUInteger>(tok_emb_off) atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)h_buf         offset:static_cast<NSUInteger>(h_off)       atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)m.enorm.buf   offset:static_cast<NSUInteger>(m.enorm.offset) atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)m.hnorm.buf   offset:static_cast<NSUInteger>(m.hnorm.offset) atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)m.buf_eh_in   offset:static_cast<NSUInteger>(norm_e_off)  atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)m.buf_eh_in   offset:static_cast<NSUInteger>(norm_h_off)  atIndex:5];
+        [enc setBytes:&ea length:sizeof(ea) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(2, static_cast<NSUInteger>(sub), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+
+        encode_gemv(enc, m.fc_embedding, m.buf_eh_in, norm_e_off, m.buf_eh_in, proj_e_off, sub);
+        encode_gemv(enc, m.fc_hidden,    m.buf_eh_in, norm_h_off, dst_R_buf,   dst_R_off,  sub * hc_);
+        bar();
+
+        id<MTLComputePipelineState> p_add = ctx_.pipeline("flashnext", "fnx_mtp_add_emb_bcast");
+        [enc setComputePipelineState:p_add];
+        [enc setBuffer:(id<MTLBuffer>)m.buf_eh_in offset:static_cast<NSUInteger>(proj_e_off) atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)dst_R_buf   offset:static_cast<NSUInteger>(dst_R_off)  atIndex:1];
+        [enc setBytes:&ea length:sizeof(ea) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((static_cast<uint32_t>(n_embd_) + 255u) / 256u,
+                                              static_cast<NSUInteger>(hc_), static_cast<NSUInteger>(sub))
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        id<MTLComputePipelineState> p_eh = ctx_.pipeline("flashnext", "fnx_mtp_eh_concat");
+        [enc setComputePipelineState:p_eh];
+        [enc setBuffer:(id<MTLBuffer>)tok_emb_buf offset:static_cast<NSUInteger>(tok_emb_off) atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)h_buf       offset:static_cast<NSUInteger>(h_off)       atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)m.enorm.buf offset:static_cast<NSUInteger>(m.enorm.offset) atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)m.hnorm.buf offset:static_cast<NSUInteger>(m.hnorm.offset) atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)m.buf_eh_in offset:0 atIndex:4];
+        [enc setBytes:&ea length:sizeof(ea) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc_), static_cast<NSUInteger>(sub), 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        bar();
+        encode_gemv(enc, m.eh_proj, m.buf_eh_in, 0, dst_R_buf, dst_R_off, sub * hc_);
+    }
+}
+
 void FlashNextModel::mtp_encode_block(id enc_id, int ntok, int pos0, bool need_logits, bool need_argmax, bool concurrent) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     auto bar = [&]() {
@@ -5672,8 +5902,6 @@ void FlashNextModel::mtp_catchup(const int* toks, int n, int pos0, const float* 
     float* h_dst   = static_cast<float*>([(id<MTLBuffer>)m.buf_h_seq contents]);
     float* pend_h  = static_cast<float*>([(id<MTLBuffer>)m.buf_pending_h contents]);
 
-    const uint32_t en_bf16 = (m.enorm.ggml_type == static_cast<uint32_t>(GgmlType::BF16)) ? 1u : 0u;
-    const uint32_t hn_bf16 = (m.hnorm.ggml_type == static_cast<uint32_t>(GgmlType::BF16)) ? 1u : 0u;
     const int step_cap = std::max(1, MAX_WIN / std::max(1, hc_)); // 2 tokens => 2*4 = 8 rows for eh_proj
 
     for (int off = 0; off < n; off += MAX_WIN) {
@@ -5690,22 +5918,13 @@ void FlashNextModel::mtp_catchup(const int* toks, int n, int pos0, const float* 
         @autoreleasepool {
             id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            id<MTLComputePipelineState> p_eh = ctx_.pipeline("flashnext", "fnx_mtp_eh_concat");
             for (int i = 0; i < take; i += step_cap) {
                 const int sub = std::min(step_cap, take - i);
-                FnxMtpEhArgs ea{static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_),
-                                static_cast<uint32_t>(sub), rms_eps_, en_bf16, hn_bf16};
-                [enc setComputePipelineState:p_eh];
-                [enc setBuffer:(id<MTLBuffer>)m.buf_tok_emb offset:static_cast<NSUInteger>(i * n_embd_ * 4) atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)m.buf_h_seq   offset:static_cast<NSUInteger>(i * HCD * 4) atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)m.enorm.buf   offset:static_cast<NSUInteger>(m.enorm.offset) atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)m.hnorm.buf   offset:static_cast<NSUInteger>(m.hnorm.offset) atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)m.buf_eh_in   offset:0 atIndex:4];
-                [enc setBytes:&ea length:sizeof(ea) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc_), static_cast<NSUInteger>(sub), 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                encode_gemv(enc, m.eh_proj, m.buf_eh_in, 0, buf_R_, static_cast<uint64_t>(i) * HCD * 4ull, sub * hc_);
+                encode_mtp_fuse_eh(enc,
+                                   m.buf_tok_emb, static_cast<uint64_t>(i) * static_cast<uint64_t>(n_embd_) * 4ull,
+                                   m.buf_h_seq,   static_cast<uint64_t>(i) * HCD * 4ull,
+                                   buf_R_,        static_cast<uint64_t>(i) * HCD * 4ull,
+                                   sub, /*concurrent=*/false);
             }
             mtp_encode_block(enc, take, pos0 + off, /*need_logits=*/false, /*need_argmax=*/false);
             [enc endEncoding];
@@ -5737,8 +5956,6 @@ void FlashNextModel::mtp_draft(int anchor_tok, int cap, int* out_toks, float* ou
     float* emb_dst = static_cast<float*>([(id<MTLBuffer>)m.buf_tok_emb contents]);
     float* h_dst   = static_cast<float*>([(id<MTLBuffer>)m.buf_h_seq contents]);
     float* pend_h  = static_cast<float*>([(id<MTLBuffer>)m.buf_pending_h contents]);
-    const uint32_t en_bf16 = (m.enorm.ggml_type == static_cast<uint32_t>(GgmlType::BF16)) ? 1u : 0u;
-    const uint32_t hn_bf16 = (m.hnorm.ggml_type == static_cast<uint32_t>(GgmlType::BF16)) ? 1u : 0u;
     const int step_cap = std::max(1, MAX_WIN / std::max(1, hc_));
 
     // Prepare fused (optional deferred catch-up) + draft step 0 in ONE single Metal Command Buffer!
@@ -5776,24 +5993,16 @@ void FlashNextModel::mtp_draft(int anchor_tok, int cap, int* out_toks, float* ou
         }
         @autoreleasepool {
             id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
-            id<MTLComputePipelineState> p_eh = ctx_.pipeline("flashnext", "fnx_mtp_eh_concat");
             if (s == 0 && pn > 0) {
                 // Fused catch-up inside CB #0!
                 id<MTLComputeCommandEncoder> enc0 = [cb computeCommandEncoder];
                 for (int i = 0; i < pn; i += step_cap) {
                     const int sub = std::min(step_cap, pn - i);
-                    FnxMtpEhArgs ea{static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_),
-                                    static_cast<uint32_t>(sub), rms_eps_, en_bf16, hn_bf16};
-                    [enc0 setComputePipelineState:p_eh];
-                    [enc0 setBuffer:(id<MTLBuffer>)m.buf_tok_emb offset:static_cast<NSUInteger>(i * n_embd_ * 4) atIndex:0];
-                    [enc0 setBuffer:(id<MTLBuffer>)m.buf_h_seq   offset:static_cast<NSUInteger>(i * HCD * 4) atIndex:1];
-                    [enc0 setBuffer:(id<MTLBuffer>)m.enorm.buf   offset:static_cast<NSUInteger>(m.enorm.offset) atIndex:2];
-                    [enc0 setBuffer:(id<MTLBuffer>)m.hnorm.buf   offset:static_cast<NSUInteger>(m.hnorm.offset) atIndex:3];
-                    [enc0 setBuffer:(id<MTLBuffer>)m.buf_eh_in   offset:0 atIndex:4];
-                    [enc0 setBytes:&ea length:sizeof(ea) atIndex:5];
-                    [enc0 dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc_), static_cast<NSUInteger>(sub), 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    encode_gemv(enc0, m.eh_proj, m.buf_eh_in, 0, buf_R_, static_cast<uint64_t>(i) * HCD * 4ull, sub * hc_);
+                    encode_mtp_fuse_eh(enc0,
+                                       m.buf_tok_emb, static_cast<uint64_t>(i) * static_cast<uint64_t>(n_embd_) * 4ull,
+                                       m.buf_h_seq,   static_cast<uint64_t>(i) * HCD * 4ull,
+                                       buf_R_,        static_cast<uint64_t>(i) * HCD * 4ull,
+                                       sub, /*concurrent=*/false);
                 }
                 mtp_encode_block(enc0, pn, ppos0, /*need_logits=*/false, /*need_argmax=*/false);
                 [enc0 endEncoding];
@@ -5808,20 +6017,8 @@ void FlashNextModel::mtp_draft(int anchor_tok, int cap, int* out_toks, float* ou
             }
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             id cur_h_buf = (s == 0) ? m.buf_pending_h : buf_R_;
-            const NSUInteger tok_off = (s == 0) ? static_cast<NSUInteger>(pn * n_embd_ * 4) : 0u;
-            FnxMtpEhArgs ea{static_cast<uint32_t>(n_embd_), static_cast<uint32_t>(hc_), 1u, rms_eps_, en_bf16, hn_bf16};
-            [enc setComputePipelineState:p_eh];
-            [enc setBuffer:(id<MTLBuffer>)m.buf_tok_emb offset:tok_off atIndex:0];
-            [enc setBuffer:(id<MTLBuffer>)cur_h_buf     offset:0 atIndex:1];
-            [enc setBuffer:(id<MTLBuffer>)m.enorm.buf   offset:static_cast<NSUInteger>(m.enorm.offset) atIndex:2];
-            [enc setBuffer:(id<MTLBuffer>)m.hnorm.buf   offset:static_cast<NSUInteger>(m.hnorm.offset) atIndex:3];
-            [enc setBuffer:(id<MTLBuffer>)m.buf_eh_in   offset:0 atIndex:4];
-            [enc setBytes:&ea length:sizeof(ea) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(hc_), 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-            encode_gemv(enc, m.eh_proj, m.buf_eh_in, 0, buf_R_, 0, hc_);
+            const uint64_t tok_off = (s == 0) ? (static_cast<uint64_t>(pn) * static_cast<uint64_t>(n_embd_) * 4ull) : 0ull;
+            encode_mtp_fuse_eh(enc, m.buf_tok_emb, tok_off, cur_h_buf, 0ull, buf_R_, 0ull, 1, /*concurrent=*/true);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             mtp_encode_block(enc, /*ntok=*/1, pos_ + s, /*need_logits=*/true, /*need_argmax=*/true, /*concurrent=*/true);
             [enc endEncoding];

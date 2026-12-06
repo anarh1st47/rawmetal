@@ -306,6 +306,9 @@ private:
                    bool overlap_anchor_ple = false);
     // Native qwen4exp GGUF MTP block catch-up & chained drafter
     bool mtp_active() const { return mtp_loaded_ && !df2_loaded_; }
+    void encode_mtp_fuse_eh(id enc, id tok_emb_buf, uint64_t tok_emb_off,
+                            id h_buf, uint64_t h_off, id dst_R_buf, uint64_t dst_R_off,
+                            int sub, bool concurrent);
     void mtp_encode_block(id enc, int ntok, int pos0, bool need_logits, bool need_argmax, bool concurrent = false);
     void mtp_catchup(const int* toks, int n, int pos0, const float* tgt_h_rows, bool use_pending_first);
     void mtp_draft(int anchor_tok, int cap, int* out_toks, float* out_probs, int& out_n);
@@ -403,6 +406,11 @@ private:
         uint32_t ggml_type = 0;
         bool is_mlx = false;
     };
+    struct MlxPleShard {
+        uint64_t row_start = 0;
+        uint64_t row_end = 0;
+        MlxPleHeadFile hf;
+    };
     bool is_mlx_safetensors_ = false;
     bool gdn_grouped_v_ = false;
     SafetensorsStore st_store_;
@@ -410,8 +418,11 @@ private:
     id buf_g4_moe_plan_ = nil;
     id buf_dummy_f32_ = nil;
     bool ple_is_mlx_ = false;
+    bool ple_is_mlx_sharded_ = false;
     std::vector<int> ple_shard_fds_;
     MlxPleHeadFile ple_mlx_heads_[16];
+    std::vector<MlxPleShard> ple_mlx_shards_;
+    float ple_weight_scale_ = 1.0f;
     bool ple_on_ = false;
     int ple_fd_ = -1;
     uint64_t ple_data_off_ = 0;

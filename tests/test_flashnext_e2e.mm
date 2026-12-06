@@ -1262,6 +1262,291 @@ int main() {
                             bres.elapsed_sec, ane_tok, rel_diff);
             }
 
+            // ---- 12. Native MLX oQ4e-mtp Schema (zero-centered RMSNorm, separate block_inject_weight,
+            //          sharded PLE shards.0..3 + weight_scale, split mtp.fc_embedding + mtp.fc_hidden) ----
+            {
+                const std::string mlx_dir = tmp_dir + "/synth_qwen4_oq4e_mtp";
+                fs::create_directories(mlx_dir);
+                constexpr int H = 2048, HC = 4, HCLR = 256, NFF = 512, NEXP = 16, VOC = 512;
+                constexpr int NL = 4; // 3 GDN + 1 QSA (layer 3)
+                constexpr int PLE_HD = H / 16; // 128
+
+                // Write config.json matching mlx-community/Qwen4-35B-A3B-oQ4e-mtp
+                {
+                    std::ofstream cf(mlx_dir + "/config.json");
+                    cf << R"({
+  "model_type": "qwen4_moe",
+  "eos_token_id": [2, 1],
+  "quantization": { "bits": 4, "group_size": 64, "mode": "affine" },
+  "text_config": {
+    "model_type": "qwen4_moe_text",
+    "hidden_size": 2048,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "hc_count": 4,
+    "hc_lowrank": 256,
+    "moe_intermediate_size": 512,
+    "shared_expert_intermediate_size": 512,
+    "num_experts": 16,
+    "num_experts_per_tok": 4,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4,
+    "rms_norm_eps": 1e-6,
+    "vocab_size": 512,
+    "eos_token_id": 1,
+    "mtp_num_hidden_layers": 1,
+    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+    "rope_parameters": { "rope_theta": 10000000, "partial_rotary_factor": 0.25 }
+  }
+})";
+                }
+
+                // Minimal Safetensors writer for Q4_G64 / BF16 / F32 / I64
+                struct StEnt { std::string name, dtype; std::vector<int64_t> shape; std::vector<uint8_t> data; };
+                std::vector<StEnt> ents;
+                uint64_t sseed = 424242ull;
+                auto next_f = [&](float sc) -> float {
+                    sseed = sseed * 6364136223846793005ull + 1442695040888963407ull;
+                    const float u = static_cast<float>((sseed >> 40) & 0xFFFFFFu) / static_cast<float>(1u << 24);
+                    return (u * 2.0f - 1.0f) * sc;
+                };
+                auto f32_to_bf16 = [](float v) -> uint16_t {
+                    uint32_t u = 0; std::memcpy(&u, &v, 4);
+                    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                };
+                auto add_f32_const = [&](const std::string& name, std::vector<int64_t> sh, float val) {
+                    size_t n = 1; for (int64_t d : sh) n *= static_cast<size_t>(d);
+                    StEnt e{name, "BF16", std::move(sh), std::vector<uint8_t>(n * 2u)};
+                    uint16_t bv = f32_to_bf16(val);
+                    uint16_t* p = reinterpret_cast<uint16_t*>(e.data.data());
+                    for (size_t i = 0; i < n; ++i) p[i] = bv;
+                    ents.push_back(std::move(e));
+                };
+                auto add_i64_vec = [&](const std::string& name, const std::vector<int64_t>& vals) {
+                    StEnt e{name, "I64", {static_cast<int64_t>(vals.size())}, std::vector<uint8_t>(vals.size() * 8u)};
+                    std::memcpy(e.data.data(), vals.data(), vals.size() * 8u);
+                    ents.push_back(std::move(e));
+                };
+                auto add_mlx_q4 = [&](const std::string& base, std::vector<int64_t> logical_shape, float sc, int gs = 64) {
+                    const int64_t cols = logical_shape.back();
+                    size_t nrows = 1;
+                    for (size_t i = 0; i + 1 < logical_shape.size(); ++i) nrows *= static_cast<size_t>(logical_shape[i]);
+                    const size_t w_u32 = static_cast<size_t>(cols) / 8u;
+                    const size_t n_grp = static_cast<size_t>(cols) / static_cast<size_t>(gs);
+                    std::vector<int64_t> wsh = logical_shape; wsh.back() = static_cast<int64_t>(w_u32);
+                    std::vector<int64_t> ssh = logical_shape; ssh.back() = static_cast<int64_t>(n_grp);
+                    StEnt ew{base + ".weight", "U32", wsh, std::vector<uint8_t>(nrows * w_u32 * 4u)};
+                    StEnt es{base + ".scales", "BF16", ssh, std::vector<uint8_t>(nrows * n_grp * 2u)};
+                    StEnt eb{base + ".biases", "BF16", ssh, std::vector<uint8_t>(nrows * n_grp * 2u)};
+                    uint32_t* wp = reinterpret_cast<uint32_t*>(ew.data.data());
+                    uint16_t* sp = reinterpret_cast<uint16_t*>(es.data.data());
+                    uint16_t* bp = reinterpret_cast<uint16_t*>(eb.data.data());
+                    const uint16_t sc_b = f32_to_bf16(sc / 7.5f);
+                    const uint16_t bi_b = f32_to_bf16(-sc);
+                    for (size_t i = 0; i < nrows * n_grp; ++i) { sp[i] = sc_b; bp[i] = bi_b; }
+                    for (size_t i = 0; i < nrows * w_u32; ++i) {
+                        sseed = sseed * 6364136223846793005ull + 1442695040888963407ull;
+                        wp[i] = static_cast<uint32_t>(sseed >> 32);
+                    }
+                    ents.push_back(std::move(ew));
+                    ents.push_back(std::move(es));
+                    ents.push_back(std::move(eb));
+                };
+
+                const std::string pfx = "language_model.model.";
+                add_mlx_q4(pfx + "embed_tokens", {VOC, H}, 0.05f);
+                add_mlx_q4("language_model.lm_head", {VOC, H}, 0.05f);
+                // Zero-centered Qwen4ExpRMSNorm: stored around 0.0 (loader must auto-detect & add +1.0!)
+                add_f32_const(pfx + "hyper_connection_mixer.hc_norm.weight", {HC * H}, 0.0f);
+                add_mlx_q4(pfx + "hyper_connection_mixer.input_mix_weight_down", {HCLR, HC * H}, 0.02f);
+                add_mlx_q4(pfx + "hyper_connection_mixer.input_mix_weight_up",   {HC * H, HCLR}, 0.02f);
+
+                for (int l = 0; l < NL; ++l) {
+                    const std::string lp = pfx + "layers." + std::to_string(l) + ".";
+                    add_f32_const(lp + "attn_hyper_connection.hc_norm.weight", {HC * H}, 0.0f);
+                    add_mlx_q4(lp + "attn_hyper_connection.input_mix_weight_down", {HCLR, HC * H}, 0.015f);
+                    add_mlx_q4(lp + "attn_hyper_connection.block_inject_weight",   {HC,   HC * H}, 0.015f);
+                    add_mlx_q4(lp + "attn_hyper_connection.input_mix_weight_up",   {HC * H, HCLR}, 0.015f);
+                    if (l < 3) {
+                        const int CONV = (2 * 16 + 32) * 128; // 8192
+                        const int ZV   = 32 * 128;            // 4096
+                        add_mlx_q4(lp + "linear_attn.in_proj_qkv", {CONV, H}, 0.015f);
+                        add_mlx_q4(lp + "linear_attn.in_proj_z",   {ZV,   H}, 0.015f);
+                        add_mlx_q4(lp + "linear_attn.in_proj_a",   {32,   H}, 0.015f);
+                        add_mlx_q4(lp + "linear_attn.in_proj_b",   {32,   H}, 0.015f);
+                        add_mlx_q4(lp + "linear_attn.out_proj",    {H,   ZV}, 0.015f);
+                        add_f32_const(lp + "linear_attn.conv1d.weight", {CONV, 4}, 0.1f);
+                        add_f32_const(lp + "linear_attn.dt_bias",       {32},      -1.0f);
+                        add_f32_const(lp + "linear_attn.A_log",         {32},      -1.5f);
+                        // linear_attn.norm is ALWAYS ones-centered!
+                        add_f32_const(lp + "linear_attn.norm.weight",   {128},     1.0f);
+                    } else {
+                        add_mlx_q4(lp + "self_attn.q_proj", {16 * 2 * 256, H}, 0.015f);
+                        add_mlx_q4(lp + "self_attn.k_proj", {2 * 256,      H}, 0.015f);
+                        add_mlx_q4(lp + "self_attn.v_proj", {2 * 256,      H}, 0.015f);
+                        add_mlx_q4(lp + "self_attn.o_proj", {H,      16 * 256}, 0.015f);
+                        add_mlx_q4(lp + "self_attn.indexer.index_qk_proj", {640, H}, 0.015f);
+                        add_f32_const(lp + "self_attn.q_norm.weight", {256}, 0.0f);
+                        add_f32_const(lp + "self_attn.k_norm.weight", {256}, 0.0f);
+                        add_f32_const(lp + "self_attn.indexer.q_layernorm.weight", {128}, 0.0f);
+                        add_f32_const(lp + "self_attn.indexer.k_layernorm.weight", {128}, 0.0f);
+                    }
+                    add_f32_const(lp + "mlp_hyper_connection.hc_norm.weight", {HC * H}, 0.0f);
+                    add_mlx_q4(lp + "mlp_hyper_connection.input_mix_weight_down", {HCLR, HC * H}, 0.015f);
+                    add_mlx_q4(lp + "mlp_hyper_connection.block_inject_weight",   {HC,   HC * H}, 0.015f);
+                    add_mlx_q4(lp + "mlp_hyper_connection.input_mix_weight_up",   {HC * H, HCLR}, 0.015f);
+                    add_mlx_q4(lp + "mlp.gate",                     {NEXP, H},  0.03f);
+                    add_mlx_q4(lp + "mlp.shared_expert_gate",       {1,    H},  0.02f);
+                    add_mlx_q4(lp + "mlp.shared_expert.gate_proj",  {NFF,  H},  0.015f);
+                    add_mlx_q4(lp + "mlp.shared_expert.up_proj",    {NFF,  H},  0.015f);
+                    add_mlx_q4(lp + "mlp.shared_expert.down_proj",  {H,   NFF}, 0.015f);
+                    add_mlx_q4(lp + "mlp.switch_mlp.gate_proj", {NEXP, NFF, H},   0.015f);
+                    add_mlx_q4(lp + "mlp.switch_mlp.up_proj",   {NEXP, NFF, H},   0.015f);
+                    add_mlx_q4(lp + "mlp.switch_mlp.down_proj", {NEXP, H,   NFF}, 0.015f);
+                }
+
+                // Sharded PLE (4 shards x 64 rows = 256 global rows, 16 heads x 16 rows each, group_size=32, weight_scale=0.5)
+                {
+                    const std::string pp = pfx + "layers.1.ple.";
+                    add_mlx_q4(pp + "key_proj",   {HC * H, H}, 0.015f);
+                    add_mlx_q4(pp + "value_proj", {H,      H}, 0.015f);
+                    add_f32_const(pp + "norm_key.weight",   {HC * H}, 0.0f);
+                    add_f32_const(pp + "norm_query.weight", {HC * H}, 0.0f);
+                    add_f32_const(pp + "norm_conv.weight",  {HC * H}, 0.0f);
+                    add_f32_const(pp + "conv1d.weight",     {HC * H, 4}, 0.05f);
+                    add_i64_vec(pp + "ple_embedding.layer_multipliers", {23703573157769ll, 20109073645365ll, 8052911324071ll});
+                    std::vector<int64_t> offs(16), vocs(16, 16);
+                    for (int h = 0; h < 16; ++h) offs[h] = h * 16;
+                    add_i64_vec(pp + "ple_embedding.ngram_heads_offsets", offs);
+                    add_i64_vec(pp + "ple_embedding.ngram_heads_vocab_sizes", vocs);
+                    add_f32_const(pp + "ple_embedding.ngram_embedding.weight_scale", {1}, 0.5f);
+                    for (int s = 0; s < 4; ++s) {
+                        add_mlx_q4(pp + "ple_embedding.ngram_embedding.shards." + std::to_string(s),
+                                   {64, PLE_HD}, 0.04f, /*gs=*/32);
+                    }
+                }
+
+                // Bundled split-FC MTP (mtp.fc_embedding + mtp.fc_hidden + mtp.layers.0 with separate block_inject_weight)
+                {
+                    add_f32_const("mtp.pre_fc_norm_embedding.weight", {H},      0.0f);
+                    add_f32_const("mtp.pre_fc_norm_hidden.weight",    {HC * H}, 0.0f);
+                    add_mlx_q4("mtp.fc_embedding", {H, H}, 0.02f);
+                    add_mlx_q4("mtp.fc_hidden",    {H, H}, 0.02f);
+                    add_f32_const("mtp.hyper_connection_mixer.hc_norm.weight", {HC * H}, 0.0f);
+                    add_mlx_q4("mtp.hyper_connection_mixer.input_mix_weight_down", {HCLR, HC * H}, 0.02f);
+                    add_mlx_q4("mtp.hyper_connection_mixer.input_mix_weight_up",   {HC * H, HCLR}, 0.02f);
+                    const std::string mp = "mtp.layers.0.";
+                    add_f32_const(mp + "attn_hyper_connection.hc_norm.weight", {HC * H}, 0.0f);
+                    add_mlx_q4(mp + "attn_hyper_connection.input_mix_weight_down", {HCLR, HC * H}, 0.015f);
+                    add_mlx_q4(mp + "attn_hyper_connection.block_inject_weight",   {HC,   HC * H}, 0.015f);
+                    add_mlx_q4(mp + "attn_hyper_connection.input_mix_weight_up",   {HC * H, HCLR}, 0.015f);
+                    add_mlx_q4(mp + "self_attn.q_proj", {16 * 2 * 256, H}, 0.015f);
+                    add_mlx_q4(mp + "self_attn.k_proj", {2 * 256,      H}, 0.015f);
+                    add_mlx_q4(mp + "self_attn.v_proj", {2 * 256,      H}, 0.015f);
+                    add_mlx_q4(mp + "self_attn.o_proj", {H,      16 * 256}, 0.015f);
+                    add_mlx_q4(mp + "self_attn.indexer.index_qk_proj", {640, H}, 0.015f);
+                    add_f32_const(mp + "self_attn.q_norm.weight", {256}, 0.0f);
+                    add_f32_const(mp + "self_attn.k_norm.weight", {256}, 0.0f);
+                    add_f32_const(mp + "self_attn.indexer.q_layernorm.weight", {128}, 0.0f);
+                    add_f32_const(mp + "self_attn.indexer.k_layernorm.weight", {128}, 0.0f);
+                    add_f32_const(mp + "mlp_hyper_connection.hc_norm.weight", {HC * H}, 0.0f);
+                    add_mlx_q4(mp + "mlp_hyper_connection.input_mix_weight_down", {HCLR, HC * H}, 0.015f);
+                    add_mlx_q4(mp + "mlp_hyper_connection.block_inject_weight",   {HC,   HC * H}, 0.015f);
+                    add_mlx_q4(mp + "mlp_hyper_connection.input_mix_weight_up",   {HC * H, HCLR}, 0.015f);
+                    add_mlx_q4(mp + "mlp.gate",                     {NEXP, H},  0.03f);
+                    add_mlx_q4(mp + "mlp.shared_expert_gate",       {1,    H},  0.02f);
+                    add_mlx_q4(mp + "mlp.shared_expert.gate_proj",  {NFF,  H},  0.015f);
+                    add_mlx_q4(mp + "mlp.shared_expert.up_proj",    {NFF,  H},  0.015f);
+                    add_mlx_q4(mp + "mlp.shared_expert.down_proj",  {H,   NFF}, 0.015f);
+                    add_mlx_q4(mp + "mlp.switch_mlp.gate_proj", {NEXP, NFF, H},   0.015f);
+                    add_mlx_q4(mp + "mlp.switch_mlp.up_proj",   {NEXP, NFF, H},   0.015f);
+                    add_mlx_q4(mp + "mlp.switch_mlp.down_proj", {NEXP, H,   NFF}, 0.015f);
+                }
+                (void)next_f;
+
+                // Serialize single model.safetensors with 64-byte aligned tensor offsets
+                {
+                    uint64_t off = 0;
+                    std::string hdr = "{";
+                    for (size_t i = 0; i < ents.size(); ++i) {
+                        off = (off + 63ull) & ~63ull;
+                        const uint64_t end = off + ents[i].data.size();
+                        if (i > 0) hdr += ",";
+                        hdr += "\"" + ents[i].name + "\":{\"dtype\":\"" + ents[i].dtype + "\",\"shape\":[";
+                        for (size_t d = 0; d < ents[i].shape.size(); ++d) {
+                            if (d > 0) hdr += ",";
+                            hdr += std::to_string(ents[i].shape[d]);
+                        }
+                        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+                        off = end;
+                    }
+                    hdr += "}";
+                    while (((8u + hdr.size()) & 63u) != 0u) hdr.push_back(' ');
+                    std::ofstream sf(mlx_dir + "/model.safetensors", std::ios::binary);
+                    const uint64_t hl = static_cast<uint64_t>(hdr.size());
+                    sf.write(reinterpret_cast<const char*>(&hl), 8);
+                    sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+                    uint64_t cur = 0;
+                    std::vector<char> pad(64, 0);
+                    for (const auto& e : ents) {
+                        const uint64_t aligned = (cur + 63ull) & ~63ull;
+                        if (aligned > cur) sf.write(pad.data(), static_cast<std::streamsize>(aligned - cur));
+                        sf.write(reinterpret_cast<const char*>(e.data.data()), static_cast<std::streamsize>(e.data.size()));
+                        cur = aligned + e.data.size();
+                    }
+                }
+
+                std::vector<int> mp_prompt(32);
+                for (int i = 0; i < 32; ++i) mp_prompt[static_cast<size_t>(i)] = 5 + ((i * 23 + 7) % 480);
+
+                // Baseline M=1 (NO_PF + no MTP)
+                ::setenv("RAWMETAL_FNX_NO_PF", "1", 1);
+                FlashNextModel m_ref(ctx, mlx_dir, /*max_seq_len=*/256, "off", 0.0, false, "off", 0);
+                int rtok = 0;
+                const float* rlg = m_ref.forward(mp_prompt.data(), static_cast<int>(mp_prompt.size()), &rtok);
+                std::vector<float> ref_lg(rlg, rlg + VOC);
+                std::vector<int> ref_seq = {rtok};
+                for (int s = 1; s < 16; ++s) ref_seq.push_back(m_ref.forward_greedy(ref_seq.back()));
+                ::unsetenv("RAWMETAL_FNX_NO_PF");
+
+                // Prefill + Split-FC MTP (depth=3, conf=0.0)
+                ::setenv("RAWMETAL_FNX_MTP_CONF", "0.0", 1);
+                FlashNextModel m_oq4(ctx, mlx_dir, /*max_seq_len=*/256, "off", 0.0, false, "auto", 3);
+                ::unsetenv("RAWMETAL_FNX_MTP_CONF");
+                if (!m_oq4.has_native_mtp() || m_oq4.mtp_depth() != 3) {
+                    throw std::runtime_error("oQ4e-mtp split-FC MTP failed to load!");
+                }
+                int otok = 0;
+                const float* olg = m_oq4.forward(mp_prompt.data(), static_cast<int>(mp_prompt.size()), &otok);
+                float md = 0.0f, mm = 1e-5f;
+                for (int i = 0; i < VOC; ++i) {
+                    if (!std::isfinite(olg[i])) throw std::runtime_error("oQ4e-mtp non-finite logit!");
+                    md = std::max(md, std::fabs(olg[i] - ref_lg[static_cast<size_t>(i)]));
+                    mm = std::max(mm, std::fabs(ref_lg[static_cast<size_t>(i)]));
+                }
+                if (md / mm > 2e-2f || otok != rtok) {
+                    throw std::runtime_error("oQ4e-mtp PF vs NO_PF mismatch: rel=" + std::to_string(md / mm));
+                }
+                std::vector<int> oq4_seq = {otok};
+                StepStats ost{};
+                while (oq4_seq.size() < ref_seq.size()) {
+                    std::vector<int> batch;
+                    m_oq4.forward_mtp_greedy(oq4_seq.back(), batch, &ost);
+                    if (batch.empty()) throw std::runtime_error("oQ4e-mtp forward_mtp_greedy returned 0 tokens!");
+                    for (int t : batch) if (oq4_seq.size() < ref_seq.size()) oq4_seq.push_back(t);
+                }
+                if (oq4_seq != ref_seq || ost.mtp_drafted <= 0) {
+                    throw std::runtime_error("oQ4e-mtp split-FC MTP decode parity mismatch!");
+                }
+                std::printf("[PASS] MLX oQ4e-mtp schema (zero+1 RMSNorm, separate block_inject, 4-shard PLE+scale, split fc_emb+fc_hid MTP) == M=1 (16/16 exact, rel=%.2e, drafted=%d)\n",
+                            md / mm, ost.mtp_drafted);
+            }
+
             std::printf("ALL FLASHNEXT E2E TESTS PASSED!\n");
         }
     } catch (const std::exception& e) {

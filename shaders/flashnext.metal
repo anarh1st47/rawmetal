@@ -6402,6 +6402,74 @@ kernel void fnx_mtp_eh_concat(device const float* tok_emb [[buffer(0)]],
     }
 }
 
+// Split-FC MTP input RMSNorm (Qwen4-oQ4e-mtp):
+// Grid (2, n_tok, 1), 256 threads:
+//   tg.x == 0: RMSNorm(tok_emb[t], enorm, width=n_embd) -> norm_e[t]
+//   tg.x == 1: RMSNorm(h_in[t],    hnorm, width=hc*n_embd) -> norm_h[t] (normalized over FULL hc*n_embd!)
+kernel void fnx_mtp_eh_split_norm(device const float* tok_emb [[buffer(0)]],
+                                  device const float* h_in    [[buffer(1)]],
+                                  device const uchar* enorm_p [[buffer(2)]],
+                                  device const uchar* hnorm_p [[buffer(3)]],
+                                  device float* norm_e        [[buffer(4)]],
+                                  device float* norm_h        [[buffer(5)]],
+                                  constant FnxMtpEhArgs& a    [[buffer(6)]],
+                                  uint3 tg    [[threadgroup_position_in_grid]],
+                                  ushort tid  [[thread_index_in_threadgroup]],
+                                  ushort sg   [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float p[8];
+    const uint t = tg.y, n = a.n_embd;
+    if (tg.x == 0u) {
+        device const float* ep = tok_emb + t * n;
+        device float* dst      = norm_e  + t * n;
+        float ss = 0.0f;
+        for (uint d = uint(tid); d < n; d += 256u) { const float v = ep[d]; ss = fma(v, v, ss); }
+        ss = simd_sum(ss);
+        if (lane == 0) p[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += p[i];
+        const float rs = rsqrt(tot / float(n) + a.eps);
+        device const float*  wf = (device const float*)enorm_p;
+        device const ushort* wb = (device const ushort*)enorm_p;
+        for (uint d = uint(tid); d < n; d += 256u) {
+            const float w = a.enorm_bf16 ? fnx_bf16_to_f32(wb[d]) : wf[d];
+            dst[d] = ep[d] * rs * w;
+        }
+    } else {
+        const uint hcd = a.hc * n;
+        device const float* hp = h_in   + t * hcd;
+        device float* dst      = norm_h + t * hcd;
+        float ss = 0.0f;
+        for (uint d = uint(tid); d < hcd; d += 256u) { const float v = hp[d]; ss = fma(v, v, ss); }
+        ss = simd_sum(ss);
+        if (lane == 0) p[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += p[i];
+        const float rs = rsqrt(tot / float(hcd) + a.eps);
+        device const float*  wf = (device const float*)hnorm_p;
+        device const ushort* wb = (device const ushort*)hnorm_p;
+        for (uint d = uint(tid); d < hcd; d += 256u) {
+            const float w = a.hnorm_bf16 ? fnx_bf16_to_f32(wb[d]) : wf[d];
+            dst[d] = hp[d] * rs * w;
+        }
+    }
+}
+
+// Broadcast-add projected token embedding [n_tok, n_embd] into R [n_tok, hc, n_embd]
+// Grid (ceil(n_embd / 256), hc, n_tok), 256 threads
+kernel void fnx_mtp_add_emb_bcast(device const float* proj_e [[buffer(0)]],
+                                  device float* R_dst        [[buffer(1)]],
+                                  constant FnxMtpEhArgs& a   [[buffer(2)]],
+                                  uint3 tg   [[threadgroup_position_in_grid]],
+                                  ushort tid [[thread_index_in_threadgroup]]) {
+    const uint d = tg.x * 256u + uint(tid);
+    if (d >= a.n_embd) return;
+    const uint c = tg.y, t = tg.z;
+    R_dst[(t * a.hc + c) * a.n_embd + d] += proj_e[t * a.n_embd + d];
+}
+
 // Parallel 128-TG fused argmax + exact top-1 softmax probability for MTP (replaces serial 1-TG 248K exp loop!)
 // Pass 1: Grid (128, 1), TG (256, 1) -> online max + sum_exp over all vocab entries
 kernel void fnx_mtp_argmax_prob_part(device const float* logits [[buffer(0)]],
