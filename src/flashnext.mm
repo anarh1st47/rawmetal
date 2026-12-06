@@ -7503,6 +7503,27 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                         threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
                 }
 
+                static const bool kDisableQsaM4 = [] {
+                    const char* e = std::getenv("RAWMETAL_FNX_NO_QSA_M4");
+                    return e && std::atoi(e) != 0;
+                }();
+                if (m4_loaded_ && !kDisableQsaM4 && ntok >= 16 && (pos_ + ntok) <= 2051 &&
+                    n_head_kv_ == 2 && head_dim_ == 256) {
+                    // Single-pass Metal 4 MPP/NAX FlashAttention2 QSA prefill with fused Q-gate epilogue!
+                    id<MTLComputePipelineState> p_qfa = ctx_.pipeline("fnx_m4", "fnx_qsa_pf_m4");
+                    [enc setComputePipelineState:p_qfa];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.qcur          offset:0 atIndex:0];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_kq_[qi]   offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vq_[qi]   offset:0 atIndex:2];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_ksc_[qi]  offset:0 atIndex:3];
+                    [enc setBuffer:(id<MTLBuffer>)buf_qsa_vsc_[qi]  offset:0 atIndex:4];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.qfull         offset:0 atIndex:5];
+                    [enc setBuffer:(id<MTLBuffer>)pf_.qsa_y         offset:0 atIndex:6];
+                    [enc setBytes:&qa length:sizeof(qa) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_),
+                                                          static_cast<NSUInteger>((ntok + 15) / 16), 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
                 id<MTLComputePipelineState> p_at = ctx_.pipeline("flashnext", (n_head_ == 16) ? "fnx_qsa_attn_h16" : "fnx_qsa_attn");
                 id<MTLComputePipelineState> p_mg = ctx_.pipeline("flashnext", "fnx_qsa_merge");
                 const size_t QOUT_B  = static_cast<size_t>(n_head_ * head_dim_) * 4u;
@@ -7531,6 +7552,7 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
                     [enc setBytes:&sqa length:sizeof(sqa) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(n_head_), static_cast<NSUInteger>(sub), 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 }
 
                 encode_gemm_pf(enc, lw.attn_output, pf_.qsa_y, 0, pf_.bo, 0, ntok);
