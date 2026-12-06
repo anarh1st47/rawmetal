@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "model_blocks.hpp"
+#include "prefix_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -180,17 +181,68 @@ int BlockPrefixCache::restore_best_ram(const std::vector<int>& target_tokens,
     return static_cast<int>(best_len);
 }
 
+struct BlockStateMetaCPU {
+    uint32_t ver;
+    uint32_t arch_hash;
+    int32_t  extra_meta;
+    uint32_t nbuf;
+};
+
 bool BlockPrefixCache::save_disk(const std::string& path,
+                                 uint64_t model_hash,
                                  uint32_t arch_hash,
                                  const std::vector<int>& tokens,
                                  const std::vector<StateBufferDesc>& state_bufs,
                                  int extra_meta) {
     if (path.empty() || tokens.empty() || state_bufs.empty()) return false;
     try {
-        size_t max_b = 0;
-        for (const auto& d : state_bufs) max_b = std::max(max_b, d.bytes);
-        if (max_b == 0) return false;
-        id stage = ctx_.alloc_shared_uninit(max_b);
+        const size_t nbuf = state_bufs.size();
+        const size_t hdr_slab_off = sizeof(BlockStateMetaCPU) + nbuf * sizeof(uint64_t);
+        size_t total_raw = 0u;
+        for (const auto& d : state_bufs) total_raw += d.bytes;
+        if (total_raw == 0u) return false;
+        const size_t total_state_bytes = hdr_slab_off + total_raw;
+
+        id stage = ctx_.alloc_shared_uninit(total_state_bytes);
+        uint8_t* stage_ptr = static_cast<uint8_t*>([(id<MTLBuffer>)stage contents]);
+        BlockStateMetaCPU bmeta{3u, arch_hash, static_cast<int32_t>(extra_meta), static_cast<uint32_t>(nbuf)};
+        std::memcpy(stage_ptr, &bmeta, sizeof(bmeta));
+
+        // Single GPU blit command buffer copies all active KV/state slabs at once!
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t cur = hdr_slab_off;
+            for (size_t i = 0; i < nbuf; ++i) {
+                const uint64_t b = static_cast<uint64_t>(state_bufs[i].bytes);
+                std::memcpy(stage_ptr + sizeof(BlockStateMetaCPU) + i * sizeof(uint64_t), &b, sizeof(uint64_t));
+                if (b > 0u && state_bufs[i].buf != nil) {
+                    [blit copyFromBuffer:(id<MTLBuffer>)state_bufs[i].buf sourceOffset:0
+                                toBuffer:(id<MTLBuffer>)stage destinationOffset:cur
+                                    size:static_cast<NSUInteger>(b)];
+                    cur += static_cast<size_t>(b);
+                }
+            }
+            [blit endEncoding];
+            ctx_.commit_and_wait(cb, "blk_disk_save");
+        }
+
+        PrefixCacheHeader hdr{};
+        std::memcpy(hdr.magic, "MICACHE3", 8);
+        hdr.model_hash  = model_hash;
+        hdr.pos         = static_cast<uint32_t>(tokens.size());
+        hdr.reserved    = MICACHE_FLAG_ALIGNED16;
+        hdr.state_bytes = static_cast<uint64_t>(total_state_bytes);
+
+        const MultimodalCacheMeta mmeta{0, 0u};
+        MicacheV3Ext v3{};
+        v3.df_ring_valid_from = 0u;
+        v3.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
+        v3.payload_hash = compute_micache_v3_hash(
+            hdr, v3,
+            tokens.data(), tokens.size() * sizeof(int),
+            mmeta, nullptr, 0u,
+            stage_ptr, total_state_bytes);
 
         const std::string tmp = path + ".tmp";
         std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
@@ -198,33 +250,17 @@ bool BlockPrefixCache::save_disk(const std::string& path,
         auto wr = [&](const void* p, size_t n) {
             os.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(n));
         };
-        const char magic[8] = {'M','I','C','A','C','H','E','3'};
-        const uint32_t ver = 2u;
-        const uint32_t ntok = static_cast<uint32_t>(tokens.size());
-        const uint32_t nbuf = static_cast<uint32_t>(state_bufs.size());
-        wr(magic, 8);
-        wr(&ver, 4);
-        wr(&arch_hash, 4);
-        wr(&extra_meta, 4);
-        wr(&ntok, 4);
+        wr(&hdr, sizeof(hdr));
         wr(tokens.data(), tokens.size() * sizeof(int));
-        wr(&nbuf, 4);
-
-        for (const auto& d : state_bufs) {
-            const uint64_t b = static_cast<uint64_t>(d.bytes);
-            wr(&b, 8);
-            if (b == 0) continue;
-            @autoreleasepool {
-                id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyFromBuffer:(id<MTLBuffer>)d.buf sourceOffset:0
-                            toBuffer:(id<MTLBuffer>)stage destinationOffset:0
-                                size:d.bytes];
-                [blit endEncoding];
-                ctx_.commit_and_wait(cb, "blk_disk_save");
-            }
-            wr([(id<MTLBuffer>)stage contents], d.bytes);
+        wr(&mmeta, sizeof(mmeta));
+        wr(&v3, sizeof(v3));
+        const uint64_t cursor = sizeof(hdr) + tokens.size() * sizeof(int) + sizeof(mmeta) + sizeof(v3);
+        const uint64_t aligned = micache_align16(cursor);
+        if (aligned > cursor) {
+            const uint8_t z[16] = {};
+            wr(z, static_cast<size_t>(aligned - cursor));
         }
+        wr(stage_ptr, total_state_bytes);
         os.flush();
         if (!os.good()) {
             os.close();
@@ -239,6 +275,7 @@ bool BlockPrefixCache::save_disk(const std::string& path,
 }
 
 bool BlockPrefixCache::load_disk(const std::string& path,
+                                 uint64_t model_hash,
                                  uint32_t arch_hash,
                                  std::vector<int>& out_tokens,
                                  const std::vector<StateBufferDesc>& state_bufs,
@@ -247,45 +284,81 @@ bool BlockPrefixCache::load_disk(const std::string& path,
     try {
         std::ifstream is(path, std::ios::binary);
         if (!is) return false;
+        is.seekg(0, std::ios::end);
+        const std::streamoff end_off = is.tellg();
+        if (end_off < static_cast<std::streamoff>(sizeof(PrefixCacheHeader))) return false;
+        const uint64_t fsz = static_cast<uint64_t>(end_off);
+        is.seekg(0, std::ios::beg);
+
         auto rd = [&](void* p, size_t n) -> bool {
             is.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(n));
             return is.gcount() == static_cast<std::streamsize>(n);
         };
-        char magic[8] = {};
-        uint32_t ver = 0, f_hash = 0, ntok = 0, nbuf = 0;
-        int extra = 0;
-        if (!rd(magic, 8) || std::memcmp(magic, "MICACHE3", 8) != 0) return false;
-        if (!rd(&ver, 4) || ver != 2u) return false;
-        if (!rd(&f_hash, 4) || f_hash != arch_hash) return false;
-        if (!rd(&extra, 4)) return false;
-        if (!rd(&ntok, 4) || ntok == 0 || ntok > 1048576u) return false;
-        std::vector<int> toks(ntok);
-        if (!rd(toks.data(), toks.size() * sizeof(int))) return false;
-        if (!rd(&nbuf, 4) || nbuf != state_bufs.size()) return false;
 
-        size_t max_b = 0;
-        for (const auto& d : state_bufs) max_b = std::max(max_b, d.bytes);
-        if (max_b == 0) return false;
-        id stage = ctx_.alloc_shared_uninit(max_b);
-        void* stage_ptr = [(id<MTLBuffer>)stage contents];
+        PrefixCacheHeader hdr{};
+        if (!rd(&hdr, sizeof(hdr)) || !is_micache_v3(hdr)) return false;
+        if (hdr.model_hash != model_hash || hdr.pos == 0u || hdr.pos > 1048576u) return false;
 
+        std::vector<int> toks(hdr.pos);
+        const uint64_t tok_bytes = static_cast<uint64_t>(hdr.pos) * sizeof(int);
+        MultimodalCacheMeta mmeta{};
+        MicacheV3Ext v3{};
+        uint64_t cursor = sizeof(hdr) + tok_bytes + sizeof(mmeta) + sizeof(v3);
+        if (cursor > fsz) return false;
+        if (!rd(toks.data(), static_cast<size_t>(tok_bytes))) return false;
+        if (!rd(&mmeta, sizeof(mmeta)) || mmeta.num_images != 0u) return false;
+        if (!rd(&v3, sizeof(v3)) || (v3.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) return false;
+
+        const uint64_t state_off = micache_align16(cursor);
+        if (state_off > fsz || hdr.state_bytes != fsz - state_off) return false;
+        if (hdr.state_bytes < sizeof(BlockStateMetaCPU)) return false;
+        is.seekg(static_cast<std::streamoff>(state_off), std::ios::beg);
+
+        id stage = ctx_.alloc_shared_uninit(static_cast<size_t>(hdr.state_bytes));
+        uint8_t* stage_ptr = static_cast<uint8_t*>([(id<MTLBuffer>)stage contents]);
+        if (!rd(stage_ptr, static_cast<size_t>(hdr.state_bytes))) return false;
+
+        const uint64_t got_hash = compute_micache_v3_hash(
+            hdr, v3,
+            toks.data(), static_cast<size_t>(tok_bytes),
+            mmeta, nullptr, 0u,
+            stage_ptr, static_cast<size_t>(hdr.state_bytes));
+        if (got_hash != v3.payload_hash) return false;
+
+        BlockStateMetaCPU bmeta{};
+        std::memcpy(&bmeta, stage_ptr, sizeof(bmeta));
+        if (bmeta.ver != 3u || bmeta.arch_hash != arch_hash || bmeta.nbuf != state_bufs.size()) return false;
+        const size_t hdr_slab_off = sizeof(BlockStateMetaCPU) + state_bufs.size() * sizeof(uint64_t);
+        if (hdr.state_bytes < hdr_slab_off) return false;
+
+        size_t sum_b = 0u;
         for (size_t i = 0; i < state_bufs.size(); ++i) {
-            uint64_t b = 0;
-            if (!rd(&b, 8) || b > state_bufs[i].bytes) return false;
-            if (b == 0) continue;
-            if (!rd(stage_ptr, static_cast<size_t>(b))) return false;
-            @autoreleasepool {
-                id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                [blit copyFromBuffer:(id<MTLBuffer>)stage sourceOffset:0
-                            toBuffer:(id<MTLBuffer>)state_bufs[i].buf destinationOffset:0
-                                size:static_cast<size_t>(b)];
-                [blit endEncoding];
-                ctx_.commit_and_wait(cb, "blk_disk_load");
+            uint64_t b = 0u;
+            std::memcpy(&b, stage_ptr + sizeof(BlockStateMetaCPU) + i * sizeof(uint64_t), sizeof(uint64_t));
+            if (b > state_bufs[i].bytes || b > hdr.state_bytes - hdr_slab_off - sum_b) return false;
+            sum_b += static_cast<size_t>(b);
+        }
+        if (hdr_slab_off + sum_b != hdr.state_bytes) return false;
+
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t cur = hdr_slab_off;
+            for (size_t i = 0; i < state_bufs.size(); ++i) {
+                uint64_t b = 0u;
+                std::memcpy(&b, stage_ptr + sizeof(BlockStateMetaCPU) + i * sizeof(uint64_t), sizeof(uint64_t));
+                if (b > 0u && state_bufs[i].buf != nil) {
+                    [blit copyFromBuffer:(id<MTLBuffer>)stage sourceOffset:cur
+                                toBuffer:(id<MTLBuffer>)state_bufs[i].buf destinationOffset:0
+                                    size:static_cast<NSUInteger>(b)];
+                    cur += static_cast<size_t>(b);
+                }
             }
+            [blit endEncoding];
+            ctx_.commit_and_wait(cb, "blk_disk_load");
         }
         out_tokens = std::move(toks);
-        if (out_extra_meta) *out_extra_meta = extra;
+        if (out_extra_meta) *out_extra_meta = static_cast<int>(bmeta.extra_meta);
         return true;
     } catch (...) {
         return false;
@@ -293,6 +366,7 @@ bool BlockPrefixCache::load_disk(const std::string& path,
 }
 
 bool BlockPrefixCache::peek_disk_meta(const std::string& path,
+                                      uint64_t model_hash,
                                       uint32_t arch_hash,
                                       int* out_extra_meta,
                                       uint32_t* out_ntok) {
@@ -300,20 +374,29 @@ bool BlockPrefixCache::peek_disk_meta(const std::string& path,
     try {
         std::ifstream is(path, std::ios::binary);
         if (!is) return false;
+        is.seekg(0, std::ios::end);
+        const std::streamoff end_off = is.tellg();
+        if (end_off < static_cast<std::streamoff>(sizeof(PrefixCacheHeader))) return false;
+        const uint64_t fsz = static_cast<uint64_t>(end_off);
+        is.seekg(0, std::ios::beg);
+
         auto rd = [&](void* p, size_t n) -> bool {
             is.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(n));
             return is.gcount() == static_cast<std::streamsize>(n);
         };
-        char magic[8] = {};
-        uint32_t ver = 0, f_hash = 0, ntok = 0;
-        int extra = 0;
-        if (!rd(magic, 8) || std::memcmp(magic, "MICACHE3", 8) != 0) return false;
-        if (!rd(&ver, 4) || ver != 2u) return false;
-        if (!rd(&f_hash, 4) || f_hash != arch_hash) return false;
-        if (!rd(&extra, 4)) return false;
-        if (!rd(&ntok, 4) || ntok == 0 || ntok > 1048576u) return false;
-        if (out_extra_meta) *out_extra_meta = extra;
-        if (out_ntok) *out_ntok = ntok;
+        PrefixCacheHeader hdr{};
+        if (!rd(&hdr, sizeof(hdr)) || !is_micache_v3(hdr)) return false;
+        if (hdr.model_hash != model_hash || hdr.pos == 0u || hdr.pos > 1048576u) return false;
+
+        const uint64_t cursor = sizeof(hdr) + static_cast<uint64_t>(hdr.pos) * sizeof(int) +
+                                sizeof(MultimodalCacheMeta) + sizeof(MicacheV3Ext);
+        const uint64_t state_off = micache_align16(cursor);
+        if (state_off + sizeof(BlockStateMetaCPU) > fsz) return false;
+        is.seekg(static_cast<std::streamoff>(state_off), std::ios::beg);
+        BlockStateMetaCPU bmeta{};
+        if (!rd(&bmeta, sizeof(bmeta)) || bmeta.ver != 3u || bmeta.arch_hash != arch_hash) return false;
+        if (out_extra_meta) *out_extra_meta = static_cast<int>(bmeta.extra_meta);
+        if (out_ntok) *out_ntok = hdr.pos;
         return true;
     } catch (...) {
         return false;

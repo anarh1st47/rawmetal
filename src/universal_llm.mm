@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "universal_llm.hpp"
+#include "prefix_cache.hpp"
 #include "json.hpp"
 #include "ollama_loader.hpp"
 
@@ -1756,18 +1757,19 @@ bool UniversalLLM::save_state_to_file(const std::string& path, const std::vector
             active.push_back({kvl.vsc, static_cast<size_t>(rows) * kvl.n_head_kv * (kvl.v_dim / 32u) * 2u});
         }
     }
-    return prefix_cache_.save_disk(path, arch_hash_, tokens, active, pos_);
+    return prefix_cache_.save_disk(path, compute_model_hash(info_), arch_hash_, tokens, active, pos_);
 }
 
 bool UniversalLLM::load_state_from_file(const std::string& path, std::vector<int>& out_tokens) {
+    const uint64_t mhash = compute_model_hash(info_);
     int peek_pos = 0;
     uint32_t peek_ntok = 0;
-    if (BlockPrefixCache::peek_disk_meta(path, arch_hash_, &peek_pos, &peek_ntok)) {
+    if (BlockPrefixCache::peek_disk_meta(path, mhash, arch_hash_, &peek_pos, &peek_ntok)) {
         const uint32_t need = static_cast<uint32_t>(std::max(peek_pos, static_cast<int>(peek_ntok)));
         if (need > 0u) ensure_kv_capacity(need);
     }
     int loaded_pos = 0;
-    if (!prefix_cache_.load_disk(path, arch_hash_, out_tokens, state_descs_, &loaded_pos)) return false;
+    if (!prefix_cache_.load_disk(path, mhash, arch_hash_, out_tokens, state_descs_, &loaded_pos)) return false;
     pos_ = (loaded_pos > 0) ? loaded_pos : static_cast<int>(out_tokens.size());
     token_history_ = out_tokens;
     pld_cursor_ = -1;

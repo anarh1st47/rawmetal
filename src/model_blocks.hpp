@@ -114,20 +114,24 @@ public:
                          const std::vector<StateBufferDesc>& state_bufs,
                          int* out_extra_meta = nullptr);
 
-    // MICACHE3 binary checkpoint format:
-    //   magic[8]="MICACHE3", u32 version=2, u32 arch_hash, i32 extra_meta,
-    //   u32 n_tokens, i32 tokens[n_tokens], u32 n_bufs, {u64 bytes, raw[bytes]}[n_bufs]
+    // Standard MICACHE3 binary checkpoint format (100% compatible with DiskPrefixCache + 64-bit V3 checksum!):
+    //   PrefixCacheHeader("MICACHE3", model_hash, pos, MICACHE_FLAG_ALIGNED16, state_bytes)
+    //   + tokens[pos] + MultimodalCacheMeta + MicacheV3Ext(payload_hash) + 16B pad
+    //   + BlockStateMeta(ver=3, arch_hash, extra_meta, nbuf) + u64 lengths[nbuf] + raw GPU slabs
     bool save_disk(const std::string& path,
+                   uint64_t model_hash,
                    uint32_t arch_hash,
                    const std::vector<int>& tokens,
                    const std::vector<StateBufferDesc>& state_bufs,
                    int extra_meta = 0);
     bool load_disk(const std::string& path,
+                   uint64_t model_hash,
                    uint32_t arch_hash,
                    std::vector<int>& out_tokens,
                    const std::vector<StateBufferDesc>& state_bufs,
                    int* out_extra_meta = nullptr);
     static bool peek_disk_meta(const std::string& path,
+                               uint64_t model_hash,
                                uint32_t arch_hash,
                                int* out_extra_meta,
                                uint32_t* out_ntok = nullptr);

@@ -12,6 +12,7 @@
 #import <Metal/Metal.h>
 
 #include "metal_ctx.hpp"
+#include "prefix_cache.hpp"
 #include "tokenizer.hpp"
 #include "universal_llm.hpp"
 
@@ -580,6 +581,46 @@ static void test_suite_b_qwen3_moe(MetalContext& ctx, const std::string& tmp) {
     const float* lg_disk = m.forward(tail.data(), static_cast<int>(tail.size()), &am_disk);
     double rel_disk = rel_l_inf_f(std::vector<float>(lg_disk, lg_disk + V), v_pf);
     require(am_disk == am_pf && rel_disk < 2e-3, "Qwen3-MoE MICACHE3 rel=" + std::to_string(rel_disk));
+
+    // Verify full DiskPrefixCache server-restart discovery + 64-bit MICACHE3 V3 checksum corruption rejection!
+    {
+        const std::string ddir = tmp + "/qwen3_disk_cache";
+        std::filesystem::create_directories(ddir);
+        m.reset();
+        (void)m.forward(pfx.data(), static_cast<int>(pfx.size()));
+        PrefixCacheManager dpc_save(ddir, 0);
+        require(dpc_save.save(m, pfx), "PrefixCacheManager::save failed for UniversalLLM");
+
+        // Fresh PrefixCacheManager instance (simulating cold server restart) MUST discover & restore pfx!
+        m.reset();
+        PrefixCacheManager dpc_load(ddir, 0);
+        std::vector<int> d_rest;
+        const int n_hit = dpc_load.try_restore(m, full, d_rest);
+        require(n_hit == static_cast<int>(pfx.size()) && d_rest == pfx,
+                "DiskPrefixCache cold-restart miss for UniversalLLM: n_hit=" + std::to_string(n_hit));
+        int am_dpc = -1;
+        const float* lg_dpc = m.forward(tail.data(), static_cast<int>(tail.size()), &am_dpc);
+        double rel_dpc = rel_l_inf_f(std::vector<float>(lg_dpc, lg_dpc + V), v_pf);
+        require(am_dpc == am_pf && rel_dpc < 2e-3, "DiskPrefixCache cold-restart rel=" + std::to_string(rel_dpc));
+
+        // Flip 1 byte in the last state byte of the .micache file -> V3 checksum MUST reject it!
+        for (const auto& entry : std::filesystem::directory_iterator(ddir)) {
+            if (entry.path().extension() == ".micache") {
+                std::fstream cf(entry.path(), std::ios::in | std::ios::out | std::ios::binary);
+                cf.seekg(-1, std::ios::end);
+                char b = 0;
+                cf.read(&b, 1);
+                b ^= 0xFF;
+                cf.seekp(-1, std::ios::end);
+                cf.write(&b, 1);
+                cf.close();
+                m.reset();
+                std::vector<int> bad_toks;
+                require(!m.load_state_from_file(entry.path().string(), bad_toks),
+                        "MICACHE3 V3 checksum failed to reject 1-byte corruption!");
+            }
+        }
+    }
 
     // PLD speculative == M=1 exact sequence
     m.reset();
