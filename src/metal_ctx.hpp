@@ -115,6 +115,7 @@ public:
     void add_resident_allocations(const std::vector<id>& allocs, bool commit_now = true);
     void remove_resident_allocation(id alloc, bool commit_now = true);
     void remove_resident_allocations(const std::vector<id>& allocs, bool commit_now = true);
+    void clear_resident_allocations();
     void commit_residency_set();
     size_t residency_allocation_count() const;
 

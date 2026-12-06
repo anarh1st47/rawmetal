@@ -649,7 +649,7 @@ void Gemma4VisionTower::load_from_safetensors() {
     st_store_ = std::make_unique<SafetensorsStore>();
     st_store_->load_dir_only(ctx_.device(), model_spec_,
                              {"vision_tower.", "model.vision_tower.", "embed_vision.", "model.embed_vision."},
-                             /*prefetch_now=*/true, /*allow_unaligned_q4=*/true, /*allow_unaligned_bf16=*/true);
+                             /*prefetch_now=*/true, /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
 
     const std::string vp = st_store_->has("model.vision_tower.patch_embedder.input_proj.weight")
                                ? "model.vision_tower."

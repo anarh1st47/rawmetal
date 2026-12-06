@@ -678,6 +678,11 @@ void Gemma4Model::load_mlx_safetensors(const std::string& dir, size_t& total_map
 
 Gemma4Model::~Gemma4Model() {
     clear_ram_snapshots();
+    @autoreleasepool {
+        if (is_mlx_ && ctx_.supports_residency_set()) {
+            ctx_.remove_resident_allocations(st_store_.metal_buffers(), /*commit_now=*/true);
+        }
+    }
     for (auto& sm : shards_) {
         sm.buf = nil;
         if (sm.addr) { ::munmap(sm.addr, sm.mapped_len); sm.addr = nullptr; }

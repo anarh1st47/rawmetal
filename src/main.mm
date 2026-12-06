@@ -1009,7 +1009,8 @@ int main(int argc, char** argv) {
                 const std::string& mdir = entry.spec;
 
                 @autoreleasepool {
-                    // Release any cached malloc pages from the previously unloaded model before mapping the new one
+                    // Release any Metal residency pins & cached malloc pages from the previously unloaded model
+                    ctx_raw->clear_resident_allocations();
                     malloc_zone_pressure_relief(nullptr, 0);
 
                     auto tok_ptr = std::make_unique<Tokenizer>();

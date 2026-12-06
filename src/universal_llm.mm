@@ -390,7 +390,7 @@ void UniversalLLM::load_safetensors(const std::string& dir,
 
     std::vector<std::string> skip_pfx = {"vision_tower.", "visual.", "model.visual.", "multi_modal_projector.", "audio_tower.", "mtp."};
     if (use_ssd) skip_pfx.push_back("*switch_mlp.");
-    st_store_.load_dir(ctx_.device(), dir, skip_pfx, /*prefetch_now=*/true, /*allow_unaligned_q4=*/true, /*allow_unaligned_bf16=*/true);
+    st_store_.load_dir(ctx_.device(), dir, skip_pfx, /*prefetch_now=*/true, /*allow_unaligned_q4=*/false, /*allow_unaligned_bf16=*/true);
     total_bytes = st_store_.total_mapped_bytes();
 
     // Detect tensor prefix ("model." vs "language_model.model." vs "model.language_model.")

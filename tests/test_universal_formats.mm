@@ -192,7 +192,7 @@ struct StWriter {
         add_raw(base + ".biases", sb_dt, {n_exp, rows, pk.sb_per_row},    pk.b.data(), pk.b.size() * 2u);
     }
 
-    void write(const std::string& path, bool allow_unaligned_2b = false) const {
+    void write(const std::string& path, bool allow_unaligned_2b = false, bool force_odd_base = false) const {
         std::ostringstream hdr;
         hdr << "{";
         uint64_t off = 0;
@@ -200,7 +200,7 @@ struct StWriter {
         offsets.reserve(items.size());
         for (size_t i = 0; i < items.size(); ++i) {
             const auto& e = items[i];
-            if (!allow_unaligned_2b && e.dtype == "U32") {
+            if (!allow_unaligned_2b && !force_odd_base && e.dtype == "U32") {
                 off = (off + 3ull) & ~3ull;
             }
             offsets.push_back(off);
@@ -216,8 +216,13 @@ struct StWriter {
         }
         hdr << "}";
         std::string hstr = hdr.str();
-        // Pad header to 4 bytes if aligned U32 needed (or deliberately 2-byte offset for unaligned BF16/F16 testing)
-        while (((8u + hstr.size()) & 3u) != 0u) hstr.push_back(' ');
+        if (force_odd_base) {
+            // Deliberately force data_base % 2 == 1 (common in real HF/MLX safetensors!)
+            if (((8u + hstr.size()) & 1u) == 0u) hstr.push_back(' ');
+        } else {
+            // Pad header to 4 bytes if aligned U32 needed (or deliberately 2-byte offset for unaligned BF16/F16 testing)
+            while (((8u + hstr.size()) & 3u) != 0u) hstr.push_back(' ');
+        }
         const uint64_t hlen = hstr.size();
         std::ofstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("Cannot open " + path);
@@ -547,7 +552,7 @@ static void test_suite1_linear_ops(MetalContext& ctx) {
 // =================================================================================================
 // Suite 2: Gemma 4 MLX 6-bit & Unquantized HF BF16 (Shared-KV + PLE) Synthetic E2E
 // =================================================================================================
-static void write_synth_gemma4_st(const std::string& dir, bool bf16_mode) {
+static void write_synth_gemma4_st(const std::string& dir, bool bf16_mode, bool force_odd_base = false) {
     namespace fs = std::filesystem;
     fs::create_directories(dir);
     const int L = 4, H = 256, FF = 256, V = 512, NH = 4, NKV_SWA = 2, NKV_FULL = 1;
@@ -587,8 +592,8 @@ static void write_synth_gemma4_st(const std::string& dir, bool bf16_mode) {
         if (bf16_mode) w.add_bf16(base + ".weight", {r, c}, rand_vec(static_cast<size_t>(r) * c, s++, 0.03f));
         else           w.add_mlx_2d(base, r, c, BITS, GRP, false, s++, 0.03f);
     };
-    auto add_norm = [&](const std::string& name, uint32_t n) {
-        w.add_bf16(name, {n}, std::vector<float>(n, 1.0f));
+    auto add_norm = [&](const std::string& name, uint32_t n, float val = 1.0f) {
+        w.add_bf16(name, {n}, std::vector<float>(n, val));
     };
 
     const std::string p = "language_model.model.";
@@ -607,10 +612,10 @@ static void write_synth_gemma4_st(const std::string& dir, bool bf16_mode) {
         const int nkv = is_swa ? NKV_SWA : NKV_FULL;
         add_norm(lp + "input_layernorm.weight", H);
         add_lin(lp + "self_attn.q_proj", NH * hd, H);
-        add_norm(lp + "self_attn.q_norm.weight", hd);
+        add_norm(lp + "self_attn.q_norm.weight", hd, 0.25f);
         if (has_kv) {
             add_lin(lp + "self_attn.k_proj", nkv * hd, H);
-            add_norm(lp + "self_attn.k_norm.weight", hd);
+            add_norm(lp + "self_attn.k_norm.weight", hd, 0.25f);
             if (is_swa) add_lin(lp + "self_attn.v_proj", nkv * hd, H);
         }
         add_lin(lp + "self_attn.o_proj", H, NH * hd);
@@ -625,15 +630,16 @@ static void write_synth_gemma4_st(const std::string& dir, bool bf16_mode) {
         add_norm(lp + "post_per_layer_input_norm.weight", H);
         w.add_bf16(lp + "layer_scalar", {1}, {0.9f});
     }
-    w.write(dir + "/model.safetensors", /*allow_unaligned_2b=*/bf16_mode);
+    w.write(dir + "/model.safetensors", /*allow_unaligned_2b=*/bf16_mode, /*force_odd_base=*/force_odd_base);
 }
 
 static void test_suite2_gemma4_universal(MetalContext& ctx, const std::string& tmp_root) {
-    std::fprintf(stderr, "[test_universal] === Suite 2: Gemma 4 Universal (MLX 6-bit & Unquantized BF16 + PLE + Shared-KV) ===\n");
-    for (int mode = 0; mode < 2; ++mode) {
-        const bool bf16 = (mode == 1);
-        const std::string dir = tmp_root + (bf16 ? "/g4_bf16" : "/g4_mlx6");
-        write_synth_gemma4_st(dir, bf16);
+    std::fprintf(stderr, "[test_universal] === Suite 2: Gemma 4 Universal (MLX 6-bit, Odd-Header MLX, HF BF16 + PLE + Shared-KV) ===\n");
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool bf16 = (mode == 2);
+        const bool odd_base = (mode == 1);
+        const std::string dir = tmp_root + (bf16 ? "/g4_bf16" : (odd_base ? "/g4_mlx6_odd" : "/g4_mlx6"));
+        write_synth_gemma4_st(dir, bf16, odd_base);
         Gemma4Model m(ctx, dir, 1024, 16, true);
         const std::vector<int> prompt = {5, 11, 23, 7, 19, 31, 42, 3, 15, 27, 9, 13, 61, 8, 2, 17, 29, 44, 12, 6};
 
@@ -647,9 +653,18 @@ static void test_suite2_gemma4_universal(MetalContext& ctx, const std::string& t
         const float* lg_m1 = nullptr;
         for (int tok : prompt) lg_m1 = m.forward(&tok, 1, &am_m1);
         float max_diff = 0.0f;
-        for (int i = 0; i < m.info().vocab_size; ++i) max_diff = std::max(max_diff, std::fabs(v_pf[i] - lg_m1[i]));
-        require(am_pf == am_m1 && max_diff < 0.05f,
-                std::string(bf16 ? "G4-BF16" : "G4-MLX6") + " PF vs M1 diff=" + std::to_string(max_diff));
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int i = 0; i < m.info().vocab_size; ++i) {
+            max_diff = std::max(max_diff, std::fabs(v_pf[i] - lg_m1[i]));
+            dot += double(v_pf[i]) * double(lg_m1[i]);
+            na  += double(v_pf[i]) * double(v_pf[i]);
+            nb  += double(lg_m1[i]) * double(lg_m1[i]);
+        }
+        const float cos_sim = static_cast<float>(dot / (std::sqrt(na * nb) + 1e-12));
+        const char* tag = bf16 ? "G4-BF16" : (odd_base ? "G4-MLX6-odd" : "G4-MLX6");
+        require(am_pf == am_m1 && cos_sim > 0.9995f && max_diff < 0.05f,
+                std::string(tag) + " PF vs M1 diff=" + std::to_string(max_diff) +
+                " cos=" + std::to_string(cos_sim));
 
         // RAM snapshot restore parity
         require(m.save_ram_snapshot(prompt), "G4 save_ram_snapshot");
@@ -660,8 +675,9 @@ static void test_suite2_gemma4_universal(MetalContext& ctx, const std::string& t
         require(m.restore_best_ram_snapshot(prompt, rest) == static_cast<int>(prompt.size()), "G4 restore");
         int am_after2 = m.forward_greedy(next_tok);
         require(am_after1 == am_after2, "G4 snapshot argmax parity");
-        std::fprintf(stderr, "  [PASS] Gemma4 %s (PLE+SharedKV): PF vs M1 max_diff=%.5f (am=%d), snapshot exact\n",
-                     bf16 ? "HF-BF16(unaligned-mmap)" : "MLX-6bit", max_diff, am_pf);
+        std::fprintf(stderr, "  [PASS] Gemma4 %s (PLE+SharedKV): PF vs M1 max_diff=%.5f cos=%.6f (am=%d), snapshot exact\n",
+                     bf16 ? "HF-BF16(unaligned-mmap)" : (odd_base ? "MLX-6bit(odd-data_base)" : "MLX-6bit"),
+                     max_diff, cos_sim, am_pf);
     }
 }
 

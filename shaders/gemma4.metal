@@ -3739,7 +3739,7 @@ static inline void g4_mlx_unpack32(device const uint* wp, uint c32, thread float
 }
 
 template <int BITS>
-static inline void g4_mlx_unpack16_h4(device const uint* wr, uint u16, half sc, half bi, thread half4 (&out)[4]) {
+static inline void g4_mlx_unpack16_h4(device const uint* wr, uint u16, float sc, float bi, thread half4 (&out)[4]) {
     if (BITS == 4) {
         device const uint* p = wr + u16 * 2u;
         #pragma unroll
@@ -3749,23 +3749,23 @@ static inline void g4_mlx_unpack16_h4(device const uint* wr, uint u16, half sc, 
             const half2 p1 = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
             const half2 p2 = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
             const half2 p3 = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-            out[2 * k + 0] = fma(half4(p0.x, p1.x, p2.x, p3.x), sc, bi);
-            out[2 * k + 1] = fma(half4(p0.y, p1.y, p2.y, p3.y), sc, bi);
+            out[2 * k + 0] = half4(fma(float4(p0.x, p1.x, p2.x, p3.x), sc, bi));
+            out[2 * k + 1] = half4(fma(float4(p0.y, p1.y, p2.y, p3.y), sc, bi));
         }
     } else if (BITS == 8) {
         device const uint* p = wr + u16 * 4u;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            out[k] = fma(half4(as_type<uchar4>(p[k])), sc, bi);
+            out[k] = half4(fma(float4(as_type<uchar4>(p[k])), sc, bi));
         }
     } else if (BITS == 2) {
         const uint w = wr[u16];
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint s = uint(k * 8);
-            const half4 q = half4(half((w >> s) & 3u), half((w >> (s + 2u)) & 3u),
-                                  half((w >> (s + 4u)) & 3u), half((w >> (s + 6u)) & 3u));
-            out[k] = fma(q, sc, bi);
+            const float4 q = float4(float((w >> s) & 3u), float((w >> (s + 2u)) & 3u),
+                                    float((w >> (s + 4u)) & 3u), float((w >> (s + 6u)) & 3u));
+            out[k] = half4(fma(q, sc, bi));
         }
     } else if (BITS == 3) {
         device const uint* p = wr + (u16 >> 1) * 3u;
@@ -3790,7 +3790,7 @@ static inline void g4_mlx_unpack16_h4(device const uint* wr, uint u16, half sc, 
                 if (sh + 3u > 32u) v |= (w[wi + 1u] << (32u - sh)) & 7u;
                 qv[m] = float(v);
             }
-            out[j] = fma(half4(qv), sc, bi);
+            out[j] = half4(fma(qv, sc, bi));
         }
     } else if (BITS == 5) {
         device const uint* p = wr + (u16 >> 1) * 5u;
@@ -3817,7 +3817,7 @@ static inline void g4_mlx_unpack16_h4(device const uint* wr, uint u16, half sc, 
                 if (sh + 5u > 32u) v |= (w[wi + 1u] << (32u - sh)) & 31u;
                 qv[m] = float(v);
             }
-            out[j] = fma(half4(qv), sc, bi);
+            out[j] = half4(fma(qv, sc, bi));
         }
     } else { // BITS == 6
         device const uint* p = wr + u16 * 3u;
@@ -3834,7 +3834,7 @@ static inline void g4_mlx_unpack16_h4(device const uint* wr, uint u16, half sc, 
                 if (sh + 6u > 32u) v |= (w[wi + 1u] << (32u - sh)) & 63u;
                 qv[m] = float(v);
             }
-            out[j] = fma(half4(qv), sc, bi);
+            out[j] = half4(fma(qv, sc, bi));
         }
     }
 }
@@ -4292,8 +4292,8 @@ kernel void g4_mlx_dq_f16_t(device const uint* W      [[buffer(0)]],
     const uint row   = gid / u16_per_row;
     const uint col16 = gid - row * u16_per_row;
     const uint g     = (col16 << 4) >> a.group_shift;
-    const half sc    = half(g4_mlx_sb(S[ulong(row) * a.sb_row_u16 + g], a.sb_is_f16));
-    const half bi    = half(g4_mlx_sb(B[ulong(row) * a.sb_row_u16 + g], a.sb_is_f16));
+    const float sc   = g4_mlx_sb(S[ulong(row) * a.sb_row_u16 + g], a.sb_is_f16);
+    const float bi   = g4_mlx_sb(B[ulong(row) * a.sb_row_u16 + g], a.sb_is_f16);
     half4 vals[4];
     g4_mlx_unpack16_h4<BITS>(W + ulong(row) * a.w_row_u32, col16, sc, bi, vals);
     device half4* dst = (device half4*)(out + ulong(gid) * 16ul);
@@ -4320,7 +4320,7 @@ kernel void g4_mlx_embed_t(device const uint* W        [[buffer(0)]],
     const float sc   = g4_mlx_sb(S[ulong(row) * a.sb_row_u16 + g], a.sb_is_f16) * a.scale;
     const float bi   = g4_mlx_sb(B[ulong(row) * a.sb_row_u16 + g], a.sb_is_f16) * a.scale;
     half4 raw[4];
-    g4_mlx_unpack16_h4<BITS>(W + ulong(row) * a.w_row_u32, col16, 1.0h, 0.0h, raw);
+    g4_mlx_unpack16_h4<BITS>(W + ulong(row) * a.w_row_u32, col16, 1.0f, 0.0f, raw);
     device float4* dst = (device float4*)(out + ulong(gid) * 16ul);
     #pragma unroll
     for (int k = 0; k < 4; ++k) dst[k] = fma(float4(raw[k]), sc, bi);

@@ -418,6 +418,20 @@ void MetalContext::remove_resident_allocations(const std::vector<id>& allocs, bo
     }
 }
 
+void MetalContext::clear_resident_allocations() {
+    if (!residency_set_) return;
+    if (@available(macOS 15.0, *)) {
+        @autoreleasepool {
+            std::lock_guard<std::mutex> lk(residency_mtx_);
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)residency_set_;
+            if ([rset allocationCount] > 0) {
+                [rset removeAllAllocations];
+                [rset commit];
+            }
+        }
+    }
+}
+
 void MetalContext::commit_residency_set() {
     if (!residency_set_) return;
     if (@available(macOS 15.0, *)) {
@@ -816,6 +830,9 @@ void MetalContext::load_shader_file(const std::string& tag, const std::string& p
 }
 
 bool MetalContext::load_library_metal4(const std::string& tag, const std::string& path, bool allow_all_apple_gpus) {
+    if (const char* dis = std::getenv("RAWMETAL_DISABLE_METAL4"); dis && std::atoi(dis) != 0) {
+        return false;
+    }
     if (!allow_all_apple_gpus && !supports_metal4_) return false;
     {
         std::lock_guard<std::mutex> lk(mtx_);

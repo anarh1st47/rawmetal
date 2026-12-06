@@ -557,7 +557,8 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                         ? 1u
                         : std::max<size_t>(4, pt.elem_sz);
                     bool skip_copy = (allow_unaligned_q4 && is_unaligned_q4_key(pt.full_key, tv.dtype)) ||
-                                     (allow_unaligned_bf16 && (tv.dtype == DType::BF16 || tv.dtype == DType::F16));
+                                     (allow_unaligned_bf16 && (tv.dtype == DType::BF16 || tv.dtype == DType::F16) &&
+                                      ((tv.offset & 1u) == 0u));
                     if (!skip_copy && (tv.offset % req_align != 0)) {
                         need_packed = true;
                         copy_src = tv.host_ptr;
@@ -632,7 +633,8 @@ ShardLoadResult load_shard_isolated(id device_id, const std::string& path, const
                 ? 1u
                 : std::max<size_t>(4, elem_sz);
             bool skip_copy = (allow_unaligned_q4 && is_unaligned_q4_key(full_key, tv.dtype)) ||
-                             (allow_unaligned_bf16 && (tv.dtype == DType::BF16 || tv.dtype == DType::F16));
+                             (allow_unaligned_bf16 && (tv.dtype == DType::BF16 || tv.dtype == DType::F16) &&
+                              ((tv.offset & 1u) == 0u));
             // 0-byte tensors at exact page-aligned EOF would have offset == [mtl_buf length] (invalid in Metal)
             bool need_packed = (tv.nbytes == 0) || (!skip_copy && (tv.offset % req_align != 0));
             const uint8_t* copy_src = (tv.nbytes > 0) ? tv.host_ptr : nullptr;
