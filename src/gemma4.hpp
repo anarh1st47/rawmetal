@@ -50,6 +50,13 @@ public:
         int* out_argmax = nullptr, StepStats* stats = nullptr
     ) override;
 
+    bool save_state_to_file(const std::string& path, const std::vector<int>& tokens) override;
+    bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens) override;
+    bool save_state_to_file(const std::string& path, const std::vector<int>& tokens,
+                            const std::vector<uint64_t>& image_hashes) override;
+    bool load_state_from_file(const std::string& path, std::vector<int>& out_tokens,
+                              std::vector<uint64_t>& out_image_hashes) override;
+
     bool save_ram_snapshot(const std::vector<int>& tokens,
                            const std::vector<uint64_t>& image_hashes = {},
                            int pin_priority = 0) override;

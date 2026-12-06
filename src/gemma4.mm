@@ -5,6 +5,7 @@
 #include "gemma4.hpp"
 #include "json.hpp"
 #include "linear_ops.hpp"
+#include "prefix_cache.hpp"
 #include "sampler.hpp"
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -3119,19 +3121,36 @@ bool Gemma4Model::save_ram_snapshot(const std::vector<int>& tokens,
         const auto& lw = layers_[static_cast<size_t>(il)];
         if (!lw.has_kv) continue;
         const auto& kv = kv_[static_cast<size_t>(il)];
-        const size_t n_slots = lw.is_swa ? std::min<size_t>(kv.kv_cap, static_cast<size_t>(pos_)) : static_cast<size_t>(pos_);
-        const size_t elems = n_slots * static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
-        const size_t bsz = (kv_bits_ == 16) ? (elems * 2u) : elems;
-        snap.k_bytes[static_cast<size_t>(il)].resize(bsz);
-        snap.v_bytes[static_cast<size_t>(il)].resize(bsz);
-        std::memcpy(snap.k_bytes[static_cast<size_t>(il)].data(), [(id<MTLBuffer>)kv.k contents], bsz);
-        std::memcpy(snap.v_bytes[static_cast<size_t>(il)].data(), [(id<MTLBuffer>)kv.v contents], bsz);
+        const size_t pos_u = static_cast<size_t>(pos_);
+        const size_t n_slots = lw.is_swa ? std::min<size_t>(static_cast<size_t>(sliding_window_), pos_u) : pos_u;
+        const size_t t_start = pos_u - n_slots;
+        const size_t r0 = lw.is_swa ? (t_start % kv.kv_cap) : 0u;
+        const size_t len1 = lw.is_swa ? std::min<size_t>(n_slots, kv.kv_cap - r0) : n_slots;
+        const size_t len2 = n_slots - len1;
+        const size_t slot_elems = static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
+        const size_t slot_bsz = (kv_bits_ == 16) ? (slot_elems * 2u) : slot_elems;
+        snap.k_bytes[static_cast<size_t>(il)].resize(n_slots * slot_bsz);
+        snap.v_bytes[static_cast<size_t>(il)].resize(n_slots * slot_bsz);
+        const uint8_t* kp = static_cast<const uint8_t*>([(id<MTLBuffer>)kv.k contents]);
+        const uint8_t* vp = static_cast<const uint8_t*>([(id<MTLBuffer>)kv.v contents]);
+        std::memcpy(snap.k_bytes[static_cast<size_t>(il)].data(), kp + r0 * slot_bsz, len1 * slot_bsz);
+        std::memcpy(snap.v_bytes[static_cast<size_t>(il)].data(), vp + r0 * slot_bsz, len1 * slot_bsz);
+        if (len2 > 0u) {
+            std::memcpy(snap.k_bytes[static_cast<size_t>(il)].data() + len1 * slot_bsz, kp, len2 * slot_bsz);
+            std::memcpy(snap.v_bytes[static_cast<size_t>(il)].data() + len1 * slot_bsz, vp, len2 * slot_bsz);
+        }
         if (kv_bits_ == 8) {
-            const size_t ssz = (elems / 32u) * 2u;
-            snap.ksc_bytes[static_cast<size_t>(il)].resize(ssz);
-            snap.vsc_bytes[static_cast<size_t>(il)].resize(ssz);
-            std::memcpy(snap.ksc_bytes[static_cast<size_t>(il)].data(), [(id<MTLBuffer>)kv.ksc contents], ssz);
-            std::memcpy(snap.vsc_bytes[static_cast<size_t>(il)].data(), [(id<MTLBuffer>)kv.vsc contents], ssz);
+            const size_t slot_ssz = (slot_elems / 32u) * 2u;
+            snap.ksc_bytes[static_cast<size_t>(il)].resize(n_slots * slot_ssz);
+            snap.vsc_bytes[static_cast<size_t>(il)].resize(n_slots * slot_ssz);
+            const uint8_t* ksp = static_cast<const uint8_t*>([(id<MTLBuffer>)kv.ksc contents]);
+            const uint8_t* vsp = static_cast<const uint8_t*>([(id<MTLBuffer>)kv.vsc contents]);
+            std::memcpy(snap.ksc_bytes[static_cast<size_t>(il)].data(), ksp + r0 * slot_ssz, len1 * slot_ssz);
+            std::memcpy(snap.vsc_bytes[static_cast<size_t>(il)].data(), vsp + r0 * slot_ssz, len1 * slot_ssz);
+            if (len2 > 0u) {
+                std::memcpy(snap.ksc_bytes[static_cast<size_t>(il)].data() + len1 * slot_ssz, ksp, len2 * slot_ssz);
+                std::memcpy(snap.vsc_bytes[static_cast<size_t>(il)].data() + len1 * slot_ssz, vsp, len2 * slot_ssz);
+            }
         }
     }
 
@@ -3172,16 +3191,38 @@ int Gemma4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
     s.lru_tick = ++ram_snap_tick_;
     if (out_image_hashes) *out_image_hashes = s.image_hashes;
 
+    const size_t pos_u = static_cast<size_t>(s.pos);
     for (int il = 0; il < n_layers_; ++il) {
-        if (!layers_[static_cast<size_t>(il)].has_kv) continue;
+        const auto& lw = layers_[static_cast<size_t>(il)];
+        if (!lw.has_kv) continue;
         const auto& kv = kv_[static_cast<size_t>(il)];
+        const size_t n_slots = lw.is_swa ? std::min<size_t>(static_cast<size_t>(sliding_window_), pos_u) : pos_u;
+        const size_t t_start = pos_u - n_slots;
+        const size_t r0 = lw.is_swa ? (t_start % kv.kv_cap) : 0u;
+        const size_t len1 = lw.is_swa ? std::min<size_t>(n_slots, kv.kv_cap - r0) : n_slots;
+        const size_t len2 = n_slots - len1;
+        const size_t slot_elems = static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
+        const size_t slot_bsz = (kv_bits_ == 16) ? (slot_elems * 2u) : slot_elems;
         if (!s.k_bytes[static_cast<size_t>(il)].empty()) {
-            std::memcpy([(id<MTLBuffer>)kv.k contents], s.k_bytes[static_cast<size_t>(il)].data(), s.k_bytes[static_cast<size_t>(il)].size());
-            std::memcpy([(id<MTLBuffer>)kv.v contents], s.v_bytes[static_cast<size_t>(il)].data(), s.v_bytes[static_cast<size_t>(il)].size());
+            uint8_t* kp = static_cast<uint8_t*>([(id<MTLBuffer>)kv.k contents]);
+            uint8_t* vp = static_cast<uint8_t*>([(id<MTLBuffer>)kv.v contents]);
+            std::memcpy(kp + r0 * slot_bsz, s.k_bytes[static_cast<size_t>(il)].data(), len1 * slot_bsz);
+            std::memcpy(vp + r0 * slot_bsz, s.v_bytes[static_cast<size_t>(il)].data(), len1 * slot_bsz);
+            if (len2 > 0u) {
+                std::memcpy(kp, s.k_bytes[static_cast<size_t>(il)].data() + len1 * slot_bsz, len2 * slot_bsz);
+                std::memcpy(vp, s.v_bytes[static_cast<size_t>(il)].data() + len1 * slot_bsz, len2 * slot_bsz);
+            }
         }
         if (kv_bits_ == 8 && !s.ksc_bytes[static_cast<size_t>(il)].empty()) {
-            std::memcpy([(id<MTLBuffer>)kv.ksc contents], s.ksc_bytes[static_cast<size_t>(il)].data(), s.ksc_bytes[static_cast<size_t>(il)].size());
-            std::memcpy([(id<MTLBuffer>)kv.vsc contents], s.vsc_bytes[static_cast<size_t>(il)].data(), s.vsc_bytes[static_cast<size_t>(il)].size());
+            const size_t slot_ssz = (slot_elems / 32u) * 2u;
+            uint8_t* ksp = static_cast<uint8_t*>([(id<MTLBuffer>)kv.ksc contents]);
+            uint8_t* vsp = static_cast<uint8_t*>([(id<MTLBuffer>)kv.vsc contents]);
+            std::memcpy(ksp + r0 * slot_ssz, s.ksc_bytes[static_cast<size_t>(il)].data(), len1 * slot_ssz);
+            std::memcpy(vsp + r0 * slot_ssz, s.vsc_bytes[static_cast<size_t>(il)].data(), len1 * slot_ssz);
+            if (len2 > 0u) {
+                std::memcpy(ksp, s.ksc_bytes[static_cast<size_t>(il)].data() + len1 * slot_ssz, len2 * slot_ssz);
+                std::memcpy(vsp, s.vsc_bytes[static_cast<size_t>(il)].data() + len1 * slot_ssz, len2 * slot_ssz);
+            }
         }
     }
     pos_ = s.pos;
@@ -3195,6 +3236,300 @@ int Gemma4Model::restore_best_ram_snapshot(const std::vector<int>& target_tokens
 
 void Gemma4Model::clear_ram_snapshots() {
     ram_snaps_.clear();
+}
+
+namespace {
+struct Gemma4StateMeta {
+    uint32_t magic;           // 0x47345354u ("G4ST")
+    uint32_t ver;             // 2u (compact active-window logical SWA slabs, independent of kv_cap)
+    uint32_t n_layers;        // total model layers
+    uint32_t kv_bits;         // 8 or 16
+    uint32_t sliding_window;  // SWA window size saved per SWA layer (last min(pos, sliding_window) tokens)
+    uint32_t pos;             // sequence position == tokens.size()
+};
+constexpr uint32_t kGemma4StateMagic = 0x47345354u;
+constexpr uint32_t kGemma4StateVer   = 2u;
+} // namespace
+
+bool Gemma4Model::save_state_to_file(const std::string& path, const std::vector<int>& tokens) {
+    return save_state_to_file(path, tokens, {});
+}
+
+bool Gemma4Model::save_state_to_file(const std::string& path, const std::vector<int>& tokens,
+                                     const std::vector<uint64_t>& image_hashes) {
+    if (path.empty() || pos_ <= 0 || static_cast<int>(tokens.size()) != pos_) return false;
+    try {
+        const size_t pos_u = static_cast<size_t>(pos_);
+        const size_t swa_win_u = static_cast<size_t>(sliding_window_);
+        size_t total_state_bytes = sizeof(Gemma4StateMeta);
+        for (int il = 0; il < n_layers_; ++il) {
+            const auto& lw = layers_[static_cast<size_t>(il)];
+            if (!lw.has_kv) continue;
+            const size_t n_slots = lw.is_swa ? std::min<size_t>(swa_win_u, pos_u) : pos_u;
+            const size_t elems = n_slots * static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
+            const size_t bsz = (kv_bits_ == 16) ? (elems * 2u) : elems;
+            total_state_bytes += 2u * bsz;
+            if (kv_bits_ == 8) {
+                const size_t ssz = (elems / 32u) * 2u;
+                total_state_bytes += 2u * ssz;
+            }
+        }
+
+        id stage = ctx_.alloc_shared_uninit(total_state_bytes);
+        uint8_t* stage_ptr = static_cast<uint8_t*>([(id<MTLBuffer>)stage contents]);
+        Gemma4StateMeta smeta{};
+        smeta.magic          = kGemma4StateMagic;
+        smeta.ver            = kGemma4StateVer;
+        smeta.n_layers       = static_cast<uint32_t>(n_layers_);
+        smeta.kv_bits        = static_cast<uint32_t>(kv_bits_);
+        smeta.sliding_window = static_cast<uint32_t>(sliding_window_);
+        smeta.pos            = static_cast<uint32_t>(pos_);
+        std::memcpy(stage_ptr, &smeta, sizeof(smeta));
+
+        // Copy only active KV windows (last min(pos, sliding_window) for SWA in chronological order,
+        // full [0..pos-1] for Full layers) into staging buffer in a single GPU blit command buffer.
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t cur = sizeof(Gemma4StateMeta);
+            auto blit_ring_to_stage = [&](id src_buf, size_t r0, size_t len1, size_t len2, size_t slot_sz) {
+                if (len1 > 0u) {
+                    [blit copyFromBuffer:(id<MTLBuffer>)src_buf sourceOffset:static_cast<NSUInteger>(r0 * slot_sz)
+                                toBuffer:(id<MTLBuffer>)stage destinationOffset:static_cast<NSUInteger>(cur)
+                                    size:static_cast<NSUInteger>(len1 * slot_sz)];
+                    cur += len1 * slot_sz;
+                }
+                if (len2 > 0u) {
+                    [blit copyFromBuffer:(id<MTLBuffer>)src_buf sourceOffset:0
+                                toBuffer:(id<MTLBuffer>)stage destinationOffset:static_cast<NSUInteger>(cur)
+                                    size:static_cast<NSUInteger>(len2 * slot_sz)];
+                    cur += len2 * slot_sz;
+                }
+            };
+            for (int il = 0; il < n_layers_; ++il) {
+                const auto& lw = layers_[static_cast<size_t>(il)];
+                if (!lw.has_kv) continue;
+                const auto& kv = kv_[static_cast<size_t>(il)];
+                const size_t n_slots = lw.is_swa ? std::min<size_t>(swa_win_u, pos_u) : pos_u;
+                const size_t t_start = pos_u - n_slots;
+                const size_t r0 = lw.is_swa ? (t_start % kv.kv_cap) : 0u;
+                const size_t len1 = lw.is_swa ? std::min<size_t>(n_slots, kv.kv_cap - r0) : n_slots;
+                const size_t len2 = n_slots - len1;
+                const size_t slot_elems = static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
+                const size_t slot_bsz = (kv_bits_ == 16) ? (slot_elems * 2u) : slot_elems;
+                blit_ring_to_stage(kv.k, r0, len1, len2, slot_bsz);
+                blit_ring_to_stage(kv.v, r0, len1, len2, slot_bsz);
+                if (kv_bits_ == 8) {
+                    const size_t slot_ssz = (slot_elems / 32u) * 2u;
+                    blit_ring_to_stage(kv.ksc, r0, len1, len2, slot_ssz);
+                    blit_ring_to_stage(kv.vsc, r0, len1, len2, slot_ssz);
+                }
+            }
+            [blit endEncoding];
+            ctx_.commit_and_wait(cb, "g4_disk_save");
+        }
+
+        PrefixCacheHeader hdr{};
+        std::memcpy(hdr.magic, "MICACHE3", 8);
+        hdr.model_hash  = compute_model_hash(info_);
+        hdr.pos         = static_cast<uint32_t>(tokens.size());
+        hdr.reserved    = MICACHE_FLAG_ALIGNED16;
+        hdr.state_bytes = static_cast<uint64_t>(total_state_bytes);
+
+        const MultimodalCacheMeta mmeta{0, static_cast<uint32_t>(image_hashes.size())};
+        const size_t tok_bytes = tokens.size() * sizeof(int);
+        const size_t img_bytes = image_hashes.size() * sizeof(uint64_t);
+
+        MicacheV3Ext v3{};
+        v3.df_ring_valid_from = 0u;
+        v3.flags = MICACHE_V3_FLAG_HAS_CHECKSUM;
+        v3.payload_hash = compute_micache_v3_hash(
+            hdr, v3,
+            tokens.data(), tok_bytes,
+            mmeta, image_hashes.empty() ? nullptr : image_hashes.data(), img_bytes,
+            stage_ptr, total_state_bytes);
+
+        const std::string tmp = path + ".tmp";
+        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
+        if (!os) return false;
+        auto wr = [&](const void* p, size_t n) {
+            if (n > 0u) os.write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(n));
+        };
+        wr(&hdr, sizeof(hdr));
+        wr(tokens.data(), tok_bytes);
+        wr(&mmeta, sizeof(mmeta));
+        if (!image_hashes.empty()) wr(image_hashes.data(), img_bytes);
+        wr(&v3, sizeof(v3));
+        const uint64_t cursor = sizeof(hdr) + tok_bytes + sizeof(mmeta) + img_bytes + sizeof(v3);
+        const uint64_t aligned = micache_align16(cursor);
+        if (aligned > cursor) {
+            const uint8_t z[16] = {};
+            wr(z, static_cast<size_t>(aligned - cursor));
+        }
+        wr(stage_ptr, total_state_bytes);
+        os.flush();
+        if (!os.good()) {
+            os.close();
+            std::remove(tmp.c_str());
+            return false;
+        }
+        os.close();
+        return std::rename(tmp.c_str(), path.c_str()) == 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool Gemma4Model::load_state_from_file(const std::string& path, std::vector<int>& out_tokens) {
+    std::vector<uint64_t> imgs;
+    if (!load_state_from_file(path, out_tokens, imgs)) return false;
+    return imgs.empty();
+}
+
+bool Gemma4Model::load_state_from_file(const std::string& path, std::vector<int>& out_tokens,
+                                       std::vector<uint64_t>& out_image_hashes) {
+    out_image_hashes.clear();
+    if (path.empty()) return false;
+    try {
+        std::ifstream is(path, std::ios::binary);
+        if (!is) return false;
+        is.seekg(0, std::ios::end);
+        const std::streamoff end_off = is.tellg();
+        if (end_off < static_cast<std::streamoff>(sizeof(PrefixCacheHeader))) return false;
+        const uint64_t fsz = static_cast<uint64_t>(end_off);
+        is.seekg(0, std::ios::beg);
+
+        auto rd = [&](void* p, size_t n) -> bool {
+            if (n == 0u) return true;
+            is.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(n));
+            return is.gcount() == static_cast<std::streamsize>(n);
+        };
+
+        PrefixCacheHeader hdr{};
+        if (!rd(&hdr, sizeof(hdr)) || !is_micache_v3(hdr)) return false;
+        if (hdr.model_hash != compute_model_hash(info_)) return false;
+        if (hdr.pos == 0u || hdr.pos > static_cast<uint32_t>(max_seq_len_)) return false;
+
+        const uint64_t tok_bytes = static_cast<uint64_t>(hdr.pos) * sizeof(int);
+        uint64_t cursor = sizeof(hdr) + tok_bytes + sizeof(MultimodalCacheMeta);
+        if (cursor > fsz) return false;
+
+        std::vector<int> toks(hdr.pos);
+        if (!rd(toks.data(), static_cast<size_t>(tok_bytes))) return false;
+        MultimodalCacheMeta mmeta{};
+        if (!rd(&mmeta, sizeof(mmeta)) || mmeta.num_images > 1024u) return false;
+
+        const uint64_t img_bytes = static_cast<uint64_t>(mmeta.num_images) * sizeof(uint64_t);
+        cursor += img_bytes + sizeof(MicacheV3Ext);
+        if (cursor > fsz) return false;
+        std::vector<uint64_t> imgs(mmeta.num_images);
+        if (img_bytes > 0u && !rd(imgs.data(), static_cast<size_t>(img_bytes))) return false;
+
+        MicacheV3Ext v3{};
+        if (!rd(&v3, sizeof(v3)) || (v3.flags & MICACHE_V3_FLAG_HAS_CHECKSUM) == 0u) return false;
+
+        const uint64_t state_off = micache_align16(cursor);
+        if (state_off > fsz || hdr.state_bytes != fsz - state_off) return false;
+        if (hdr.state_bytes < sizeof(Gemma4StateMeta)) return false;
+        is.seekg(static_cast<std::streamoff>(state_off), std::ios::beg);
+
+        id stage = ctx_.alloc_shared_uninit(static_cast<size_t>(hdr.state_bytes));
+        uint8_t* stage_ptr = static_cast<uint8_t*>([(id<MTLBuffer>)stage contents]);
+        if (!rd(stage_ptr, static_cast<size_t>(hdr.state_bytes))) return false;
+
+        const uint64_t got_hash = compute_micache_v3_hash(
+            hdr, v3,
+            toks.data(), static_cast<size_t>(tok_bytes),
+            mmeta, imgs.empty() ? nullptr : imgs.data(), static_cast<size_t>(img_bytes),
+            stage_ptr, static_cast<size_t>(hdr.state_bytes));
+        if (got_hash != v3.payload_hash) {
+            std::fprintf(stderr, "[gemma4] Warning: corrupt MICACHE3 checksum in %s; ignoring\n", path.c_str());
+            return false;
+        }
+
+        Gemma4StateMeta smeta{};
+        std::memcpy(&smeta, stage_ptr, sizeof(smeta));
+        if (smeta.magic != kGemma4StateMagic || smeta.ver != kGemma4StateVer ||
+            smeta.n_layers != static_cast<uint32_t>(n_layers_) ||
+            smeta.kv_bits != static_cast<uint32_t>(kv_bits_) ||
+            smeta.sliding_window != static_cast<uint32_t>(sliding_window_) ||
+            smeta.pos != hdr.pos) {
+            return false;
+        }
+
+        // Validate exact slab sizes and live KV capacity before mutating live KV
+        const size_t pos_u = static_cast<size_t>(smeta.pos);
+        const size_t swa_win_u = static_cast<size_t>(smeta.sliding_window);
+        size_t expected_bytes = sizeof(Gemma4StateMeta);
+        for (int il = 0; il < n_layers_; ++il) {
+            const auto& lw = layers_[static_cast<size_t>(il)];
+            if (!lw.has_kv) continue;
+            const auto& kv = kv_[static_cast<size_t>(il)];
+            const size_t n_slots = lw.is_swa ? std::min<size_t>(swa_win_u, pos_u) : pos_u;
+            if (n_slots > kv.kv_cap) return false;
+            const size_t elems = n_slots * static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
+            const size_t bsz = (kv_bits_ == 16) ? (elems * 2u) : elems;
+            expected_bytes += 2u * bsz;
+            if (kv_bits_ == 8) {
+                const size_t ssz = (elems / 32u) * 2u;
+                expected_bytes += 2u * ssz;
+            }
+        }
+        if (expected_bytes != static_cast<size_t>(hdr.state_bytes)) return false;
+
+        // Restore all active KV slabs into destination ring/linear slots in a single GPU blit CB
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            size_t cur = sizeof(Gemma4StateMeta);
+            auto blit_stage_to_ring = [&](id dst_buf, size_t r0, size_t len1, size_t len2, size_t slot_sz) {
+                if (len1 > 0u) {
+                    [blit copyFromBuffer:(id<MTLBuffer>)stage sourceOffset:static_cast<NSUInteger>(cur)
+                                toBuffer:(id<MTLBuffer>)dst_buf destinationOffset:static_cast<NSUInteger>(r0 * slot_sz)
+                                    size:static_cast<NSUInteger>(len1 * slot_sz)];
+                    cur += len1 * slot_sz;
+                }
+                if (len2 > 0u) {
+                    [blit copyFromBuffer:(id<MTLBuffer>)stage sourceOffset:static_cast<NSUInteger>(cur)
+                                toBuffer:(id<MTLBuffer>)dst_buf destinationOffset:0
+                                    size:static_cast<NSUInteger>(len2 * slot_sz)];
+                    cur += len2 * slot_sz;
+                }
+            };
+            for (int il = 0; il < n_layers_; ++il) {
+                const auto& lw = layers_[static_cast<size_t>(il)];
+                if (!lw.has_kv) continue;
+                const auto& kv = kv_[static_cast<size_t>(il)];
+                const size_t n_slots = lw.is_swa ? std::min<size_t>(swa_win_u, pos_u) : pos_u;
+                const size_t t_start = pos_u - n_slots;
+                const size_t r0 = lw.is_swa ? (t_start % kv.kv_cap) : 0u;
+                const size_t len1 = lw.is_swa ? std::min<size_t>(n_slots, kv.kv_cap - r0) : n_slots;
+                const size_t len2 = n_slots - len1;
+                const size_t slot_elems = static_cast<size_t>(lw.n_head_kv) * static_cast<size_t>(lw.head_dim);
+                const size_t slot_bsz = (kv_bits_ == 16) ? (slot_elems * 2u) : slot_elems;
+                blit_stage_to_ring(kv.k, r0, len1, len2, slot_bsz);
+                blit_stage_to_ring(kv.v, r0, len1, len2, slot_bsz);
+                if (kv_bits_ == 8) {
+                    const size_t slot_ssz = (slot_elems / 32u) * 2u;
+                    blit_stage_to_ring(kv.ksc, r0, len1, len2, slot_ssz);
+                    blit_stage_to_ring(kv.vsc, r0, len1, len2, slot_ssz);
+                }
+            }
+            [blit endEncoding];
+            ctx_.commit_and_wait(cb, "g4_disk_load");
+        }
+
+        pos_ = static_cast<int>(hdr.pos);
+        out_tokens = std::move(toks);
+        out_image_hashes = std::move(imgs);
+        token_history_ = out_tokens;
+        suffix_cache_.begin_turn();
+        if (enable_pld_) suffix_cache_.push_session_tokens(out_tokens.data(), out_tokens.size());
+        pld_cursor_ = -1;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace mi

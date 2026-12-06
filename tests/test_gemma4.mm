@@ -29,6 +29,7 @@
 #include "gemma4.hpp"
 #include "gguf_loader.hpp"
 #include "metal_ctx.hpp"
+#include "prefix_cache.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
@@ -613,6 +614,88 @@ static void run_model_parity_suite(MetalContext& ctx, const std::string& gguf_pa
             throw std::runtime_error(tag + ": RAM snapshot restore mismatch! diff=" + std::to_string(snap_diff));
         }
 
+        // 1d-2. MICACHE3 V3 SSD persistence: PrefixCacheManager cold-restart discovery,
+        //       multimodal image_hashes round-trip, and 1-byte checksum corruption rejection.
+        {
+            namespace fs = std::filesystem;
+            const std::string cdir = "/tmp/rawmetal_test_g4_micache_" + std::to_string(::getpid()) + "_" +
+                                     std::to_string(std::hash<std::string>{}(tag));
+            fs::remove_all(cdir);
+            fs::create_directories(cdir);
+            struct DirGuard {
+                std::string d;
+                ~DirGuard() { std::error_code ec; fs::remove_all(d, ec); }
+            } dg{cdir};
+
+            m.reset();
+            m.forward(prompt.data(), static_cast<int>(prompt.size()), nullptr);
+            {
+                PrefixCacheManager pcm_save(cdir, 256);
+                pcm_save.save(m, prompt, {}, /*force=*/true);
+            }
+            // Fresh PrefixCacheManager + fresh Gemma4Model (with different max_seq=256!) simulates a full restart
+            // and verifies logical active-window SWA ring portability independent of kv_cap!
+            {
+                Gemma4Model m_cold(ctx, gguf_path, 256, /*kv_bits=*/16, /*enable_pld=*/true);
+                PrefixCacheManager pcm_load(cdir, 256);
+                std::vector<int> q_tokens = prompt;
+                q_tokens.push_back(next_tok);
+                std::vector<int> loaded_toks;
+                int restored_n = pcm_load.try_restore(m_cold, q_tokens, loaded_toks);
+                if (restored_n != static_cast<int>(prompt.size()) || loaded_toks != prompt) {
+                    throw std::runtime_error(tag + ": MICACHE3 PrefixCacheManager cold restore failed: got " +
+                                             std::to_string(restored_n));
+                }
+                const float* cold_step = m_cold.forward(&next_tok, 1, nullptr);
+                std::vector<float> cold_logits(cold_step, cold_step + V);
+                const float disk_diff = max_abs_diff(ref_logits, cold_logits);
+                std::printf("  [%s] MICACHE3 V3 cold-restart restore max_diff=%.6g\n", tag.c_str(), disk_diff);
+                if (disk_diff > 1e-6f) {
+                    throw std::runtime_error(tag + ": MICACHE3 V3 cold restore logit mismatch! diff=" +
+                                             std::to_string(disk_diff));
+                }
+            }
+            // Multimodal image_hashes round-trip + text-only overload rejection + 1-byte corruption rejection
+            {
+                const std::string mm_file = cdir + "/mm_test.micache";
+                const std::vector<uint64_t> img_hashes = {0x123456789abcdef0ull, 0xfedcba9876543210ull};
+                m.reset();
+                m.forward(prompt.data(), static_cast<int>(prompt.size()), nullptr);
+                if (!m.save_state_to_file(mm_file, prompt, img_hashes)) {
+                    throw std::runtime_error(tag + ": save_state_to_file(multimodal) failed");
+                }
+                std::vector<int> out_t;
+                if (m.load_state_from_file(mm_file, out_t)) {
+                    throw std::runtime_error(tag + ": text-only load_state_from_file must reject multimodal MICACHE3");
+                }
+                std::vector<uint64_t> out_imgs;
+                m.reset();
+                if (!m.load_state_from_file(mm_file, out_t, out_imgs) || out_t != prompt || out_imgs != img_hashes) {
+                    throw std::runtime_error(tag + ": multimodal load_state_from_file mismatch");
+                }
+                const float* mm_step = m.forward(&next_tok, 1, nullptr);
+                std::vector<float> mm_logits(mm_step, mm_step + V);
+                if (max_abs_diff(ref_logits, mm_logits) > 1e-6f) {
+                    throw std::runtime_error(tag + ": multimodal MICACHE3 restore logit mismatch");
+                }
+                // Flip 1 byte in KV payload and verify V3 checksum rejects corruption
+                {
+                    std::fstream fs_corrupt(mm_file, std::ios::in | std::ios::out | std::ios::binary);
+                    fs_corrupt.seekg(-1, std::ios::end);
+                    char b = 0;
+                    fs_corrupt.read(&b, 1);
+                    b ^= 0x5A;
+                    fs_corrupt.seekp(-1, std::ios::end);
+                    fs_corrupt.write(&b, 1);
+                    fs_corrupt.flush();
+                }
+                m.reset();
+                if (m.load_state_from_file(mm_file, out_t, out_imgs)) {
+                    throw std::runtime_error(tag + ": MICACHE3 failed to reject 1-byte payload corruption");
+                }
+            }
+        }
+
         // 1e. PLD greedy == M=1 greedy 100% token-for-token
         if (test_pld) {
             // Create a prompt with a clear repeating sequence so PLD proposes multi-token drafts
@@ -694,6 +777,32 @@ static void run_model_parity_suite(MetalContext& ctx, const std::string& gguf_pa
             }
             if (cos_sim < 0.95) {
                 throw std::runtime_error(tag + ": Q8_0-KV vs FP16-KV cosine too low! cos=" + std::to_string(cos_sim));
+            }
+            // Q8_0-KV MICACHE3 V3 disk round-trip bit-exact parity
+            {
+                const std::string q8_file = "/tmp/rawmetal_test_g4_q8_" + std::to_string(::getpid()) + "_" +
+                                            std::to_string(std::hash<std::string>{}(tag)) + ".micache";
+                m8.reset();
+                m8.forward(prompt.data(), static_cast<int>(prompt.size()), nullptr);
+                if (!m8.save_state_to_file(q8_file, prompt)) {
+                    throw std::runtime_error(tag + ": Q8_0-KV save_state_to_file failed");
+                }
+                const float* q8_ref_p = m8.forward(&next_tok, 1, nullptr);
+                std::vector<float> q8_ref(q8_ref_p, q8_ref_p + V);
+                m8.reset();
+                std::vector<int> out_t;
+                const bool ok_load = m8.load_state_from_file(q8_file, out_t);
+                std::remove(q8_file.c_str());
+                if (!ok_load || out_t != prompt) {
+                    throw std::runtime_error(tag + ": Q8_0-KV load_state_from_file failed");
+                }
+                const float* q8_res_p = m8.forward(&next_tok, 1, nullptr);
+                std::vector<float> q8_res(q8_res_p, q8_res_p + V);
+                const float q8_disk_diff = max_abs_diff(q8_ref, q8_res);
+                if (q8_disk_diff > 1e-6f) {
+                    throw std::runtime_error(tag + ": Q8_0-KV MICACHE3 restore mismatch! diff=" +
+                                             std::to_string(q8_disk_diff));
+                }
             }
         }
 
