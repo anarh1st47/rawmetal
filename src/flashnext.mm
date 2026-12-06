@@ -1736,6 +1736,7 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             kv.first.find(".switch_mlp.") != std::string::npos) {
             st_exp_bytes += kv.second.nbytes;
         } else if (kv.first.find(".ple.ple_embedding.") == std::string::npos &&
+                   kv.first.find(".ngram_embedding.") == std::string::npos &&
                    kv.first.rfind("vision_tower.", 0) != 0 && kv.first.rfind("visual.", 0) != 0 &&
                    kv.first.rfind("multi_modal_projector.", 0) != 0) {
             st_res_bytes += kv.second.nbytes;

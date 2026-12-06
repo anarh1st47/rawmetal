@@ -50,8 +50,13 @@ uint64_t query_safe_free_ram_bytes(MetalContext& ctx) {
     mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &cnt) == KERN_SUCCESS) {
         const uint64_t ps = static_cast<uint64_t>(vm_page_size);
+        // Subtract reclaimable purgeable pages from internal_page_count (matches macOS Activity Monitor
+        // App Memory; prevents transient post-swap Metal driver purgeable buffers from falsely tripping SSD streaming).
+        const uint64_t anon = (vm.internal_page_count > vm.purgeable_count)
+                                  ? static_cast<uint64_t>(vm.internal_page_count - vm.purgeable_count)
+                                  : 0ull;
         const uint64_t used = (static_cast<uint64_t>(vm.wire_count) +
-                               static_cast<uint64_t>(vm.internal_page_count) +
+                               anon +
                                static_cast<uint64_t>(vm.compressor_page_count)) * ps;
         const uint64_t avail = (phys > used + (4ull << 30)) ? (phys - used - (4ull << 30)) : (2ull << 30);
         base_budget = std::min(base_budget, avail);
