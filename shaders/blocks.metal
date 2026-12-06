@@ -45,7 +45,7 @@ struct BlkNormArgs {
 
 kernel void blk_rmsnorm(device const float* x   [[buffer(0)]],
                         device const float* w   [[buffer(1)]],
-                        device float* y         [[buffer(2)]],
+                        device uchar* y_raw     [[buffer(2)]],
                         constant BlkNormArgs& a [[buffer(3)]],
                         uint tg                 [[threadgroup_position_in_grid]],
                         ushort sg               [[simdgroup_index_in_threadgroup]],
@@ -56,18 +56,19 @@ kernel void blk_rmsnorm(device const float* x   [[buffer(0)]],
     const uint s_str = a.src_stride ? a.src_stride : H;
     const uint d_str = a.dst_stride ? a.dst_stride : H;
     device const float* xp = x + ulong(tg) * s_str;
-    device float* yp       = y + ulong(tg) * d_str;
     const bool has_w   = (a.flags & 1u) != 0u;
     const bool add_one = (a.flags & 2u) != 0u;
     const bool vec4_ok = ((a.flags & 4u) != 0u) && ((H & 3u) == 0u) && ((s_str & 3u) == 0u) && ((d_str & 3u) == 0u);
+    const bool out_f16 = (a.flags & 8u) != 0u;
     threadgroup float sm[9];
 
     if (vec4_ok && H <= 8192u) {
-        // Single-pass register-resident float4 RMSNorm (eliminates 2nd DRAM read of x!)
+        // Single-pass register-resident float4 RMSNorm (eliminates 2nd DRAM read of x + optional direct FP16!)
         const uint n4 = H >> 2;
         device const float4* xp4 = (device const float4*)xp;
         device const float4* wp4 = (device const float4*)w;
-        device float4* yp4       = (device float4*)yp;
+        device float4* yp4f      = (device float4*)(((device float*)y_raw) + ulong(tg) * d_str);
+        device half4*  yp4h      = (device half4*)(((device half*)y_raw) + ulong(tg) * d_str);
         float4 reg[8];
         float ss = 0.0f;
         uint it = 0u;
@@ -80,7 +81,9 @@ kernel void blk_rmsnorm(device const float* x   [[buffer(0)]],
         it = 0u;
         for (uint i = tid; i < n4; i += 256u, ++it) {
             const float4 gw = has_w ? (add_one ? (wp4[i] + float4(1.0f)) : wp4[i]) : float4(1.0f);
-            yp4[i] = reg[it] * inv * gw;
+            const float4 o  = reg[it] * inv * gw;
+            if (out_f16) yp4h[i] = half4(clamp(o, -65500.0f, 65500.0f));
+            else         yp4f[i] = o;
         }
         return;
     }
@@ -91,16 +94,20 @@ kernel void blk_rmsnorm(device const float* x   [[buffer(0)]],
         ss = fma(v, v, ss);
     }
     const float inv = blk_tg_rms_inv(ss, H, a.eps, sg, lane, sm) * a.scale;
+    device float* ypf = ((device float*)y_raw) + ulong(tg) * d_str;
+    device half*  yph = ((device half*)y_raw) + ulong(tg) * d_str;
     for (uint i = tid; i < H; i += 256u) {
-        float gw = has_w ? (add_one ? (w[i] + 1.0f) : w[i]) : 1.0f;
-        yp[i] = xp[i] * inv * gw;
+        const float gw = has_w ? (add_one ? (w[i] + 1.0f) : w[i]) : 1.0f;
+        const float o  = xp[i] * inv * gw;
+        if (out_f16) yph[i] = half(clamp(o, -65500.0f, 65500.0f));
+        else         ypf[i] = o;
     }
 }
 
 kernel void blk_add_rmsnorm(device float* x         [[buffer(0)]],
                             device const float* dx  [[buffer(1)]],
                             device const float* w   [[buffer(2)]],
-                            device float* y         [[buffer(3)]],
+                            device uchar* y_raw     [[buffer(3)]],
                             constant BlkNormArgs& a [[buffer(4)]],
                             uint tg                 [[threadgroup_position_in_grid]],
                             ushort sg               [[simdgroup_index_in_threadgroup]],
@@ -110,10 +117,10 @@ kernel void blk_add_rmsnorm(device float* x         [[buffer(0)]],
     const uint H = a.H;
     device float* xp        = x  + ulong(tg) * H;
     device const float* dxp = dx + ulong(tg) * H;
-    device float* yp        = y  + ulong(tg) * H;
     const bool has_w   = (a.flags & 1u) != 0u;
     const bool add_one = (a.flags & 2u) != 0u;
     const bool vec4_ok = ((a.flags & 4u) != 0u) && ((H & 3u) == 0u);
+    const bool out_f16 = (a.flags & 8u) != 0u;
     threadgroup float sm[9];
 
     if (vec4_ok && H <= 8192u) {
@@ -121,7 +128,8 @@ kernel void blk_add_rmsnorm(device float* x         [[buffer(0)]],
         device float4* xp4        = (device float4*)xp;
         device const float4* dxp4 = (device const float4*)dxp;
         device const float4* wp4  = (device const float4*)w;
-        device float4* yp4        = (device float4*)yp;
+        device float4* yp4f       = (device float4*)(((device float*)y_raw) + ulong(tg) * H);
+        device half4*  yp4h       = (device half4*)(((device half*)y_raw) + ulong(tg) * H);
         float4 reg[8];
         float ss = 0.0f;
         uint it = 0u;
@@ -135,7 +143,9 @@ kernel void blk_add_rmsnorm(device float* x         [[buffer(0)]],
         it = 0u;
         for (uint i = tid; i < n4; i += 256u, ++it) {
             const float4 gw = has_w ? (add_one ? (wp4[i] + float4(1.0f)) : wp4[i]) : float4(1.0f);
-            yp4[i] = reg[it] * inv * gw;
+            const float4 o  = reg[it] * inv * gw;
+            if (out_f16) yp4h[i] = half4(clamp(o, -65500.0f, 65500.0f));
+            else         yp4f[i] = o;
         }
         return;
     }
@@ -147,9 +157,13 @@ kernel void blk_add_rmsnorm(device float* x         [[buffer(0)]],
         ss = fma(v, v, ss);
     }
     const float inv = blk_tg_rms_inv(ss, H, a.eps, sg, lane, sm) * a.scale;
+    device float* ypf = ((device float*)y_raw) + ulong(tg) * H;
+    device half*  yph = ((device half*)y_raw) + ulong(tg) * H;
     for (uint i = tid; i < H; i += 256u) {
-        float gw = has_w ? (add_one ? (w[i] + 1.0f) : w[i]) : 1.0f;
-        yp[i] = xp[i] * inv * gw;
+        const float gw = has_w ? (add_one ? (w[i] + 1.0f) : w[i]) : 1.0f;
+        const float o  = xp[i] * inv * gw;
+        if (out_f16) yph[i] = half(clamp(o, -65500.0f, 65500.0f));
+        else         ypf[i] = o;
     }
 }
 
@@ -201,6 +215,91 @@ kernel void blk_post_norm_add(device float* x         [[buffer(0)]],
     for (uint i = tid; i < H; i += 256u) {
         float gw = has_w ? (add_one ? (w[i] + 1.0f) : w[i]) : 1.0f;
         xp[i] += dyp[i] * inv * gw;
+    }
+}
+
+// Fused Post-Norm Residual Add + Next Pre-Norm (Gemma 2/3 & GLM-4: cuts norm barriers in HALF!)
+// Flags: bit0=has_w_post, bit1=add_one_post, bit2=vec4_ok, bit3=out_f16, bit4=has_w_next, bit5=add_one_next
+kernel void blk_post_norm_add_rmsnorm(device float* x           [[buffer(0)]],
+                                      device const float* dy    [[buffer(1)]],
+                                      device const float* w_p   [[buffer(2)]],
+                                      device const float* w_n   [[buffer(3)]],
+                                      device uchar* y_raw       [[buffer(4)]],
+                                      constant BlkNormArgs& a   [[buffer(5)]],
+                                      uint tg                   [[threadgroup_position_in_grid]],
+                                      ushort sg                 [[simdgroup_index_in_threadgroup]],
+                                      ushort lane               [[thread_index_in_simdgroup]],
+                                      ushort tid                [[thread_index_in_threadgroup]]) {
+    if (tg >= a.T) return;
+    const uint H = a.H;
+    device float* xp        = x  + ulong(tg) * H;
+    device const float* dyp = dy + ulong(tg) * H;
+    const bool has_wp  = (a.flags & 1u) != 0u;
+    const bool ao_p    = (a.flags & 2u) != 0u;
+    const bool vec4_ok = ((a.flags & 4u) != 0u) && ((H & 3u) == 0u);
+    const bool out_f16 = (a.flags & 8u) != 0u;
+    const bool has_wn  = (a.flags & 16u) != 0u;
+    const bool ao_n    = (a.flags & 32u) != 0u;
+    threadgroup float sm[9];
+
+    if (vec4_ok && H <= 8192u) {
+        const uint n4 = H >> 2;
+        device float4* xp4        = (device float4*)xp;
+        device const float4* dyp4 = (device const float4*)dyp;
+        device const float4* wpp4 = (device const float4*)w_p;
+        device const float4* wnp4 = (device const float4*)w_n;
+        device float4* yp4f       = (device float4*)(((device float*)y_raw) + ulong(tg) * H);
+        device half4*  yp4h       = (device half4*)(((device half*)y_raw) + ulong(tg) * H);
+        float4 reg[8];
+        float ss1 = 0.0f;
+        uint it = 0u;
+        for (uint i = tid; i < n4; i += 256u, ++it) {
+            const float4 v = dyp4[i];
+            reg[it] = v;
+            ss1 += dot(v, v);
+        }
+        const float inv1 = blk_tg_rms_inv(ss1, H, a.eps, sg, lane, sm);
+        float ss2 = 0.0f;
+        it = 0u;
+        for (uint i = tid; i < n4; i += 256u, ++it) {
+            const float4 gwp = has_wp ? (ao_p ? (wpp4[i] + float4(1.0f)) : wpp4[i]) : float4(1.0f);
+            const float4 nx  = xp4[i] + reg[it] * inv1 * gwp;
+            xp4[i]  = nx;
+            reg[it] = nx;
+            ss2 += dot(nx, nx);
+        }
+        const float inv2 = blk_tg_rms_inv(ss2, H, a.eps, sg, lane, sm) * a.scale;
+        it = 0u;
+        for (uint i = tid; i < n4; i += 256u, ++it) {
+            const float4 gwn = has_wn ? (ao_n ? (wnp4[i] + float4(1.0f)) : wnp4[i]) : float4(1.0f);
+            const float4 o   = reg[it] * inv2 * gwn;
+            if (out_f16) yp4h[i] = half4(clamp(o, -65500.0f, 65500.0f));
+            else         yp4f[i] = o;
+        }
+        return;
+    }
+
+    float ss1 = 0.0f;
+    for (uint i = tid; i < H; i += 256u) {
+        const float v = dyp[i];
+        ss1 = fma(v, v, ss1);
+    }
+    const float inv1 = blk_tg_rms_inv(ss1, H, a.eps, sg, lane, sm);
+    float ss2 = 0.0f;
+    for (uint i = tid; i < H; i += 256u) {
+        const float gwp = has_wp ? (ao_p ? (w_p[i] + 1.0f) : w_p[i]) : 1.0f;
+        const float nx  = xp[i] + dyp[i] * inv1 * gwp;
+        xp[i] = nx;
+        ss2 = fma(nx, nx, ss2);
+    }
+    const float inv2 = blk_tg_rms_inv(ss2, H, a.eps, sg, lane, sm) * a.scale;
+    device float* ypf = ((device float*)y_raw) + ulong(tg) * H;
+    device half*  yph = ((device half*)y_raw) + ulong(tg) * H;
+    for (uint i = tid; i < H; i += 256u) {
+        const float gwn = has_wn ? (ao_n ? (w_n[i] + 1.0f) : w_n[i]) : 1.0f;
+        const float o   = xp[i] * inv2 * gwn;
+        if (out_f16) yph[i] = half(clamp(o, -65500.0f, 65500.0f));
+        else         ypf[i] = o;
     }
 }
 
@@ -611,7 +710,7 @@ kernel void blk_attn_prefill_mma_t(device const float* q_in  [[buffer(0)]],
                                    device const uchar* kv_v  [[buffer(2)]],
                                    device const half* kv_ksc [[buffer(3)]],
                                    device const half* kv_vsc [[buffer(4)]],
-                                   device float* out         [[buffer(5)]],
+                                   device uchar* out_raw     [[buffer(5)]],
                                    constant BlkAttnArgs& a   [[buffer(6)]],
                                    uint2 tg                  [[threadgroup_position_in_grid]],
                                    ushort sg                 [[simdgroup_index_in_threadgroup]],
@@ -855,10 +954,15 @@ kernel void blk_attn_prefill_mma_t(device const float* q_in  [[buffer(0)]],
 
     if (my_valid) {
         const float inv_l = 1.0f / max(l_r, 1e-12f);
-        device float* op = out + (ulong(my_t) * a.n_head + h) * DV;
+        const bool out_f16 = (a.n_part == 1u);
+        const ulong base_o = (ulong(my_t) * a.n_head + h) * DV;
+        device float* opf = ((device float*)out_raw) + base_o;
+        device half*  oph = ((device half*)out_raw)  + base_o;
         #pragma unroll
         for (uint d = 0u; d < DV_BLK; ++d) {
-            *(device float2*)(op + d * 8u + fn) = float2(Or[d].thread_elements()[0], Or[d].thread_elements()[1]) * inv_l;
+            const float2 ov = float2(Or[d].thread_elements()[0], Or[d].thread_elements()[1]) * inv_l;
+            if (out_f16) *(device half2*)(oph + d * 8u + fn)  = half2(clamp(ov, -65500.0f, 65500.0f));
+            else         *(device float2*)(opf + d * 8u + fn) = ov;
         }
     }
 }
@@ -872,7 +976,7 @@ kernel void blk_attn_pf_split_t(device const float* q_in  [[buffer(0)]],
                                 device const uchar* kv_v  [[buffer(2)]],
                                 device const half* kv_ksc [[buffer(3)]],
                                 device const half* kv_vsc [[buffer(4)]],
-                                device float* out         [[buffer(5)]],
+                                device uchar* out_raw     [[buffer(5)]],
                                 constant BlkAttnArgs& a   [[buffer(6)]],
                                 uint2 tg                  [[threadgroup_position_in_grid]],
                                 ushort sg                 [[simdgroup_index_in_threadgroup]],
@@ -1152,12 +1256,18 @@ kernel void blk_attn_pf_split_t(device const float* q_in  [[buffer(0)]],
         }
     }
 
-    // 100% Register-Direct Epilogue
+    // 100% Register-Direct Epilogue (FP32 or direct FP16 when a.n_part == 1u!)
     if (my_valid) {
         const float inv_l = 1.0f / max(sL[sg_q][fm], 1e-12f);
-        device float* op = out + (ulong(my_t) * a.n_head + h) * DV + v_off;
-#define BLK_ST_O(idx, O) \
-    *(device float2*)(op + 8u * (idx) + fn) = float2(O.thread_elements()[0], O.thread_elements()[1]) * inv_l;
+        const bool out_f16 = (a.n_part == 1u);
+        const ulong base_o = (ulong(my_t) * a.n_head + h) * DV + v_off;
+        device float* opf = ((device float*)out_raw) + base_o;
+        device half*  oph = ((device half*)out_raw)  + base_o;
+#define BLK_ST_O(idx, O) do { \
+    const float2 _ov = float2(O.thread_elements()[0], O.thread_elements()[1]) * inv_l; \
+    if (out_f16) *(device half2*)(oph + 8u * (idx) + fn)  = half2(clamp(_ov, -65500.0f, 65500.0f)); \
+    else         *(device float2*)(opf + 8u * (idx) + fn) = _ov; \
+} while (0)
         BLK_ST_O(0, O0); BLK_ST_O(1, O1); BLK_ST_O(2, O2); BLK_ST_O(3, O3);
         BLK_ST_O(4, O4); BLK_ST_O(5, O5); BLK_ST_O(6, O6); BLK_ST_O(7, O7);
 #undef BLK_ST_O
@@ -1561,6 +1671,132 @@ kernel void blk_attn_decode_splitk_gqa_t(device const float* q_in  [[buffer(0)]]
 template [[host_name("blk_attn_decode_splitk_gqa2")]] kernel decltype(blk_attn_decode_splitk_gqa_t<2u>) blk_attn_decode_splitk_gqa_t<2u>;
 template [[host_name("blk_attn_decode_splitk_gqa3")]] kernel decltype(blk_attn_decode_splitk_gqa_t<3u>) blk_attn_decode_splitk_gqa_t<3u>;
 template [[host_name("blk_attn_decode_splitk_gqa4")]] kernel decltype(blk_attn_decode_splitk_gqa_t<4u>) blk_attn_decode_splitk_gqa_t<4u>;
+
+// GQA-2 Split-K FlashDecoding Stage 1 for head_dim=256 (Gemma 2/3): loads K/V ONCE per KV head -> 2x less KV DRAM!
+kernel void blk_attn_decode_splitk_gqa2_d256(device const float* q_in  [[buffer(0)]],
+                                             device const uchar* kv_k  [[buffer(1)]],
+                                             device const uchar* kv_v  [[buffer(2)]],
+                                             device const half* kv_ksc [[buffer(3)]],
+                                             device const half* kv_vsc [[buffer(4)]],
+                                             device float* part_buf    [[buffer(5)]],
+                                             constant BlkAttnArgs& a   [[buffer(6)]],
+                                             uint3 tg                  [[threadgroup_position_in_grid]],
+                                             ushort sg                 [[simdgroup_index_in_threadgroup]],
+                                             ushort lane               [[thread_index_in_simdgroup]],
+                                             ushort tid                [[thread_index_in_threadgroup]]) {
+    const uint kvh  = tg.x;
+    const uint t    = tg.y;
+    const uint part = tg.z;
+    if (kvh >= a.n_head_kv || t >= a.n_tok || part >= a.n_part) return;
+
+    const uint h0    = kvh * 2u;
+    const uint pos_t = a.pos0 + t;
+    const uint p_start = (a.swa_win > 0u && pos_t + 1u > a.swa_win) ? (pos_t + 1u - a.swa_win) : 0u;
+    const uint n_keys  = pos_t + 1u - p_start;
+    const uint chunk   = (n_keys + a.n_part - 1u) / a.n_part;
+    const uint p0      = p_start + part * chunk;
+    const uint p1      = min(p_start + n_keys, p0 + chunk);
+
+    const ulong part_stride = 258ul; // vd(256) + 2
+    if (p0 >= p1) {
+        if (tid < 2u) {
+            const ulong part_idx = (ulong(t) * a.n_head + (h0 + tid)) * a.n_part + part;
+            device float* p_out  = part_buf + part_idx * part_stride;
+            p_out[256] = -INFINITY;
+            p_out[257] = 0.0f;
+        }
+        return;
+    }
+
+    float4 qr0[2], qr1[2], acc0[2], acc1[2];
+    device const float4* qp0 = (device const float4*)(q_in + (ulong(t) * a.n_head + h0) * 256ul);
+    device const float4* qp1 = (device const float4*)(q_in + (ulong(t) * a.n_head + h0 + 1u) * 256ul);
+    qr0[0] = qp0[lane]; qr0[1] = qp0[32u + lane];
+    qr1[0] = qp1[lane]; qr1[1] = qp1[32u + lane];
+    acc0[0] = float4(0.0f); acc0[1] = float4(0.0f);
+    acc1[0] = float4(0.0f); acc1[1] = float4(0.0f);
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+
+    device const half4* kv_k16 = (device const half4*)kv_k;
+    device const char4* kv_k8  = (device const char4*)kv_k;
+    device const half4* kv_v16 = (device const half4*)kv_v;
+    device const char4* kv_v8  = (device const char4*)kv_v;
+    const bool no_wrap = (a.swa_win == 0u) || (p1 <= a.kv_cap);
+    const bool has_cap = (a.softcap > 0.0f);
+    const float inv_cap = has_cap ? (1.0f / a.softcap) : 0.0f;
+
+    for (uint p = p0 + sg; p < p1; p += 4u) {
+        const uint slot = no_wrap ? p : (p % a.kv_cap);
+        const ulong row_idx = ulong(slot) * a.n_head_kv + kvh;
+        float4 kv0, kv1, vv0, vv1;
+        if (a.kv_bits == 16u) {
+            kv0 = float4(kv_k16[row_idx * 64ul + lane]);
+            kv1 = float4(kv_k16[row_idx * 64ul + 32u + lane]);
+            vv0 = float4(kv_v16[row_idx * 64ul + lane]);
+            vv1 = float4(kv_v16[row_idx * 64ul + 32u + lane]);
+        } else {
+            const float ksc0 = float(kv_ksc[row_idx * 8ul + (lane >> 3)]);
+            const float ksc1 = float(kv_ksc[row_idx * 8ul + 4u + (lane >> 3)]);
+            const float vsc0 = float(kv_vsc[row_idx * 8ul + (lane >> 3)]);
+            const float vsc1 = float(kv_vsc[row_idx * 8ul + 4u + (lane >> 3)]);
+            kv0 = float4(kv_k8[row_idx * 64ul + lane]) * ksc0;
+            kv1 = float4(kv_k8[row_idx * 64ul + 32u + lane]) * ksc1;
+            vv0 = float4(kv_v8[row_idx * 64ul + lane]) * vsc0;
+            vv1 = float4(kv_v8[row_idx * 64ul + 32u + lane]) * vsc1;
+        }
+
+        float s0 = simd_sum(dot(qr0[0], kv0) + dot(qr0[1], kv1)) * a.scale;
+        float s1 = simd_sum(dot(qr1[0], kv0) + dot(qr1[1], kv1)) * a.scale;
+        if (has_cap) { s0 = a.softcap * tanh(s0 * inv_cap); s1 = a.softcap * tanh(s1 * inv_cap); }
+
+        const float mn0 = max(m0, s0);
+        const float al0 = isfinite(m0) ? exp(m0 - mn0) : 0.0f;
+        const float w0  = exp(s0 - mn0);
+        l0 = fma(l0, al0, w0); m0 = mn0;
+        acc0[0] = fma(acc0[0], al0, vv0 * w0);
+        acc0[1] = fma(acc0[1], al0, vv1 * w0);
+
+        const float mn1 = max(m1, s1);
+        const float al1 = isfinite(m1) ? exp(m1 - mn1) : 0.0f;
+        const float w1  = exp(s1 - mn1);
+        l1 = fma(l1, al1, w1); m1 = mn1;
+        acc1[0] = fma(acc1[0], al1, vv0 * w1);
+        acc1[1] = fma(acc1[1], al1, vv1 * w1);
+    }
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4][256];
+
+    for (uint g = 0u; g < 2u; ++g) {
+        if (g > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            sm_m[sg] = (g == 0u) ? m0 : m1;
+            sm_l[sg] = (g == 0u) ? l0 : l1;
+        }
+        const float4 a_lo = (g == 0u) ? acc0[0] : acc1[0];
+        const float4 a_hi = (g == 0u) ? acc0[1] : acc1[1];
+        const uint ld0 = lane << 2;
+        sm_o[sg][ld0 + 0u] = a_lo.x; sm_o[sg][ld0 + 1u] = a_lo.y; sm_o[sg][ld0 + 2u] = a_lo.z; sm_o[sg][ld0 + 3u] = a_lo.w;
+        sm_o[sg][128u + ld0 + 0u] = a_hi.x; sm_o[sg][128u + ld0 + 1u] = a_hi.y; sm_o[sg][128u + ld0 + 2u] = a_hi.z; sm_o[sg][128u + ld0 + 3u] = a_hi.w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const ulong part_idx = (ulong(t) * a.n_head + (h0 + g)) * a.n_part + part;
+        device float* p_out  = part_buf + part_idx * part_stride;
+        const float m_all = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+        const float w0 = isfinite(sm_m[0]) ? exp(sm_m[0] - m_all) : 0.0f;
+        const float w1 = isfinite(sm_m[1]) ? exp(sm_m[1] - m_all) : 0.0f;
+        const float w2 = isfinite(sm_m[2]) ? exp(sm_m[2] - m_all) : 0.0f;
+        const float w3 = isfinite(sm_m[3]) ? exp(sm_m[3] - m_all) : 0.0f;
+        if (tid == 0u) {
+            p_out[256] = m_all;
+            p_out[257] = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+        }
+        p_out[tid]        = sm_o[0][tid]        * w0 + sm_o[1][tid]        * w1 + sm_o[2][tid]        * w2 + sm_o[3][tid]        * w3;
+        p_out[128u + tid] = sm_o[0][128u + tid] * w0 + sm_o[1][128u + tid] * w1 + sm_o[2][128u + tid] * w2 + sm_o[3][128u + tid] * w3;
+    }
+}
 
 // Vectorized Split-K FlashDecoding Stage 2: exact online softmax merge across n_part <= 32 partitions
 // Grid: (n_head, n_tok, 1), TG: (128, 1, 1)

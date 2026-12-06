@@ -1501,6 +1501,164 @@ static void test_suite_f_blocks_fa_splitk_and_q4k(MetalContext& ctx) {
         }
         std::fprintf(stderr, "  [PASS] ALL 13 GGML formats (Q4_1/Q5_0/Q5_1/Q2_0/Q2_K/Q3_K/IQ*) Dense M={1,4,32,128} + MoE M={1,4,40} vs CPU FP64!\n");
     }
+
+    // 5. Verify 1-pass Fused MLX Q4/Q8 Metal 4 GEMM (M=24,32), M_pad alignment (M=70->128),
+    //    blk_post_norm_add_rmsnorm (FP32 & out_f16), and blk_attn_decode_splitk_gqa2_d256 vs CPU FP64!
+    {
+        const uint32_t N = 512u, K = 256u;
+        const uint32_t M_cap = 128u;
+        auto x_f32 = rand_vec(M_cap * K, seed++, 0.25f);
+        id bx_f32 = ctx.alloc_shared_copy(x_f32.data(), x_f32.size() * 4u);
+        id bx_f16 = ctx.alloc_private(M_cap * K * 2u);
+        id by_f32 = ctx.alloc_shared(M_cap * N * 4u);
+        id by_f16 = ctx.alloc_shared(M_cap * N * 2u);
+        lin.ensure_scratch(static_cast<size_t>(N) * K, M_cap * K);
+
+        for (uint32_t bits : {4u, 8u}) {
+            auto w_src = rand_vec(static_cast<size_t>(N) * K, seed++, 0.15f);
+            MlxPacked pk = quantize_mlx(w_src, N, K, bits, 64u, /*sb_f16=*/(bits == 8u));
+            LinearWeight w{};
+            w.buf          = ctx.alloc_shared_copy(pk.w.data(), pk.w.size() * 4u);
+            w.scales_buf   = ctx.alloc_shared_copy(pk.s.data(), pk.s.size() * 2u);
+            w.biases_buf   = ctx.alloc_shared_copy(pk.b.data(), pk.b.size() * 2u);
+            w.bytes        = pk.w.size() * 4u;
+            w.rows         = N;
+            w.cols         = K;
+            w.row_bytes    = pk.w_u32 * 4u;
+            w.type         = 0x100u | bits;
+            w.mlx_bits     = bits;
+            w.mlx_group    = 64u;
+            w.mlx_sb_f16   = (bits == 8u) ? 1u : 0u;
+            w.sb_row_bytes = pk.n_grp * 2u;
+
+            for (uint32_t M : {24u, 32u, 70u}) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    lin.encode_act_f16(enc, bx_f32, 0, bx_f16, 0, M * K);
+                    lin.encode_linear(enc, w, bx_f32, 0, by_f32, 0, M, bx_f16, 0);
+                    if (M >= 32u && lin.has_metal4()) {
+                        const bool ok = lin.encode_linear_f16(enc, w, bx_f16, 0, by_f16, 0, M);
+                        require(ok, "encode_linear_f16 failed on MLX Q4/Q8");
+                    }
+                    [enc endEncoding];
+                    ctx.commit_and_wait(cb, "t_mlx_m4_gemm");
+                }
+                const float* yf = static_cast<const float*>([(id<MTLBuffer>)by_f32 contents]);
+                const uint16_t* yh = static_cast<const uint16_t*>([(id<MTLBuffer>)by_f16 contents]);
+                double me_f = 0.0, me_h = 0.0, mm = 1e-6;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t r = 0; r < N; ++r) {
+                        double s = 0.0;
+                        for (uint32_t k = 0; k < K; ++k) s += static_cast<double>(x_f32[m * K + k]) * pk.deq[r * K + k];
+                        me_f = std::max(me_f, std::fabs(static_cast<double>(yf[m * N + r]) - s));
+                        if (M >= 32u && lin.has_metal4()) {
+                            me_h = std::max(me_h, std::fabs(static_cast<double>(f16_to_f32(yh[m * N + r])) - s));
+                        }
+                        mm = std::max(mm, std::fabs(s));
+                    }
+                }
+                require(me_f / mm < 5e-3, "MLX M4 FP32 rel=" + std::to_string(me_f / mm));
+                if (M >= 32u && lin.has_metal4()) {
+                    require(me_h / mm < 6e-3, "MLX M4 FP16 rel=" + std::to_string(me_h / mm));
+                }
+            }
+        }
+
+        // 5b. Fused blk_post_norm_add_rmsnorm (FP32 and direct out_f16!)
+        const uint32_t Hn = 256u, Tn = 8u;
+        const float eps_n = 1e-6f;
+        auto x0 = rand_vec(Tn * Hn, seed++, 0.5f);
+        auto dy = rand_vec(Tn * Hn, seed++, 0.4f);
+        auto wp = rand_vec(Hn, seed++, 0.3f);
+        auto wn = rand_vec(Hn, seed++, 0.3f);
+        for (float& v : wp) v += 1.0f;
+        for (float& v : wn) v += 1.0f;
+        id b_x1 = ctx.alloc_shared_copy(x0.data(), x0.size() * 4u);
+        id b_x2 = ctx.alloc_shared_copy(x0.data(), x0.size() * 4u);
+        id b_dy = ctx.alloc_shared_copy(dy.data(), dy.size() * 4u);
+        id b_wp = ctx.alloc_shared_copy(wp.data(), wp.size() * 4u);
+        id b_wn = ctx.alloc_shared_copy(wn.data(), wn.size() * 4u);
+        id b_yf = ctx.alloc_shared(Tn * Hn * 4u);
+        id b_yh = ctx.alloc_shared(Tn * Hn * 2u);
+        NormVec nwp{b_wp, 0, Hn}, nwn{b_wn, 0, Hn};
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            blk.encode_post_norm_add_rmsnorm(enc, b_x1, 0, b_dy, 0, nwp, nwn, b_yf, 0, Hn, Tn, eps_n, false, false, 1.0f, false);
+            blk.encode_post_norm_add_rmsnorm(enc, b_x2, 0, b_dy, 0, nwp, nwn, b_yh, 0, Hn, Tn, eps_n, false, false, 1.0f, true);
+            [enc endEncoding];
+            ctx.commit_and_wait(cb, "t_post_norm_add_rmsnorm");
+        }
+        const float* x_out = static_cast<const float*>([(id<MTLBuffer>)b_x1 contents]);
+        const float* y_f32 = static_cast<const float*>([(id<MTLBuffer>)b_yf contents]);
+        const uint16_t* y_h16 = static_cast<const uint16_t*>([(id<MTLBuffer>)b_yh contents]);
+        double me_x = 0.0, me_yf = 0.0, me_yh = 0.0;
+        for (uint32_t t = 0; t < Tn; ++t) {
+            std::vector<double> xd(x0.begin() + t * Hn, x0.begin() + (t + 1) * Hn);
+            std::vector<double> dyd(dy.begin() + t * Hn, dy.begin() + (t + 1) * Hn);
+            std::vector<double> pnorm, nnorm;
+            cpu_rmsnorm(dyd, &wp, eps_n, pnorm);
+            for (uint32_t i = 0; i < Hn; ++i) xd[i] += pnorm[i];
+            cpu_rmsnorm(xd, &wn, eps_n, nnorm);
+            for (uint32_t i = 0; i < Hn; ++i) {
+                me_x  = std::max(me_x,  std::fabs(static_cast<double>(x_out[t * Hn + i]) - xd[i]));
+                me_yf = std::max(me_yf, std::fabs(static_cast<double>(y_f32[t * Hn + i]) - nnorm[i]));
+                me_yh = std::max(me_yh, std::fabs(static_cast<double>(f16_to_f32(y_h16[t * Hn + i])) - nnorm[i]));
+            }
+        }
+        require(me_x < 1e-4 && me_yf < 1e-4 && me_yh < 5e-3,
+                "post_norm_add_rmsnorm err x=" + std::to_string(me_x) + " yf=" + std::to_string(me_yf) + " yh=" + std::to_string(me_yh));
+
+        // 5c. blk_attn_decode_splitk_gqa2_d256 (NH=4, NKV=2, D=256, seq=320, FP16 KV)
+        const uint32_t NHg = 4u, NKVg = 2u, Dg = 256u, SEQg = 320u;
+        auto qg = rand_vec(NHg * Dg, seed++, 0.3f);
+        auto kg_f = rand_vec(SEQg * NKVg * Dg, seed++, 0.25f);
+        auto vg_f = rand_vec(SEQg * NKVg * Dg, seed++, 0.25f);
+        std::vector<uint16_t> kg_h(kg_f.size()), vg_h(vg_f.size());
+        for (size_t i = 0; i < kg_f.size(); ++i) {
+            kg_h[i] = f32_to_f16(kg_f[i]); kg_f[i] = f16_to_f32(kg_h[i]);
+            vg_h[i] = f32_to_f16(vg_f[i]); vg_f[i] = f16_to_f32(vg_h[i]);
+        }
+        id b_qg = ctx.alloc_shared_copy(qg.data(), qg.size() * 4u);
+        id b_kg = ctx.alloc_shared_copy(kg_h.data(), kg_h.size() * 2u);
+        id b_vg = ctx.alloc_shared_copy(vg_h.data(), vg_h.size() * 2u);
+        id b_og = ctx.alloc_shared(NHg * Dg * 4u);
+        BlockAttnConfig acg{};
+        acg.n_head = NHg; acg.n_head_kv = NKVg; acg.head_dim = Dg; acg.v_head_dim = Dg;
+        acg.kv_cap = SEQg; acg.swa_win = 0u; acg.kv_bits = 16u;
+        acg.scale = 1.0f / std::sqrt(static_cast<float>(Dg));
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx.new_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            blk.encode_attn_causal(enc, b_qg, b_kg, b_vg, nil, nil, b_og, 1u, SEQg - 1u, acg);
+            [enc endEncoding];
+            ctx.commit_and_wait(cb, "t_splitk_gqa2_d256");
+        }
+        const float* og = static_cast<const float*>([(id<MTLBuffer>)b_og contents]);
+        double me_a = 0.0, mm_a = 1e-6;
+        for (uint32_t h = 0; h < NHg; ++h) {
+            const uint32_t kvh = h / 2u;
+            std::vector<double> sc(SEQg);
+            double mx = -1e30;
+            for (uint32_t p = 0; p < SEQg; ++p) {
+                double s = 0.0;
+                for (uint32_t d = 0; d < Dg; ++d) s += static_cast<double>(qg[h * Dg + d]) * kg_f[(p * NKVg + kvh) * Dg + d];
+                sc[p] = s * acg.scale;
+                mx = std::max(mx, sc[p]);
+            }
+            double l = 0.0;
+            for (uint32_t p = 0; p < SEQg; ++p) { sc[p] = std::exp(sc[p] - mx); l += sc[p]; }
+            for (uint32_t d = 0; d < Dg; ++d) {
+                double o = 0.0;
+                for (uint32_t p = 0; p < SEQg; ++p) o += (sc[p] / l) * vg_f[(p * NKVg + kvh) * Dg + d];
+                me_a = std::max(me_a, std::fabs(static_cast<double>(og[h * Dg + d]) - o));
+                mm_a = std::max(mm_a, std::fabs(o));
+            }
+        }
+        require(me_a / mm_a < 2e-3, "splitk_gqa2_d256 rel=" + std::to_string(me_a / mm_a));
+        std::fprintf(stderr, "  [PASS] 1-pass MLX M4 GEMM (Q4/Q8 FP32+FP16), M_pad (M=70->128), post_norm_add_rmsnorm (FP32+FP16), and GQA2 D=256 Split-K verified!\n");
+    }
 }
 
 // =================================================================================================

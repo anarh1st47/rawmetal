@@ -3481,11 +3481,19 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
         pick_mpp(mpp_fn, tm, tn);
         const uint32_t gx = (w.rows + tn - 1u) / tn;
         const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
+        const uint32_t m_pad = gy * tm;
+        const uint64_t out_eb = out_f16 ? 2ull : 4ull;
+        const bool can_pad_m = (m_pad > static_cast<uint32_t>(ntok)) && (y_off == 0ull) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.cols) * 2ull <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)xh_use length])) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.rows) * out_eb <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)y_buf length]));
+        const int32_t eff_m = can_pad_m ? static_cast<int32_t>(m_pad) : ntok;
         const uint64_t wh_bytes = static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * 2ull;
         const int32_t swap_xy = ctx_.is_apple10_m5()
             ? ((wh_bytes >= (32ull << 20) && gx >= 8u && gy >= 8u) ? 2 : 0)
             : ((gy >= 2u && gx >= 4u) ? 1 : 0);
-        struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
+        struct { int32_t M, N, K, pad; } ma{eff_m, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         [enc setComputePipelineState:ctx_.pipeline("fnx_m4", mpp_fn)];
         [enc setBuffer:(id<MTLBuffer>)xh_use offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
@@ -3598,18 +3606,29 @@ void FlashNextModel::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uin
         const char* mpp_fn = "fnx_mpp_64_64_4";
         uint32_t tm = 64u, tn = 64u, sg = 4u;
         pick_mpp(mpp_fn, tm, tn);
-        // Swap tg.x/tg.y when multiple M-tiles exist so all M-tiles share each N-tile of Wh in SLC/L2!
+        // Swap tg.x/tg.y on Apple7-9; use 4-N-tile SLC swizzle (pad=2) on Apple10 for large Wh!
         const uint32_t gx = (w.rows + tn - 1u) / tn;
         const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
-        const int32_t swap_xy = (!ctx_.is_apple10_m5() && gy >= 2u && gx >= 4u) ? 1 : 0;
-        struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
+        const uint32_t m_pad = gy * tm;
+        const uint64_t out_eb = out_f16 ? 2ull : 4ull;
+        const bool can_pad_m = (m_pad > static_cast<uint32_t>(ntok)) && (y_off == 0ull) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.cols) * 2ull <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)xh_use length])) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.rows) * out_eb <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)y_buf length]));
+        const int32_t eff_m = can_pad_m ? static_cast<int32_t>(m_pad) : ntok;
+        const uint64_t wh_bytes = static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * 2ull;
+        const int32_t swap_xy = ctx_.is_apple10_m5()
+            ? ((wh_bytes >= (32ull << 20) && gx >= 8u && gy >= 8u) ? 2 : 0)
+            : ((gy >= 2u && gx >= 4u) ? 1 : 0);
+        struct { int32_t M, N, K, pad; } ma{eff_m, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         id<MTLComputePipelineState> p_mm = ctx_.pipeline("fnx_m4", mpp_fn);
         [enc setComputePipelineState:p_mm];
         [enc setBuffer:(id<MTLBuffer>)xh_use offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)y_buf offset:static_cast<NSUInteger>(y_off) atIndex:2];
         [enc setBytes:&ma length:sizeof(ma) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gy : gx, swap_xy ? gx : gy, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(swap_xy == 1 ? gy : gx, swap_xy == 1 ? gx : gy, 1)
             threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(sg * 32u), 1, 1)];
         return;
     }

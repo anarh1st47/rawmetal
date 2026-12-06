@@ -414,15 +414,15 @@ id ModelBlocks::build_inv_freq_buffer(const RopeSpec& sp, float* out_effective_m
 
 void ModelBlocks::encode_rmsnorm(id enc_id, id x, uint64_t x_off, const NormVec& w, id y, uint64_t y_off,
                                  uint32_t H, uint32_t T, float eps, bool add_one, float scale,
-                                 uint32_t src_stride, uint32_t dst_stride) {
+                                 uint32_t src_stride, uint32_t dst_stride, bool out_f16) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     const uint32_t s_str = src_stride ? src_stride : H;
     const uint32_t d_str = dst_stride ? dst_stride : H;
     const bool vec4 = ((H & 3u) == 0u) && ((s_str & 3u) == 0u) && ((d_str & 3u) == 0u) &&
-                      ((x_off & 15ull) == 0ull) && ((y_off & 15ull) == 0ull) &&
+                      ((x_off & 15ull) == 0ull) && ((y_off & (out_f16 ? 7ull : 15ull)) == 0ull) &&
                       (!w.valid() || (w.offset & 15ull) == 0ull);
     BlkNormArgsCPU a{H, T, eps, scale,
-                     (w.valid() ? 1u : 0u) | (add_one ? 2u : 0u) | (vec4 ? 4u : 0u),
+                     (w.valid() ? 1u : 0u) | (add_one ? 2u : 0u) | (vec4 ? 4u : 0u) | (out_f16 ? 8u : 0u),
                      src_stride, dst_stride, 0u};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk("blk_rmsnorm")];
     [enc setBuffer:(id<MTLBuffer>)x offset:x_off atIndex:0];
@@ -434,12 +434,13 @@ void ModelBlocks::encode_rmsnorm(id enc_id, id x, uint64_t x_off, const NormVec&
 
 void ModelBlocks::encode_add_rmsnorm(id enc_id, id x, uint64_t x_off, id dx, uint64_t dx_off,
                                      const NormVec& w, id y, uint64_t y_off,
-                                     uint32_t H, uint32_t T, float eps, bool add_one, float scale) {
+                                     uint32_t H, uint32_t T, float eps, bool add_one, float scale,
+                                     bool out_f16) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     const bool vec4 = ((H & 3u) == 0u) && ((x_off & 15ull) == 0ull) && ((dx_off & 15ull) == 0ull) &&
-                      ((y_off & 15ull) == 0ull) && (!w.valid() || (w.offset & 15ull) == 0ull);
+                      ((y_off & (out_f16 ? 7ull : 15ull)) == 0ull) && (!w.valid() || (w.offset & 15ull) == 0ull);
     BlkNormArgsCPU a{H, T, eps, scale,
-                     (w.valid() ? 1u : 0u) | (add_one ? 2u : 0u) | (vec4 ? 4u : 0u),
+                     (w.valid() ? 1u : 0u) | (add_one ? 2u : 0u) | (vec4 ? 4u : 0u) | (out_f16 ? 8u : 0u),
                      0u, 0u, 0u};
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk("blk_add_rmsnorm")];
     [enc setBuffer:(id<MTLBuffer>)x offset:x_off atIndex:0];
@@ -463,6 +464,29 @@ void ModelBlocks::encode_post_norm_add(id enc_id, id x, uint64_t x_off, id dy, u
     [enc setBuffer:(id<MTLBuffer>)dy offset:dy_off atIndex:1];
     [enc setBuffer:(id<MTLBuffer>)(w.valid() ? w.buf : dummy_) offset:(w.valid() ? w.offset : 0) atIndex:2];
     [enc setBytes:&a length:sizeof(a) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void ModelBlocks::encode_post_norm_add_rmsnorm(id enc_id, id x, uint64_t x_off, id dy, uint64_t dy_off,
+                                               const NormVec& w_post, const NormVec& w_next, id y, uint64_t y_off,
+                                               uint32_t H, uint32_t T, float eps,
+                                               bool add_one_post, bool add_one_next, float scale, bool out_f16) {
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    const bool vec4 = ((H & 3u) == 0u) && ((x_off & 15ull) == 0ull) && ((dy_off & 15ull) == 0ull) &&
+                      ((y_off & (out_f16 ? 7ull : 15ull)) == 0ull) &&
+                      (!w_post.valid() || (w_post.offset & 15ull) == 0ull) &&
+                      (!w_next.valid() || (w_next.offset & 15ull) == 0ull);
+    const uint32_t flags = (w_post.valid() ? 1u : 0u) | (add_one_post ? 2u : 0u) |
+                           (vec4 ? 4u : 0u) | (out_f16 ? 8u : 0u) |
+                           (w_next.valid() ? 16u : 0u) | (add_one_next ? 32u : 0u);
+    BlkNormArgsCPU a{H, T, eps, scale, flags, 0u, 0u, 0u};
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk("blk_post_norm_add_rmsnorm")];
+    [enc setBuffer:(id<MTLBuffer>)x offset:x_off atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)dy offset:dy_off atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)(w_post.valid() ? w_post.buf : dummy_) offset:(w_post.valid() ? w_post.offset : 0) atIndex:2];
+    [enc setBuffer:(id<MTLBuffer>)(w_next.valid() ? w_next.buf : dummy_) offset:(w_next.valid() ? w_next.offset : 0) atIndex:3];
+    [enc setBuffer:(id<MTLBuffer>)y offset:y_off atIndex:4];
+    [enc setBytes:&a length:sizeof(a) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
@@ -605,8 +629,8 @@ void ModelBlocks::encode_mla_prep(id enc_id, id q_in, id kv_b, id kv_a,
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv_ksc, id kv_vsc, id out,
-                                     uint32_t n_tok, uint32_t pos0, const BlockAttnConfig& cfg) {
+bool ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv_ksc, id kv_vsc, id out,
+                                     uint32_t n_tok, uint32_t pos0, const BlockAttnConfig& cfg, bool out_f16) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     BlkAttnArgsCPU a{};
     a.n_tok = n_tok;
@@ -644,6 +668,7 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
         else if (cfg.head_dim == 192u && cfg.v_head_dim == 128u) { m4_fa = "blk_attn_pf_m4_192_128"; bq = 32u; }
         else if (cfg.head_dim == 256u && cfg.v_head_dim == 256u) { m4_fa = "blk_attn_pf_m4_256_256"; bq = 16u; }
         if (m4_fa) {
+            a.n_part = out_f16 ? 1u : 0u;
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4(m4_fa)];
             [enc setBuffer:(id<MTLBuffer>)q_in offset:0 atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)kv_k offset:0 atIndex:1];
@@ -654,7 +679,7 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
             [enc setBytes:&a length:sizeof(a) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((n_tok + bq - 1u) / bq, cfg.n_head, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            return;
+            return out_f16;
         }
     }
 
@@ -667,6 +692,7 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
         else if (cfg.head_dim == 192u && cfg.v_head_dim == 128u) { fa_name = "blk_attn_pf_mma_192_128"; bq = 16u; }
         else if (cfg.head_dim == 256u && cfg.v_head_dim == 256u) { fa_name = "blk_attn_pf_mma_256_256"; bq = 8u;  }
         if (fa_name) {
+            a.n_part = out_f16 ? 1u : 0u;
             [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk(fa_name)];
             [enc setBuffer:(id<MTLBuffer>)q_in offset:0 atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)kv_k offset:0 atIndex:1];
@@ -677,7 +703,7 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
             [enc setBytes:&a length:sizeof(a) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((n_tok + bq - 1u) / bq, cfg.n_head, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            return;
+            return out_f16;
         }
     }
 
@@ -690,7 +716,8 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
                                  : 1u;
         const bool use_gqa_splitk = (cfg.head_dim == 128u && cfg.v_head_dim == 128u &&
                                      (gqa == 2u || gqa == 3u || gqa == 4u));
-        const uint32_t grid_x = use_gqa_splitk ? cfg.n_head_kv : cfg.n_head;
+        const bool use_gqa2_d256  = (cfg.head_dim == 256u && cfg.v_head_dim == 256u && gqa == 2u);
+        const uint32_t grid_x = (use_gqa_splitk || use_gqa2_d256) ? cfg.n_head_kv : cfg.n_head;
         const uint32_t max_p  = std::min<uint32_t>(32u, eff_seq / 64u);
         const uint32_t base_p = (eff_seq >= 1024u) ? 16u : 8u;
         const uint32_t want_p = (256u + grid_x * n_tok - 1u) / std::max<uint32_t>(1u, grid_x * n_tok);
@@ -705,6 +732,8 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
             if (gqa == 2u)      sk_name = "blk_attn_decode_splitk_gqa2";
             else if (gqa == 3u) sk_name = "blk_attn_decode_splitk_gqa3";
             else                sk_name = "blk_attn_decode_splitk_gqa4";
+        } else if (use_gqa2_d256) {
+            sk_name = "blk_attn_decode_splitk_gqa2_d256";
         }
         [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk(sk_name)];
         [enc setBuffer:(id<MTLBuffer>)q_in offset:0 atIndex:0];
@@ -727,7 +756,7 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
         [enc setBytes:&a length:sizeof(a) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(cfg.n_head, n_tok, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        return;
+        return false;
     }
 
     // Fallback C: Vectorized single-stage causal attention
@@ -741,6 +770,7 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
     [enc setBytes:&a length:sizeof(a) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(cfg.n_head, n_tok, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return false;
 }
 
 void ModelBlocks::encode_moe_route(id enc_id, id logits, const NormVec& e_bias,

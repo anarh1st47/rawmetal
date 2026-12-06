@@ -1169,11 +1169,19 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         }
         const uint32_t gx = (w.rows + tn - 1u) / tn;
         const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
+        const uint32_t m_pad = gy * tm;
+        const uint64_t out_eb = out_f16 ? 2ull : 4ull;
+        const bool can_pad_m = (m_pad > static_cast<uint32_t>(ntok)) && (y_off == 0ull) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.cols) * 2ull <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)xh_use length])) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.rows) * out_eb <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)y_buf length]));
+        const int32_t eff_m = can_pad_m ? static_cast<int32_t>(m_pad) : ntok;
         const uint64_t wh_bytes = static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * 2ull;
         const int32_t swap_xy = ctx_.is_apple10_m5()
             ? ((wh_bytes >= (32ull << 20) && gx >= 8u && gy >= 8u) ? 2 : 0)
             : ((gy >= 2u && gx >= 4u) ? 1 : 0);
-        struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
+        struct { int32_t M, N, K, pad; } ma{eff_m, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         [enc setComputePipelineState:ctx_.pipeline("fnx_m4", mpp_fn)];
         [enc setBuffer:(id<MTLBuffer>)xh_use offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
@@ -1348,12 +1356,20 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         }
         const uint32_t gx = (w.rows + tn - 1u) / tn;
         const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
+        const uint32_t m_pad = gy * tm;
+        const uint64_t out_eb = out_f16 ? 2ull : 4ull;
+        const bool can_pad_m = (m_pad > static_cast<uint32_t>(ntok)) && (y_off == 0ull) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.cols) * 2ull <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)xh_use length])) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.rows) * out_eb <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)y_buf length]));
+        const int32_t eff_m = can_pad_m ? static_cast<int32_t>(m_pad) : ntok;
         // Swap tg.x/tg.y on Apple7-9; use 4-N-tile SLC swizzle (pad=2) on Apple10 for large Wh!
         const uint64_t wh_bytes = static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * 2ull;
         const int32_t swap_xy = ctx_.is_apple10_m5()
             ? ((wh_bytes >= (32ull << 20) && gx >= 8u && gy >= 8u) ? 2 : 0)
             : ((gy >= 2u && gx >= 4u) ? 1 : 0);
-        struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
+        struct { int32_t M, N, K, pad; } ma{eff_m, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         id<MTLComputePipelineState> p_mm = ctx_.pipeline("fnx_m4", mpp_fn);
         [enc setComputePipelineState:p_mm];
         [enc setBuffer:(id<MTLBuffer>)xh_use offset:0 atIndex:0];

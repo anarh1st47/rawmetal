@@ -50,6 +50,28 @@ struct FnxMppArgsCPU {
     int32_t pad;
 };
 
+// Mirrors shaders/flashnext_m4.metal::FnxM4MlxGemmArgs
+struct FnxM4MlxGemmArgsCPU {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t w_row_u32;
+    uint32_t sb_row_u16;
+    uint32_t group_shift;
+    uint32_t sb_is_f16;
+    uint32_t flags;
+};
+
+inline uint32_t mlx_fused_max_m(bool is_apple10) {
+    static const int env_v = []() {
+        const char* e = std::getenv("RAWMETAL_MLX_FUSED_MAX_M");
+        return e ? std::atoi(e) : -1;
+    }();
+    if (env_v >= 0) return static_cast<uint32_t>(env_v);
+    // 1-pass TGSM matmul2d beats 2-pass dq+fnx_mpp below the DRAM/compute ridge point (M<=32 on Apple7, M<=128 on Apple10).
+    return is_apple10 ? 128u : 32u;
+}
+
 // Mirrors shaders/gemma4.metal::G4SgGemmArgs
 struct G4SgGemmArgsCPU {
     uint32_t M;
@@ -614,19 +636,31 @@ void LinearOps::encode_mpp_f16(id enc_id, id a_f16, uint64_t a_off,
     }
     const uint32_t gn = (N + tn - 1u) / tn;
     const uint32_t gm = (M + tm - 1u) / tm;
-    // Apple7 SLC/L2 swizzle: sweep M-tiles per N-tile so weight matrix B stays hot in SLC!
-    const bool swap_xy = (!ctx_.is_apple10_m5() && gm >= 2u && gn >= 4u);
+    // Pad a.M to a multiple of tm when both A and Y scratch buffers have headroom (eliminates Apple Metal 4
+    // matmul2d's +10..20% bounds-checked slow path on real-world non-multiple-of-64 prompt lengths!).
+    const uint32_t m_pad = gm * tm;
+    const bool can_pad_m = (m_pad > M) && (a_off == 0ull) && (y_off == 0ull) &&
+                           (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(K) * 2ull <=
+                            static_cast<uint64_t>([(id<MTLBuffer>)a_f16 length])) &&
+                           (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(N) * 4ull <=
+                            static_cast<uint64_t>([(id<MTLBuffer>)y_f32 length]));
+    const uint32_t eff_m = can_pad_m ? m_pad : M;
+    // SLC/L2 swizzle: Apple7 swaps tg.x/tg.y (pad=1); Apple10 uses 4-N-tile SLC swizzle (pad=2) when Wh >= 32 MiB!
+    const bool large_wh = (static_cast<uint64_t>(N) * static_cast<uint64_t>(K) * 2ull >= (32ull << 20));
+    const int32_t sw_mode = (!ctx_.is_apple10_m5() && gm >= 2u && gn >= 4u)
+                                ? 1
+                                : ((ctx_.is_apple10_m5() && large_wh && gm >= 4u && gn >= 4u) ? 2 : 0);
     FnxMppArgsCPU a{};
-    a.M   = static_cast<int32_t>(M);
+    a.M   = static_cast<int32_t>(eff_m);
     a.N   = static_cast<int32_t>(N);
     a.K   = static_cast<int32_t>(K);
-    a.pad = swap_xy ? 1 : 0;
+    a.pad = sw_mode;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4(kname)];
     [enc setBuffer:(id<MTLBuffer>)a_f16 offset:a_off atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)b_f16 offset:b_off atIndex:1];
     [enc setBuffer:(id<MTLBuffer>)y_f32 offset:y_off atIndex:2];
     [enc setBytes:&a length:sizeof(a) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gm : gn, swap_xy ? gn : gm, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(sw_mode == 1 ? gm : gn, sw_mode == 1 ? gn : gm, 1)
         threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 
@@ -690,7 +724,7 @@ void LinearOps::encode_linear(id enc_id, const LinearWeight& w,
             return;
         }
 
-        // M >= 9 Prefill: skinny N<=8 loops batched GEMV (zero DQ/MPP padding overhead); otherwise DQ->FP16 + MPP/SG!
+        // M >= 9 Prefill: skinny N<=8 loops batched GEMV (zero DQ/MPP padding overhead)
         if (w.rows <= 8u || (w.cols & 15u) != 0u) {
             for (uint32_t off = 0u; off < M; off += 8u) {
                 const uint32_t take = std::min(8u, M - off);
@@ -699,14 +733,57 @@ void LinearOps::encode_linear(id enc_id, const LinearWeight& w,
             }
             return;
         }
+        // Fast path: 1-pass Fused MLX Q4/Q8 Metal 4 matmul2d (ZERO Wh DRAM round-trip, 4-N-tile SLC swizzle!)
+        const bool is_q4_or_q8 = (w.mlx_bits == 4u || w.mlx_bits == 8u);
+        if (has_metal4_ && is_q4_or_q8 && ((w.cols & 31u) == 0u) &&
+            M <= mlx_fused_max_m(ctx_.is_apple10_m5()) &&
+            (x_f16_buf == nil || (x_f16_off & 15ull) == 0ull) &&
+            (y_off & 15ull) == 0ull) {
+            const size_t x_elems = static_cast<size_t>(M) * static_cast<size_t>(w.cols);
+            id use_xf16 = x_f16_buf;
+            uint64_t use_xoff = x_f16_off;
+            if (use_xf16 == nil) {
+                ensure_scratch(0u, x_elems);
+                use_xf16 = x_f16_scratch_;
+                use_xoff = 0u;
+                encode_act_f16(enc_id, x_buf, x_off, use_xf16, 0u, static_cast<uint32_t>(x_elems));
+                if ([enc dispatchType] == MTLDispatchTypeConcurrent) {
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+            }
+            const uint32_t bm = (M <= 32u) ? 32u : 64u;
+            const uint32_t gx = (w.rows + 63u) >> 6;
+            const uint32_t gy = (M + bm - 1u) / bm;
+            const uint32_t sw = (gy >= 2u && gx >= 4u) ? 2u : 0u;
+            FnxM4MlxGemmArgsCPU ga{};
+            ga.M           = M;
+            ga.N           = w.rows;
+            ga.K           = w.cols;
+            ga.w_row_u32   = w.row_bytes >> 2;
+            ga.sb_row_u16  = w.sb_row_bytes >> 1;
+            ga.group_shift = w.group_shift();
+            ga.sb_is_f16   = w.mlx_sb_f16;
+            ga.flags       = sw;
+            const std::string kname = "fnx_m4_mlx_gemm_" + std::to_string(bm) + "_64_" + suf;
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4(kname)];
+            [enc setBuffer:(id<MTLBuffer>)w.buf        offset:w.offset     atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)w.scales_buf offset:w.scales_off atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)w.biases_buf offset:w.biases_off atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)use_xf16     offset:use_xoff     atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)y_buf        offset:y_off        atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         const size_t w_elems = static_cast<size_t>(w.rows) * static_cast<size_t>(w.cols);
         const size_t x_elems = static_cast<size_t>(M) * static_cast<size_t>(w.cols);
+        const size_t x_pad_elems = static_cast<size_t>((M + 63u) & ~63u) * static_cast<size_t>(w.cols);
         id use_dq = dq_buf;
         if (use_dq == nil) {
-            ensure_scratch(w_elems, x_f16_buf == nil ? x_elems : 0u);
+            ensure_scratch(w_elems, x_f16_buf == nil ? x_pad_elems : 0u);
             use_dq = dq_scratch_;
         } else if (x_f16_buf == nil) {
-            ensure_scratch(0u, x_elems);
+            ensure_scratch(0u, x_pad_elems);
         }
         id use_xf16 = x_f16_buf;
         uint64_t use_xoff = x_f16_off;
@@ -836,14 +913,15 @@ void LinearOps::encode_linear(id enc_id, const LinearWeight& w,
     }
     if (has_metal4_ && (w.cols % 16u) == 0u) {
         const size_t x_elems = static_cast<size_t>(M) * static_cast<size_t>(w.cols);
+        const size_t x_pad_elems = static_cast<size_t>((M + 63u) & ~63u) * static_cast<size_t>(w.cols);
         const bool direct_f16 = (w.type == static_cast<uint32_t>(GgmlType::F16)) && ((w.offset % 16u) == 0u);
         const size_t w_elems = direct_f16 ? 0u : (static_cast<size_t>(w.rows) * static_cast<size_t>(w.cols));
         id use_dq = dq_buf;
         if (!direct_f16 && use_dq == nil) {
-            ensure_scratch(w_elems, x_f16_buf == nil ? x_elems : 0u);
+            ensure_scratch(w_elems, x_f16_buf == nil ? x_pad_elems : 0u);
             use_dq = dq_scratch_;
         } else if (x_f16_buf == nil) {
-            ensure_scratch(0u, x_elems);
+            ensure_scratch(0u, x_pad_elems);
         }
         id use_xf16 = x_f16_buf;
         uint64_t use_xoff = x_f16_off;
@@ -884,6 +962,37 @@ bool LinearOps::encode_linear_f16(id enc_id, const LinearWeight& w,
         return false;
     }
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+
+    // Fast path: 1-pass Fused MLX Q4/Q8 Metal 4 matmul2d with direct FP16 output (ZERO Wh DRAM round-trip!)
+    if (w.is_mlx() && (w.mlx_bits == 4u || w.mlx_bits == 8u) &&
+        ((w.cols & 31u) == 0u) && M <= mlx_fused_max_m(ctx_.is_apple10_m5()) &&
+        ((x_f16_off & 15ull) == 0ull) && ((y_f16_off & 15ull) == 0ull)) {
+        const char* suf = linear_mlx_suffix(w.type);
+        const uint32_t bm = (M <= 32u) ? 32u : 64u;
+        const uint32_t gx = (w.rows + 63u) >> 6;
+        const uint32_t gy = (M + bm - 1u) / bm;
+        const uint32_t sw = (gy >= 2u && gx >= 4u) ? 2u : 0u;
+        FnxM4MlxGemmArgsCPU ga{};
+        ga.M           = M;
+        ga.N           = w.rows;
+        ga.K           = w.cols;
+        ga.w_row_u32   = w.row_bytes >> 2;
+        ga.sb_row_u16  = w.sb_row_bytes >> 1;
+        ga.group_shift = w.group_shift();
+        ga.sb_is_f16   = w.mlx_sb_f16;
+        ga.flags       = sw;
+        const std::string kname = "fnx_m4_mlx_gemm_" + std::to_string(bm) + "_64_" + suf + "_f16";
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4(kname)];
+        [enc setBuffer:(id<MTLBuffer>)w.buf        offset:w.offset     atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)w.scales_buf offset:w.scales_off atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)w.biases_buf offset:w.biases_off atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)x_f16_buf    offset:x_f16_off    atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)y_f16_buf    offset:y_f16_off    atIndex:4];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
+
     const bool direct_f16 = (!w.is_mlx()) && (w.type == static_cast<uint32_t>(GgmlType::F16)) && ((w.offset % 16u) == 0u);
     id b_buf = nil;
     uint64_t b_off = 0u;
@@ -916,18 +1025,28 @@ bool LinearOps::encode_linear_f16(id enc_id, const LinearWeight& w,
     }
     const uint32_t gn = (w.rows + tn - 1u) / tn;
     const uint32_t gm = (M + tm - 1u) / tm;
-    const bool swap_xy = (!ctx_.is_apple10_m5() && gm >= 2u && gn >= 4u);
+    const uint32_t m_pad = gm * tm;
+    const bool can_pad_m = (m_pad > M) && (x_f16_off == 0ull) && (y_f16_off == 0ull) &&
+                           (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.cols) * 2ull <=
+                            static_cast<uint64_t>([(id<MTLBuffer>)x_f16_buf length])) &&
+                           (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.rows) * 2ull <=
+                            static_cast<uint64_t>([(id<MTLBuffer>)y_f16_buf length]));
+    const uint32_t eff_m = can_pad_m ? m_pad : M;
+    const bool large_wh = (static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * 2ull >= (32ull << 20));
+    const int32_t sw_mode = (!ctx_.is_apple10_m5() && gm >= 2u && gn >= 4u)
+                                ? 1
+                                : ((ctx_.is_apple10_m5() && large_wh && gm >= 4u && gn >= 4u) ? 2 : 0);
     FnxMppArgsCPU a{};
-    a.M   = static_cast<int32_t>(M);
+    a.M   = static_cast<int32_t>(eff_m);
     a.N   = static_cast<int32_t>(w.rows);
     a.K   = static_cast<int32_t>(w.cols);
-    a.pad = swap_xy ? 1 : 0;
+    a.pad = sw_mode;
     [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4(kname)];
     [enc setBuffer:(id<MTLBuffer>)x_f16_buf offset:x_f16_off atIndex:0];
     [enc setBuffer:(id<MTLBuffer>)b_buf     offset:b_off     atIndex:1];
     [enc setBuffer:(id<MTLBuffer>)y_f16_buf offset:y_f16_off atIndex:2];
     [enc setBytes:&a length:sizeof(a) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gm : gn, swap_xy ? gn : gm, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(sw_mode == 1 ? gm : gn, sw_mode == 1 ? gn : gm, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     return true;
 }
@@ -1005,7 +1124,7 @@ void LinearOps::encode_moe_gu(id enc_id, const LinearWeight& w_gate, const Linea
                               id plan_buf, uint32_t M, uint32_t topk, uint32_t n_expert,
                               bool is_silu, uint32_t tile_m, uint32_t max_act) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
-    const uint32_t tile_word = (tile_m & 0xFFFFu) | (is_silu ? (1u << 16) : 0u);
+    const uint32_t tile_word = (tile_m & 0xFFFFu) | (is_silu ? (1u << 16) : 0u) | (tile_m & (1u << 17));
     const bool m4_ok = use_m4_moe(M, w_gate) && (x_f16_buf != nil);
 
     if (w_gate.is_mlx()) {

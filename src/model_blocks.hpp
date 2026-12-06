@@ -160,12 +160,18 @@ public:
     // 1. Norms & Elementwise
     void encode_rmsnorm(id enc, id x, uint64_t x_off, const NormVec& w, id y, uint64_t y_off,
                         uint32_t H, uint32_t T, float eps, bool add_one = false, float scale = 1.0f,
-                        uint32_t src_stride = 0u, uint32_t dst_stride = 0u);
+                        uint32_t src_stride = 0u, uint32_t dst_stride = 0u, bool out_f16 = false);
     void encode_add_rmsnorm(id enc, id x, uint64_t x_off, id dx, uint64_t dx_off,
                             const NormVec& w, id y, uint64_t y_off,
-                            uint32_t H, uint32_t T, float eps, bool add_one = false, float scale = 1.0f);
+                            uint32_t H, uint32_t T, float eps, bool add_one = false, float scale = 1.0f,
+                            bool out_f16 = false);
     void encode_post_norm_add(id enc, id x, uint64_t x_off, id dy, uint64_t dy_off,
                               const NormVec& w, uint32_t H, uint32_t T, float eps, bool add_one = false);
+    void encode_post_norm_add_rmsnorm(id enc, id x, uint64_t x_off, id dy, uint64_t dy_off,
+                                      const NormVec& w_post, const NormVec& w_next, id y, uint64_t y_off,
+                                      uint32_t H, uint32_t T, float eps,
+                                      bool add_one_post = false, bool add_one_next = false,
+                                      float scale = 1.0f, bool out_f16 = false);
     void encode_add_bias(id enc, id y, uint64_t y_off, const NormVec& b, uint32_t N, uint32_t T);
     void encode_add_inplace(id enc, id a, uint64_t a_off, id b, uint64_t b_off, uint32_t N);
     void encode_ffn_act(id enc, id g, uint64_t g_off, id u, uint64_t u_off, id out, uint64_t out_off,
@@ -186,8 +192,9 @@ public:
                          id kv_k, id kv_v, id kv_ksc, id kv_vsc,
                          uint32_t n_tok, uint32_t pos0, const BlockMlaConfig& cfg);
 
-    void encode_attn_causal(id enc, id q_in, id kv_k, id kv_v, id kv_ksc, id kv_vsc, id out,
-                            uint32_t n_tok, uint32_t pos0, const BlockAttnConfig& cfg);
+    // Returns true if out was written directly in FP16 (only when out_f16=true and a FlashAttention kernel handled it).
+    bool encode_attn_causal(id enc, id q_in, id kv_k, id kv_v, id kv_ksc, id kv_vsc, id out,
+                            uint32_t n_tok, uint32_t pos0, const BlockAttnConfig& cfg, bool out_f16 = false);
 
     // 3. MoE routing & combine (works with LinearOps::encode_moe_gu / encode_moe_dn + SsdMoeArena!)
     void encode_moe_route(id enc, id logits, const NormVec& e_bias,
