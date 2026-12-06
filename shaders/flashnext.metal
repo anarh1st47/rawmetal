@@ -5088,6 +5088,29 @@ kernel void fnx_gr_mix_pf_h(device const half4* xnh [[buffer(0)]],
     mixed[t * n4 + d4] = m * (1.0f / float(a.hc));
 }
 
+// FP16-input/output stream mix: reads half4 xnh + half4 up (2x less DRAM than FP32 up!),
+// optionally skips FP32 mixed (a.skip_xn & 1) and writes FP16 mixed_h (a.skip_xn & 2) directly into pf_.xh!
+kernel void fnx_gr_mix_pf_hh(device const half4* xnh [[buffer(0)]],
+                             device const half4* up  [[buffer(1)]],
+                             device float4* mixed    [[buffer(2)]],
+                             constant FnxGrArgs& a   [[buffer(3)]],
+                             device half4* mixed_h   [[buffer(4)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const uint d4 = gid.x, t = gid.y;
+    const uint n4 = a.n_embd >> 2;
+    if (d4 >= n4 || t >= a.n_tok) return;
+    float4 m = float4(0.0f);
+    for (uint c = 0u; c < a.hc; ++c) {
+        const uint idx = (t * a.hc + c) * n4 + d4;
+        const float4 u = float4(up[idx]);
+        const float4 g = float4(1.0f) / (float4(1.0f) + exp(-u));
+        m = fma(float4(xnh[idx]), g, m);
+    }
+    const float4 res = m * (1.0f / float(a.hc));
+    if ((a.skip_xn & 1u) == 0u) mixed[t * n4 + d4] = res;
+    if ((a.skip_xn & 2u) != 0u) mixed_h[t * n4 + d4] = half4(clamp(res, -65500.0f, 65500.0f));
+}
+
 // Grouped MoE Prefill plan layout (supports PF <= 1024 tokens, 16384 entries, 512 experts)
 #define PF_NG      0
 #define PF_IGU     4
@@ -5608,6 +5631,76 @@ kernel void fnx_gdn_norm_pf(device float* qkv         [[buffer(0)]],
     }
 }
 
+// Fused 1-Pass Parallel GDN Conv1D + SiLU + Q/K L2-Norm + alpha/beta (eliminates 2x qkv DRAM round-trip & 32KB thrashing!)
+// Grid: (2*h_k + h_v + 1, ceil(n_tok / 32), 1), Threads: (128, 1, 1)
+kernel void fnx_gdn_conv_norm_pf(device const float* qkv_in  [[buffer(0)]],
+                                 device float* qkv_out       [[buffer(1)]],
+                                 device const float* hist_in [[buffer(2)]],
+                                 device float* hist_out      [[buffer(3)]],
+                                 device const float* conv_w  [[buffer(4)]],
+                                 device float* alpha         [[buffer(5)]],
+                                 device float* beta          [[buffer(6)]],
+                                 device const float* dt      [[buffer(7)]],
+                                 device const float* ssm_a   [[buffer(8)]],
+                                 constant FnxGdnArgs& a      [[buffer(9)]],
+                                 uint3 tg    [[threadgroup_position_in_grid]],
+                                 ushort tid  [[thread_index_in_threadgroup]],
+                                 ushort sg   [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h_k_u = a.h_k & 0x3FFFFFFFu;
+    const uint n_heads_tot = 2u * h_k_u + a.h_v;
+    const uint t0 = tg.y * 32u;
+    if (t0 >= a.n_tok) return;
+    const uint t1 = min(t0 + 32u, a.n_tok);
+
+    if (tg.x < n_heads_tot) {
+        threadgroup float part[4];
+        const uint ch = tg.x * 128u + uint(tid);
+        const bool do_norm = (tg.x < 2u * h_k_u);
+        const float w0 = conv_w[ch * 4u + 0u];
+        const float w1 = conv_w[ch * 4u + 1u];
+        const float w2 = conv_w[ch * 4u + 2u];
+        const float w3 = conv_w[ch * 4u + 3u];
+        float h0 = (t0 >= 3u) ? qkv_in[(t0 - 3u) * a.channels + ch] : hist_in[ch * 3u + t0];
+        float h1 = (t0 >= 2u) ? qkv_in[(t0 - 2u) * a.channels + ch] : hist_in[ch * 3u + (t0 + 1u)];
+        float h2 = (t0 >= 1u) ? qkv_in[(t0 - 1u) * a.channels + ch] : hist_in[ch * 3u + 2u];
+        for (uint t = t0; t < t1; ++t) {
+            const uint off = t * a.channels + ch;
+            const float in_v = qkv_in[off];
+            const float s = fma(h0, w0, fma(h1, w1, fma(h2, w2, in_v * w3)));
+            float cv = s / (1.0f + exp(-s));
+            h0 = h1; h1 = h2; h2 = in_v;
+            if (do_norm) {
+                const float ssq = simd_sum(cv * cv);
+                if (lane == 0) part[sg] = ssq;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const float tot = (part[0] + part[1]) + (part[2] + part[3]);
+                const float rs = rsqrt(tot / 128.0f + a.eps / 128.0f);
+                cv = (rs * cv) * (1.0f / sqrt(128.0f));
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            qkv_out[off] = cv;
+        }
+        if (t1 == a.n_tok) {
+            hist_out[ch * 3u + 0u] = h0;
+            hist_out[ch * 3u + 1u] = h1;
+            hist_out[ch * 3u + 2u] = h2;
+        }
+    } else if (uint(tid) < a.h_v) {
+        const uint h = uint(tid);
+        const float dth = dt[h];
+        const float ah  = ssm_a[h];
+        for (uint t = t0; t < t1; ++t) {
+            const uint idx = t * a.h_v + h;
+            const float v = alpha[idx] + dth;
+            const float e = exp(v), u = 1.0f + e;
+            const float sp = (v > 20.0f) ? v : ((u == 1.0f) ? e : (log(u) * e / (u - 1.0f)));
+            alpha[idx] = exp(sp * ah);
+            beta[idx]  = 1.0f / (1.0f + exp(-beta[idx]));
+        }
+    }
+}
+
 // 4-column ILP GDN Prefill Recurrence: 1 SIMD group = 4 cols of S[128,128], 8 SGs/TG = 32 cols/TG -> 48*4 = 192 TGs!
 // 4x fewer Q/K DRAM & SRAM reads, 4x FMA/simd_sum ILP, and 100% coalesced 128-byte y flush every CH=8 tokens!
 kernel void fnx_gdn_rec_pf(device uchar* state_raw   [[buffer(0)]],
@@ -5773,6 +5866,30 @@ kernel void fnx_gdn_post_pf(device float* y           [[buffer(0)]],
     const float zz = z[off];
     const float gz = ((a.h_k & 0x40000000u) != 0u) ? (zz / (1.0f + exp(-zz))) : (1.0f / (1.0f + exp(-zz)));
     y[off] = ((rs * o) * gamma[tid]) * gz;
+}
+
+// FP16-gated GDN post-norm writing directly to FP16 pf_.xh (eliminates 32MB FP32 y write + fnx_act_f16!)
+kernel void fnx_gdn_post_pf_f16(device const float* y     [[buffer(0)]],
+                                device const half* z      [[buffer(1)]],
+                                device const float* gamma [[buffer(2)]],
+                                constant FnxGdnArgs& a    [[buffer(3)]],
+                                device half* out_h        [[buffer(4)]],
+                                uint3 tg    [[threadgroup_position_in_grid]],
+                                ushort tid  [[thread_index_in_threadgroup]],
+                                ushort sg   [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[4];
+    const uint off = (tg.y * a.h_v + tg.x) * 128u + uint(tid);
+    const float o = y[off];
+    const float ssq = simd_sum(o * o);
+    if (lane == 0) part[sg] = ssq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = (part[0] + part[1]) + (part[2] + part[3]);
+    const float rs = rsqrt(tot / 128.0f + a.eps);
+    const float zz = float(z[off]);
+    const float gz = ((a.h_k & 0x40000000u) != 0u) ? (zz / (1.0f + exp(-zz))) : (1.0f / (1.0f + exp(-zz)));
+    const float res = ((rs * o) * gamma[tid]) * gz;
+    out_h[off] = half(clamp(res, -65500.0f, 65500.0f));
 }
 
 // =================================================================================================

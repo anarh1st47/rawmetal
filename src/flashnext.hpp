@@ -231,7 +231,8 @@ private:
         id enc = nil;
     };
     void encode_g4_moe_window(G4MoeCmd& cmd, int layer_idx, const LayerWeights& lw, int ntok, bool concurrent);
-    void encode_g4_moe_pf(G4MoeCmd& cmd, int layer_idx, const LayerWeights& lw, int ntok);
+    void encode_g4_moe_pf(G4MoeCmd& cmd, int layer_idx, const LayerWeights& lw, int ntok,
+                          id xh_ready_buf = nil);
     size_t warm_profile_experts(const std::string& model_spec);
     void build_q8_hc_and_routers(const GgufModelMeta& meta);
     void init_ple_reader(const GgufModelMeta& meta);
@@ -331,12 +332,13 @@ private:
     void encode_gr_read(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
                         const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj,
                         bool concurrent = false, bool fused_moe_combine = false);
-    void encode_gr_read_pf(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
-                           const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj);
+    bool encode_gr_read_pf(id enc, const TensorRef& norm, const TensorRef& down, const TensorRef& up,
+                           const TensorRef* inj_w, bool apply_prev, id out_buf, int ntok, bool has_inj,
+                           id out_f16_buf = nil, bool skip_f32_out = false);
     void encode_gemv(id enc, const TensorRef& w, id x_buf, uint64_t x_off, id y_buf, uint64_t y_off,
                      int ntok, bool use_nr1 = false);
     void encode_gemm_pf(id enc, const TensorRef& w, id x_buf, uint64_t x_off, id y_buf, uint64_t y_off,
-                        int ntok, id xh_ready_buf = nil);
+                        int ntok, id xh_ready_buf = nil, bool out_f16 = false);
 
     MetalContext& ctx_;
     ModelInfo info_;
