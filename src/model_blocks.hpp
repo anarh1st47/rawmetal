@@ -44,6 +44,7 @@ struct RopeSpec {
     double beta_fast = 32.0;
     double beta_slow = 1.0;
     float mscale = 1.0f;
+    float mscale_all_dim = 0.0f; // >0 for DeepSeek-V2/V3 YaRN (attn_scale *= yarn_mscale(mscale_all_dim)^2)
 };
 
 struct BlockAttnConfig {

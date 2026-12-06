@@ -319,7 +319,10 @@ void ModelBlocks::ensure_am_part(size_t count) {
 id ModelBlocks::build_inv_freq_buffer(const RopeSpec& sp, float* out_effective_mscale) const {
     const uint32_t half = std::max(1u, sp.rot_dim / 2u);
     std::vector<float> inv_f(half);
-    float eff_mscale = sp.mscale;
+    float eff_mscale = 1.0f;
+    auto yarn_mscale = [](double scale, double m) -> double {
+        return (scale <= 1.0) ? 1.0 : (0.1 * m * std::log(scale) + 1.0);
+    };
 
     for (uint32_t i = 0; i < half; ++i) {
         double f = std::pow(sp.theta, -2.0 * static_cast<double>(i) / static_cast<double>(std::max(2u, sp.rot_dim)));
@@ -347,11 +350,16 @@ id ModelBlocks::build_inv_freq_buffer(const RopeSpec& sp, float* out_effective_m
             const double ramp = std::clamp((static_cast<double>(i) - low) / std::max(high - low, 1e-3), 0.0, 1.0);
             const double interp = 1.0 - ramp;
             f = (f / sp.factor) * (1.0 - interp) + f * interp;
-            if (eff_mscale == 1.0f) {
-                eff_mscale = static_cast<float>(0.1 * std::log(sp.factor) + 1.0);
-            }
         }
         inv_f[i] = static_cast<float>(f);
+    }
+    if (sp.schedule == RopeSchedule::YARN && sp.factor > 1.0) {
+        if (sp.mscale_all_dim > 0.0f) {
+            eff_mscale = static_cast<float>(yarn_mscale(sp.factor, sp.mscale) /
+                                            yarn_mscale(sp.factor, sp.mscale_all_dim));
+        } else {
+            eff_mscale = static_cast<float>(yarn_mscale(sp.factor, sp.mscale));
+        }
     }
     if (out_effective_mscale) *out_effective_mscale = eff_mscale;
     return ctx_.alloc_shared_copy(inv_f.data(), inv_f.size() * sizeof(float));

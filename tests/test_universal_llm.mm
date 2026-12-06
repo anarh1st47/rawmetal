@@ -1858,7 +1858,56 @@ static void test_suite_i_realworld_regressions(MetalContext& ctx, const std::str
                 "Mistral Metaspace decode mismatch: '" + dec + "'");
     }
 
-    std::fprintf(stderr, "  [PASS] Stale-index fallback, Gemma3 inferred dims, mod4==2 RAM-dedup, and Mistral Metaspace verified!\n");
+    // 4) DeepSeek-V2 YaRN mscale/mscale_all_dim + Multi-Split/Digits Sequence pre-tokenizer + V2/V3 chat template
+    {
+        LinearOps lin(ctx);
+        lin.init(false);
+        ModelBlocks blk(ctx, lin);
+        blk.init();
+        RopeSpec sp{};
+        sp.rot_dim = 64u;
+        sp.theta = 10000.0;
+        sp.schedule = RopeSchedule::YARN;
+        sp.factor = 40.0;
+        sp.orig_max_pos = 4096.0;
+        sp.beta_fast = 32.0;
+        sp.beta_slow = 1.0;
+        sp.mscale = 0.707f;
+        sp.mscale_all_dim = 0.707f;
+        float eff_ms = 0.0f;
+        id inv_buf = blk.build_inv_freq_buffer(sp, &eff_ms);
+        require(inv_buf != nil && std::fabs(eff_ms - 1.0f) < 1e-5f,
+                "DeepSeek-V2 YaRN eff_mscale expected 1.0 when mscale==mscale_all_dim, got " + std::to_string(eff_ms));
+
+        const std::string dsdir = tmp + "/tok_ds2_seq";
+        std::filesystem::create_directories(dsdir);
+        {
+            std::ofstream tf(dsdir + "/tokenizer.json");
+            tf << R"({
+  "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+    {"type": "Split", "pattern": {"Regex": "[\r\n]"}, "behavior": "Isolated", "invert": false},
+    {"type": "Split", "pattern": {"Regex": "\\s?[A-Za-z]+"}, "behavior": "Isolated", "invert": false},
+    {"type": "Digits", "individual_digits": true},
+    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+  ]},
+  "model": {"type": "BPE", "vocab": {"a": 1, "b": 2, "ab": 3, "1": 4, "2": 5, "12": 6, "\u0120": 7, "\u010a": 8}, "merges": ["a b", "1 2"]},
+  "added_tokens": [{"id": 100000, "content": "<\uFF5Cbegin\u2581of\u2581sentence\uFF5C>", "special": true}]
+})" << "\n";
+        }
+        Tokenizer tok;
+        tok.load(dsdir, "deepseek_v2");
+        // Individual digits must prevent "1" + "2" from merging into "12" (id 6)!
+        auto ids = tok.encode("ab12");
+        require(ids.size() == 3 && ids[0] == 3 && ids[1] == 4 && ids[2] == 5,
+                "DeepSeek-V2 multi-split + individual_digits encode mismatch (got " + std::to_string(ids.size()) + ")");
+        std::vector<ChatMessage> ms(1);
+        ms[0].role = "user"; ms[0].content = "hi";
+        std::string tpl = tok.apply_chat_template(ms, true);
+        require(tpl.find("User: hi\n\nAssistant:") != std::string::npos,
+                "DeepSeek-V2 chat template should use User:/Assistant: when special role tokens absent: " + tpl);
+    }
+
+    std::fprintf(stderr, "  [PASS] Stale-index fallback, Gemma3 inferred dims, mod4==2 RAM-dedup, Mistral Metaspace, and DeepSeek-V2 YaRN/Sequence verified!\n");
 }
 
 } // namespace

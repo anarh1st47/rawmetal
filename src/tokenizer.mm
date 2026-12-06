@@ -2230,6 +2230,10 @@ Tokenizer::~Tokenizer() {
         CFRelease(regex_handle_);
         regex_handle_ = nullptr;
     }
+    for (void* h : extra_regex_handles_) {
+        if (h) CFRelease(h);
+    }
+    extra_regex_handles_.clear();
 }
 
 void Tokenizer::init_byte_level_tables() {
@@ -2288,6 +2292,11 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         CFRelease(regex_handle_);
         regex_handle_ = nullptr;
     }
+    for (void* h : extra_regex_handles_) {
+        if (h) CFRelease(h);
+    }
+    extra_regex_handles_.clear();
+    split_individual_digits_ = false;
     arch_ = arch;
     use_nfc_ = false;
     ignore_merges_ = false;
@@ -2387,10 +2396,10 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
         }
     }
 
-    std::string pattern;
+    std::vector<std::string> patterns;
     bool split_isolated_ok = true;
-    auto check_pretok_node = [&](const Json& node) -> bool {
-        if (!node.is_object()) return false;
+    auto check_pretok_node = [&](const Json& node) {
+        if (!node.is_object()) return;
         const std::string t = node["type"].as_string();
         if (t == "Metaspace") {
             is_spm_bpe_ = true;
@@ -2399,24 +2408,29 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
                                        ? node["prepend_scheme"].as_string() : std::string("always");
             const bool add_pfx = node.contains("add_prefix_space") ? node["add_prefix_space"].as_bool(true) : (ps != "never");
             spm_prepend_space_ = add_pfx;
-            return false;
+            return;
         }
-        if (t != "Split" || !node["pattern"].contains("Regex")) return false;
-        pattern = node["pattern"]["Regex"].as_string();
+        if (t == "Digits") {
+            if (node.contains("individual_digits") && node["individual_digits"].as_bool(false)) {
+                split_individual_digits_ = true;
+            }
+            return;
+        }
+        if (t != "Split" || !node["pattern"].contains("Regex")) return;
+        patterns.push_back(node["pattern"]["Regex"].as_string());
         bool isolated = (!node.contains("behavior") || node["behavior"].as_string() == "Isolated");
         bool invert = (node.contains("invert") && node["invert"].as_bool(false));
-        split_isolated_ok = (isolated && !invert);
-        return true;
+        if (!isolated || invert) split_isolated_ok = false;
     };
     if (!pretok_sv.empty()) {
         Json pt = parse_json(pretok_sv);
         if (pt.is_object()) {
             if (pt["type"].as_string() == "Sequence" && pt.contains("pretokenizers")) {
                 for (const auto& sub : pt["pretokenizers"].as_array()) {
-                    if (check_pretok_node(sub)) break;
+                    check_pretok_node(sub);
                 }
             } else {
-                (void)check_pretok_node(pt);
+                check_pretok_node(pt);
             }
         }
     }
@@ -2443,30 +2457,36 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
             }
         }
     }
-    if (!pattern.empty() && !is_spm_bpe_) {
-        if (split_isolated_ok) {
+    if (!patterns.empty() && !is_spm_bpe_) {
+        if (patterns.size() == 1u && !split_individual_digits_ && split_isolated_ok) {
+            const std::string& pattern = patterns[0];
             if (pattern == kPatQwen35) fast_pretok_ = FastPreTok::QWEN35;
             else if (pattern == kPatQwen2) fast_pretok_ = FastPreTok::QWEN2;
             else if (pattern == kPatCl100k) fast_pretok_ = FastPreTok::CL100K;
             else if (pattern == kPatO200k) fast_pretok_ = FastPreTok::O200K;
         }
-        // Only compile ICU NSRegularExpression when falling back to unknown/exotic regexes.
+        // Only compile ICU NSRegularExpression when falling back to unknown/exotic or multi-step regexes.
         if (fast_pretok_ == FastPreTok::NONE) {
             @autoreleasepool {
-                NSString* ns_pat = [[NSString alloc] initWithBytes:pattern.data()
-                                                            length:pattern.size()
-                                                          encoding:NSUTF8StringEncoding];
-                if (!ns_pat) {
-                    throw std::runtime_error("Tokenizer regex pattern is not valid UTF-8");
+                for (size_t pi = 0; pi < patterns.size(); ++pi) {
+                    const std::string& pat = patterns[pi];
+                    NSString* ns_pat = [[NSString alloc] initWithBytes:pat.data()
+                                                                length:pat.size()
+                                                              encoding:NSUTF8StringEncoding];
+                    if (!ns_pat) {
+                        throw std::runtime_error("Tokenizer regex pattern is not valid UTF-8");
+                    }
+                    NSError* err = nil;
+                    NSRegularExpression* re = [NSRegularExpression regularExpressionWithPattern:ns_pat
+                                                                                        options:0
+                                                                                          error:&err];
+                    if (!re) {
+                        throw std::runtime_error("Failed to compile tokenizer regex: " + pat);
+                    }
+                    void* h = (void*)CFBridgingRetain(re);
+                    if (pi == 0) regex_handle_ = h;
+                    else extra_regex_handles_.push_back(h);
                 }
-                NSError* err = nil;
-                NSRegularExpression* re = [NSRegularExpression regularExpressionWithPattern:ns_pat
-                                                                                    options:0
-                                                                                      error:&err];
-                if (!re) {
-                    throw std::runtime_error("Failed to compile tokenizer regex: " + pattern);
-                }
-                regex_handle_ = (void*)CFBridgingRetain(re);
             }
         }
     }
@@ -3564,7 +3584,7 @@ void Tokenizer::encode_ordinary_with_scratch(
         return;
     }
 
-    if (all_ascii && !regex_handle_) {
+    if (all_ascii && !regex_handle_ && !split_individual_digits_) {
         const size_t tok_before = out.size();
         bpe_encode_piece_into(text, out, scratch);
         if (has_marks) {
@@ -3584,7 +3604,7 @@ void Tokenizer::encode_ordinary_with_scratch(
         if (use_nfc_) {
             ns = [ns precomposedStringWithCanonicalMapping];
         }
-        if (!regex_handle_) {
+        if (!regex_handle_ && !split_individual_digits_) {
             const size_t tok_before = out.size();
             std::string norm = nsstring_to_utf8(ns);
             if (!norm.empty()) {
@@ -3675,6 +3695,62 @@ void Tokenizer::encode_ordinary_with_scratch(
             }
         };
 
+        if (!extra_regex_handles_.empty() || split_individual_digits_) {
+            std::vector<NSRange> pieces;
+            if (ns.length > 0) pieces.push_back(NSMakeRange(0, ns.length));
+            auto apply_split = [&](NSRegularExpression* step_re) {
+                std::vector<NSRange> next;
+                next.reserve(pieces.size() * 2u);
+                for (const NSRange& pr : pieces) {
+                    __block NSUInteger cur = pr.location;
+                    const NSUInteger end = pr.location + pr.length;
+                    std::vector<NSRange>* next_p = &next;
+                    [step_re enumerateMatchesInString:ns
+                                              options:0
+                                                range:pr
+                                           usingBlock:^(NSTextCheckingResult* m, NSMatchingFlags flags, BOOL* stop) {
+                        (void)flags; (void)stop;
+                        if (!m) return;
+                        const NSRange mr = m.range;
+                        if (mr.location > cur) next_p->push_back(NSMakeRange(cur, mr.location - cur));
+                        if (mr.length > 0) next_p->push_back(mr);
+                        cur = mr.location + mr.length;
+                    }];
+                    if (cur < end) next.push_back(NSMakeRange(cur, end - cur));
+                }
+                pieces.swap(next);
+            };
+            if (regex_handle_) apply_split((__bridge NSRegularExpression*)regex_handle_);
+            for (void* eh : extra_regex_handles_) {
+                if (eh) apply_split((__bridge NSRegularExpression*)eh);
+            }
+            if (split_individual_digits_) {
+                std::vector<NSRange> next;
+                next.reserve(pieces.size() * 2u);
+                for (const NSRange& pr : pieces) {
+                    NSUInteger run_start = pr.location;
+                    const NSUInteger end = pr.location + pr.length;
+                    for (NSUInteger pos = pr.location; pos < end; ++pos) {
+                        const unichar ch = [ns characterAtIndex:pos];
+                        if (ch >= '0' && ch <= '9') {
+                            if (pos > run_start) next.push_back(NSMakeRange(run_start, pos - run_start));
+                            next.push_back(NSMakeRange(pos, 1));
+                            run_start = pos + 1;
+                        }
+                    }
+                    if (run_start < end) next.push_back(NSMakeRange(run_start, end - run_start));
+                }
+                pieces.swap(next);
+            }
+            for (const NSRange& pr : pieces) {
+                encode_range(pr, mi);
+            }
+            while (mi < n_sub_marks) {
+                st_ptr[mi++] = out.size();
+            }
+            return;
+        }
+
         __block NSUInteger cursor = 0;
         [re enumerateMatchesInString:ns
                              options:0
@@ -3701,7 +3777,7 @@ void Tokenizer::encode_ordinary_with_scratch(
     };
 
     @autoreleasepool {
-        if (all_ascii) {
+        if (all_ascii && extra_regex_handles_.empty() && !split_individual_digits_) {
             NSString* ns = [[NSString alloc] initWithBytesNoCopy:const_cast<char*>(text.data())
                                                           length:text.size()
                                                         encoding:NSASCIIStringEncoding
@@ -4648,14 +4724,24 @@ std::string Tokenizer::apply_chat_template(
             else sys_txt = tools_block;
         }
         if (!sys_txt.empty()) out += sys_txt + "\n\n";
+        const bool ds_special_roles = (added_to_id_.find("<\xef\xbd\x9c""User\xef\xbd\x9c>") != added_to_id_.end());
         for (; idx < messages.size(); ++idx) {
             const auto& m = messages[idx];
             if (m.role == "system") out += flatten_message_parts_str(m) + "\n\n";
-            else if (m.role == "user") out += "<\xef\xbd\x9c""User\xef\xbd\x9c>" + flatten_message_parts_str(m);
-            else if (m.role == "tool") out += "<\xef\xbd\x9c""User\xef\xbd\x9c><tool_response>\n" + flatten_message_parts_str(m) + "\n</tool_response>";
-            else if (m.role == "assistant") out += "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>" + format_universal_assistant_body(m) + "<\xef\xbd\x9c""end\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>";
+            else if (m.role == "user") {
+                if (ds_special_roles) out += "<\xef\xbd\x9c""User\xef\xbd\x9c>" + flatten_message_parts_str(m);
+                else out += "User: " + flatten_message_parts_str(m) + "\n\n";
+            } else if (m.role == "tool") {
+                if (ds_special_roles) out += "<\xef\xbd\x9c""User\xef\xbd\x9c><tool_response>\n" + flatten_message_parts_str(m) + "\n</tool_response>";
+                else out += "User: <tool_response>\n" + flatten_message_parts_str(m) + "\n</tool_response>\n\n";
+            } else if (m.role == "assistant") {
+                if (ds_special_roles) out += "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>" + format_universal_assistant_body(m) + "<\xef\xbd\x9c""end\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>";
+                else out += "Assistant: " + format_universal_assistant_body(m) + "<\xef\xbd\x9c""end\xe2\x96\x81""of\xe2\x96\x81""sentence\xef\xbd\x9c>";
+            }
         }
-        if (add_generation_prompt) out += "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>";
+        if (add_generation_prompt) {
+            out += ds_special_roles ? "<\xef\xbd\x9c""Assistant\xef\xbd\x9c>" : "Assistant:";
+        }
         return out;
     }
     if (arch_ == "glm4" || arch_ == "glm4_moe" || arch_ == "glm4moe") {

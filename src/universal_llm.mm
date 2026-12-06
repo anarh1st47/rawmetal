@@ -116,6 +116,9 @@ void parse_rope_scaling_json(const Json& tc, RopeSpec& rs) {
     if (r->contains("beta_fast") && (*r)["beta_fast"].is_number()) rs.beta_fast = (*r)["beta_fast"].as_double(32.0);
     if (r->contains("beta_slow") && (*r)["beta_slow"].is_number()) rs.beta_slow = (*r)["beta_slow"].as_double(1.0);
     if (r->contains("mscale") && (*r)["mscale"].is_number()) rs.mscale = static_cast<float>((*r)["mscale"].as_double(1.0));
+    if (r->contains("mscale_all_dim") && (*r)["mscale_all_dim"].is_number()) {
+        rs.mscale_all_dim = static_cast<float>((*r)["mscale_all_dim"].as_double(0.0));
+    }
     if (rt == "llama3") rs.schedule = RopeSchedule::LLAMA3;
     else if (rt == "yarn") rs.schedule = RopeSchedule::YARN;
     else if (rt == "linear") rs.schedule = RopeSchedule::LINEAR;
@@ -304,8 +307,8 @@ void UniversalLLM::load_safetensors(const std::string& dir,
         const bool ds_interleave = tc["rope_interleave"].as_bool(true);
         rope_mode_    = ds_interleave ? 2u : 1u;
         attn_scale_   = 1.0f / std::sqrt(static_cast<float>(head_dim_));
-        if (rope_spec.schedule == RopeSchedule::YARN && rope_spec.factor > 1.0) {
-            const double ms = 0.1 * std::log(rope_spec.factor) + 1.0;
+        if (rope_spec.schedule == RopeSchedule::YARN && rope_spec.factor > 1.0 && rope_spec.mscale_all_dim > 0.0f) {
+            const double ms = 0.1 * static_cast<double>(rope_spec.mscale_all_dim) * std::log(rope_spec.factor) + 1.0;
             attn_scale_ *= static_cast<float>(ms * ms);
         }
     } else {

@@ -154,6 +154,8 @@ private:
     FastPreTok fast_pretok_ = FastPreTok::NONE;
     uint64_t instance_id_ = 0;
     void* regex_handle_ = nullptr; // NSRegularExpression* fallback for unknown regexes (retained via CFBridgingRetain)
+    std::vector<void*> extra_regex_handles_; // Additional sequential Split(Regex) steps in Sequence pre_tokenizer (e.g. DeepSeek-V2)
+    bool split_individual_digits_ = false;   // HF Digits(individual_digits=true) pre_tokenizer step
 
     // Compact flat contiguous vocab & merge tables (~14 MiB vs ~81.5 MiB unordered_map)
     std::vector<char> vocab_arena_;
