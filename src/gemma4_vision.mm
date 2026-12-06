@@ -330,6 +330,15 @@ std::string find_auto_mmproj(const std::string& model_spec) {
         std::error_code ec;
         if (fs::is_regular_file(env, ec)) return std::string(env);
     }
+    if (is_ollama_model_spec(model_spec)) {
+        try {
+            OllamaManifest om = parse_ollama_manifest(model_spec);
+            std::error_code ec;
+            if (!om.projector_blob_path.empty() && fs::is_regular_file(om.projector_blob_path, ec)) {
+                return om.projector_blob_path;
+            }
+        } catch (...) {}
+    }
     std::error_code ec;
     fs::path p(model_spec);
     fs::path dir = fs::is_directory(p, ec) ? p : p.parent_path();
