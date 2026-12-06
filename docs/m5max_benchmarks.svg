@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="482" viewBox="0 0 800 482" role="img" aria-label="RawMetal vs llama.cpp and LM Studio MLX-NAX benchmarks on Apple M5 Max 48 GB">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="492" viewBox="0 0 800 492" role="img" aria-label="RawMetal vs Sushi, oMLX, Saetta, llama.cpp NAX, and LM Studio MLX-NAX benchmarks on Apple M5 Max 48 GB">
   <defs>
     <linearGradient id="rmBar" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#0ea5e9"/>
@@ -15,114 +15,115 @@
   </defs>
 
   <!-- Outer Dark Card (high contrast in both GitHub Light & Dark themes) -->
-  <rect x="1" y="1" width="798" height="480" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <rect x="1" y="1" width="798" height="490" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="20" y="33" class="sans" font-size="16" font-weight="700" fill="#f0f6fc">RawMetal Benchmarks — Apple M5 Max (48 GB, macOS 26.5.1, Metal 4 NAX, SIP ON)</text>
-  <text x="20" y="51" class="sans" font-size="11" fill="#8b949e">Greedy T=0 · Head-to-head vs native llama.cpp (Metal 4 NAX, -ngl 99 -fa 1) and official LM Studio MLX-NAX 1.13.1</text>
+  <text x="20" y="33" class="sans" font-size="16" font-weight="700" fill="#f0f6fc">RawMetal Benchmarks — Apple M5 Max (48 GB · macOS 26.5.1 · Metal 4 NAX · SIP ON)</text>
+  <text x="20" y="51" class="sans" font-size="11" fill="#8b949e">Greedy T=0 · Head-to-head vs Sushi 1.9.2, oMLX v0.8.5, Saetta 0.41.0, llama.cpp NAX &amp; LM Studio MLX-NAX 1.13.1</text>
 
   <!-- Legend -->
   <rect x="20" y="63" width="11" height="9" rx="2" fill="url(#rmBar)"/>
-  <text x="36" y="71.5" class="sans" font-size="10.5" fill="#c9d1d9">RawMetal (M=1 / GPU+ANE)</text>
-  <rect x="192" y="63" width="11" height="9" rx="2" fill="url(#specBar)"/>
-  <text x="208" y="71.5" class="sans" font-size="10.5" fill="#c9d1d9">RawMetal (+MTP / +DFlash2)</text>
-  <rect x="374" y="63" width="11" height="9" rx="2" fill="#475569"/>
-  <text x="390" y="71.5" class="sans" font-size="10.5" fill="#8b949e">llama.cpp NAX / LM Studio MLX-NAX</text>
-  <rect x="598" y="63" width="11" height="9" rx="2" fill="#7f1d1d" stroke="#ef4444" stroke-width="1"/>
-  <text x="614" y="71.5" class="sans" font-size="10.5" fill="#fca5a5">Out of Memory (crash)</text>
+  <text x="36" y="71.5" class="sans" font-size="10.5" fill="#c9d1d9">RawMetal (M=1 / NAX)</text>
+  <rect x="174" y="63" width="11" height="9" rx="2" fill="url(#specBar)"/>
+  <text x="190" y="71.5" class="sans" font-size="10.5" fill="#c9d1d9">RawMetal (+MTP / +DFlash2 / +PLD)</text>
+  <rect x="398" y="63" width="11" height="9" rx="2" fill="#475569"/>
+  <text x="414" y="71.5" class="sans" font-size="10.5" fill="#8b949e">Best Baseline (oMLX / Sushi / llama.cpp / LMS)</text>
+  <rect x="664" y="63" width="11" height="9" rx="2" fill="#7f1d1d" stroke="#ef4444" stroke-width="1"/>
+  <text x="680" y="71.5" class="sans" font-size="10.5" fill="#fca5a5">OOM Crash</text>
 
   <line x1="20" y1="84" x2="780" y2="84" stroke="#21262d" stroke-width="1"/>
 
-  <!-- LEFT PANEL: DECODE (scale: 1 px = 1 tok/s) -->
+  <!-- LEFT PANEL: DECODE (scale: 200 tok/s = 144 px -> 0.72 px per tok/s) -->
   <text x="20" y="106" class="sans" font-size="11" font-weight="700" letter-spacing="0.5" fill="#79c0ff">DECODE THROUGHPUT (tok/s — higher is better)</text>
 
-  <!-- Row 1: Qwen4-35B-A3B -->
-  <text x="20" y="129" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B <tspan fill="#8b949e" font-weight="400">(GGUF Q4_K_XL · 23 GiB RAM)</tspan></text>
-  <rect x="20" y="136" width="146.3" height="17" rx="4" fill="url(#specBar)"/>
-  <rect x="20" y="136" width="96.5" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="174" y="148.5" class="mono" font-size="11" font-weight="700" fill="#34d399">146.3 <tspan fill="#8b949e" font-weight="400">(M=1: 96.5 · </tspan><tspan fill="#34d399">1.96×</tspan><tspan fill="#8b949e" font-weight="400">)</tspan></text>
-  <rect x="20" y="157" width="74.8" height="14" rx="3.5" fill="#475569"/>
-  <text x="102" y="168" class="mono" font-size="10.5" fill="#94a3b8">74.8 · llama.cpp NAX</text>
+  <!-- Row 1: Qwen4-35B-A3B oQ4e-mtp (@2550 HTTP SSE) -->
+  <text x="20" y="129" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B <tspan fill="#8b949e" font-weight="400">(MLX oQ4e-mtp · 12–13 GB · @2550)</tspan></text>
+  <rect x="20" y="136" width="128.2" height="17" rx="4" fill="url(#specBar)"/>
+  <rect x="20" y="136" width="84.7" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="156" y="148.5" class="mono" font-size="11" font-weight="700" fill="#34d399">178.1 <tspan fill="#8b949e" font-weight="400">(MTP: 163 · M=1: 118)</tspan></text>
+  <rect x="20" y="157" width="112.1" height="14" rx="3.5" fill="#475569"/>
+  <text x="140" y="168" class="mono" font-size="10.2" fill="#94a3b8">155.7 oMLX · 150 Sushi · 139 Saetta</text>
 
-  <!-- Row 2: ornith-1.5-35b -->
+  <!-- Row 2: ornith-1.5-35b GGUF -->
   <text x="20" y="197" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">ornith-1.5-35b <tspan fill="#8b949e" font-weight="400">(GGUF MoE · 20.2 GiB)</tspan></text>
-  <rect x="20" y="204" width="149.9" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="178" y="216.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">149.9 tok/s <tspan fill="#34d399">(+24.7%)</tspan></text>
-  <rect x="20" y="225" width="120.2" height="14" rx="3.5" fill="#475569"/>
-  <text x="148" y="236" class="mono" font-size="10.5" fill="#94a3b8">120.2 · llama.cpp NAX</text>
+  <rect x="20" y="204" width="107.9" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="136" y="216.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">149.9 tok/s <tspan fill="#34d399">(+24.7%)</tspan></text>
+  <rect x="20" y="225" width="86.5" height="14" rx="3.5" fill="#475569"/>
+  <text x="114" y="236" class="mono" font-size="10.5" fill="#94a3b8">120.2 · llama.cpp NAX</text>
 
   <!-- Row 3: gemma-4-26B-A4B MLX -->
-  <text x="20" y="265" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">gemma-4-26B-A4B <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · 15.7 GiB)</tspan></text>
-  <rect x="20" y="272" width="127.6" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="155" y="284.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">127.6 tok/s <tspan fill="#34d399">(+20.7%)</tspan></text>
-  <rect x="20" y="293" width="105.7" height="14" rx="3.5" fill="#475569"/>
-  <text x="133" y="304" class="mono" font-size="10.5" fill="#94a3b8">105.7 · LM Studio MLX-NAX</text>
+  <text x="20" y="265" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">gemma-4-26B-A4B <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · 15.4 GiB)</tspan></text>
+  <rect x="20" y="272" width="94.5" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="122" y="284.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">131.2 tok/s <tspan fill="#34d399">(+24.1% vs LMS)</tspan></text>
+  <rect x="20" y="293" width="93.1" height="14" rx="3.5" fill="#475569"/>
+  <text x="121" y="304" class="mono" font-size="10.5" fill="#94a3b8">129.3 oMLX · 105.7 LM Studio</text>
 
-  <!-- Row 4: omnicoder-9b -->
-  <text x="20" y="333" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">omnicoder-9b <tspan fill="#8b949e" font-weight="400">(GGUF Q4_K_M · 5.3 GiB)</tspan></text>
-  <rect x="20" y="340" width="87.0" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="115" y="352.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">87.0 tok/s <tspan fill="#34d399">(+18.4%)</tspan></text>
-  <rect x="20" y="361" width="73.5" height="14" rx="3.5" fill="#475569"/>
-  <text x="101" y="372" class="mono" font-size="10.5" fill="#94a3b8">73.5 · llama.cpp NAX</text>
+  <!-- Row 4: Qwen3.8-27B MLX + DFlash2 -->
+  <text x="20" y="333" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen3.8-27B Dense <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · 13.4 GiB)</tspan></text>
+  <rect x="20" y="340" width="66.2" height="17" rx="4" fill="url(#specBar)"/>
+  <rect x="20" y="340" width="24.3" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="94" y="352.5" class="mono" font-size="11" font-weight="700" fill="#34d399">77–125 <tspan fill="#8b949e" font-weight="400">(M=1: 33.8 ·&#160;</tspan><tspan fill="#34d399">2.5×</tspan><tspan fill="#8b949e" font-weight="400">&#160;DF2)</tspan></text>
+  <rect x="20" y="361" width="23.0" height="14" rx="3.5" fill="#475569"/>
+  <text x="51" y="372" class="mono" font-size="10.5" fill="#94a3b8">31.8 oMLX · 32.1 Saetta · 24.3 LMS</text>
 
   <!-- Row 5: Qwen3.8-Flash-Next 125B -->
   <text x="20" y="401" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen3.8-Flash-Next 125B <tspan fill="#f59e0b" font-weight="600">(70.6 GiB &gt; 48 GB!)</tspan></text>
-  <rect x="20" y="408" width="47.3" height="17" rx="4" fill="url(#specBar)"/>
-  <rect x="20" y="408" width="36.3" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="75" y="420.5" class="mono" font-size="11" font-weight="700" fill="#34d399">47.3 tok/s <tspan fill="#8b949e" font-weight="400">(M=1: 36.3 · SSD arena)</tspan></text>
-  <rect x="20" y="430" width="90" height="17" rx="4" fill="#450a0a" stroke="#ef4444" stroke-width="1"/>
-  <text x="65" y="442" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#fca5a5">OOM CRASH</text>
-  <text x="118" y="442" class="mono" font-size="10.5" fill="#94a3b8">llama.cpp (kIOGPU OutOfMemory)</text>
+  <rect x="20" y="408" width="34.1" height="17" rx="4" fill="url(#specBar)"/>
+  <rect x="20" y="408" width="26.1" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="62" y="420.5" class="mono" font-size="11" font-weight="700" fill="#34d399">47.3 tok/s <tspan fill="#8b949e" font-weight="400">(M=1: 36.3 · NVMe SSD arena)</tspan></text>
+  <rect x="20" y="430" width="88" height="17" rx="4" fill="#450a0a" stroke="#ef4444" stroke-width="1"/>
+  <text x="64" y="442" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#fca5a5">OOM CRASH</text>
+  <text x="116" y="442" class="mono" font-size="10.5" fill="#94a3b8">llama.cpp (kIOGPU OutOfMemory)</text>
 
   <!-- Center Vertical Divider -->
-  <line x1="414" y1="94" x2="414" y2="462" stroke="#21262d" stroke-width="1"/>
+  <line x1="414" y1="94" x2="414" y2="472" stroke="#21262d" stroke-width="1"/>
 
-  <!-- RIGHT PANEL: PREFILL pp2048 (scale: 3300 tok/s = 166 px) -->
-  <text x="430" y="106" class="sans" font-size="11" font-weight="700" letter-spacing="0.5" fill="#79c0ff">PREFILL pp2048 (tok/s — higher is better)</text>
+  <!-- RIGHT PANEL: PREFILL (scale: 5500 tok/s = 143 px -> 0.026 px per tok/s) -->
+  <text x="428" y="106" class="sans" font-size="11" font-weight="700" letter-spacing="0.5" fill="#79c0ff">PREFILL THROUGHPUT (tok/s — higher is better)</text>
 
   <!-- Prefill 1: gemma-4-26B-A4B MLX -->
-  <text x="430" y="129" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">gemma-4-26B-A4B <tspan fill="#8b949e" font-weight="400">(MLX 4-bit)</tspan></text>
-  <rect x="430" y="136" width="154.8" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="592" y="148.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">3,077 <tspan fill="#34d399">(+55.5%)</tspan></text>
-  <rect x="430" y="157" width="99.5" height="14" rx="3.5" fill="#475569"/>
-  <text x="537" y="168" class="mono" font-size="10.5" fill="#94a3b8">1,978 · LM Studio MLX</text>
+  <text x="428" y="129" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">gemma-4-26B-A4B <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · pp2048–2727)</tspan></text>
+  <rect x="428" y="136" width="141.9" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="578" y="148.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">5,457 <tspan fill="#34d399">(5,338 @2.7K)</tspan></text>
+  <rect x="428" y="157" width="133.2" height="14" rx="3.5" fill="#475569"/>
+  <text x="569" y="168" class="mono" font-size="10.2" fill="#94a3b8">5,123 oMLX · 1,978 LMS</text>
 
-  <!-- Prefill 2: ornith-1.5-35b GGUF -->
-  <text x="430" y="192" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">ornith-1.5-35b <tspan fill="#8b949e" font-weight="400">(GGUF MoE)</tspan></text>
-  <rect x="430" y="199" width="153.8" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="591" y="211.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">3,058 <tspan fill="#34d399">(+11.0%)</tspan></text>
-  <rect x="430" y="220" width="138.5" height="14" rx="3.5" fill="#475569"/>
-  <text x="576" y="231" class="mono" font-size="10.5" fill="#94a3b8">2,754 · llama.cpp NAX</text>
+  <!-- Prefill 2: Qwen4-35B-A3B oQ4e-mtp -->
+  <text x="428" y="192" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B <tspan fill="#8b949e" font-weight="400">(MLX oQ4e-mtp · pp2550)</tspan></text>
+  <rect x="428" y="199" width="123.3" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="559" y="211.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">4,743 <tspan fill="#8b949e" font-weight="400">(4,642 HTTP)</tspan></text>
+  <rect x="428" y="220" width="121.6" height="14" rx="3.5" fill="#475569"/>
+  <text x="557" y="231" class="mono" font-size="10.2" fill="#94a3b8">4,675 oMLX · 4,020 Sushi</text>
 
   <!-- Prefill 3: Qwen4-35B-A3B GGUF -->
-  <text x="430" y="255" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B <tspan fill="#8b949e" font-weight="400">(GGUF Q4_K_XL)</tspan></text>
-  <rect x="430" y="262" width="106.0" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="544" y="274.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">2,108 <tspan fill="#34d399">(+19.1%)</tspan></text>
-  <rect x="430" y="283" width="89.0" height="14" rx="3.5" fill="#475569"/>
-  <text x="527" y="294" class="mono" font-size="10.5" fill="#94a3b8">1,769 · llama.cpp NAX</text>
+  <text x="428" y="255" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B <tspan fill="#8b949e" font-weight="400">(GGUF Q4_K_XL · pp2K–4K)</tspan></text>
+  <rect x="428" y="262" width="96.7" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="533" y="274.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">3,718 <tspan fill="#34d399">(2.10× vs llama)</tspan></text>
+  <rect x="428" y="283" width="46.0" height="14" rx="3.5" fill="#475569"/>
+  <text x="482" y="294" class="mono" font-size="10.5" fill="#94a3b8">1,769 · llama.cpp NAX</text>
 
-  <!-- Prefill 4: Qwen3.8-27B MLX + ANE -->
-  <text x="430" y="318" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen3.8-27B <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · GPU NAX + ANE h17g)</tspan></text>
-  <rect x="430" y="325" width="39.7" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="477" y="337.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">790 <tspan fill="#34d399">(+35.4% w/ ANE)</tspan></text>
-  <rect x="430" y="346" width="29.4" height="14" rx="3.5" fill="#475569"/>
-  <text x="467" y="357" class="mono" font-size="10.5" fill="#94a3b8">584 · LM Studio MLX</text>
+  <!-- Prefill 4: Qwen3.8-27B MLX GPU NAX -->
+  <text x="428" y="318" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen3.8-27B Dense <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · pp2048)</tspan></text>
+  <rect x="428" y="325" width="25.3" height="17" rx="4" fill="url(#rmBar)"/>
+  <text x="461" y="337.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">972 <tspan fill="#34d399">(+66% vs LMS · 63.6 TF)</tspan></text>
+  <rect x="428" y="346" width="15.2" height="14" rx="3.5" fill="#475569"/>
+  <text x="451" y="357" class="mono" font-size="10.2" fill="#94a3b8">584 LMS · 875 Saetta · 980 oMLX</text>
 
-  <!-- Bottom-Right Card: Zero-Copy Startup -->
-  <rect x="430" y="378" width="350" height="82" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-  <text x="442" y="396" class="sans" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#79c0ff">ZERO-COPY MMAP WARM LOAD TIME</text>
+  <!-- Bottom-Right Card: Zero-Copy Startup & Footprint -->
+  <rect x="428" y="382" width="352" height="88" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="440" y="400" class="sans" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#79c0ff">ZERO-COPY MMAP BOOT &amp; MEMORY FOOTPRINT</text>
 
-  <text x="442" y="420" class="mono" font-size="14.5" font-weight="700" fill="#34d399">0.17 s</text>
-  <text x="442" y="436" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">Qwen3.8-27B</text>
-  <text x="442" y="449" class="sans" font-size="9.5" fill="#8b949e">50× vs 8.47 s MLX</text>
+  <text x="440" y="425" class="mono" font-size="14.5" font-weight="700" fill="#34d399">0.17 s</text>
+  <text x="440" y="442" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">Qwen3.8-27B</text>
+  <text x="440" y="456" class="sans" font-size="9.3" fill="#8b949e">50× vs 8.5s MLX</text>
 
-  <line x1="548" y1="406" x2="548" y2="450" stroke="#30363d" stroke-width="1"/>
-  <text x="558" y="420" class="mono" font-size="14.5" font-weight="700" fill="#34d399">0.94 s</text>
-  <text x="558" y="436" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">Gemma 4 26B</text>
-  <text x="558" y="449" class="sans" font-size="9.5" fill="#8b949e">6.7× vs 6.32 s MLX</text>
+  <line x1="548" y1="410" x2="548" y2="458" stroke="#30363d" stroke-width="1"/>
+  <text x="558" y="425" class="mono" font-size="14.5" font-weight="700" fill="#34d399">0.87 s</text>
+  <text x="558" y="442" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">Gemma 4 26B</text>
+  <text x="558" y="456" class="sans" font-size="9.3" fill="#8b949e">7.3× vs 6.3s LMS</text>
 
-  <line x1="668" y1="406" x2="668" y2="450" stroke="#30363d" stroke-width="1"/>
-  <text x="678" y="420" class="mono" font-size="14.5" font-weight="700" fill="#38bdf8">1.4 s</text>
-  <text x="678" y="436" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">125B on 48 GB</text>
-  <text x="678" y="449" class="sans" font-size="9.5" fill="#8b949e">vs llama.cpp OOM</text>
+  <line x1="666" y1="410" x2="666" y2="458" stroke="#30363d" stroke-width="1"/>
+  <text x="676" y="425" class="mono" font-size="14.5" font-weight="700" fill="#38bdf8">0.95 s</text>
+  <text x="676" y="442" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">Qwen4-35B</text>
+  <text x="676" y="456" class="sans" font-size="9.3" fill="#8b949e">12 vs 21–34 GB</text>
 </svg>

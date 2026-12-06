@@ -122,7 +122,7 @@ rawmetal serve --scan ~/models --port 8089 --cache-dir ~/.cache/rawmetal/prefix
 ## Benchmarks
 
 <p align="center">
-  <img src="docs/m5max_benchmarks.svg" alt="RawMetal vs llama.cpp NAX and LM Studio MLX-NAX benchmarks on Apple M5 Max 48 GB" width="100%">
+  <img src="docs/m5max_benchmarks.svg" alt="RawMetal vs Sushi, oMLX, Saetta, llama.cpp NAX, and LM Studio MLX-NAX benchmarks on Apple M5 Max 48 GB" width="100%">
 </p>
 
 Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, greedy `T=0`, and verified via `eval-ppl` KL divergence. Reproduce locally with `./benchmarks/repro_h2h.sh --model <path>`.
@@ -204,8 +204,14 @@ Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, gree
 
 </details>
 
+### Apple M1 Max (64 GB · 32 GPU cores · macOS 26.4.1 · Metal 4)
+
+<p align="center">
+  <img src="docs/m1max_benchmarks.svg" alt="RawMetal vs llama.cpp benchmarks and MICACHE3 V3 speedups on Apple M1 Max 64 GB" width="100%">
+</p>
+
 <details>
-<summary><strong>Apple M1 Max (64 GB · 32 GPU cores · macOS 26.4.1) head-to-head vs <code>llama.cpp</code></strong></summary>
+<summary><strong>Full Apple M1 Max head-to-head table vs <code>llama.cpp</code></strong></summary>
 
 | Model | `llama.cpp` `pp512` | `rawmetal` `pp512` | `llama.cpp` `tg128` | `rawmetal` `tg` (`M=1` / Spec) | vs `llama.cpp` |
 |---|---:|---:|---:|---:|---:|
