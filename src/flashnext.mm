@@ -3231,7 +3231,9 @@ void FlashNextModel::encode_gr_read_pf(id enc_id, const TensorRef& norm, const T
         (inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0)) &&
         (inj_w->rows == 4u) && ((inj_w->cols & 31u) == 0u) &&
         (inj_w->row_bytes == (inj_w->cols / 32u) * 34u) && ((inj_w->offset & 1ull) == 0ull);
-    const bool fast_inj4 = fast_inj4_bf16 || fast_inj4_q8;
+    const bool fast_inj4_mlx = has_inj && inj_w != nullptr && (hc_ == 4) &&
+        inj_w->is_mlx() && (inj_w->rows == 4u) && ((inj_w->cols & 31u) == 0u);
+    const bool fast_inj4 = fast_inj4_bf16 || fast_inj4_q8 || fast_inj4_mlx;
     const bool use_xnh_only = m4_loaded_ && ntok >= 16 && ((n_embd_ & 3) == 0) &&
                               (down.rows > 128u) && (!has_inj || inj_w == nullptr || fast_inj4);
     FnxGrArgs a{
@@ -3274,7 +3276,23 @@ void FlashNextModel::encode_gr_read_pf(id enc_id, const TensorRef& norm, const T
         }
     }
     if (has_inj && inj_w) {
-        if (fast_inj4) {
+        if (fast_inj4_mlx) {
+            FnxG4MlxArgs ma{
+                inj_w->cols, 4u, inj_w->row_bytes / 4u, inj_w->sb_row_bytes / 2u,
+                static_cast<uint32_t>(ntok), fnx_mlx_group_shift(inj_w->mlx_group),
+                inj_w->mlx_sb_f16, 0u
+            };
+            const std::string fn = std::string("g4_mlx_gr_inject4_f16_") + fnx_mlx_suffix(inj_w->mlx_bits);
+            [enc setComputePipelineState:ctx_.pipeline("gemma4", fn)];
+            [enc setBuffer:(id<MTLBuffer>)inj_w->buf        offset:static_cast<NSUInteger>(inj_w->offset)     atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)inj_w->scales_buf offset:static_cast<NSUInteger>(inj_w->scales_off) atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)inj_w->biases_buf offset:static_cast<NSUInteger>(inj_w->biases_off) atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)pf_.xnh           offset:0                                          atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)pf_.inj[1 - cur_inj_] offset:0                                      atIndex:4];
+            [enc setBytes:&ma length:sizeof(ma) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((ntok + 3) / 4), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (fast_inj4) {
             FnxGemvArgs ia{
                 inj_w->cols, inj_w->rows, inj_w->row_bytes,
                 inj_w->cols, inj_w->rows, static_cast<uint32_t>(ntok),
@@ -3420,6 +3438,17 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
                          !(down.ggml_type == static_cast<uint32_t>(GgmlType::BF16) && has_inj && inj_w &&
                            inj_w->ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
     const bool fast_up = is_fast_gr(up);
+    const bool fast_dn_mlx = down.is_mlx() && (ntok >= 1 && ntok <= MAX_WIN) && ((down.cols & 31u) == 0u) &&
+        (!has_inj || !inj_w ||
+         (inj_w->is_mlx() &&
+          inj_w->buf == down.buf && inj_w->scales_buf == down.scales_buf && inj_w->biases_buf == down.biases_buf &&
+          inj_w->offset == down.offset + static_cast<uint64_t>(hc_lr_) * down.row_bytes &&
+          inj_w->scales_off == down.scales_off + static_cast<uint64_t>(hc_lr_) * down.sb_row_bytes &&
+          inj_w->biases_off == down.biases_off + static_cast<uint64_t>(hc_lr_) * down.sb_row_bytes &&
+          inj_w->mlx_bits == down.mlx_bits && inj_w->mlx_group == down.mlx_group &&
+          inj_w->mlx_sb_f16 == down.mlx_sb_f16));
+    const bool fast_up_mlx = up.is_mlx() && (ntok >= 1 && ntok <= MAX_WIN) && ((up.cols & 31u) == 0u) &&
+        (up.rows == static_cast<uint32_t>(hc_ * n_embd_));
     const bool dn_q8   = (down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0));
     const bool need_xnh = fast_dn && !dn_q8 && (ntok > 1); // Only BF16 MMA gr_down reads FP16 buf_xnh_!
 
@@ -3485,6 +3514,24 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
         [enc setBuffer:(id<MTLBuffer>)buf_inj_[1 - cur_inj_] offset:0 atIndex:4];
         [enc setBytes:&a length:sizeof(a) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(dn_gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_th, 1, 1)];
+    } else if (fast_dn_mlx) {
+        const uint32_t n_rows = static_cast<uint32_t>(hc_lr_ + (has_inj && inj_w ? hc_ : 0));
+        FnxG4MlxArgs ma{
+            down.cols, n_rows, down.row_bytes / 4u, down.sb_row_bytes / 2u,
+            static_cast<uint32_t>(ntok), fnx_mlx_group_shift(down.mlx_group), down.mlx_sb_f16,
+            (static_cast<uint32_t>(hc_lr_) & 0xFFFFu) | ((static_cast<uint32_t>(hc_) & 0xFFu) << 16)
+        };
+        const std::string dn_fn = std::string("g4_mlx_gr_down_") + fnx_mlx_suffix(down.mlx_bits);
+        [enc setComputePipelineState:ctx_.pipeline("gemma4", dn_fn)];
+        [enc setBuffer:(id<MTLBuffer>)down.buf        offset:static_cast<NSUInteger>(down.offset)     atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)down.scales_buf offset:static_cast<NSUInteger>(down.scales_off) atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)down.biases_buf offset:static_cast<NSUInteger>(down.biases_off) atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)buf_xn_         offset:0                                        atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_lo_         offset:0                                        atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)buf_inj_[1 - cur_inj_] offset:0                                 atIndex:5];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n_rows + 1u) / 2u), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         encode_gemv(enc, down, buf_xn_, 0, buf_lo_, 0, ntok);
         if (has_inj && inj_w) {
@@ -3515,6 +3562,23 @@ void FlashNextModel::encode_gr_read(id enc_id, const TensorRef& norm, const Tens
         [enc setBytes:&a length:sizeof(a) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((static_cast<uint32_t>(n_embd_) + up_rpt - 1u) / up_rpt), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(up_th, 1, 1)];
+    } else if (fast_up_mlx) {
+        FnxG4MlxArgs ma{
+            up.cols, static_cast<uint32_t>(n_embd_), up.row_bytes / 4u, up.sb_row_bytes / 2u,
+            static_cast<uint32_t>(ntok), fnx_mlx_group_shift(up.mlx_group), up.mlx_sb_f16,
+            static_cast<uint32_t>(hc_)
+        };
+        const std::string up_fn = std::string("g4_mlx_gr_up_") + fnx_mlx_suffix(up.mlx_bits);
+        [enc setComputePipelineState:ctx_.pipeline("gemma4", up_fn)];
+        [enc setBuffer:(id<MTLBuffer>)up.buf        offset:static_cast<NSUInteger>(up.offset)     atIndex:0];
+        [enc setBuffer:(id<MTLBuffer>)up.scales_buf offset:static_cast<NSUInteger>(up.scales_off) atIndex:1];
+        [enc setBuffer:(id<MTLBuffer>)up.biases_buf offset:static_cast<NSUInteger>(up.biases_off) atIndex:2];
+        [enc setBuffer:(id<MTLBuffer>)buf_lo_       offset:0                                      atIndex:3];
+        [enc setBuffer:(id<MTLBuffer>)buf_xn_       offset:0                                      atIndex:4];
+        [enc setBuffer:(id<MTLBuffer>)out_buf       offset:0                                      atIndex:5];
+        [enc setBytes:&ma length:sizeof(ma) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((static_cast<uint32_t>(n_embd_) + 15u) / 16u), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         encode_gemv(enc, up, buf_lo_, 0, buf_up_, 0, ntok);
         bar();

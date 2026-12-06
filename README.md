@@ -131,17 +131,34 @@ Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, gree
 
 | Model | Format | Warm Load | Prefill (`pp512`) | Decode (`tok/s`) | vs Baseline |
 |---|---|---:|---:|---:|---|
-| **`Qwen4-35B-A3B`** (`23 GiB` RAM) | GGUF `UD-Q4_K_XL` | `0.47 s` | **`2,090`** | **`96.5`** / **`146.3`** *(MTP)* | **1.96×** vs `llama.cpp` (`74.8`) |
+| **`Qwen4-35B-A3B`** (`23 GiB` RAM) | GGUF `UD-Q4_K_XL` | `0.47 s` | **`2,090–2,150`** | **`96.5`** / **`135–146`** *(MTP)* | **1.96×** vs `llama.cpp` (`74.8`) |
+| **`Qwen4-35B-A3B`** (`20.95 GiB` RAM) | MLX `4-bit` *(mixed)* | **`0.07–0.26 s`** | **`1,945–2,236`** | **`111–116`** *(M=1)* | **+11% M=1 `tg` · 35× load** vs Saetta |
 | **`Qwen3.8-Flash-Next 125B`** (`70.6 GiB`) | GGUF `IQ3_XXS` | `1.4 s` | **`402`** *(`pp2048`)* | **`36.3`** / **`47.3`** *(DFlash2)* | **Runs on 48 GB** (`llama.cpp` OOM) |
-| **`gemma-4-26B-A4B-it`** (`15.4 GiB`) | MLX `4-bit` | **`0.87 s`** | **`3,282–3,953`** | **`121.6–139.1`** | **+55.5% `pp2048` · +26% `tg`** vs LM Studio |
+| **`gemma-4-26B-A4B-it`** (`15.4 GiB`) | MLX `4-bit` | **`0.87 s`** | **`3,212–3,953`** | **`121.6–139.1`** | **+55.5% `pp2048` · +26% `tg`** vs LM Studio |
 | **`ornith-1.5-35b`** (`20.2 GiB` MoE) | GGUF `Q4_K_M` | `0.4 s` | **`2,702`** *(`3,058 @2K`)* | **`149.9`** | **+24.7% `tg`** vs `llama.cpp` (`120.2`) |
-| **`Qwen3.8-27B`** (`13.4 GiB` Dense) | MLX `4-bit` | **`0.17–0.73 s`** | **`753.8`** *(+ANE `790 @2K`)* | **`27.5–32.8`** | **+35.4% `pp2048` · 11–50× load** vs LM Studio |
+| **`Qwen3.8-27B`** (`13.4 GiB` Dense) | MLX `4-bit` | **`0.17–0.73 s`** | **`753.8`** *(+ANE `790 @2K`)* | **`33.8`** / **`36.6`** *(PLD)* | **+6–11% M=1 `tg`** vs oMLX & Saetta |
 | **`omnicoder-9b`** (`5.3 GiB` Dense) | GGUF `Q4_K_M` | `0.2 s` | **`2,585`** | **`87.0`** | **+15% `pp` · +18.4% `tg`** vs `llama.cpp` |
 | **`gemma-4-26b-a4b`** (`25.0 GiB` MoE) | GGUF `Q8_0` | `0.6 s` | **`3,216`** | **`88.0–99.6`** | **+8..+22% `tg`** vs `llama.cpp` |
 | **`gemma-4-31b`** (`20.4 GiB` Dense) | GGUF `Q5_K_M` | `0.5 s` | **`517`** *(`534 @2K`)* | **`18.9`** | **+8.1% `pp2048` · +5.1% `tg`** vs `llama.cpp` |
 
 <details>
-<summary><strong>Full M5 Max multi-prompt breakdown (<code>pp48 / pp512 / pp2048</code> vs LM Studio MLX-NAX 1.13.1 &amp; <code>llama.cpp</code> NAX)</strong></summary>
+<summary><strong>Full M5 Max breakdown (vs Saetta 0.41.0, oMLX v0.8.5, LM Studio MLX-NAX &amp; <code>llama.cpp</code> NAX)</strong></summary>
+
+#### Apple Silicon Native Engines on Identical Local MLX Weights (HTTP SSE, `T=0`, Uncached Prefill)
+
+| Model (Same Local Directory) | Metric | **Saetta `0.41.0`** | **oMLX `v0.8.5`** *(5/5 native)* | **`rawmetal`** |
+|---|---|---:|---:|---:|
+| **`Qwen4-35B-A3B-MLX-4bit`** *(33 GiB mixed)* | Warm Ready / RAM | `9.53 s` | ❌ `409` load error\* | **`0.26 s`** *(`20.95 GiB`)* |
+| | Prefill `pp738` / `pp2582` | `2,171` / **`3,006`** | ❌ | **`2,236`** / `2,202` |
+| | Decode **M=1** (`@738` / `@2582`) | `104.1` / `103.8`\*\* | ❌ | **`115.9`** / **`111.2`** |
+| **`Qwen3.8-27B-MLX-4bit`** *(13.4 GiB dense)* | Warm Ready + Load / KV | `6.46 s` / `2.3 GB` | `23.10 s` / `~15.4 GB` | **`0.32–2.08 s`** / **`0.11 GB`** |
+| | Prefill `pp741` / `pp2617` *(GPU)* | `773` / `875` | **`933`** / **`980`** | `683` / `723` *(+ANE `790`)* |
+| | Decode **M=1** / **PLD** *(fresh prose)* | `32.1` / **`38.1`**\*\* | `31.8` / — | **`33.8`** / `36.6` *(`100–190` repeat)* |
+| **`gemma-4-26B-A4B-it-MLX-4bit`** *(15.4 GiB)* | Warm Ready + Load | ❌ unsupported | `7.08 s` | **`3.13 s`** *(`0.87 s` CLI)* |
+| | Prefill `pp775` / `pp2727` | ❌ | `876→`**`4,671`** / `1,665→`**`5,123`**\*\*\* | `3,212` / `3,212` |
+| | Decode **M=1** (`@775` / `@2727`) | ❌ | `129.3` / **`117.9`** | **`131.2`** / `116.6` |
+
+<sub>*`oMLX v0.8.5` (`mlx-vlm` `qwen4_exp`) fails to load Unsloth's mixed-precision `Qwen4-35B-A3B-MLX-4bit` (`ValueError` on Q8 `block_inject_weight` shape `(4, 2048)` vs expected `(4, 1024)`). **Saetta enables prompt-lookup by default (`115.9`/`112.1` on Qwen4, `36.1–38.1` on Qwen3.8-27B); M=1 shows exact pass rate from `saetta` server logs. ***oMLX run #1 pays MLX JIT compile (`876`/`1,665`); run #2 shows warm JIT throughput.</sub>
 
 #### MLX Models vs Official LM Studio MLX-NAX (`1.13.1`)
 

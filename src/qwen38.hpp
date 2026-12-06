@@ -42,10 +42,11 @@ public:
     const float* forward(const int* tokens, int n_tokens, int* out_argmax = nullptr, StepStats* stats = nullptr) override;
     int forward_greedy(int token, StepStats* stats = nullptr) override;
 
-    bool has_mtp() const override { return mtp_loaded_ || dflash_loaded_; }
+    bool has_mtp() const override { return mtp_loaded_ || dflash_loaded_ || pld_enabled_; }
     bool has_dflash() const override { return dflash_loaded_; }
     int mtp_depth() const override {
-        return dflash_loaded_ ? (dflash_->config().block_size - 1) : (mtp_loaded_ ? mtp_depth_ : 0);
+        return dflash_loaded_ ? (dflash_->config().block_size - 1)
+                              : (mtp_loaded_ ? mtp_depth_ : (pld_enabled_ ? 6 : 0));
     }
     void forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats = nullptr) override;
     bool supports_mtp_sampled() const override { return mtp_loaded_ || dflash_loaded_; }
@@ -884,6 +885,7 @@ private:
                                 const uint32_t* init_kv_mask = nullptr, bool need_greedy_dist = false,
                                 const int* init_hid_alias = nullptr);
     void forward_mtp_tree_impl(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats);
+    void forward_pld_only_impl(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats);
     void encode_gdn_replay_compute(id enc, int accepted_plus_one, const uint32_t* path = nullptr);
     void encode_kv_compact_path(id enc, int pre_pos, const uint32_t* path, int len);
     void flush_pending_mtp();

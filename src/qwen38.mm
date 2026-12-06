@@ -1747,9 +1747,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             pso_qmv_q4_swiglu_f16x_a16_   = pso_q4_a16("qmv_q4_g64_swiglu_f16x", /*is_swiglu=*/true);
         }
 
+        const bool spec_active = mtp_loaded_ || dflash_loaded_ || pld_enabled_;
         if (lmh_a16) {
             pso_qmv_q4_f16x_max_a16_ = make_lmh_max("qmv_q4_g64_f16x_max_unified", false, true);
-            if (mtp_loaded_ || dflash_loaded_) {
+            if (spec_active) {
                 pso_mma_lmhead_max_f16x_a16_ = make_lmh_max("mma_qmm8_lmhead_max_f16x_unified", false, true);
             }
             if (dflash_loaded_ && pld_enabled_ && !metal4_nax_active_) {
@@ -1757,7 +1758,7 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
             }
         } else {
             pso_qmv_q4_f16x_max_ = make_lmh_max("qmv_q4_g64_f16x_max_unified", false, false);
-            if (mtp_loaded_ || dflash_loaded_) {
+            if (spec_active) {
                 pso_mma_lmhead_max_f16x_ = make_lmh_max("mma_qmm8_lmhead_max_f16x_unified", false, false);
             }
             if (dflash_loaded_ && pld_enabled_ && !metal4_nax_active_) {
@@ -1769,12 +1770,12 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         if (need_gdn_wy) {
             pso_gdn_wy_chunk_factor_     = ctx_.pipeline("qwen38", "qwen_gdn_wy_chunk_factor");
             pso_gdn_wy_chunk_recurrence_ = ctx_.pipeline("qwen38", "qwen_gdn_wy_chunk_recurrence");
-            if (mtp_loaded_ || dflash_loaded_) {
+            if (spec_active) {
                 pso_gdn_tree_wy_verify_m8_ = ctx_.pipeline("qwen38", "qwen_gdn_tree_wy_verify_m8");
                 pso_gdn_tree_wy_commit_    = ctx_.pipeline("qwen38", "qwen_gdn_tree_wy_commit");
             }
         }
-        if ((mtp_loaded_ || dflash_loaded_) && !(need_gdn_wy && !mtp_loaded_)) {
+        if (spec_active && !(need_gdn_wy && !mtp_loaded_)) {
             pso_gdn_prework_lazy_     = ctx_.pipeline("qwen38", "qwen_gdn_prework_lazy");
             pso_gdn_rec_lazy_         = ctx_.pipeline("qwen38", "qwen_gdn_recurrence_lazy");
             pso_gdn_rec_tree_lazy_    = ctx_.pipeline_u32_constants("qwen38", "qwen_gdn_recurrence_tree_lazy_unified", "s4", {{4u, 4u}});
@@ -1796,8 +1797,8 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         }
     }
 
-    // Shared speculative verification & Lazy Fused GDN Replay buffers (used by BOTH MTP and DFlash 2; sized for up to 16 tree nodes!)
-    if (mtp_loaded_ || dflash_loaded_) {
+    // Shared speculative verification & Lazy Fused GDN Replay buffers (used by MTP, DFlash 2, and standalone PLD; sized for up to 16 tree nodes!)
+    if (mtp_loaded_ || dflash_loaded_ || pld_enabled_) {
         for (int sl = 0; sl < 2; ++sl) {
             rec_qkv_[sl].resize(num_layers_, nil);
             rec_a_[sl].resize(num_layers_, nil);
@@ -8568,6 +8569,26 @@ void Qwen38Model::flush_pending_mtp() {
         pending_path_noncontig_ = false;
         return;
     }
+    if (!mtp_loaded_) {
+        if (pending_replay_m_ > 0) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_gdn_replay_compute(enc, pending_replay_m_, nullptr);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.error) {
+                    throw std::runtime_error(std::string("Metal PLD flush sync error: ") +
+                                             [[cb.error localizedDescription] UTF8String]);
+                }
+            }
+            pending_replay_m_ = 0;
+        }
+        pending_sync_ = false;
+        pending_path_noncontig_ = false;
+        return;
+    }
     int* sync_ptr = reinterpret_cast<int*>([(id<MTLBuffer>)buf_mtp_sync_ids_ contents]);
     std::memcpy(sync_ptr, pending_feed_tokens_,
                 static_cast<size_t>(pending_feed_off_ + pending_feed_count_) * sizeof(int));
@@ -14331,6 +14352,333 @@ void Qwen38Model::forward_dflash_impl(int anchor_token, Sampler* sampler, std::v
     }
 }
 
+void Qwen38Model::forward_pld_only_impl(int anchor_token, Sampler* sampler, std::vector<int>& out_tokens, StepStats* stats) {
+    begin_decode_turn_if_needed();
+    const bool is_greedy = (sampler == nullptr || sampler->is_greedy());
+    const int pre_pos = pos_;
+    int spec_cap = std::min(MAX_VERIFY, max_seq_len_ - pre_pos);
+    if (max_spec_tokens_ > 0) spec_cap = std::min(spec_cap, max_spec_tokens_);
+
+    int draft[MAX_VERIFY]{};
+    int verify_K = 0;
+    bool from_suffix_stream = false;
+
+    if (pld_enabled_ && spec_cap >= 3) {
+        const int max_k = std::min(7, spec_cap - 1);
+        if (df_suffix_pos_ < df_suffix_len_ && anchor_token == df_suffix_expect_anchor_ &&
+            (df_suffix_len_ - df_suffix_pos_) >= 2) {
+            verify_K = std::min(max_k, df_suffix_len_ - df_suffix_pos_);
+            for (int d = 0; d < verify_K; ++d) draft[d] = df_suffix_buf_[df_suffix_pos_ + d];
+            from_suffix_stream = true;
+        } else {
+            df_suffix_pos_ = 0;
+            df_suffix_len_ = 0;
+            df_suffix_expect_anchor_ = -1;
+            if (suffix_cache_.compact_epoch() != last_suffix_compact_epoch_) {
+                last_suffix_compact_epoch_ = suffix_cache_.compact_epoch();
+                if (last_suffix_from_sess_) last_suffix_src_pos_ = -1;
+            }
+            const SuffixResult sr = suffix_cache_.lookup(
+                token_history_, anchor_token, -1, SuffixBranch::MAX_CONT,
+                last_suffix_src_pos_, last_suffix_from_sess_);
+            if (sr.n_branches >= 1) {
+                const SuffixBranch& top = sr.b[0];
+                const bool cur_near = (last_suffix_src_pos_ >= 0 && top.from_session == last_suffix_from_sess_ &&
+                                       top.best_pos >= last_suffix_src_pos_ - 8 && top.best_pos <= last_suffix_src_pos_ + 96);
+                const int min_match = top.from_session ? (cur_near ? 2 : 3) : 5;
+                const int min_cont  = top.from_session ? 2 : 3;
+                if (top.match_len >= min_match && top.cont_len >= min_cont) {
+                    df_suffix_len_ = std::min(top.cont_len, SuffixBranch::MAX_CONT);
+                    std::memcpy(df_suffix_buf_, top.cont, static_cast<size_t>(df_suffix_len_) * sizeof(int));
+                    df_suffix_pos_ = 0;
+                    df_suffix_expect_anchor_ = anchor_token;
+                    last_suffix_src_pos_ = top.best_pos - 1;
+                    last_suffix_from_sess_ = top.from_session;
+                    last_suffix_stale_steps_ = 0;
+                    const int want_k = (top.match_len >= 4 || cur_near) ? max_k : std::min(4, max_k);
+                    verify_K = std::min(want_k, df_suffix_len_);
+                    for (int d = 0; d < verify_K; ++d) draft[d] = df_suffix_buf_[d];
+                    from_suffix_stream = true;
+                }
+            }
+        }
+    }
+
+    if (verify_K < 2) {
+        if (!pending_sync_) {
+            if (is_greedy) {
+                out_tokens.push_back(forward_greedy(anchor_token, stats));
+            } else {
+                const float* lg = forward(&anchor_token, 1, nullptr, stats);
+                out_tokens.push_back(sampler->sample(lg, vocab_size_));
+            }
+            return;
+        }
+        // Fuse deferred GDN replay from previous PLD step + M=1 step into a single CB (0 extra CB!)
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<RadixKvPool::CowCopyOp> cow_ops;
+        prepare_kv_write(pre_pos, 1, cow_ops);
+        invalidate_ram_snapshots_from(pre_pos);
+        struct CowRollback {
+            Qwen38Model* self;
+            std::vector<RadixKvPool::CowCopyOp>& ops;
+            int pre_pos;
+            bool committed = false;
+            ~CowRollback() {
+                if (!committed) {
+                    if (!ops.empty()) self->kv_pool_.rollback_cow_ops(self->active_kv_pages_, ops);
+                    self->kv_pool_.truncate_seq(self->active_kv_pages_, pre_pos);
+                    self->sync_page_table_gpu();
+                }
+            }
+        } cow_guard{this, cow_ops, pre_pos, false};
+
+        const bool saved_pending_sync = pending_sync_;
+        const int saved_pending_replay_m = pending_replay_m_;
+        std::vector<int> saved_quest_pages;
+        if (sparse_kv_budget_ > 0) {
+            saved_quest_pages.resize(static_cast<size_t>(num_layers_));
+            for (int i = 0; i < num_layers_; ++i) saved_quest_pages[static_cast<size_t>(i)] = states_[i].quest_built_pages;
+        }
+        @autoreleasepool {
+            int* tid_ptr = reinterpret_cast<int*>([(id<MTLBuffer>)buf_token_ids_ contents]);
+            tid_ptr[0] = anchor_token;
+            if (use_cpu_embed_) {
+                cpu_embed_.gather_f32(tid_ptr, 1, reinterpret_cast<float*>([(id<MTLBuffer>)buf_hidden_ contents]));
+            }
+            id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            if (pending_sync_ && pending_replay_m_ > 0) {
+                encode_gdn_replay_compute(enc, pending_replay_m_, nullptr);
+                pending_replay_m_ = 0;
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            pending_sync_ = false;
+            pending_path_noncontig_ = false;
+            encode_cow_page_copies(enc, cow_ops);
+            encode_chunk(enc, 1, pre_pos, true, is_greedy, false, false);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error) {
+                pending_sync_ = saved_pending_sync;
+                pending_replay_m_ = saved_pending_replay_m;
+                if (!saved_quest_pages.empty()) {
+                    for (int i = 0; i < num_layers_; ++i) states_[i].quest_built_pages = saved_quest_pages[static_cast<size_t>(i)];
+                }
+                throw std::runtime_error(std::string("Metal PLD M=1 CB error: ") +
+                                         [[cb.error localizedDescription] UTF8String]);
+            }
+            kv_pool_.finish_cow_ops(cow_ops);
+            cow_guard.committed = true;
+        }
+        int next_tok = 0;
+        if (is_greedy) {
+            next_tok = static_cast<int>(*reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_argmax_out_ contents]));
+        } else {
+            const float* lg = reinterpret_cast<const float*>([(id<MTLBuffer>)buf_logits_ contents]);
+            next_tok = sampler->sample(lg, vocab_size_);
+        }
+        out_tokens.push_back(next_tok);
+        pos_ = pre_pos + 1;
+        kv_pool_.commit_tokens(active_kv_pages_, pre_pos, &anchor_token, 1, rope_delta_, active_img_sig_);
+        sync_page_table_gpu();
+        push_history_token(anchor_token);
+        if (stats) {
+            auto t1 = std::chrono::steady_clock::now();
+            stats->gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            stats->tokens_processed = 1;
+        }
+        return;
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    const int verify_B = 1 + verify_K;
+    const float v_margin = is_greedy ? 0.0f : sampler->compact_margin();
+    const float v_rp     = sampler ? sampler->config().repeat_penalty : 1.0f;
+
+    std::vector<RadixKvPool::CowCopyOp> cow_ops;
+    prepare_kv_write(pre_pos, verify_B, cow_ops);
+    invalidate_ram_snapshots_from(pre_pos);
+    struct CowRollbackV {
+        Qwen38Model* self;
+        std::vector<RadixKvPool::CowCopyOp>& ops;
+        int pre_pos;
+        bool committed = false;
+        ~CowRollbackV() {
+            if (!committed) {
+                if (!ops.empty()) self->kv_pool_.rollback_cow_ops(self->active_kv_pages_, ops);
+                self->kv_pool_.truncate_seq(self->active_kv_pages_, pre_pos);
+                self->sync_page_table_gpu();
+            }
+        }
+    } cow_guard{this, cow_ops, pre_pos, false};
+
+    const bool saved_pending_sync = pending_sync_;
+    const int saved_pending_replay_m = pending_replay_m_;
+    const int saved_rec_slot = rec_slot_;
+    const bool saved_rec_wy[2] = { rec_slot_used_wy_[0], rec_slot_used_wy_[1] };
+    std::vector<int> saved_quest_pages;
+    if (sparse_kv_budget_ > 0) {
+        saved_quest_pages.resize(static_cast<size_t>(num_layers_));
+        for (int i = 0; i < num_layers_; ++i) saved_quest_pages[static_cast<size_t>(i)] = states_[i].quest_built_pages;
+    }
+
+    @autoreleasepool {
+        int* tid_ptr = reinterpret_cast<int*>([(id<MTLBuffer>)buf_token_ids_ contents]);
+        tid_ptr[0] = anchor_token;
+        for (int d = 0; d < verify_K; ++d) tid_ptr[d + 1] = draft[d];
+        if (use_cpu_embed_) {
+            cpu_embed_.gather_f32(tid_ptr, verify_B, reinterpret_cast<float*>([(id<MTLBuffer>)buf_hidden_ contents]));
+        }
+        id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)ctx_.new_command_buffer();
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        encode_cow_page_copies(enc, cow_ops);
+        encode_chunk(enc, verify_B, pre_pos, true, is_greedy, true, true, v_margin, /*use_tree_buf=*/false,
+                     /*df_cap_src_row=*/-1, /*df_cap_n_rows=*/0, v_rp);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            pending_sync_ = saved_pending_sync;
+            pending_replay_m_ = saved_pending_replay_m;
+            rec_slot_ = saved_rec_slot;
+            rec_slot_used_wy_[0] = saved_rec_wy[0];
+            rec_slot_used_wy_[1] = saved_rec_wy[1];
+            if (!saved_quest_pages.empty()) {
+                for (int i = 0; i < num_layers_; ++i) states_[i].quest_built_pages = saved_quest_pages[static_cast<size_t>(i)];
+            }
+            throw std::runtime_error(std::string("Metal standalone PLD verify CB error: ") +
+                                     [[cb.error localizedDescription] UTF8String]);
+        }
+        kv_pool_.finish_cow_ops(cow_ops);
+        cow_guard.committed = true;
+    }
+
+    auto is_eos_token = [&](int tok) -> bool {
+        for (int e : info_.eos_token_ids) {
+            if (tok == e) return true;
+        }
+        return false;
+    };
+
+    int accepted = 0;
+    int bonus_tok = 0;
+    bool hit_eos_stop = false;
+    if (is_greedy) {
+        const uint32_t* preds = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_mtp_argmax_ contents]);
+        for (int d = 0; d < verify_K; ++d) {
+            if (static_cast<int>(preds[d]) == draft[d]) {
+                if (is_eos_token(draft[d])) {
+                    bonus_tok = draft[d];
+                    out_tokens.push_back(bonus_tok);
+                    hit_eos_stop = true;
+                    break;
+                }
+                out_tokens.push_back(draft[d]);
+                ++accepted;
+            } else {
+                break;
+            }
+        }
+        if (!hit_eos_stop) {
+            bonus_tok = static_cast<int>(preds[accepted]);
+            out_tokens.push_back(bonus_tok);
+        }
+    } else {
+        const float* all_logits    = reinterpret_cast<const float*>([(id<MTLBuffer>)buf_mtp_logits_ contents]);
+        const LogitCand* all_cands = reinterpret_cast<const LogitCand*>([(id<MTLBuffer>)buf_verify_cands_ contents]);
+        const uint32_t* cand_cnts  = reinterpret_cast<const uint32_t*>([(id<MTLBuffer>)buf_verify_cnt_ contents]);
+        const bool has_pen = (sampler->config().presence_penalty != 0.0f || sampler->config().repeat_penalty != 1.0f);
+        const bool use_clock_det = !has_pen;
+        bool stopped = false;
+        for (int d = 0; d < verify_K; ++d) {
+            const float* row_lg        = all_logits + static_cast<size_t>(d) * vocab_size_;
+            const LogitCand* row_cands = (v_margin > 0.0f) ? (all_cands + static_cast<size_t>(d) * MAX_VERIFY_CANDS) : nullptr;
+            bool ok = false;
+            int tok = 0;
+            if (use_clock_det) {
+                tok = sampler->sample_gumbel_clock(
+                    row_cands, cand_cnts[d], MAX_VERIFY_CANDS, row_lg, vocab_size_,
+                    static_cast<uint64_t>(pre_pos + d));
+                ok = (tok == draft[d]);
+            } else {
+                tok = sampler->sample_or_accept_draft_dist(
+                    row_cands, cand_cnts[d], MAX_VERIFY_CANDS, row_lg, vocab_size_, draft[d], nullptr, ok);
+            }
+            if (ok) {
+                if (is_eos_token(draft[d])) {
+                    bonus_tok = draft[d];
+                    out_tokens.push_back(bonus_tok);
+                    stopped = true;
+                    hit_eos_stop = true;
+                    break;
+                }
+                out_tokens.push_back(draft[d]);
+                sampler->observe(draft[d]);
+                ++accepted;
+            } else {
+                bonus_tok = tok;
+                out_tokens.push_back(bonus_tok);
+                stopped = true;
+                break;
+            }
+        }
+        if (!stopped) {
+            const float* last_lg        = all_logits + static_cast<size_t>(verify_K) * vocab_size_;
+            const LogitCand* last_cands = (v_margin > 0.0f) ? (all_cands + static_cast<size_t>(verify_K) * MAX_VERIFY_CANDS) : nullptr;
+            bonus_tok = use_clock_det
+                ? sampler->sample_gumbel_clock(
+                      last_cands, cand_cnts[verify_K], MAX_VERIFY_CANDS, last_lg, vocab_size_,
+                      static_cast<uint64_t>(pre_pos + verify_K))
+                : sampler->sample_from_cands(last_cands, cand_cnts[verify_K], MAX_VERIFY_CANDS, last_lg, vocab_size_);
+            out_tokens.push_back(bonus_tok);
+        }
+    }
+
+    if (from_suffix_stream && accepted == verify_K && !hit_eos_stop && !is_eos_token(bonus_tok) &&
+        (df_suffix_pos_ + verify_K) < df_suffix_len_ &&
+        bonus_tok == df_suffix_buf_[df_suffix_pos_ + verify_K]) {
+        df_suffix_pos_ += verify_K + 1;
+        df_suffix_expect_anchor_ = bonus_tok;
+    } else {
+        df_suffix_pos_ = 0;
+        df_suffix_len_ = 0;
+        df_suffix_expect_anchor_ = -1;
+    }
+
+    const int win_len = accepted + 1;
+    int committed_toks[MAX_VERIFY]{};
+    committed_toks[0] = anchor_token;
+    for (int j = 0; j < accepted; ++j) committed_toks[j + 1] = draft[j];
+    if (accepted > 0 && last_suffix_src_pos_ >= 0) {
+        last_suffix_src_pos_ += win_len;
+        last_suffix_stale_steps_ = 0;
+    } else if (last_suffix_src_pos_ >= 0) {
+        if (++last_suffix_stale_steps_ > 4) last_suffix_src_pos_ = -1;
+    }
+
+    pending_sync_ = true;
+    pending_replay_m_ = win_len;
+    pending_path_noncontig_ = false;
+    pending_path_len_ = static_cast<uint32_t>(win_len);
+    for (int j = 0; j < win_len; ++j) pending_path_[j] = static_cast<uint32_t>(j);
+
+    pos_ = pre_pos + win_len;
+    kv_pool_.commit_tokens(active_kv_pages_, pre_pos, committed_toks, win_len, rope_delta_, active_img_sig_);
+    sync_page_table_gpu();
+    push_history_tokens_batch(committed_toks, static_cast<size_t>(win_len), false);
+
+    if (stats) {
+        auto t1 = std::chrono::steady_clock::now();
+        stats->gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        stats->tokens_processed = win_len;
+        stats->mtp_accepted = accepted;
+        stats->mtp_drafted = verify_K;
+        stats->pld_hits = 1;
+    }
+}
+
 void Qwen38Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_tokens, StepStats* stats) {
     if (dflash_loaded_) {
         if (pos_ + dflash_->config().block_size > max_seq_len_) {
@@ -14341,7 +14689,16 @@ void Qwen38Model::forward_mtp_greedy(int anchor_token, std::vector<int>& out_tok
         forward_dflash_impl(anchor_token, nullptr, out_tokens, stats);
         return;
     }
-    if (!mtp_loaded_ || pos_ + MAX_VERIFY > max_seq_len_ ||
+    if (!mtp_loaded_) {
+        if (pld_enabled_ && pos_ + 3 <= max_seq_len_ && (max_spec_tokens_ <= 0 || max_spec_tokens_ > 1)) {
+            forward_pld_only_impl(anchor_token, nullptr, out_tokens, stats);
+            return;
+        }
+        int nxt = forward_greedy(anchor_token, stats);
+        out_tokens.push_back(nxt);
+        return;
+    }
+    if (pos_ + MAX_VERIFY > max_seq_len_ ||
         (max_spec_tokens_ > 0 && max_spec_tokens_ <= 1)) {
         int nxt = forward_greedy(anchor_token, stats);
         out_tokens.push_back(nxt);
@@ -14360,7 +14717,16 @@ void Qwen38Model::forward_mtp_sampled(int anchor_token, Sampler& sampler, std::v
         forward_dflash_impl(anchor_token, &sampler, out_tokens, stats);
         return;
     }
-    if (!mtp_loaded_ || pos_ + MAX_VERIFY > max_seq_len_ ||
+    if (!mtp_loaded_) {
+        if (pld_enabled_ && pos_ + 3 <= max_seq_len_ && (max_spec_tokens_ <= 0 || max_spec_tokens_ > 1)) {
+            forward_pld_only_impl(anchor_token, &sampler, out_tokens, stats);
+            return;
+        }
+        const float* lg = forward(&anchor_token, 1, nullptr, stats);
+        out_tokens.push_back(sampler.sample(lg, vocab_size_));
+        return;
+    }
+    if (pos_ + MAX_VERIFY > max_seq_len_ ||
         (max_spec_tokens_ > 0 && max_spec_tokens_ <= 1)) {
         const float* lg = forward(&anchor_token, 1, nullptr, stats);
         out_tokens.push_back(sampler.sample(lg, vocab_size_));
