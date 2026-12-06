@@ -3455,11 +3455,18 @@ void Qwen38Model::encode_qmm_q4_f16x(
         const uint32_t tm = use_128 ? 128u : 64u;
         const uint32_t gx = ceil_div(w.out_dim, 64u);
         const uint32_t gy = ceil_div(M, tm);
+        const uint32_t m_pad = gy * tm;
+        const bool can_pad_m = (!add_res) && (m_pad > M) && (x_off == 0u) && (y_off == 0u) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.in_dim) * 2ull <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)x_buf length])) &&
+                               (static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(w.out_dim) * 4ull <=
+                                static_cast<uint64_t>([(id<MTLBuffer>)y_buf length]));
+        const uint32_t eff_m = can_pad_m ? m_pad : M;
         const uint64_t wh_elems = static_cast<uint64_t>(w.out_dim) * static_cast<uint64_t>(w.in_dim);
         const int sw_mode = (ctx_.is_apple10_m5() && use_128 && wh_elems >= (32ull << 20) && gy >= 2u && gx >= 4u)
             ? 2
             : ((!ctx_.is_apple10_m5() && gy >= 2u && gx >= 4u) ? 1 : 0);
-        const QmmMppArgs ma{static_cast<int32_t>(M), static_cast<int32_t>(w.out_dim),
+        const QmmMppArgs ma{static_cast<int32_t>(eff_m), static_cast<int32_t>(w.out_dim),
                             static_cast<int32_t>(w.in_dim), sw_mode};
         // Serialize shared buf_mpp_wh_ across concurrent qmm() calls (e.g. qkv+z, q+k+v, sh_down)
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -4509,7 +4516,15 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
             const Q4DeqMppParams dp{lw.gate_proj.out_dim, lw.gate_proj.in_dim};
             const uint32_t gx = ceil_div(lw.gate_proj.out_dim, 64u);
             const uint32_t gy = ceil_div(M, 128u);
-            const QmmMppArgs ma{static_cast<int32_t>(M), static_cast<int32_t>(lw.gate_proj.out_dim),
+            const uint32_t m_pad = gy * 128u;
+            const uint64_t need_x = static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(lw.gate_proj.in_dim) * 2ull;
+            const uint64_t need_y = static_cast<uint64_t>(m_pad) * static_cast<uint64_t>(lw.gate_proj.out_dim) * 2ull;
+            const bool can_pad_m = (m_pad > M) &&
+                                   (need_x <= static_cast<uint64_t>([(id<MTLBuffer>)buf_normed_ length])) &&
+                                   (need_y <= static_cast<uint64_t>([(id<MTLBuffer>)buf_mlp_gate_ length])) &&
+                                   (need_y <= static_cast<uint64_t>([(id<MTLBuffer>)buf_mpp_up_f16_ length]));
+            const uint32_t eff_m = can_pad_m ? m_pad : M;
+            const QmmMppArgs ma{static_cast<int32_t>(eff_m), static_cast<int32_t>(lw.gate_proj.out_dim),
                                 static_cast<int32_t>(lw.gate_proj.in_dim),
                                 (gu_nk >= (32ull << 20) && gy >= 2u && gx >= 4u) ? 2 : 0};
             id pso_deq_g = (q4_is_aligned16(lw.gate_proj) && pso_q4_g64_to_f16_a16_ != nil) ? pso_q4_g64_to_f16_a16_ : pso_q4_g64_to_f16_;
