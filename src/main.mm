@@ -53,7 +53,7 @@ static void print_usage() {
         "  rawmetal bench     --model <dir> [--prompt-tokens N] [--gen-tokens N] [--prompt <text> | --synthetic] [options]\n"
         "  rawmetal verify    --model <dir> --tokens 1,2,3 [--top 10]\n"
         "  rawmetal eval-ppl  --model <dir> --tokens-file <path> [--prefix-len 256] [--save-ref <file> | --eval-ref <file>]\n"
-        "  rawmetal serve     --model <dir> [--host 127.0.0.1] [--port 8089] [options]\n"
+        "  rawmetal serve     [--model [alias=]<path>]... [--scan <dir>] [--lazy] [--host 127.0.0.1] [--port 8089] [options]\n"
         "  rawmetal models    [--scan <dir>]\n"
         "  rawmetal build-ane --model <dir> [--out <dir>] [--format auto|hf4|lut4|nf4] [--ane-rows 64|256|32] [--ane-layout conv4d|linear2d] [--layers all|0-63] [--workers N]\n"
         "  rawmetal --version\n\n"
@@ -93,6 +93,8 @@ static void print_usage() {
         "  --max-disk-cache-gb N  Disk prefix cache size cap in GiB (default: 6; 0 = unlimited)\n"
         "  --min-cache-tokens N   Minimum prompt/turn tokens before saving a .micache checkpoint to SSD (default: 1024)\n"
         "  --model-name ID        Model ID reported by HTTP server (default: basename of --model)\n"
+        "  --lazy                 In serve mode, defer loading the first model until the first request arrives\n"
+        "  --scan DIR             Extra directory to scan for local models (repeatable; works with models & serve)\n"
         "  --cors-origin ORIGIN   CORS Access-Control-Allow-Origin header in serve mode (default: '*'; empty to omit)\n"
         "  --no-keep-warm         Disable periodic idle GPU/ANE keep-warm pings in serve mode\n"
         "  --no-nvfp4-act         Inkling: skip NVFP4 activation rounding (faster, slight diff)\n"
@@ -286,6 +288,8 @@ int main(int argc, char** argv) {
     }
 
     std::string model_dir;
+    std::vector<std::string> raw_model_specs;
+    bool serve_lazy = false;
     std::string prompt;
     std::string system_prompt;
     std::string effort = "none";
@@ -356,7 +360,12 @@ int main(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::runtime_error("Missing value for " + a);
                 return argv[++i];
             };
-            if (a == "--model" || a == "-m") model_dir = next();
+            if (a == "--model" || a == "-m") {
+                std::string v = next();
+                raw_model_specs.push_back(v);
+                model_dir = v;
+            }
+            else if (a == "--lazy") serve_lazy = true;
             else if (a == "--prompt" || a == "-p") prompt = next();
             else if (a == "--system") system_prompt = next();
             else if (a == "--max-tokens" || a == "-n") { max_tokens = parse_strict_int(next(), a); max_tokens_explicit = true; }
@@ -445,281 +454,303 @@ int main(int argc, char** argv) {
         dflash_dir = "off";
     }
 
+    struct DiscoveredModel {
+        std::string label;
+        std::string spec;
+        std::string format;
+        std::string arch;
+        double size_gb = 0.0;
+        double shard0_gb = 0.0;
+        bool supported = false;
+        bool is_moe = false;
+        bool has_mtp = false;
+        bool is_mtp_sidecar = false;
+        bool ane_cached = false;
+        bool q4_cached = false;
+        std::string status;
+        std::string launch_cmd;
+    };
+
+    auto parse_model_alias_spec = [](const std::string& raw, std::string& out_alias, std::string& out_spec) -> bool {
+        size_t eq = raw.find('=');
+        if (eq != std::string::npos && eq > 0 && eq + 1 < raw.size()) {
+            std::string left = raw.substr(0, eq);
+            if (left.find('/') == std::string::npos &&
+                left.find(':') == std::string::npos &&
+                left.find('\\') == std::string::npos) {
+                out_alias = std::move(left);
+                out_spec = raw.substr(eq + 1);
+                return true;
+            }
+        }
+        out_alias.clear();
+        out_spec = raw;
+        return false;
+    };
+
+    auto discover_local_models = [&](MetalContext& mctx, double* out_ws_gb = nullptr, double* out_safe_gb = nullptr) {
+        namespace fs = std::filesystem;
+        const size_t max_ws = mctx.recommended_max_working_set_size();
+        const double ws_gb = (max_ws > 0) ? (static_cast<double>(max_ws) / (1024.0 * 1024.0 * 1024.0)) : 32.0;
+        const double safe_gb = (max_ws > 0) ? (ws_gb * 0.78) : 24.0;
+        if (out_ws_gb) *out_ws_gb = ws_gb;
+        if (out_safe_gb) *out_safe_gb = safe_gb;
+
+        std::vector<DiscoveredModel> found;
+        std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
+        std::string cache_root = std::getenv("RAWMETAL_CACHE_DIR") ? std::getenv("RAWMETAL_CACHE_DIR")
+                                                                  : (home.empty() ? "" : (home + "/.cache/rawmetal"));
+        auto has_ane_cache = [&](const std::string& disp) -> bool {
+            if (cache_root.empty()) return false;
+            std::error_code ec;
+            std::string ane_dir = cache_root + "/ane";
+            if (!fs::is_directory(ane_dir, ec)) return false;
+            for (const auto& e : fs::directory_iterator(ane_dir, ec)) {
+                std::string fn = e.path().filename().string();
+                if (fn.rfind(disp + "-", 0) == 0 && fs::is_directory(e.path(), ec)) return true;
+            }
+            return false;
+        };
+
+        auto classify_supported = [&](DiscoveredModel& dm, const std::string& disp, bool is_ollama_mlx) {
+            dm.ane_cached = !dm.is_moe && has_ane_cache(disp);
+            if (dm.is_mtp_sidecar) {
+                dm.status = "MTP sidecar (use with --mtp)";
+                return;
+            }
+            if (!dm.supported) {
+                dm.status = "unsupported (" + (dm.arch.empty() ? "unknown" : dm.arch) + ")";
+                return;
+            }
+            if (dm.arch == "gemma4" || dm.arch == "gemma4_text") {
+                if (dm.size_gb + 2.0 <= ws_gb) {
+                    dm.status = dm.is_moe ? "READY (Gemma4 MoE ZeroCopy-mmap)" : "READY (Gemma4 Dense ZeroCopy-mmap)";
+                    dm.launch_cmd = "rawmetal chat --model " + dm.spec;
+                } else {
+                    dm.status = "TOO LARGE (> GPU working set)";
+                }
+            } else if (dm.arch == "qwen4exp" || dm.arch == "qwen4_moe" || dm.arch == "qwen4_moe_text") {
+                const double w_gb = (dm.shard0_gb > 0.0) ? dm.shard0_gb : dm.size_gb;
+                if (w_gb + 2.0 <= ws_gb) {
+                    dm.status = "READY (FlashNext ZeroCopy-mmap + DFlash2)";
+                    dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --dflash auto";
+                } else {
+                    double arena_gb = std::max(2.0, safe_gb - 6.0);
+                    char sb[96];
+                    std::snprintf(sb, sizeof(sb), "READY (FlashNext SSD-Stream, %.0f GiB arena)", arena_gb);
+                    dm.status = sb;
+                    dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto --dflash auto";
+                }
+            } else if (is_universal_llm_arch(dm.arch)) {
+                if (dm.is_moe && dm.size_gb + 3.0 > safe_gb) {
+                    double arena_gb = std::max(2.0, safe_gb - 4.0);
+                    char sb[96];
+                    std::snprintf(sb, sizeof(sb), "READY (UniversalLLM SSD-Stream, %.0f GiB arena)", arena_gb);
+                    dm.status = sb;
+                    dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto";
+                } else if (dm.size_gb + 2.0 <= ws_gb) {
+                    dm.status = dm.is_moe ? "READY (UniversalLLM MoE ZeroCopy-mmap)" : "READY (UniversalLLM ZeroCopy-mmap)";
+                    dm.launch_cmd = "rawmetal chat --model " + dm.spec;
+                } else {
+                    dm.status = "TOO LARGE (> GPU working set)";
+                }
+            } else if (dm.is_moe) {
+                if (dm.size_gb + 3.5 <= safe_gb) {
+                    dm.status = dm.has_mtp ? "READY (MoE RAM + MTP)" : "READY (MoE RAM)";
+                    dm.launch_cmd = "rawmetal chat --model " + dm.spec;
+                } else {
+                    double arena_gb = std::max(2.0, safe_gb - 4.0);
+                    char sb[64];
+                    std::snprintf(sb, sizeof(sb), "READY (MoE SSD-Stream, %.0f GiB arena)", arena_gb);
+                    dm.status = sb;
+                    dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto";
+                }
+            } else {
+                if (dm.size_gb + 2.5 <= safe_gb) {
+                    dm.status = dm.ane_cached ? "READY (GPU+ANE cached)" : "READY (GPU+ANE)";
+                    if (dm.has_mtp) dm.status += " + MTP";
+                    dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --no-ane-share";
+                    if (is_ollama_mlx) dm.launch_cmd += " --ollama-cache";
+                } else {
+                    dm.status = "TOO LARGE (dense > RAM)";
+                }
+            }
+        };
+
+        // 1. Scan local Ollama manifests (~/.ollama/models/manifests)
+        if (!home.empty()) {
+            std::string mroot = home + "/.ollama/models/manifests";
+            std::error_code ec;
+            if (fs::is_directory(mroot, ec)) {
+                for (const auto& entry : fs::recursive_directory_iterator(mroot, ec)) {
+                    if (!entry.is_regular_file(ec)) continue;
+                    fs::path rel = fs::relative(entry.path(), mroot, ec);
+                    std::vector<std::string> parts;
+                    for (const auto& p : rel) parts.push_back(p.string());
+                    if (parts.size() < 3) continue;
+                    std::string tag = parts.back();
+                    std::string model = parts[parts.size() - 2];
+                    std::string ns = parts[parts.size() - 3];
+                    std::string spec = "ollama://" + ((ns == "library") ? model : (ns + "/" + model)) + ":" + tag;
+
+                    DiscoveredModel dm;
+                    dm.label = spec;
+                    dm.spec = spec;
+                    if (is_gguf_model_spec(spec)) {
+                        GgufQuickInfo qi = peek_gguf_model_info(spec);
+                        dm.format = "Ollama-GGUF";
+                        dm.arch = qi.arch;
+                        dm.size_gb = static_cast<double>(qi.total_bytes) / (1024.0 * 1024.0 * 1024.0);
+                        dm.shard0_gb = static_cast<double>(qi.shard0_bytes) / (1024.0 * 1024.0 * 1024.0);
+                        dm.supported = qi.supported;
+                        dm.is_moe = qi.is_moe;
+                        dm.has_mtp = (qi.nextn_layers > 0);
+                        dm.is_mtp_sidecar = qi.is_mtp_sidecar;
+                        classify_supported(dm, qi.display_name, false);
+                    } else if (is_ollama_model_spec(spec)) {
+                        try {
+                            OllamaManifest om = parse_ollama_manifest(spec);
+                            dm.format = "Ollama-MLX";
+                            dm.size_gb = static_cast<double>(om.total_tensor_bytes) / (1024.0 * 1024.0 * 1024.0);
+                            auto cit = om.json_blobs.find("config.json");
+                            if (cit != om.json_blobs.end() && !cit->second.empty()) {
+                                Json cfg = parse_json(read_file_to_string(cit->second));
+                                dm.arch = cfg["model_type"].as_string();
+                                const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
+                                dm.is_moe = (tc["num_experts"].as_int(0) > 0 || dm.arch.find("moe") != std::string::npos);
+                                dm.has_mtp = (tc["mtp_num_hidden_layers"].as_int(0) > 0);
+                                dm.supported = (dm.arch == "qwen3_5" || dm.arch == "qwen3_5_text" ||
+                                                dm.arch == "qwen3_5_moe" || dm.arch == "qwen3_5_moe_text" ||
+                                                dm.arch == "inkling2_loop" || dm.arch == "inkling2_loop_text");
+                            }
+                            classify_supported(dm, om.display_name, true);
+                        } catch (...) {
+                            dm.format = "Ollama";
+                            dm.status = "unreadable manifest";
+                        }
+                    } else {
+                        continue;
+                    }
+                    found.push_back(std::move(dm));
+                }
+            }
+        }
+
+        // 2. Scan HuggingFace cache (~/.cache/huggingface/hub) + user --scan dirs
+        auto inspect_dir = [&](const fs::path& d) {
+            std::error_code ec;
+            if (!fs::is_directory(d, ec)) return;
+            std::string cfg_p = (d / "config.json").string();
+            bool has_st = false;
+            uint64_t total_b = 0;
+            for (const auto& f : fs::directory_iterator(d, ec)) {
+                if (!f.is_regular_file(ec)) continue;
+                std::string ext = f.path().extension().string();
+                if (ext == ".safetensors") { has_st = true; total_b += fs::file_size(f.path(), ec); }
+                else if (ext == ".gguf") {
+                    const std::string stem = f.path().stem().string();
+                    const size_t of_pos = stem.rfind("-of-");
+                    if (of_pos != std::string::npos && of_pos >= 6 && stem.size() == of_pos + 9 &&
+                        stem[of_pos - 6] == '-' && stem.substr(of_pos - 5, 5) != "00001") {
+                        continue;
+                    }
+                    GgufQuickInfo qi = peek_gguf_model_info(f.path().string());
+                    if (qi.valid) {
+                        DiscoveredModel dm;
+                        dm.label = f.path().filename().string();
+                        dm.spec = f.path().string();
+                        dm.format = "GGUF";
+                        dm.arch = qi.arch;
+                        dm.size_gb = static_cast<double>(qi.total_bytes) / (1024.0 * 1024.0 * 1024.0);
+                        dm.shard0_gb = static_cast<double>(qi.shard0_bytes) / (1024.0 * 1024.0 * 1024.0);
+                        dm.supported = qi.supported;
+                        dm.is_moe = qi.is_moe;
+                        dm.has_mtp = (qi.nextn_layers > 0);
+                        dm.is_mtp_sidecar = qi.is_mtp_sidecar;
+                        classify_supported(dm, qi.display_name, false);
+                        found.push_back(std::move(dm));
+                    }
+                }
+            }
+            if (has_st && fs::is_regular_file(cfg_p, ec)) {
+                try {
+                    Json cfg = parse_json(read_file_to_string(cfg_p));
+                    DiscoveredModel dm;
+                    dm.spec = d.string();
+                    dm.label = d.filename().string();
+                    const std::string sp_str = d.string();
+                    size_t mp = sp_str.find("models--");
+                    if (mp != std::string::npos) {
+                        size_t se = sp_str.find("/snapshots/", mp);
+                        std::string slug = sp_str.substr(mp + 8u, (se != std::string::npos) ? (se - mp - 8u) : std::string::npos);
+                        for (size_t k = slug.find("--"); k != std::string::npos; k = slug.find("--", k)) {
+                            slug.replace(k, 2, "/");
+                        }
+                        dm.label = "hf:" + slug;
+                    }
+                    dm.format = "MLX/Safetensors";
+                    dm.arch = cfg["model_type"].as_string();
+                    const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
+                    dm.size_gb = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
+                    dm.is_moe = (tc["num_experts"].as_int(0) > 0 || dm.arch.find("moe") != std::string::npos);
+                    dm.has_mtp = (tc["mtp_num_hidden_layers"].as_int(0) > 0);
+                    dm.supported = (dm.arch == "qwen3_5" || dm.arch == "qwen3_5_text" ||
+                                    dm.arch == "qwen3_5_moe" || dm.arch == "qwen3_5_moe_text" ||
+                                    dm.arch == "qwen4_moe" || dm.arch == "qwen4_moe_text" ||
+                                    dm.arch == "gemma4" || dm.arch == "gemma4_text" ||
+                                    dm.arch == "inkling2_loop" || dm.arch == "inkling2_loop_text" ||
+                                    is_universal_llm_arch(dm.arch));
+                    classify_supported(dm, d.filename().string(), false);
+                    found.push_back(std::move(dm));
+                } catch (...) {}
+            }
+        };
+
+        if (!home.empty()) {
+            std::string hf_root = home + "/.cache/huggingface/hub";
+            std::error_code ec;
+            if (fs::is_directory(hf_root, ec)) {
+                for (const auto& entry : fs::directory_iterator(hf_root, ec)) {
+                    if (!entry.is_directory(ec)) continue;
+                    fs::path snaps = entry.path() / "snapshots";
+                    if (fs::is_directory(snaps, ec)) {
+                        for (const auto& sn : fs::directory_iterator(snaps, ec)) {
+                            inspect_dir(sn.path());
+                        }
+                    }
+                }
+            }
+        }
+        std::function<void(const fs::path&, int)> scan_tree = [&](const fs::path& d, int depth) {
+            inspect_dir(d);
+            if (depth <= 0) return;
+            std::error_code ec;
+            if (!fs::is_directory(d, ec)) return;
+            for (const auto& sub : fs::directory_iterator(d, ec)) {
+                if (!sub.is_directory(ec)) continue;
+                const std::string fn = sub.path().filename().string();
+                if (!fn.empty() && fn[0] == '.') continue;
+                scan_tree(sub.path(), depth - 1);
+            }
+        };
+        for (const auto& sd : scan_dirs) {
+            scan_tree(sd, 3);
+        }
+
+        std::sort(found.begin(), found.end(), [](const DiscoveredModel& a, const DiscoveredModel& b) {
+            if (a.supported != b.supported) return a.supported > b.supported;
+            return a.size_gb > b.size_gb;
+        });
+        return found;
+    };
+
     if (cmd == "models") {
         @autoreleasepool {
-            namespace fs = std::filesystem;
             MetalContext ctx;
-            const size_t max_ws = ctx.recommended_max_working_set_size();
-            const double ws_gb = (max_ws > 0) ? (static_cast<double>(max_ws) / (1024.0 * 1024.0 * 1024.0)) : 32.0;
-            const double safe_gb = (max_ws > 0) ? (ws_gb * 0.78) : 24.0;
+            double ws_gb = 0.0, safe_gb = 0.0;
+            auto found = discover_local_models(ctx, &ws_gb, &safe_gb);
             std::printf("[rawmetal] Hardware: %s | max working set %.1f GiB | safe RAM budget %.1f GiB\n\n",
-                        ctx.device_name().c_str(),
-                        static_cast<double>(max_ws) / (1024.0 * 1024.0 * 1024.0),
-                        safe_gb);
-
-            struct DiscoveredModel {
-                std::string label;
-                std::string spec;
-                std::string format;
-                std::string arch;
-                double size_gb = 0.0;
-                double shard0_gb = 0.0;
-                bool supported = false;
-                bool is_moe = false;
-                bool has_mtp = false;
-                bool is_mtp_sidecar = false;
-                bool ane_cached = false;
-                bool q4_cached = false;
-                std::string status;
-                std::string launch_cmd;
-            };
-            std::vector<DiscoveredModel> found;
-
-            std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
-            std::string cache_root = std::getenv("RAWMETAL_CACHE_DIR") ? std::getenv("RAWMETAL_CACHE_DIR")
-                                                                      : (home.empty() ? "" : (home + "/.cache/rawmetal"));
-            auto has_ane_cache = [&](const std::string& disp) -> bool {
-                if (cache_root.empty()) return false;
-                std::error_code ec;
-                std::string ane_dir = cache_root + "/ane";
-                if (!fs::is_directory(ane_dir, ec)) return false;
-                for (const auto& e : fs::directory_iterator(ane_dir, ec)) {
-                    std::string fn = e.path().filename().string();
-                    if (fn.rfind(disp + "-", 0) == 0 && fs::is_directory(e.path(), ec)) return true;
-                }
-                return false;
-            };
-
-            auto classify_supported = [&](DiscoveredModel& dm, const std::string& disp, bool is_ollama_mlx) {
-                dm.ane_cached = !dm.is_moe && has_ane_cache(disp);
-                if (dm.is_mtp_sidecar) {
-                    dm.status = "MTP sidecar (use with --mtp)";
-                    return;
-                }
-                if (!dm.supported) {
-                    dm.status = "unsupported (" + (dm.arch.empty() ? "unknown" : dm.arch) + ")";
-                    return;
-                }
-                if (dm.arch == "gemma4" || dm.arch == "gemma4_text") {
-                    if (dm.size_gb + 2.0 <= ws_gb) {
-                        dm.status = dm.is_moe ? "READY (Gemma4 MoE ZeroCopy-mmap)" : "READY (Gemma4 Dense ZeroCopy-mmap)";
-                        dm.launch_cmd = "rawmetal chat --model " + dm.spec;
-                    } else {
-                        dm.status = "TOO LARGE (> GPU working set)";
-                    }
-                } else if (dm.arch == "qwen4exp" || dm.arch == "qwen4_moe" || dm.arch == "qwen4_moe_text") {
-                    const double w_gb = (dm.shard0_gb > 0.0) ? dm.shard0_gb : dm.size_gb;
-                    if (w_gb + 2.0 <= ws_gb) {
-                        dm.status = "READY (FlashNext ZeroCopy-mmap + DFlash2)";
-                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --dflash auto";
-                    } else {
-                        double arena_gb = std::max(2.0, safe_gb - 6.0);
-                        char sb[96];
-                        std::snprintf(sb, sizeof(sb), "READY (FlashNext SSD-Stream, %.0f GiB arena)", arena_gb);
-                        dm.status = sb;
-                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto --dflash auto";
-                    }
-                } else if (is_universal_llm_arch(dm.arch)) {
-                    if (dm.is_moe && dm.size_gb + 3.0 > safe_gb) {
-                        double arena_gb = std::max(2.0, safe_gb - 4.0);
-                        char sb[96];
-                        std::snprintf(sb, sizeof(sb), "READY (UniversalLLM SSD-Stream, %.0f GiB arena)", arena_gb);
-                        dm.status = sb;
-                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto";
-                    } else if (dm.size_gb + 2.0 <= ws_gb) {
-                        dm.status = dm.is_moe ? "READY (UniversalLLM MoE ZeroCopy-mmap)" : "READY (UniversalLLM ZeroCopy-mmap)";
-                        dm.launch_cmd = "rawmetal chat --model " + dm.spec;
-                    } else {
-                        dm.status = "TOO LARGE (> GPU working set)";
-                    }
-                } else if (dm.is_moe) {
-                    if (dm.size_gb + 3.5 <= safe_gb) {
-                        dm.status = dm.has_mtp ? "READY (MoE RAM + MTP)" : "READY (MoE RAM)";
-                        dm.launch_cmd = "rawmetal chat --model " + dm.spec;
-                    } else {
-                        double arena_gb = std::max(2.0, safe_gb - 4.0);
-                        char sb[64];
-                        std::snprintf(sb, sizeof(sb), "READY (MoE SSD-Stream, %.0f GiB arena)", arena_gb);
-                        dm.status = sb;
-                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --expert-cache-gb auto";
-                    }
-                } else {
-                    if (dm.size_gb + 2.5 <= safe_gb) {
-                        dm.status = dm.ane_cached ? "READY (GPU+ANE cached)" : "READY (GPU+ANE)";
-                        if (dm.has_mtp) dm.status += " + MTP";
-                        dm.launch_cmd = "rawmetal chat --model " + dm.spec + " --no-ane-share";
-                        if (is_ollama_mlx) dm.launch_cmd += " --ollama-cache";
-                    } else {
-                        dm.status = "TOO LARGE (dense > RAM)";
-                    }
-                }
-            };
-
-            // 1. Scan local Ollama manifests (~/.ollama/models/manifests)
-            if (!home.empty()) {
-                std::string mroot = home + "/.ollama/models/manifests";
-                std::error_code ec;
-                if (fs::is_directory(mroot, ec)) {
-                    for (const auto& entry : fs::recursive_directory_iterator(mroot, ec)) {
-                        if (!entry.is_regular_file(ec)) continue;
-                        fs::path rel = fs::relative(entry.path(), mroot, ec);
-                        std::vector<std::string> parts;
-                        for (const auto& p : rel) parts.push_back(p.string());
-                        if (parts.size() < 3) continue;
-                        std::string tag = parts.back();
-                        std::string model = parts[parts.size() - 2];
-                        std::string ns = parts[parts.size() - 3];
-                        std::string spec = "ollama://" + ((ns == "library") ? model : (ns + "/" + model)) + ":" + tag;
-
-                        DiscoveredModel dm;
-                        dm.label = spec;
-                        dm.spec = spec;
-                        if (is_gguf_model_spec(spec)) {
-                            GgufQuickInfo qi = peek_gguf_model_info(spec);
-                            dm.format = "Ollama-GGUF";
-                            dm.arch = qi.arch;
-                            dm.size_gb = static_cast<double>(qi.total_bytes) / (1024.0 * 1024.0 * 1024.0);
-                            dm.shard0_gb = static_cast<double>(qi.shard0_bytes) / (1024.0 * 1024.0 * 1024.0);
-                            dm.supported = qi.supported;
-                            dm.is_moe = qi.is_moe;
-                            dm.has_mtp = (qi.nextn_layers > 0);
-                            dm.is_mtp_sidecar = qi.is_mtp_sidecar;
-                            classify_supported(dm, qi.display_name, false);
-                        } else if (is_ollama_model_spec(spec)) {
-                            try {
-                                OllamaManifest om = parse_ollama_manifest(spec);
-                                dm.format = "Ollama-MLX";
-                                dm.size_gb = static_cast<double>(om.total_tensor_bytes) / (1024.0 * 1024.0 * 1024.0);
-                                auto cit = om.json_blobs.find("config.json");
-                                if (cit != om.json_blobs.end() && !cit->second.empty()) {
-                                    Json cfg = parse_json(read_file_to_string(cit->second));
-                                    dm.arch = cfg["model_type"].as_string();
-                                    const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
-                                    dm.is_moe = (tc["num_experts"].as_int(0) > 0 || dm.arch.find("moe") != std::string::npos);
-                                    dm.has_mtp = (tc["mtp_num_hidden_layers"].as_int(0) > 0);
-                                    dm.supported = (dm.arch == "qwen3_5" || dm.arch == "qwen3_5_text" ||
-                                                    dm.arch == "qwen3_5_moe" || dm.arch == "qwen3_5_moe_text" ||
-                                                    dm.arch == "inkling2_loop" || dm.arch == "inkling2_loop_text");
-                                }
-                                classify_supported(dm, om.display_name, true);
-                            } catch (...) {
-                                dm.format = "Ollama";
-                                dm.status = "unreadable manifest";
-                            }
-                        } else {
-                            continue;
-                        }
-                        found.push_back(std::move(dm));
-                    }
-                }
-            }
-
-            // 2. Scan HuggingFace cache (~/.cache/huggingface/hub) + user --scan dirs
-            auto inspect_dir = [&](const fs::path& d) {
-                std::error_code ec;
-                if (!fs::is_directory(d, ec)) return;
-                std::string cfg_p = (d / "config.json").string();
-                bool has_st = false;
-                uint64_t total_b = 0;
-                for (const auto& f : fs::directory_iterator(d, ec)) {
-                    if (!f.is_regular_file(ec)) continue;
-                    std::string ext = f.path().extension().string();
-                    if (ext == ".safetensors") { has_st = true; total_b += fs::file_size(f.path(), ec); }
-                    else if (ext == ".gguf") {
-                        const std::string stem = f.path().stem().string();
-                        const size_t of_pos = stem.rfind("-of-");
-                        if (of_pos != std::string::npos && of_pos >= 6 && stem.size() == of_pos + 9 &&
-                            stem[of_pos - 6] == '-' && stem.substr(of_pos - 5, 5) != "00001") {
-                            continue;
-                        }
-                        GgufQuickInfo qi = peek_gguf_model_info(f.path().string());
-                        if (qi.valid) {
-                            DiscoveredModel dm;
-                            dm.label = f.path().filename().string();
-                            dm.spec = f.path().string();
-                            dm.format = "GGUF";
-                            dm.arch = qi.arch;
-                            dm.size_gb = static_cast<double>(qi.total_bytes) / (1024.0 * 1024.0 * 1024.0);
-                            dm.shard0_gb = static_cast<double>(qi.shard0_bytes) / (1024.0 * 1024.0 * 1024.0);
-                            dm.supported = qi.supported;
-                            dm.is_moe = qi.is_moe;
-                            dm.has_mtp = (qi.nextn_layers > 0);
-                            dm.is_mtp_sidecar = qi.is_mtp_sidecar;
-                            classify_supported(dm, qi.display_name, false);
-                            found.push_back(std::move(dm));
-                        }
-                    }
-                }
-                if (has_st && fs::is_regular_file(cfg_p, ec)) {
-                    try {
-                        Json cfg = parse_json(read_file_to_string(cfg_p));
-                        DiscoveredModel dm;
-                        dm.spec = d.string();
-                        dm.label = d.filename().string();
-                        // Pretty-print HuggingFace Hub snapshot paths as hf:org/repo
-                        const std::string sp_str = d.string();
-                        size_t mp = sp_str.find("models--");
-                        if (mp != std::string::npos) {
-                            size_t se = sp_str.find("/snapshots/", mp);
-                            std::string slug = sp_str.substr(mp + 8u, (se != std::string::npos) ? (se - mp - 8u) : std::string::npos);
-                            for (size_t k = slug.find("--"); k != std::string::npos; k = slug.find("--", k)) {
-                                slug.replace(k, 2, "/");
-                            }
-                            dm.label = "hf:" + slug;
-                        }
-                        dm.format = "MLX/Safetensors";
-                        dm.arch = cfg["model_type"].as_string();
-                        const Json& tc = cfg.contains("text_config") ? cfg["text_config"] : cfg;
-                        dm.size_gb = static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0);
-                        dm.is_moe = (tc["num_experts"].as_int(0) > 0 || dm.arch.find("moe") != std::string::npos);
-                        dm.has_mtp = (tc["mtp_num_hidden_layers"].as_int(0) > 0);
-                        dm.supported = (dm.arch == "qwen3_5" || dm.arch == "qwen3_5_text" ||
-                                        dm.arch == "qwen3_5_moe" || dm.arch == "qwen3_5_moe_text" ||
-                                        dm.arch == "qwen4_moe" || dm.arch == "qwen4_moe_text" ||
-                                        dm.arch == "gemma4" || dm.arch == "gemma4_text" ||
-                                        dm.arch == "inkling2_loop" || dm.arch == "inkling2_loop_text" ||
-                                        is_universal_llm_arch(dm.arch));
-                        classify_supported(dm, d.filename().string(), false);
-                        found.push_back(std::move(dm));
-                    } catch (...) {}
-                }
-            };
-
-            if (!home.empty()) {
-                std::string hf_root = home + "/.cache/huggingface/hub";
-                std::error_code ec;
-                if (fs::is_directory(hf_root, ec)) {
-                    for (const auto& entry : fs::directory_iterator(hf_root, ec)) {
-                        if (!entry.is_directory(ec)) continue;
-                        fs::path snaps = entry.path() / "snapshots";
-                        if (fs::is_directory(snaps, ec)) {
-                            for (const auto& sn : fs::directory_iterator(snaps, ec)) {
-                                inspect_dir(sn.path());
-                            }
-                        }
-                    }
-                }
-            }
-            std::function<void(const fs::path&, int)> scan_tree = [&](const fs::path& d, int depth) {
-                inspect_dir(d);
-                if (depth <= 0) return;
-                std::error_code ec;
-                if (!fs::is_directory(d, ec)) return;
-                for (const auto& sub : fs::directory_iterator(d, ec)) {
-                    if (!sub.is_directory(ec)) continue;
-                    const std::string fn = sub.path().filename().string();
-                    if (!fn.empty() && fn[0] == '.') continue;
-                    scan_tree(sub.path(), depth - 1);
-                }
-            };
-            for (const auto& sd : scan_dirs) {
-                scan_tree(sd, 3);
-            }
-
-            std::sort(found.begin(), found.end(), [](const DiscoveredModel& a, const DiscoveredModel& b) {
-                if (a.supported != b.supported) return a.supported > b.supported;
-                return a.size_gb > b.size_gb;
-            });
+                        ctx.device_name().c_str(), ws_gb, safe_gb);
 
             std::printf("%-48s  %-15s  %7s  %-12s  %s\n", "MODEL", "FORMAT", "SIZE", "ARCH", "STATUS");
             std::printf("%s\n", std::string(118, '-').c_str());
@@ -739,9 +770,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (model_dir.empty()) {
-        std::fprintf(stderr, "Error: --model <dir> is required.\n");
-        return 1;
+    const bool multi_model_serve = (cmd == "serve") &&
+        (raw_model_specs.empty() || raw_model_specs.size() > 1 || !scan_dirs.empty() || serve_lazy);
+
+    if (!multi_model_serve) {
+        if (raw_model_specs.size() == 1) {
+            std::string al, sp;
+            if (parse_model_alias_spec(raw_model_specs[0], al, sp)) {
+                model_dir = sp;
+                if (model_name.empty()) model_name = al;
+            }
+        }
+        if (model_dir.empty()) {
+            std::fprintf(stderr, "Error: --model <dir> is required.\n");
+            return 1;
+        }
     }
     if (cmd == "serve" && !max_seq_explicit) {
         uint64_t mem_bytes = 0;
@@ -831,6 +874,242 @@ int main(int argc, char** argv) {
         return 1;
     }
     const uint64_t cache_max_bytes = static_cast<uint64_t>(max_disk_cache_gb) * 1024ull * 1024ull * 1024ull;
+
+    if (multi_model_serve) {
+        try {
+            std::unique_ptr<MetalContext> shared_ctx;
+            std::vector<ModelCatalogEntry> catalog;
+            @autoreleasepool {
+                shared_ctx = std::make_unique<MetalContext>();
+                auto add_unique_alias = [](std::vector<std::string>& aliases, const std::string& al, const std::string& id) {
+                    if (al.empty() || al == id) return;
+                    if (std::find(aliases.begin(), aliases.end(), al) == aliases.end()) {
+                        aliases.push_back(al);
+                    }
+                };
+                auto canonical_gguf_id = [](const std::string& fn) -> std::string {
+                    std::string s = fn;
+                    if (s.size() > 5 && s.compare(s.size() - 5, 5, ".gguf") == 0) s.resize(s.size() - 5);
+                    size_t of_pos = s.rfind("-of-");
+                    if (of_pos != std::string::npos && of_pos >= 6 && s.size() == of_pos + 9 && s[of_pos - 6] == '-') {
+                        s.resize(of_pos - 6);
+                    }
+                    return s;
+                };
+                auto make_unique_id = [&](std::string base) -> std::string {
+                    if (base.empty()) base = "model";
+                    auto exists = [&](const std::string& cand) {
+                        for (const auto& e : catalog) if (e.id == cand) return true;
+                        return false;
+                    };
+                    if (!exists(base)) return base;
+                    for (int n = 2; ; ++n) {
+                        std::string cand = base + "-" + std::to_string(n);
+                        if (!exists(cand)) return cand;
+                    }
+                };
+
+                // 1) Explicit --model [alias=]<spec> entries first (preserve CLI order)
+                for (size_t idx = 0; idx < raw_model_specs.size(); ++idx) {
+                    std::string al, sp;
+                    parse_model_alias_spec(raw_model_specs[idx], al, sp);
+                    ModelCatalogEntry e;
+                    e.spec = sp;
+                    if (!al.empty()) {
+                        e.id = make_unique_id(al);
+                    } else if (raw_model_specs.size() == 1 && !model_name.empty()) {
+                        e.id = make_unique_id(model_name);
+                    } else if (sp.rfind("ollama://", 0) == 0) {
+                        e.id = make_unique_id(sp.substr(9));
+                    } else {
+                        std::filesystem::path p(sp);
+                        std::string base = (p.extension() == ".gguf") ? canonical_gguf_id(p.filename().string()) : default_model_id(sp);
+                        e.id = make_unique_id(base);
+                    }
+                    add_unique_alias(e.aliases, sp, e.id);
+                    add_unique_alias(e.aliases, default_model_id(sp), e.id);
+                    if (sp.rfind("ollama://", 0) == 0) {
+                        std::string tail = sp.substr(9);
+                        add_unique_alias(e.aliases, tail, e.id);
+                        size_t sl = tail.rfind('/');
+                        if (sl != std::string::npos) add_unique_alias(e.aliases, tail.substr(sl + 1), e.id);
+                        if (tail.size() > 7 && tail.compare(tail.size() - 7, 7, ":latest") == 0) {
+                            add_unique_alias(e.aliases, tail.substr(0, tail.size() - 7), e.id);
+                        }
+                    }
+                    catalog.push_back(std::move(e));
+                }
+
+                // 2) Auto-discover local READY models when no --model was given OR --scan was passed
+                if (raw_model_specs.empty() || !scan_dirs.empty()) {
+                    auto discovered = discover_local_models(*shared_ctx);
+                    for (const auto& dm : discovered) {
+                        if (!dm.supported || dm.is_mtp_sidecar || dm.status.rfind("READY", 0) != 0) continue;
+                        std::string base_id;
+                        if (dm.spec.rfind("ollama://", 0) == 0) {
+                            base_id = dm.spec.substr(9);
+                        } else if (dm.format == "GGUF") {
+                            base_id = canonical_gguf_id(dm.label);
+                        } else {
+                            base_id = dm.label;
+                        }
+                        // Merge aliases if already explicitly registered via --model
+                        bool merged = false;
+                        for (auto& ex : catalog) {
+                            if (ex.spec == dm.spec) {
+                                if (ex.arch.empty()) ex.arch = dm.arch;
+                                if (ex.format.empty()) ex.format = dm.format;
+                                add_unique_alias(ex.aliases, base_id, ex.id);
+                                add_unique_alias(ex.aliases, dm.label, ex.id);
+                                merged = true;
+                                break;
+                            }
+                        }
+                        if (merged) continue;
+
+                        ModelCatalogEntry e;
+                        e.id = make_unique_id(base_id);
+                        e.spec = dm.spec;
+                        e.arch = dm.arch;
+                        e.format = dm.format;
+                        add_unique_alias(e.aliases, dm.spec, e.id);
+                        add_unique_alias(e.aliases, dm.label, e.id);
+                        add_unique_alias(e.aliases, default_model_id(dm.spec), e.id);
+                        if (dm.spec.rfind("ollama://", 0) == 0) {
+                            std::string tail = dm.spec.substr(9);
+                            size_t sl = tail.rfind('/');
+                            if (sl != std::string::npos) add_unique_alias(e.aliases, tail.substr(sl + 1), e.id);
+                            if (tail.size() > 7 && tail.compare(tail.size() - 7, 7, ":latest") == 0) {
+                                add_unique_alias(e.aliases, tail.substr(0, tail.size() - 7), e.id);
+                            }
+                        }
+                        catalog.push_back(std::move(e));
+                    }
+                }
+            }
+
+            if (catalog.empty()) {
+                std::fprintf(stderr, "Error: no supported local models found. Pass --model <path> or --scan <dir>.\n");
+                return 1;
+            }
+
+            std::fprintf(stderr,
+                "[rawmetal] GPU: %s (Apple%d | ~%d cores | ~%.0f GB/s | max working set %.1f GB)\n",
+                shared_ctx->device_name().c_str(),
+                static_cast<int>(shared_ctx->gpu_tier()),
+                shared_ctx->estimated_gpu_cores(),
+                shared_ctx->estimated_bandwidth_gbs(),
+                shared_ctx->recommended_max_working_set_size() / (1024.0 * 1024.0 * 1024.0));
+
+            MetalContext* ctx_raw = shared_ctx.get();
+            ModelLoaderFn loader_fn = [=](const ModelCatalogEntry& entry) -> LoadedModelBundle {
+                std::string call_ane_dir = ane_models_dir;
+                std::string call_ane_tag = ane_tag;
+                int call_ane_rows = ane_rows;
+                const std::string& mdir = entry.spec;
+
+                @autoreleasepool {
+                    // Release any cached malloc pages from the previously unloaded model before mapping the new one
+                    malloc_zone_pressure_relief(nullptr, 0);
+
+                    auto tok_ptr = std::make_unique<Tokenizer>();
+                    std::thread tok_thr;
+                    std::exception_ptr tok_ex;
+                    double tok_ms = 0.0;
+                    bool tok_bg = false;
+                    struct JoinGuard {
+                        std::thread& t;
+                        ~JoinGuard() { if (t.joinable()) t.join(); }
+                    } jg{tok_thr};
+
+                    std::string pre_arch;
+                    try {
+                        std::string cfg_path = resolve_model_file(mdir, "config.json");
+                        if (!cfg_path.empty()) {
+                            Json cfg = parse_json(read_file_to_string(cfg_path));
+                            std::string mtype = cfg["model_type"].as_string();
+                            if (mtype == "qwen3_5" || mtype == "qwen3_5_text" ||
+                                mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text" ||
+                                mtype == "qwen4exp" || mtype == "qwen4_moe" || mtype == "qwen4_moe_text") pre_arch = "qwen38";
+                            else if (mtype == "gemma4" || mtype == "gemma4_text") pre_arch = "gemma4";
+                            else if (mtype == "gemma3_text") pre_arch = "gemma3";
+                            else if (mtype == "llama4_text") pre_arch = "llama4";
+                            else if (mtype == "qwen2moe") pre_arch = "qwen2_moe";
+                            else if (mtype == "qwen3moe") pre_arch = "qwen3_moe";
+                            else if (mtype == "glm4moe") pre_arch = "glm4_moe";
+                            else if (mtype == "deepseek2") pre_arch = "deepseek_v2";
+                            else if (mtype == "inkling2_loop" || mtype == "inkling2_loop_text") pre_arch = "inkling2";
+                            else if (is_universal_llm_arch(mtype)) pre_arch = mtype;
+                        }
+                    } catch (...) {}
+
+                    if (!pre_arch.empty()) {
+                        tok_bg = true;
+                        Tokenizer* tk_raw = tok_ptr.get();
+                        tok_thr = std::thread([tk_raw, &tok_ex, &tok_ms, mdir, pre_arch]() {
+                            @autoreleasepool {
+                                try {
+                                    auto t0 = std::chrono::steady_clock::now();
+                                    tk_raw->load(mdir, pre_arch);
+                                    tok_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t0).count();
+                                } catch (...) {
+                                    tok_ex = std::current_exception();
+                                }
+                            }
+                        });
+                    }
+
+                    auto mod_ptr = load_model(*ctx_raw, mdir, max_seq, exact_nvfp4_act, mtp_dir, mtp_depth, enable_pld,
+                                              call_ane_dir, call_ane_tag, kv_bits, kv_bits_explicit,
+                                              ane_share_layers, ane_share_explicit, sparse_kv_budget,
+                                              dflash_dir, dflash_explicit, call_ane_rows, ane_conv4d);
+                    if (tok_thr.joinable()) tok_thr.join();
+                    if (tok_ex) std::rethrow_exception(tok_ex);
+                    if (!tok_bg) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        tok_ptr->load(mdir, mod_ptr->info().arch);
+                        tok_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+                    }
+                    mod_ptr->init_suffix_delimiters(*tok_ptr);
+                    const ModelInfo& mi_info = mod_ptr->info();
+                    std::fprintf(stderr,
+                        "[rawmetal] Model: %s (%s) | %s | layers=%d | weights=%.2f GB (mmap) | cache=%.2f GB | load=%.1f ms\n",
+                        entry.id.c_str(), mi_info.arch.c_str(), mi_info.quant_desc.c_str(),
+                        mi_info.num_layers,
+                        mi_info.mapped_weight_bytes / (1024.0 * 1024.0 * 1024.0),
+                        mi_info.kv_cache_bytes / (1024.0 * 1024.0 * 1024.0),
+                        mi_info.load_time_ms);
+                    malloc_zone_pressure_relief(nullptr, 0);
+                    return LoadedModelBundle{std::move(mod_ptr), std::move(tok_ptr), entry.id};
+                }
+            };
+
+            MultiModelServerConfig mm_cfg;
+            mm_cfg.host = host;
+            mm_cfg.port = port;
+            mm_cfg.cache_dir = cache_dir;
+            mm_cfg.cache_max_bytes = cache_max_bytes;
+            mm_cfg.min_disk_cache_tokens = min_disk_cache_tokens;
+            mm_cfg.enable_keep_warm = enable_keep_warm;
+            mm_cfg.cors_origin = cors_origin;
+            mm_cfg.catalog = std::move(catalog);
+            mm_cfg.loader = loader_fn;
+
+            LoadedModelBundle initial;
+            // Preload first explicit --model at startup unless --lazy was specified;
+            // zero-config `rawmetal serve` (no --model) starts lazy in <100ms.
+            if (!serve_lazy && !raw_model_specs.empty()) {
+                initial = loader_fn(mm_cfg.catalog.front());
+            }
+            run_multi_model_http_server(std::move(initial), mm_cfg);
+            return 0;
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "Fatal: %s\n", ex.what());
+            return 1;
+        }
+    }
 
     if (cmd == "build-ane") {
         if (!ane_rows_explicit) ane_rows = default_ane_build_rows(); // 256 on M1-M3 (h13-h15), 64 on M4/M5+ (h16+)

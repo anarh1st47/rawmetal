@@ -25,7 +25,7 @@ Loads your existing **GGUF**, **HuggingFace / MLX safetensors**, and **Ollama** 
   - `Qwen3.8-27B-MLX-4bit`: **`753.8 / 790.2 tok/s`** prefill with Metal 4 NAX + M5 ANE (**+35.4%**), **`26.6–27.7 tok/s`** decode (**+10%..+17%**), **`0.17–0.73 s`** load (**11–50× faster**).
 - **Faster decode than native `llama.cpp` (Metal 4 NAX, `-ngl 99 -fa 1`) on every tested GGUF model** across both **M1 Max (64 GB)** and **M5 Max (48 GB)** — including **`Qwen4-35B-A3B`** at **`96.5 tok/s` (`M=1`) / `146.3 tok/s` (built-in MTP, ~2× `llama.cpp`)** using only **`23 GiB` RAM** via `PLE(SSD+LRU)`.
 - **Zero-copy model discovery (`rawmetal models`):** Instantly scans your existing Ollama, LM Studio, HuggingFace Hub, and local `.gguf` directories and prints ready-to-run commands with zero weight duplication.
-- **OpenAI- and Anthropic-compatible HTTP server** (`rawmetal serve`) supporting `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` with SSE streaming, **multimodal vision** (`image_url` / `input_image` / Anthropic `image` blocks on Gemma 4 & Qwen 3.5/3.8), reasoning-channel splitting (`<channel|>` / `<think>`), tiered RAM snapshot prefix caching, and disk-backed `MICACHE3` checkpoints.
+- **OpenAI- and Anthropic-compatible multi-model HTTP router** (`rawmetal serve`) supporting `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` with **on-demand zero-copy auto-swap** across all local models (`0.2–1.4 s` switch, flushing `MICACHE3` to SSD before unloading), SSE streaming, **multimodal vision** (`image_url` / `input_image` / Anthropic `image` blocks on Gemma 4 & Qwen 3.5/3.8), reasoning-channel splitting (`<channel|>` / `<think>`), tiered RAM snapshot prefix caching, and disk-backed `MICACHE3` checkpoints.
 
 ---
 
@@ -191,7 +191,7 @@ rawmetal --version                                 # Print version & license
 rawmetal models                                    # Scan local Ollama/LM Studio/HF/GGUF models
 rawmetal chat   --model <path-or-ollama://...>     # Interactive chat
 rawmetal run    --model <path> --prompt "..."      # Single-turn generation (--temp 0 --max-tokens 256)
-rawmetal serve  --model <path> --port 8089         # OpenAI (/v1/chat/completions, /v1/responses) & Anthropic (/v1/messages) API
+rawmetal serve  [--model [alias=]<path>]... [--scan <dir>] [--port 8089] # Single- or multi-model auto-swap router (/v1/chat/completions, /v1/responses, /v1/messages)
 rawmetal bench  --model <path> --prompt-tokens 512 # Prefill & decode throughput benchmark
 rawmetal eval-ppl --model <path> --tokens-file ... # Perplexity & KL divergence verification
 rawmetal build-ane --model <path>                  # Build CoreML ANE prefill cache (SIP ON)
@@ -213,7 +213,17 @@ Key tuning flags:
 Start the local server once (`serve` auto-selects `--max-seq 32768` on >=32 GB Macs / `16384` on >=16 GB Macs, emits OpenAI `context_length_exceeded` on overflow so harnesses auto-compact cleanly, and prioritizes long tool-calling sessions in the RAM prefix cache):
 
 ```bash
+# Single model:
 rawmetal serve --model /path/to/model --model-name qwen4-35b-a3b --port 8089 --cache-dir ~/.cache/rawmetal/prefix
+
+# Multi-model auto-swap router (select any local model in your harness dropdown; swaps in ~0.3–1.4 s):
+rawmetal serve --scan ~/models --port 8089 --cache-dir ~/.cache/rawmetal/prefix
+
+# Or explicit model aliases (first model preloads immediately, rest swap on demand):
+rawmetal serve \
+  --model qwen4-35b-a3b=/path/to/Qwen4-35B-A3B.gguf \
+  --model gemma4=ollama://gemma4-uncensored:latest \
+  --port 8089 --cache-dir ~/.cache/rawmetal/prefix
 ```
 
 ### DeepSeek Harness (`dsh`)
