@@ -1,129 +1,366 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="492" viewBox="0 0 800 492" role="img" aria-label="RawMetal vs Sushi, oMLX, Saetta, llama.cpp NAX, and LM Studio MLX-NAX benchmarks on Apple M5 Max 48 GB">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1051" viewBox="0 0 960 1051" role="img" aria-label="RawMetal vs All Apple Silicon Inference Engines — Apple M5 Max 48 GB Benchmarks">
   <defs>
-    <linearGradient id="rmBar" x1="0%" y1="0%" x2="100%" y2="0%">
+    <linearGradient id="rm" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#0ea5e9"/>
-      <stop offset="100%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
     </linearGradient>
-    <linearGradient id="specBar" x1="0%" y1="0%" x2="100%" y2="0%">
+    <linearGradient id="rmSpec" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#10b981"/>
       <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
     <style>
-      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
     </style>
   </defs>
 
-  <!-- Outer Dark Card (high contrast in both GitHub Light & Dark themes) -->
-  <rect x="1" y="1" width="798" height="490" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <!-- Outer card -->
+  <rect width="960" height="1051" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
 
   <!-- Header -->
-  <text x="20" y="33" class="sans" font-size="16" font-weight="700" fill="#f0f6fc">RawMetal Benchmarks — Apple M5 Max (48 GB · macOS 26.5.1 · Metal 4 NAX · SIP ON)</text>
-  <text x="20" y="51" class="sans" font-size="11" fill="#8b949e">Greedy T=0 · Head-to-head vs Sushi 1.9.2, oMLX v0.8.5, Saetta 0.41.0, llama.cpp NAX &amp; LM Studio MLX-NAX 1.13.1</text>
+  <text x="28" y="36" fill="#f0f6fc" font-size="19" font-weight="700" class="sans">RawMetal vs All Inference Engines — Apple M5 Max (48 GB · Metal 4 NAX)</text>
+  <text x="28" y="56" fill="#8b949e" font-size="11.8" class="sans">macOS 26.5.1 · 40-Core GPU · SIP ON · No sysctl tuning · Greedy T=0 · Head-to-head measured directly on hardware</text>
 
-  <!-- Legend -->
-  <rect x="20" y="63" width="11" height="9" rx="2" fill="url(#rmBar)"/>
-  <text x="36" y="71.5" class="sans" font-size="10.5" fill="#c9d1d9">RawMetal (M=1 / NAX)</text>
-  <rect x="174" y="63" width="11" height="9" rx="2" fill="url(#specBar)"/>
-  <text x="190" y="71.5" class="sans" font-size="10.5" fill="#c9d1d9">RawMetal (+MTP / +DFlash2 / +PLD)</text>
-  <rect x="398" y="63" width="11" height="9" rx="2" fill="#475569"/>
-  <text x="414" y="71.5" class="sans" font-size="10.5" fill="#8b949e">Best Baseline (oMLX / Sushi / llama.cpp / LMS)</text>
-  <rect x="664" y="63" width="11" height="9" rx="2" fill="#7f1d1d" stroke="#ef4444" stroke-width="1"/>
-  <text x="680" y="71.5" class="sans" font-size="10.5" fill="#fca5a5">OOM Crash</text>
+  <!-- Engine Legend -->
+  <rect x="28" y="69" width="11" height="11" rx="2.5" fill="url(#rm)"/>
+  <text x="44" y="78.5" fill="#f0f6fc" font-size="11" font-weight="600" class="sans">RawMetal (M=1/NAX)</text>
 
-  <line x1="20" y1="84" x2="780" y2="84" stroke="#21262d" stroke-width="1"/>
+  <rect x="174" y="69" width="11" height="11" rx="2.5" fill="url(#rmSpec)"/>
+  <text x="190" y="78.5" fill="#f0f6fc" font-size="11" font-weight="600" class="sans">RawMetal (+MTP/+DF2/+PLD)</text>
 
-  <!-- LEFT PANEL: DECODE (scale: 200 tok/s = 144 px -> 0.72 px per tok/s) -->
-  <text x="20" y="106" class="sans" font-size="11" font-weight="700" letter-spacing="0.5" fill="#79c0ff">DECODE THROUGHPUT (tok/s — higher is better)</text>
+  <rect x="364" y="69" width="11" height="11" rx="2.5" fill="#f59e0b"/>
+  <text x="380" y="78.5" fill="#c9d1d9" font-size="11" class="sans">oMLX v0.8.5</text>
 
-  <!-- Row 1: Qwen4-35B-A3B oQ4e-mtp (@2550 HTTP SSE) -->
-  <text x="20" y="129" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B <tspan fill="#8b949e" font-weight="400">(MLX oQ4e-mtp · 12–13 GB · @2550)</tspan></text>
-  <rect x="20" y="136" width="128.2" height="17" rx="4" fill="url(#specBar)"/>
-  <rect x="20" y="136" width="84.7" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="156" y="148.5" class="mono" font-size="11" font-weight="700" fill="#34d399">178.1 <tspan fill="#8b949e" font-weight="400">(MTP: 163 · M=1: 118)</tspan></text>
-  <rect x="20" y="157" width="112.1" height="14" rx="3.5" fill="#475569"/>
-  <text x="140" y="168" class="mono" font-size="10.2" fill="#94a3b8">155.7 oMLX · 150 Sushi · 139 Saetta</text>
+  <rect x="464" y="69" width="11" height="11" rx="2.5" fill="#f472b6"/>
+  <text x="480" y="78.5" fill="#c9d1d9" font-size="11" class="sans">Sushi 1.9.2</text>
 
-  <!-- Row 2: ornith-1.5-35b GGUF -->
-  <text x="20" y="197" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">ornith-1.5-35b <tspan fill="#8b949e" font-weight="400">(GGUF MoE · 20.2 GiB)</tspan></text>
-  <rect x="20" y="204" width="107.9" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="136" y="216.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">149.9 tok/s <tspan fill="#34d399">(+24.7%)</tspan></text>
-  <rect x="20" y="225" width="86.5" height="14" rx="3.5" fill="#475569"/>
-  <text x="114" y="236" class="mono" font-size="10.5" fill="#94a3b8">120.2 · llama.cpp NAX</text>
+  <rect x="558" y="69" width="11" height="11" rx="2.5" fill="#a78bfa"/>
+  <text x="574" y="78.5" fill="#c9d1d9" font-size="11" class="sans">Saetta 0.41.0</text>
 
-  <!-- Row 3: gemma-4-26B-A4B MLX -->
-  <text x="20" y="265" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">gemma-4-26B-A4B <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · 15.4 GiB)</tspan></text>
-  <rect x="20" y="272" width="94.5" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="122" y="284.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">131.2 tok/s <tspan fill="#34d399">(+24.1% vs LMS)</tspan></text>
-  <rect x="20" y="293" width="93.1" height="14" rx="3.5" fill="#475569"/>
-  <text x="121" y="304" class="mono" font-size="10.5" fill="#94a3b8">129.3 oMLX · 105.7 LM Studio</text>
+  <rect x="664" y="69" width="11" height="11" rx="2.5" fill="#60a5fa"/>
+  <text x="680" y="78.5" fill="#c9d1d9" font-size="11" class="sans">LM Studio 1.13.1</text>
 
-  <!-- Row 4: Qwen3.8-27B MLX + DFlash2 -->
-  <text x="20" y="333" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen3.8-27B Dense <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · 13.4 GiB)</tspan></text>
-  <rect x="20" y="340" width="66.2" height="17" rx="4" fill="url(#specBar)"/>
-  <rect x="20" y="340" width="24.3" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="94" y="352.5" class="mono" font-size="11" font-weight="700" fill="#34d399">77–125 <tspan fill="#8b949e" font-weight="400">(M=1: 33.8 ·&#160;</tspan><tspan fill="#34d399">2.5×</tspan><tspan fill="#8b949e" font-weight="400">&#160;DF2)</tspan></text>
-  <rect x="20" y="361" width="23.0" height="14" rx="3.5" fill="#475569"/>
-  <text x="51" y="372" class="mono" font-size="10.5" fill="#94a3b8">31.8 oMLX · 32.1 Saetta · 24.3 LMS</text>
+  <rect x="788" y="69" width="11" height="11" rx="2.5" fill="#64748b"/>
+  <text x="804" y="78.5" fill="#c9d1d9" font-size="11" class="sans">llama.cpp NAX</text>
 
-  <!-- Row 5: Qwen3.8-Flash-Next 125B -->
-  <text x="20" y="401" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen3.8-Flash-Next 125B <tspan fill="#f59e0b" font-weight="600">(70.6 GiB &gt; 48 GB!)</tspan></text>
-  <rect x="20" y="408" width="34.1" height="17" rx="4" fill="url(#specBar)"/>
-  <rect x="20" y="408" width="26.1" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="62" y="420.5" class="mono" font-size="11" font-weight="700" fill="#34d399">47.3 tok/s <tspan fill="#8b949e" font-weight="400">(M=1: 36.3 · NVMe SSD arena)</tspan></text>
-  <rect x="20" y="430" width="88" height="17" rx="4" fill="#450a0a" stroke="#ef4444" stroke-width="1"/>
-  <text x="64" y="442" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#fca5a5">OOM CRASH</text>
-  <text x="116" y="442" class="mono" font-size="10.5" fill="#94a3b8">llama.cpp (kIOGPU OutOfMemory)</text>
-
-  <!-- Center Vertical Divider -->
-  <line x1="414" y1="94" x2="414" y2="472" stroke="#21262d" stroke-width="1"/>
-
-  <!-- RIGHT PANEL: PREFILL (scale: 5500 tok/s = 143 px -> 0.026 px per tok/s) -->
-  <text x="428" y="106" class="sans" font-size="11" font-weight="700" letter-spacing="0.5" fill="#79c0ff">PREFILL THROUGHPUT (tok/s — higher is better)</text>
-
-  <!-- Prefill 1: gemma-4-26B-A4B MLX -->
-  <text x="428" y="129" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">gemma-4-26B-A4B <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · pp2048–2727)</tspan></text>
-  <rect x="428" y="136" width="141.9" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="578" y="148.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">5,457 <tspan fill="#34d399">(5,338 @2.7K)</tspan></text>
-  <rect x="428" y="157" width="133.2" height="14" rx="3.5" fill="#475569"/>
-  <text x="569" y="168" class="mono" font-size="10.2" fill="#94a3b8">5,123 oMLX · 1,978 LMS</text>
-
-  <!-- Prefill 2: Qwen4-35B-A3B oQ4e-mtp -->
-  <text x="428" y="192" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B <tspan fill="#8b949e" font-weight="400">(MLX oQ4e-mtp · pp2550)</tspan></text>
-  <rect x="428" y="199" width="123.3" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="559" y="211.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">4,743 <tspan fill="#8b949e" font-weight="400">(4,642 HTTP)</tspan></text>
-  <rect x="428" y="220" width="121.6" height="14" rx="3.5" fill="#475569"/>
-  <text x="557" y="231" class="mono" font-size="10.2" fill="#94a3b8">4,675 oMLX · 4,020 Sushi</text>
-
-  <!-- Prefill 3: Qwen4-35B-A3B GGUF -->
-  <text x="428" y="255" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen4-35B-A3B <tspan fill="#8b949e" font-weight="400">(GGUF Q4_K_XL · pp2K–4K)</tspan></text>
-  <rect x="428" y="262" width="96.7" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="533" y="274.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">3,718 <tspan fill="#34d399">(2.10× vs llama)</tspan></text>
-  <rect x="428" y="283" width="46.0" height="14" rx="3.5" fill="#475569"/>
-  <text x="482" y="294" class="mono" font-size="10.5" fill="#94a3b8">1,769 · llama.cpp NAX</text>
-
-  <!-- Prefill 4: Qwen3.8-27B MLX GPU NAX -->
-  <text x="428" y="318" class="sans" font-size="11.5" font-weight="600" fill="#e6edf3">Qwen3.8-27B Dense <tspan fill="#8b949e" font-weight="400">(MLX 4-bit · pp2048)</tspan></text>
-  <rect x="428" y="325" width="25.3" height="17" rx="4" fill="url(#rmBar)"/>
-  <text x="461" y="337.5" class="mono" font-size="11" font-weight="700" fill="#38bdf8">972 <tspan fill="#34d399">(+66% vs LMS · 63.6 TF)</tspan></text>
-  <rect x="428" y="346" width="15.2" height="14" rx="3.5" fill="#475569"/>
-  <text x="451" y="357" class="mono" font-size="10.2" fill="#94a3b8">584 LMS · 875 Saetta · 980 oMLX</text>
-
-  <!-- Bottom-Right Card: Zero-Copy Startup & Footprint -->
-  <rect x="428" y="382" width="352" height="88" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-  <text x="440" y="400" class="sans" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="#79c0ff">ZERO-COPY MMAP BOOT &amp; MEMORY FOOTPRINT</text>
-
-  <text x="440" y="425" class="mono" font-size="14.5" font-weight="700" fill="#34d399">0.17 s</text>
-  <text x="440" y="442" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">Qwen3.8-27B</text>
-  <text x="440" y="456" class="sans" font-size="9.3" fill="#8b949e">50× vs 8.5s MLX</text>
-
-  <line x1="548" y1="410" x2="548" y2="458" stroke="#30363d" stroke-width="1"/>
-  <text x="558" y="425" class="mono" font-size="14.5" font-weight="700" fill="#34d399">0.87 s</text>
-  <text x="558" y="442" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">Gemma 4 26B</text>
-  <text x="558" y="456" class="sans" font-size="9.3" fill="#8b949e">7.3× vs 6.3s LMS</text>
-
-  <line x1="666" y1="410" x2="666" y2="458" stroke="#30363d" stroke-width="1"/>
-  <text x="676" y="425" class="mono" font-size="14.5" font-weight="700" fill="#38bdf8">0.95 s</text>
-  <text x="676" y="442" class="sans" font-size="10" font-weight="600" fill="#c9d1d9">Qwen4-35B</text>
-  <text x="676" y="456" class="sans" font-size="9.3" fill="#8b949e">12 vs 21–34 GB</text>
+  <line x1="28" y1="91" x2="932" y2="91" stroke="#21262d" stroke-width="1"/>
+  <text x="28" y="112" fill="#79c0ff" font-size="11.5" font-weight="700" letter-spacing="0.7" class="sans">1. QWEN4-35B-A3B SHOWDOWN — ALL 5 ENGINES HEAD-TO-HEAD (T=0 · UNCACHED · @2550 TOK)</text>
+  <rect x="24" y="122" width="912" height="224" rx="8" fill="#131922" stroke="#26303d" stroke-width="1"/>
+  <path d="M 32 122 H 928 Q 936 122 936 130 V 148 H 24 V 130 Q 24 122 32 122 Z" fill="#1b2330"/>
+  <line x1="24" y1="148" x2="936" y2="148" stroke="#26303d" stroke-width="1"/>
+  <text x="36" y="139" fill="#8b949e" font-size="10" font-weight="700" letter-spacing="0.4" class="sans">ENGINE &amp; WEIGHTS</text>
+  <text x="220" y="139" fill="#8b949e" font-size="10" font-weight="700" letter-spacing="0.4" class="sans">PREFILL pp2550 (tok/s ↑)</text>
+  <text x="464" y="139" fill="#8b949e" font-size="10" font-weight="700" letter-spacing="0.4" class="sans">DECODE @2550 (tok/s ↑)</text>
+  <text x="688" y="139" fill="#8b949e" font-size="10" font-weight="700" letter-spacing="0.4" class="sans">READY+WARM (↓)</text>
+  <text x="816" y="139" fill="#8b949e" font-size="10" font-weight="700" letter-spacing="0.4" class="sans">RAM / OOB</text>
+  <line x1="210" y1="148" x2="210" y2="346" stroke="#1f2733" stroke-width="1"/>
+  <line x1="454" y1="148" x2="454" y2="346" stroke="#1f2733" stroke-width="1"/>
+  <line x1="678" y1="148" x2="678" y2="346" stroke="#1f2733" stroke-width="1"/>
+  <line x1="806" y1="148" x2="806" y2="346" stroke="#1f2733" stroke-width="1"/>
+  <rect x="26" y="152" width="908" height="26" rx="4" fill="#0ea5e9" fill-opacity="0.06"/>
+  <circle cx="40" cy="165" r="3.5" fill="#22d3ee"/>
+  <text x="49" y="164" fill="#f0f6fc" font-size="11" font-weight="700" class="sans">RawMetal</text>
+  <text x="49" y="175" fill="#8b949e" font-size="9.5" class="sans">oQ4e-mtp (MLX)</text>
+  <rect x="220.0" y="158.0" width="100.8" height="13.0" rx="3" fill="url(#rm)"/>
+  <text x="326.8" y="168.5" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">4,743</text>
+  <text x="362.3" y="168.5" fill="#8b949e" font-size="9.3" class="mono">(4.6K HTTP)</text>
+  <rect x="464.0" y="158.0" width="92.4" height="13.0" rx="3" fill="url(#rmSpec)"/>
+  <rect x="464.0" y="158.0" width="61.0" height="13.0" rx="3" fill="url(#rm)"/>
+  <text x="562.4" y="168.5" fill="#34d399" font-size="10.5" font-weight="700" class="mono">178.1</text>
+  <text x="597.9" y="168.5" fill="#8b949e" font-size="9.3" class="mono">(M1 118)</text>
+  <rect x="688.0" y="159.0" width="5.5" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="699.5" y="168.5" fill="#34d399" font-size="10.5" font-weight="700" class="mono">0.95s</text>
+  <text x="816" y="168.5" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">12–13G</text>
+  <rect x="870.0" y="157.0" width="52.0" height="16.0" rx="3.5" fill="#0d2b22" stroke="#10b981" stroke-width="1"/>
+  <text x="896.0" y="168.1" text-anchor="middle" fill="#34d399" font-size="9.0" font-weight="700" class="mono">Native</text>
+  <line x1="32" y1="181" x2="928" y2="181" stroke="#1b222d" stroke-width="1"/>
+  <circle cx="40" cy="196" r="3.5" fill="#f59e0b"/>
+  <text x="49" y="195" fill="#d0d7de" font-size="11" font-weight="700" class="sans">oMLX v0.8.5</text>
+  <text x="49" y="206" fill="#8b949e" font-size="9.5" class="sans">oQ4e-mtp (Tuned*)</text>
+  <rect x="220.0" y="189.0" width="99.3" height="13.0" rx="3" fill="#f59e0b"/>
+  <text x="325.3" y="199.5" fill="#fbbf24" font-size="10.5" font-weight="700" class="mono">4,675</text>
+  <text x="360.8" y="199.5" fill="#8b949e" font-size="9.3" class="mono">(r1 2.5K)</text>
+  <rect x="464.0" y="189.0" width="80.8" height="13.0" rx="3" fill="#f59e0b"/>
+  <text x="550.8" y="199.5" fill="#fbbf24" font-size="10.5" font-weight="700" class="mono">155.7</text>
+  <text x="586.3" y="199.5" fill="#8b949e" font-size="9.3" class="mono">(r1 151)</text>
+  <rect x="688.0" y="190.0" width="38.0" height="11.0" rx="3" fill="#f59e0b"/>
+  <text x="732.0" y="199.5" fill="#fbbf24" font-size="10.5" font-weight="700" class="mono">6.58s</text>
+  <text x="816" y="199.5" fill="#c9d1d9" font-size="10.5" font-weight="700" class="mono">22G*</text>
+  <rect x="870.0" y="188.0" width="52.0" height="16.0" rx="3.5" fill="#2d200a" stroke="#d97706" stroke-width="1"/>
+  <text x="896.0" y="199.1" text-anchor="middle" fill="#fbbf24" font-size="9.0" font-weight="700" class="mono">409*</text>
+  <line x1="32" y1="212" x2="928" y2="212" stroke="#1b222d" stroke-width="1"/>
+  <circle cx="40" cy="227" r="3.5" fill="#f472b6"/>
+  <text x="49" y="226" fill="#d0d7de" font-size="11" font-weight="700" class="sans">Sushi 1.9.2</text>
+  <text x="49" y="237" fill="#8b949e" font-size="9.5" class="sans">STQ-4bpw (56.8G*)</text>
+  <rect x="220.0" y="220.0" width="85.4" height="13.0" rx="3" fill="#f472b6"/>
+  <text x="311.4" y="230.5" fill="#f9a8d4" font-size="10.5" font-weight="700" class="mono">4,020</text>
+  <text x="346.9" y="230.5" fill="#8b949e" font-size="9.3" class="mono">(M1 3.9K)</text>
+  <rect x="464.0" y="220.0" width="77.8" height="13.0" rx="3" fill="#f472b6"/>
+  <text x="547.8" y="230.5" fill="#f9a8d4" font-size="10.5" font-weight="700" class="mono">150.0</text>
+  <text x="583.3" y="230.5" fill="#8b949e" font-size="9.3" class="mono">(M1 108)</text>
+  <rect x="688.0" y="221.0" width="10.9" height="11.0" rx="3" fill="#f472b6"/>
+  <text x="704.9" y="230.5" fill="#f9a8d4" font-size="10.5" font-weight="700" class="mono">1.89s*</text>
+  <text x="816" y="230.5" fill="#c9d1d9" font-size="10.5" font-weight="700" class="mono">21.0G</text>
+  <rect x="870.0" y="219.0" width="52.0" height="16.0" rx="3.5" fill="#2d1221" stroke="#db2777" stroke-width="1"/>
+  <text x="896.0" y="230.1" text-anchor="middle" fill="#f9a8d4" font-size="9.0" font-weight="700" class="mono">STQ*</text>
+  <line x1="32" y1="243" x2="928" y2="243" stroke="#1b222d" stroke-width="1"/>
+  <circle cx="40" cy="258" r="3.5" fill="#a78bfa"/>
+  <text x="49" y="257" fill="#d0d7de" font-size="11" font-weight="700" class="sans">Saetta 0.41</text>
+  <text x="49" y="268" fill="#8b949e" font-size="9.5" class="sans">oQ4e-mtp (Patch*)</text>
+  <rect x="220.0" y="251.0" width="63.4" height="13.0" rx="3" fill="#a78bfa"/>
+  <text x="289.4" y="261.5" fill="#c4b5fd" font-size="10.5" font-weight="700" class="mono">2,982</text>
+  <text x="324.9" y="261.5" fill="#8b949e" font-size="9.3" class="mono">(r1 3.0K)</text>
+  <rect x="464.0" y="251.0" width="72.1" height="13.0" rx="3" fill="#a78bfa"/>
+  <text x="542.1" y="261.5" fill="#c4b5fd" font-size="10.5" font-weight="700" class="mono">139.0</text>
+  <text x="577.6" y="261.5" fill="#8b949e" font-size="9.3" class="mono">(r1 139)</text>
+  <rect x="688.0" y="252.0" width="50.3" height="11.0" rx="3" fill="#a78bfa"/>
+  <text x="744.3" y="261.5" fill="#c4b5fd" font-size="10.5" font-weight="700" class="mono">8.71s</text>
+  <text x="816" y="261.5" fill="#c4b5fd" font-size="10.5" font-weight="700" class="mono">6.4G</text>
+  <rect x="870.0" y="250.0" width="52.0" height="16.0" rx="3.5" fill="#201736" stroke="#7c3aed" stroke-width="1"/>
+  <text x="896.0" y="261.1" text-anchor="middle" fill="#c4b5fd" font-size="9.0" font-weight="700" class="mono">Tok*</text>
+  <line x1="32" y1="278" x2="928" y2="278" stroke="#30363d" stroke-width="1" stroke-dasharray="4,3"/>
+  <rect x="26" y="282" width="908" height="26" rx="4" fill="#0ea5e9" fill-opacity="0.06"/>
+  <circle cx="40" cy="295" r="3.5" fill="#22d3ee"/>
+  <text x="49" y="294" fill="#f0f6fc" font-size="11" font-weight="700" class="sans">RawMetal</text>
+  <text x="49" y="305" fill="#8b949e" font-size="9.5" class="sans">GGUF UD-Q4_K_XL</text>
+  <rect x="220.0" y="288.0" width="79.0" height="13.0" rx="3" fill="url(#rm)"/>
+  <text x="305.0" y="298.5" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">3,718</text>
+  <text x="340.5" y="298.5" fill="#8b949e" font-size="9.3" class="mono">(2.10×)</text>
+  <rect x="464.0" y="288.0" width="89.3" height="13.0" rx="3" fill="url(#rmSpec)"/>
+  <rect x="464.0" y="288.0" width="57.2" height="13.0" rx="3" fill="url(#rm)"/>
+  <text x="559.3" y="298.5" fill="#34d399" font-size="10.5" font-weight="700" class="mono">164–172</text>
+  <text x="607.8" y="298.5" fill="#8b949e" font-size="9.3" class="mono">(2.3×)</text>
+  <rect x="688.0" y="289.0" width="4.0" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="698.0" y="298.5" fill="#34d399" font-size="10.5" font-weight="700" class="mono">0.43s</text>
+  <text x="816" y="298.5" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">23G</text>
+  <rect x="870.0" y="287.0" width="52.0" height="16.0" rx="3.5" fill="#0d2b22" stroke="#10b981" stroke-width="1"/>
+  <text x="896.0" y="298.1" text-anchor="middle" fill="#34d399" font-size="9.0" font-weight="700" class="mono">Native</text>
+  <line x1="32" y1="311" x2="928" y2="311" stroke="#1b222d" stroke-width="1"/>
+  <circle cx="40" cy="326" r="3.5" fill="#64748b"/>
+  <text x="49" y="325" fill="#d0d7de" font-size="11" font-weight="700" class="sans">llama.cpp NAX</text>
+  <text x="49" y="336" fill="#8b949e" font-size="9.5" class="sans">GGUF UD-Q4_K_XL</text>
+  <rect x="220.0" y="319.0" width="37.6" height="13.0" rx="3" fill="#64748b"/>
+  <text x="263.6" y="329.5" fill="#94a3b8" font-size="10.5" font-weight="700" class="mono">1,769</text>
+  <text x="299.1" y="329.5" fill="#8b949e" font-size="9.3" class="mono">(NAX)</text>
+  <rect x="464.0" y="319.0" width="38.8" height="13.0" rx="3" fill="#64748b"/>
+  <text x="508.8" y="329.5" fill="#94a3b8" font-size="10.5" font-weight="700" class="mono">74.8</text>
+  <text x="537.8" y="329.5" fill="#8b949e" font-size="9.3" class="mono">(M1)</text>
+  <text x="692" y="329.5" fill="#6e7681" font-size="10.5" class="mono">—</text>
+  <text x="816" y="329.5" fill="#c9d1d9" font-size="10.5" font-weight="700" class="mono">23G</text>
+  <rect x="870.0" y="318.0" width="52.0" height="16.0" rx="3.5" fill="#1c222b" stroke="#475569" stroke-width="1"/>
+  <text x="896.0" y="329.1" text-anchor="middle" fill="#94a3b8" font-size="9.0" font-weight="700" class="mono">Native</text>
+  <text x="28" y="359" fill="#6e7681" font-size="9.5" class="sans">*oMLX requires trust_remote_code + manual ple_ssd_offload (default 34 GB hits guard); Sushi rejects standard MLX/GGUF &amp; needs 56.8G STQ (38s cold); Saetta needs symlinked tokenizer.json.</text>
+  <text x="28" y="381" fill="#79c0ff" font-size="11.5" font-weight="700" letter-spacing="0.7" class="sans">2. MULTI-ENGINE HEAD-TO-HEAD ACROSS ALL FLAGSHIP MODELS (PREFILL LEFT · DECODE RIGHT)</text>
+  <rect x="24" y="391" width="912" height="110" rx="8" fill="#131922" stroke="#26303d" stroke-width="1"/>
+  <path d="M 32 391 H 928 Q 936 391 936 399 V 415 H 24 V 399 Q 24 391 32 391 Z" fill="#1b2330"/>
+  <line x1="24" y1="415" x2="936" y2="415" stroke="#26303d" stroke-width="1"/>
+  <text x="38" y="407" fill="#f0f6fc" font-size="11.3" font-weight="700" class="sans">gemma-4-26B-A4B-it<tspan fill="#8b949e" font-weight="400" font-size="10.2">&#160;&#160;MLX 4-bit · 15.4 GiB · pp2048–2727 · Identical weights</tspan></text>
+  <rect x="794.0" y="395.0" width="130.0" height="16.0" rx="3.5" fill="#1c222b" stroke="#475569" stroke-width="1"/>
+  <text x="859.0" y="406.1" text-anchor="middle" fill="#94a3b8" font-size="8.8" font-weight="700" class="mono">Saetta: unsupported</text>
+  <text x="118" y="428" fill="#6e7681" font-size="9.2" font-weight="700" letter-spacing="0.4" class="sans">PREFILL THROUGHPUT (tok/s ↑)</text>
+  <text x="574" y="428" fill="#6e7681" font-size="9.2" font-weight="700" letter-spacing="0.4" class="sans">DECODE THROUGHPUT (tok/s ↑)</text>
+  <line x1="480" y1="419" x2="480" y2="493" stroke="#21262d" stroke-width="1"/>
+  <text x="38" y="445.5" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">RawMetal</text>
+  <rect x="118.0" y="436.0" width="200.7" height="12.0" rx="3" fill="url(#rm)"/>
+  <text x="324.7" y="445.5" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">5,457</text>
+  <text x="361.2" y="445.5" fill="#8b949e" font-size="9.5" class="mono">(5,338 @2.7K)</text>
+  <text x="38" y="465.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">oMLX 0.8.5</text>
+  <rect x="118.0" y="456.0" width="188.5" height="12.0" rx="3" fill="#f59e0b"/>
+  <text x="312.5" y="465.5" fill="#fbbf24" font-size="10.5" font-weight="700" class="mono">5,123</text>
+  <text x="349.0" y="465.5" fill="#8b949e" font-size="9.5" class="mono">(r1 1,665)</text>
+  <text x="38" y="485.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">LM Studio</text>
+  <rect x="118.0" y="476.0" width="72.8" height="12.0" rx="3" fill="#60a5fa"/>
+  <text x="196.8" y="485.5" fill="#93c5fd" font-size="10.5" font-weight="700" class="mono">1,978</text>
+  <text x="233.3" y="485.5" fill="#8b949e" font-size="9.5" class="mono">(6.3s load)</text>
+  <text x="494" y="445.5" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">RawMetal</text>
+  <rect x="574.0" y="436.0" width="193.1" height="12.0" rx="3" fill="url(#rm)"/>
+  <text x="773.1" y="445.5" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">131.2</text>
+  <text x="809.6" y="445.5" fill="#8b949e" font-size="9.5" class="mono">(+24% vs LMS)</text>
+  <text x="494" y="465.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">oMLX 0.8.5</text>
+  <rect x="574.0" y="456.0" width="190.3" height="12.0" rx="3" fill="#f59e0b"/>
+  <text x="770.3" y="465.5" fill="#fbbf24" font-size="10.5" font-weight="700" class="mono">129.3</text>
+  <text x="494" y="485.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">LM Studio</text>
+  <rect x="574.0" y="476.0" width="155.5" height="12.0" rx="3" fill="#60a5fa"/>
+  <text x="735.5" y="485.5" fill="#93c5fd" font-size="10.5" font-weight="700" class="mono">105.7</text>
+  <rect x="24" y="511" width="912" height="130" rx="8" fill="#131922" stroke="#26303d" stroke-width="1"/>
+  <path d="M 32 511 H 928 Q 936 511 936 519 V 535 H 24 V 519 Q 24 511 32 511 Z" fill="#1b2330"/>
+  <line x1="24" y1="535" x2="936" y2="535" stroke="#26303d" stroke-width="1"/>
+  <text x="38" y="527" fill="#f0f6fc" font-size="11.3" font-weight="700" class="sans">Qwen3.8-27B Dense<tspan fill="#8b949e" font-weight="400" font-size="10.2">&#160;&#160;MLX 4-bit · 13.4 GiB · pp2048–2617 · 4-engine dense showdown</tspan></text>
+  <rect x="816.0" y="515.0" width="108.0" height="16.0" rx="3.5" fill="#0b2538" stroke="#0284c7" stroke-width="1"/>
+  <text x="870.0" y="526.1" text-anchor="middle" fill="#38bdf8" font-size="8.8" font-weight="700" class="mono">63.6 TFLOPS NAX</text>
+  <text x="118" y="548" fill="#6e7681" font-size="9.2" font-weight="700" letter-spacing="0.4" class="sans">PREFILL THROUGHPUT (tok/s ↑)</text>
+  <text x="574" y="548" fill="#6e7681" font-size="9.2" font-weight="700" letter-spacing="0.4" class="sans">DECODE THROUGHPUT (tok/s ↑)</text>
+  <line x1="480" y1="539" x2="480" y2="633" stroke="#21262d" stroke-width="1"/>
+  <text x="38" y="565.5" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">RawMetal</text>
+  <rect x="118.0" y="556.0" width="196.3" height="12.0" rx="3" fill="url(#rm)"/>
+  <text x="320.3" y="565.5" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">972</text>
+  <text x="343.8" y="565.5" fill="#8b949e" font-size="9.5" class="mono">(0.17s boot)</text>
+  <text x="38" y="585.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">oMLX 0.8.5</text>
+  <rect x="118.0" y="576.0" width="197.9" height="12.0" rx="3" fill="#f59e0b"/>
+  <text x="321.9" y="585.5" fill="#fbbf24" font-size="10.5" font-weight="700" class="mono">980</text>
+  <text x="345.4" y="585.5" fill="#8b949e" font-size="9.5" class="mono">(23.1s load)</text>
+  <text x="38" y="605.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">Saetta 0.41</text>
+  <rect x="118.0" y="596.0" width="176.7" height="12.0" rx="3" fill="#a78bfa"/>
+  <text x="300.7" y="605.5" fill="#c4b5fd" font-size="10.5" font-weight="700" class="mono">875</text>
+  <text x="324.2" y="605.5" fill="#8b949e" font-size="9.5" class="mono">(6.5s load)</text>
+  <text x="38" y="625.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">LM Studio</text>
+  <rect x="118.0" y="616.0" width="117.9" height="12.0" rx="3" fill="#60a5fa"/>
+  <text x="241.9" y="625.5" fill="#93c5fd" font-size="10.5" font-weight="700" class="mono">584</text>
+  <text x="265.4" y="625.5" fill="#8b949e" font-size="9.5" class="mono">(8.5s load)</text>
+  <text x="494" y="565.5" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">RawMetal</text>
+  <rect x="574.0" y="556.0" width="164.8" height="12.0" rx="3" fill="url(#rmSpec)"/>
+  <rect x="574.0" y="556.0" width="63.3" height="12.0" rx="3" fill="url(#rm)"/>
+  <text x="744.8" y="565.5" fill="#34d399" font-size="10.5" font-weight="700" class="mono">77–125</text>
+  <text x="787.8" y="565.5" fill="#8b949e" font-size="9.5" class="mono">(M1 33.8 · DF2)</text>
+  <text x="494" y="585.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">Saetta 0.41</text>
+  <rect x="574.0" y="576.0" width="71.4" height="12.0" rx="3" fill="#a78bfa"/>
+  <text x="651.4" y="585.5" fill="#c4b5fd" font-size="10.5" font-weight="700" class="mono">38.1</text>
+  <text x="681.4" y="585.5" fill="#8b949e" font-size="9.5" class="mono">(M1 32.1)</text>
+  <text x="494" y="605.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">oMLX 0.8.5</text>
+  <rect x="574.0" y="596.0" width="59.6" height="12.0" rx="3" fill="#f59e0b"/>
+  <text x="639.6" y="605.5" fill="#fbbf24" font-size="10.5" font-weight="700" class="mono">31.8</text>
+  <text x="494" y="625.5" fill="#b1bac4" font-size="10.5" font-weight="500" class="sans">LM Studio</text>
+  <rect x="574.0" y="616.0" width="45.5" height="12.0" rx="3" fill="#60a5fa"/>
+  <text x="625.5" y="625.5" fill="#93c5fd" font-size="10.5" font-weight="700" class="mono">24.3</text>
+  <rect x="24" y="651" width="912" height="192" rx="8" fill="#131922" stroke="#26303d" stroke-width="1"/>
+  <path d="M 32 651 H 928 Q 936 651 936 659 V 675 H 24 V 659 Q 24 651 32 651 Z" fill="#1b2330"/>
+  <line x1="24" y1="675" x2="936" y2="675" stroke="#26303d" stroke-width="1"/>
+  <text x="38" y="667" fill="#f0f6fc" font-size="11.3" font-weight="700" class="sans">GGUF Flagships vs llama.cpp NAX<tspan fill="#8b949e" font-weight="400" font-size="10.2">&#160;&#160;Identical GGUF weights · -ngl 99 -fa 1 · 125B exceeds 48 GB unified RAM</tspan></text>
+  <rect x="816.0" y="655.0" width="108.0" height="16.0" rx="3.5" fill="#2d200a" stroke="#d97706" stroke-width="1"/>
+  <text x="870.0" y="666.1" text-anchor="middle" fill="#fbbf24" font-size="8.8" font-weight="700" class="mono">NVMe SSD Arena</text>
+  <text x="128" y="688" fill="#6e7681" font-size="9.2" font-weight="700" letter-spacing="0.4" class="sans">PREFILL THROUGHPUT (tok/s ↑)</text>
+  <text x="584" y="688" fill="#6e7681" font-size="9.2" font-weight="700" letter-spacing="0.4" class="sans">DECODE THROUGHPUT (tok/s ↑)</text>
+  <line x1="480" y1="679" x2="480" y2="835" stroke="#21262d" stroke-width="1"/>
+  <text x="38" y="706" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">ornith-35B</text>
+  <text x="38" y="718" fill="#6e7681" font-size="9.0" class="sans">vs llama.cpp</text>
+  <text x="494" y="706" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">ornith-35B</text>
+  <text x="494" y="718" fill="#6e7681" font-size="9.0" class="sans">vs llama.cpp</text>
+  <rect x="128.0" y="696.0" width="186.3" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="320.3" y="705.0" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">3,058</text>
+  <text x="356.8" y="705.0" fill="#34d399" font-size="9.5" font-weight="700" class="mono">+11%</text>
+  <rect x="128.0" y="710.0" width="167.8" height="10.0" rx="3" fill="#64748b"/>
+  <text x="301.8" y="718.5" fill="#8b949e" font-size="10" class="mono">2,754 llama.cpp</text>
+  <rect x="584.0" y="696.0" width="182.7" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="772.7" y="705.0" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">149.9</text>
+  <text x="809.2" y="705.0" fill="#34d399" font-size="9.5" font-weight="700" class="mono">+24.7%</text>
+  <rect x="584.0" y="710.0" width="146.5" height="10.0" rx="3" fill="#64748b"/>
+  <text x="736.5" y="718.5" fill="#8b949e" font-size="10" class="mono">120.2 llama.cpp</text>
+  <line x1="34" y1="727" x2="468" y2="727" stroke="#1b222d" stroke-width="1"/>
+  <line x1="492" y1="727" x2="926" y2="727" stroke="#1b222d" stroke-width="1"/>
+  <text x="38" y="742" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">omnicoder-9B</text>
+  <text x="38" y="754" fill="#6e7681" font-size="9.0" class="sans">vs llama.cpp</text>
+  <text x="494" y="742" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">omnicoder-9B</text>
+  <text x="494" y="754" fill="#6e7681" font-size="9.0" class="sans">vs llama.cpp</text>
+  <rect x="128.0" y="732.0" width="157.5" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="291.5" y="741.0" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">2,585</text>
+  <text x="328.0" y="741.0" fill="#34d399" font-size="9.5" font-weight="700" class="mono">+15%</text>
+  <rect x="128.0" y="746.0" width="137.4" height="10.0" rx="3" fill="#64748b"/>
+  <text x="271.4" y="754.5" fill="#8b949e" font-size="10" class="mono">2,255 llama.cpp</text>
+  <rect x="584.0" y="732.0" width="106.0" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="696.0" y="741.0" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">87.0</text>
+  <text x="726.0" y="741.0" fill="#34d399" font-size="9.5" font-weight="700" class="mono">+18.4%</text>
+  <rect x="584.0" y="746.0" width="89.6" height="10.0" rx="3" fill="#64748b"/>
+  <text x="679.6" y="754.5" fill="#8b949e" font-size="10" class="mono">73.5 llama.cpp</text>
+  <line x1="34" y1="763" x2="468" y2="763" stroke="#1b222d" stroke-width="1"/>
+  <line x1="492" y1="763" x2="926" y2="763" stroke="#1b222d" stroke-width="1"/>
+  <text x="38" y="778" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">gemma4-31B</text>
+  <text x="38" y="790" fill="#6e7681" font-size="9.0" class="sans">vs llama.cpp</text>
+  <text x="494" y="778" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">gemma4-31B</text>
+  <text x="494" y="790" fill="#6e7681" font-size="9.0" class="sans">vs llama.cpp</text>
+  <rect x="128.0" y="768.0" width="162.7" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="296.7" y="777.0" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">751</text>
+  <text x="320.2" y="777.0" fill="#34d399" font-size="9.5" font-weight="700" class="mono">+52%</text>
+  <rect x="128.0" y="782.0" width="107.0" height="10.0" rx="3" fill="#64748b"/>
+  <text x="241.0" y="790.5" fill="#8b949e" font-size="10" class="mono">494 llama.cpp</text>
+  <rect x="584.0" y="768.0" width="147.4" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="737.4" y="777.0" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">18.9</text>
+  <text x="767.4" y="777.0" fill="#34d399" font-size="9.5" font-weight="700" class="mono">+5.1%</text>
+  <rect x="584.0" y="782.0" width="139.6" height="10.0" rx="3" fill="#64748b"/>
+  <text x="729.6" y="790.5" fill="#8b949e" font-size="10" class="mono">17.9 llama.cpp</text>
+  <line x1="34" y1="799" x2="468" y2="799" stroke="#1b222d" stroke-width="1"/>
+  <line x1="492" y1="799" x2="926" y2="799" stroke="#1b222d" stroke-width="1"/>
+  <text x="38" y="814" fill="#fbbf24" font-size="10.5" font-weight="700" class="sans">FlashNext 125B</text>
+  <text x="38" y="826" fill="#6e7681" font-size="9.0" class="sans">vs llama.cpp</text>
+  <text x="494" y="814" fill="#fbbf24" font-size="10.5" font-weight="700" class="sans">FlashNext 125B</text>
+  <text x="494" y="826" fill="#6e7681" font-size="9.0" class="sans">vs llama.cpp</text>
+  <rect x="128.0" y="804.0" width="130.7" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="264.6" y="813.0" fill="#38bdf8" font-size="10.5" font-weight="700" class="mono">402</text>
+  <text x="288.1" y="813.0" fill="#34d399" font-size="9.5" font-weight="700" class="mono">NVMe SSD</text>
+  <rect x="128.0" y="818.0" width="116.0" height="14.0" rx="3.5" fill="#3b1219" stroke="#ef4444" stroke-width="1"/>
+  <text x="186.0" y="828.1" text-anchor="middle" fill="#fca5a5" font-size="8.8" font-weight="700" class="mono">OOM CRASH (48 GB)</text>
+  <text x="250" y="828" fill="#8b949e" font-size="9.5" class="mono">kIOGPU OutOfMemory</text>
+  <rect x="584.0" y="804.0" width="141.9" height="11.0" rx="3" fill="url(#rmSpec)"/>
+  <rect x="584.0" y="804.0" width="108.9" height="11.0" rx="3" fill="url(#rm)"/>
+  <text x="731.9" y="813.0" fill="#34d399" font-size="10.5" font-weight="700" class="mono">47.3</text>
+  <text x="761.9" y="813.0" fill="#34d399" font-size="9.5" font-weight="700" class="mono">(M1 36.3)</text>
+  <rect x="584.0" y="818.0" width="116.0" height="14.0" rx="3.5" fill="#3b1219" stroke="#ef4444" stroke-width="1"/>
+  <text x="642.0" y="828.1" text-anchor="middle" fill="#fca5a5" font-size="8.8" font-weight="700" class="mono">OOM CRASH (48 GB)</text>
+  <text x="706" y="828" fill="#8b949e" font-size="9.5" class="mono">70.6 GiB weights</text>
+  <rect x="24" y="857" width="448" height="176" rx="8" fill="#161d27" stroke="#26303d" stroke-width="1"/>
+  <path d="M 32 857 H 464 Q 472 857 472 865 V 881 H 24 V 865 Q 24 857 32 857 Z" fill="#1b2330"/>
+  <line x1="24" y1="881" x2="472" y2="881" stroke="#26303d" stroke-width="1"/>
+  <text x="38" y="873" fill="#79c0ff" font-size="10.5" font-weight="700" letter-spacing="0.5" class="sans">3A. ZERO-COPY MMAP BOOT TIME (SECONDS — LOWER IS BETTER)</text>
+  <text x="38" y="904" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">Qwen3.8-27B</text>
+  <text x="118" y="903" fill="#e6edf3" font-size="9.8" font-weight="700" class="sans">RawMetal</text>
+  <rect x="180.0" y="894.5" width="4.0" height="10.0" rx="2.5" fill="url(#rm)"/>
+  <text x="190.0" y="903.0" fill="#34d399" font-size="9.8" font-weight="700" class="mono">0.17s (136× vs oMLX)</text>
+  <text x="118" y="919" fill="#8b949e" font-size="9.8" font-weight="400" class="sans">Saetta 0.41</text>
+  <rect x="180.0" y="910.5" width="41.7" height="10.0" rx="2.5" fill="#a78bfa"/>
+  <text x="227.7" y="919.0" fill="#c4b5fd" font-size="9.8" font-weight="500" class="mono">6.46s</text>
+  <text x="118" y="935" fill="#8b949e" font-size="9.8" font-weight="400" class="sans">LM Studio</text>
+  <rect x="180.0" y="926.5" width="54.7" height="10.0" rx="2.5" fill="#60a5fa"/>
+  <text x="240.7" y="935.0" fill="#93c5fd" font-size="9.8" font-weight="500" class="mono">8.47s</text>
+  <text x="118" y="951" fill="#8b949e" font-size="9.8" font-weight="400" class="sans">oMLX 0.8.5</text>
+  <rect x="180.0" y="942.5" width="149.2" height="10.0" rx="2.5" fill="#f59e0b"/>
+  <text x="335.2" y="951.0" fill="#fbbf24" font-size="9.8" font-weight="500" class="mono">23.10s</text>
+  <line x1="36" y1="960" x2="458" y2="960" stroke="#21262d" stroke-width="1"/>
+  <text x="38" y="980" fill="#f0f6fc" font-size="10.5" font-weight="700" class="sans">Gemma 4 26B</text>
+  <text x="118" y="979" fill="#e6edf3" font-size="9.8" font-weight="700" class="sans">RawMetal</text>
+  <rect x="180.0" y="970.5" width="5.6" height="10.0" rx="2.5" fill="url(#rm)"/>
+  <text x="191.6" y="979.0" fill="#34d399" font-size="9.8" font-weight="700" class="mono">0.87s (8.1× vs oMLX)</text>
+  <text x="118" y="995" fill="#8b949e" font-size="9.8" font-weight="400" class="sans">LM Studio</text>
+  <rect x="180.0" y="986.5" width="40.8" height="10.0" rx="2.5" fill="#60a5fa"/>
+  <text x="226.8" y="995.0" fill="#93c5fd" font-size="9.8" font-weight="500" class="mono">6.32s</text>
+  <text x="118" y="1011" fill="#8b949e" font-size="9.8" font-weight="400" class="sans">oMLX 0.8.5</text>
+  <rect x="180.0" y="1002.5" width="45.7" height="10.0" rx="2.5" fill="#f59e0b"/>
+  <text x="231.7" y="1011.0" fill="#fbbf24" font-size="9.8" font-weight="500" class="mono">7.08s</text>
+  <rect x="488" y="857" width="448" height="176" rx="8" fill="#161d27" stroke="#26303d" stroke-width="1"/>
+  <path d="M 496 857 H 928 Q 936 857 936 865 V 881 H 488 V 865 Q 488 857 496 857 Z" fill="#1b2330"/>
+  <line x1="488" y1="881" x2="936" y2="881" stroke="#26303d" stroke-width="1"/>
+  <text x="502" y="873" fill="#79c0ff" font-size="10.5" font-weight="700" letter-spacing="0.5" class="sans">3B. UNIVERSAL-LLM (5 MLX ARCHS) vs oMLX v0.8.5 (SAETTA/SUSHI N/A)</text>
+  <text x="502" y="894" fill="#6e7681" font-size="9.0" font-weight="700" class="sans">MODEL (SAME 4-BIT)</text>
+  <text x="620" y="894" fill="#6e7681" font-size="9.0" font-weight="700" class="sans">LOAD (RM/oMLX)</text>
+  <text x="708" y="894" fill="#6e7681" font-size="9.0" font-weight="700" class="sans">DECODE (tok/s ↑)</text>
+  <text x="820" y="894" fill="#6e7681" font-size="9.0" font-weight="700" class="sans">RM / oMLX</text>
+  <line x1="500" y1="899" x2="924" y2="899" stroke="#21262d" stroke-width="1"/>
+  <text x="502" y="916" fill="#f0f6fc" font-size="10" font-weight="600" class="sans">Llama-3.2-3B</text>
+  <text x="620" y="916" font-size="9.5" class="mono"><tspan fill="#34d399" font-weight="700">0.31s</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">0.94s</tspan></text>
+  <rect x="708.0" y="906.0" width="89.8" height="6.0" rx="2.0" fill="url(#rm)"/>
+  <rect x="708.0" y="913.5" width="99.1" height="5.5" rx="2.0" fill="#f59e0b"/>
+  <text x="820" y="916" font-size="9.5" class="mono"><tspan fill="#38bdf8" font-weight="700">206.9</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">228.3</tspan></text>
+  <line x1="500" y1="923" x2="924" y2="923" stroke="#1b222d" stroke-width="1"/>
+  <text x="502" y="938" fill="#f0f6fc" font-size="10" font-weight="600" class="sans">DeepSeek-V2-Lite</text>
+  <text x="620" y="938" font-size="9.5" class="mono"><tspan fill="#34d399" font-weight="700">0.72s</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">0.87s</tspan></text>
+  <rect x="708.0" y="928.0" width="83.2" height="6.0" rx="2.0" fill="url(#rm)"/>
+  <rect x="708.0" y="935.5" width="88.7" height="5.5" rx="2.0" fill="#f59e0b"/>
+  <text x="820" y="938" font-size="9.5" class="mono"><tspan fill="#38bdf8" font-weight="700">191.8</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">204.4</tspan></text>
+  <line x1="500" y1="945" x2="924" y2="945" stroke="#1b222d" stroke-width="1"/>
+  <text x="502" y="960" fill="#f0f6fc" font-size="10" font-weight="600" class="sans">gemma-3-4b (SWA)</text>
+  <text x="620" y="960" font-size="9.5" class="mono"><tspan fill="#34d399" font-weight="700">0.36s</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">3.39s</tspan></text>
+  <rect x="708.0" y="950.0" width="66.8" height="6.0" rx="2.0" fill="url(#rm)"/>
+  <rect x="708.0" y="957.5" width="73.2" height="5.5" rx="2.0" fill="#f59e0b"/>
+  <text x="820" y="960" font-size="9.5" class="mono"><tspan fill="#38bdf8" font-weight="700">154.0</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">168.6</tspan></text>
+  <line x1="500" y1="967" x2="924" y2="967" stroke="#1b222d" stroke-width="1"/>
+  <text x="502" y="982" fill="#f0f6fc" font-size="10" font-weight="600" class="sans">Mistral-7B-v0.3</text>
+  <text x="620" y="982" font-size="9.5" class="mono"><tspan fill="#38bdf8" font-weight="700">0.56s</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">0.52s</tspan></text>
+  <rect x="708.0" y="972.0" width="48.0" height="6.0" rx="2.0" fill="url(#rm)"/>
+  <rect x="708.0" y="979.5" width="49.7" height="5.5" rx="2.0" fill="#f59e0b"/>
+  <text x="820" y="982" font-size="9.5" class="mono"><tspan fill="#38bdf8" font-weight="700">110.5</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">114.5</tspan></text>
+  <line x1="500" y1="989" x2="924" y2="989" stroke="#1b222d" stroke-width="1"/>
+  <text x="502" y="1004" fill="#f0f6fc" font-size="10" font-weight="600" class="sans">Qwen3-8B (QK-n)</text>
+  <text x="620" y="1004" font-size="9.5" class="mono"><tspan fill="#34d399" font-weight="700">0.62s</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">1.04s</tspan></text>
+  <rect x="708.0" y="994.0" width="44.8" height="6.0" rx="2.0" fill="url(#rm)"/>
+  <rect x="708.0" y="1001.5" width="45.7" height="5.5" rx="2.0" fill="#f59e0b"/>
+  <text x="820" y="1004" font-size="9.5" class="mono"><tspan fill="#38bdf8" font-weight="700">103.3</tspan><tspan fill="#6e7681">/</tspan><tspan fill="#fbbf24">105.4</tspan></text>
+  <text x="502" y="1024" fill="#6e7681" font-size="8.8" class="sans">All 5 models verified 0.000000–0.000006 KL vs MLX; 1 native C++/Metal binary, zero Python deps.</text>
 </svg>
