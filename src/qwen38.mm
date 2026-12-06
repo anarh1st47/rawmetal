@@ -1219,8 +1219,9 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
         kv_bytes += static_cast<size_t>(n_fa) * (2 * slab0_kv + 2 * slab0_sb);
     }
 
-    // Sparse MoE benefits strongly from M=1024 prefill chunks (2x more tokens/expert -> 2x fewer full-expert DRAM sweeps!).
-    if (is_moe_ && !(ane_ && ane_->ready())) {
+    // Sparse MoE and Apple10 (M5 Max NAX 2-pass Q4->FP16) both benefit strongly from M=1024 prefill chunks
+    // (2x fewer full-weight DRAM dequant/expert sweeps + higher NAX TFLOPS!).
+    if ((is_moe_ || ctx_.is_apple10_m5()) && !(ane_ && ane_->ready())) {
         chunk_size_ = std::min(1024, std::max(512, max_seq_len_));
     }
     // Persistent scratch sizing (computed before MTP scratch so MTP buffers are allocated ONCE at C_attn!)
@@ -1628,9 +1629,10 @@ Qwen38Model::Qwen38Model(MetalContext& ctx, const std::string& model_dir, int ma
 
         if (metal4_mpp_2pass_active_) {
             try {
-                pso_q4_g64_to_f16_   = ctx_.pipeline("m4_matmul", "qmm_q4_g64_to_f16");
-                pso_qmm_mpp_f16_     = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_64_64_4");
-                pso_qmm_mpp_f16_acc_ = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_64_64_4_acc");
+                pso_q4_g64_to_f16_     = ctx_.pipeline("m4_matmul", "qmm_q4_g64_to_f16");
+                pso_q4_g64_to_f16_a16_ = pso_m4_a16("qmm_q4_g64_to_f16");
+                pso_qmm_mpp_f16_       = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_64_64_4");
+                pso_qmm_mpp_f16_acc_   = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_64_64_4_acc");
                 if (ctx_.is_apple10_m5()) {
                     pso_qmm_mpp_f16_128_       = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_128_64_4");
                     pso_qmm_mpp_f16_128_acc_   = ctx_.pipeline("m4_matmul", "qmm_mpp_f16_128_64_4_acc");
@@ -3442,8 +3444,8 @@ void Qwen38Model::encode_qmm_q4_f16x(
     // Metal 4.0 2-pass Q4_AFFINE_G64->FP16 + MPP/NAX GEMM:
     //   - Apple10 (M5 Max NAX): 128x64x4 sw=0 hits ~50 TFLOPS (1.8x faster than 1-pass TGSRAM NAX!)
     //   - Apple7-9 (M1-M4):     64x64x4 sw=1 (SLC-swizzled) hits 8.5-9.2 TFLOPS (vs 6.3 TFLOPS fused Q4!)
-    const bool a4_ok = ((w.w.offset & 3ull) == 0ull) && ((w.s.offset & 1ull) == 0ull) && ((w.b.offset & 1ull) == 0ull);
-    if (metal4_mpp_2pass_active_ && M >= 128u && a4_ok && (w.in_dim & 63u) == 0u &&
+    // Byte-safe qmm_q4_g64_to_f16 supports ALL shards (including unaligned data_base % 4 != 0!).
+    if (metal4_mpp_2pass_active_ && M >= 128u && (w.in_dim & 63u) == 0u &&
         w.out_dim >= 512u && buf_mpp_wh_ != nil &&
         static_cast<uint64_t>(w.out_dim) * static_cast<uint64_t>(w.in_dim) <= mpp_wh_cap_elems_) {
         struct Q4DeqMppParams { uint32_t N, K; };
@@ -3453,12 +3455,16 @@ void Qwen38Model::encode_qmm_q4_f16x(
         const uint32_t tm = use_128 ? 128u : 64u;
         const uint32_t gx = ceil_div(w.out_dim, 64u);
         const uint32_t gy = ceil_div(M, tm);
-        const bool sw = !ctx_.is_apple10_m5() && (gy >= 2u && gx >= 4u);
+        const uint64_t wh_elems = static_cast<uint64_t>(w.out_dim) * static_cast<uint64_t>(w.in_dim);
+        const int sw_mode = (ctx_.is_apple10_m5() && use_128 && wh_elems >= (32ull << 20) && gy >= 2u && gx >= 4u)
+            ? 2
+            : ((!ctx_.is_apple10_m5() && gy >= 2u && gx >= 4u) ? 1 : 0);
         const QmmMppArgs ma{static_cast<int32_t>(M), static_cast<int32_t>(w.out_dim),
-                            static_cast<int32_t>(w.in_dim), sw ? 1 : 0};
+                            static_cast<int32_t>(w.in_dim), sw_mode};
         // Serialize shared buf_mpp_wh_ across concurrent qmm() calls (e.g. qkv+z, q+k+v, sh_down)
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_q4_g64_to_f16_];
+        id pso_deq = (a16 && pso_q4_g64_to_f16_a16_ != nil) ? pso_q4_g64_to_f16_a16_ : pso_q4_g64_to_f16_;
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_deq];
         [enc setBuffer:(id<MTLBuffer>)w.w.buffer offset:w.w.offset atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)w.s.buffer offset:w.s.offset atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)w.b.buffer offset:w.b.offset atIndex:2];
@@ -3475,7 +3481,7 @@ void Qwen38Model::encode_qmm_q4_f16x(
         [enc setBuffer:(id<MTLBuffer>)buf_mpp_wh_ offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)y_buf offset:y_off atIndex:2];
         [enc setBytes:&ma length:sizeof(ma) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(sw ? gy : gx, sw ? gx : gy, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(sw_mode == 1 ? gy : gx, sw_mode == 1 ? gx : gy, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
@@ -4494,21 +4500,22 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
     } else {
         // Apple10 (M5 Max NAX) 2-pass Q4->FP16 + 128x64x4 device-tensor NAX SwiGLU (~50 TFLOPS vs 26 TFLOPS 1-pass!)
         const uint64_t gu_nk = static_cast<uint64_t>(lw.gate_proj.out_dim) * static_cast<uint64_t>(lw.gate_proj.in_dim);
-        const bool sw_a4 = ((lw.gate_proj.w.offset & 3ull) == 0ull) && ((lw.gate_proj.s.offset & 1ull) == 0ull) && ((lw.gate_proj.b.offset & 1ull) == 0ull) &&
-                           ((lw.up_proj.w.offset & 3ull) == 0ull)   && ((lw.up_proj.s.offset & 1ull) == 0ull)   && ((lw.up_proj.b.offset & 1ull) == 0ull);
-        if (ctx_.is_apple10_m5() && metal4_mpp_2pass_active_ && M >= 128u && sw_a4 &&
+        if (ctx_.is_apple10_m5() && metal4_mpp_2pass_active_ && M >= 128u &&
             (lw.gate_proj.in_dim & 63u) == 0u && lw.gate_proj.out_dim >= 1024u &&
             buf_mpp_wh_ != nil && buf_mpp_up_f16_ != nil && gu_nk <= mpp_wh_cap_elems_ &&
             pso_qmm_mpp_f16_128_out16_ != nil && pso_qmm_silu_mul_f16_ != nil) {
             struct Q4DeqMppParams { uint32_t N, K; };
             struct QmmMppArgs { int32_t M, N, K, swap_xy; };
             const Q4DeqMppParams dp{lw.gate_proj.out_dim, lw.gate_proj.in_dim};
-            const QmmMppArgs ma{static_cast<int32_t>(M), static_cast<int32_t>(lw.gate_proj.out_dim),
-                                static_cast<int32_t>(lw.gate_proj.in_dim), 0};
             const uint32_t gx = ceil_div(lw.gate_proj.out_dim, 64u);
             const uint32_t gy = ceil_div(M, 128u);
+            const QmmMppArgs ma{static_cast<int32_t>(M), static_cast<int32_t>(lw.gate_proj.out_dim),
+                                static_cast<int32_t>(lw.gate_proj.in_dim),
+                                (gu_nk >= (32ull << 20) && gy >= 2u && gx >= 4u) ? 2 : 0};
+            id pso_deq_g = (q4_is_aligned16(lw.gate_proj) && pso_q4_g64_to_f16_a16_ != nil) ? pso_q4_g64_to_f16_a16_ : pso_q4_g64_to_f16_;
+            id pso_deq_u = (q4_is_aligned16(lw.up_proj)   && pso_q4_g64_to_f16_a16_ != nil) ? pso_q4_g64_to_f16_a16_ : pso_q4_g64_to_f16_;
             // Gate: dequant -> 128x64x4 NAX -> FP16 buf_mlp_gate_
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_q4_g64_to_f16_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_deq_g];
             [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.w.buffer offset:lw.gate_proj.w.offset atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.s.buffer offset:lw.gate_proj.s.offset atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)lw.gate_proj.b.buffer offset:lw.gate_proj.b.offset atIndex:2];
@@ -4525,7 +4532,7 @@ void Qwen38Model::encode_mlp_q4(id enc_id, const LayerWeights& lw, uint32_t M,
             [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier();
             // Up: dequant -> 128x64x4 NAX -> FP16 buf_mpp_up_f16_
-            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_q4_g64_to_f16_];
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_deq_u];
             [enc setBuffer:(id<MTLBuffer>)lw.up_proj.w.buffer offset:lw.up_proj.w.offset atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)lw.up_proj.s.buffer offset:lw.up_proj.s.offset atIndex:1];
             [enc setBuffer:(id<MTLBuffer>)lw.up_proj.b.buffer offset:lw.up_proj.b.offset atIndex:2];

@@ -490,6 +490,7 @@ private:
     bool metal4_nax_active_ = false;       // Metal 4 mpp::tensor_ops::matmul2d backend (Apple10/M5 NAX)
     bool metal4_mpp_2pass_active_ = false; // Metal 4 2-pass Q4->FP16 + SLC-swizzled MPP GEMM (Apple7-9)
     id pso_q4_g64_to_f16_       = nil;
+    id pso_q4_g64_to_f16_a16_   = nil;
     id pso_qmm_mpp_f16_         = nil;
     id pso_qmm_mpp_f16_acc_     = nil;
     id pso_qmm_mpp_f16_128_     = nil;

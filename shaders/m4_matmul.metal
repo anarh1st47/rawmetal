@@ -24,6 +24,9 @@ using namespace mpp::tensor_ops;
 constant bool FC_Q4_ALIGNED16 [[function_constant(30)]];
 
 inline ushort q4_load_u16(const device uchar* base, ulong elem_idx) {
+    if (is_function_constant_defined(FC_Q4_ALIGNED16) && FC_Q4_ALIGNED16) {
+        return ((const device ushort*)base)[elem_idx];
+    }
     return as_type<ushort>(uchar2(*(const device packed_uchar2*)(base + (elem_idx << 1))));
 }
 
@@ -477,9 +480,9 @@ struct QmmMppArgs {
 };
 
 kernel void qmm_q4_g64_to_f16(
-    const device uint*      W [[buffer(0)]],
-    const device ushort*    S [[buffer(1)]],
-    const device ushort*    B [[buffer(2)]],
+    const device uchar*     W [[buffer(0)]],
+    const device uchar*     S [[buffer(1)]],
+    const device uchar*     B [[buffer(2)]],
     device half*            H [[buffer(3)]],
     constant Q4DeqMppParams& p [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]
@@ -490,11 +493,12 @@ kernel void qmm_q4_g64_to_f16(
     if (row >= p.N || col16 >= K16) return;
     const uint g  = col16 >> 2;
     const uint KG = p.K >> 6;
-    const half2 sc = half2(half(bf16_to_f32(S[(ulong)row * KG + g])));
-    const half2 bi = half2(half(bf16_to_f32(B[(ulong)row * KG + g])));
+    const half2 sc = half2(half(bf16_to_f32(q4_load_u16(S, (ulong)row * KG + g))));
+    const half2 bi = half2(half(bf16_to_f32(q4_load_u16(B, (ulong)row * KG + g))));
     const ulong wi = ((ulong)row * K16 + col16) * 2ul;
-    const uint uq0 = W[wi];
-    const uint uq1 = W[wi + 1ul];
+    const uint2 uq = q4_load_u32x2(W, wi);
+    const uint uq0 = uq.x;
+    const uint uq1 = uq.y;
     device half4* dst = (device half4*)(H + (ulong)row * p.K + col16 * 16u);
     #pragma clang loop unroll(full)
     for (uint w = 0u; w < 2u; ++w) {
@@ -550,7 +554,24 @@ kernel void qmm_mpp_f16_64_64_4_acc(
     op.run(mA, mB, mY);
 }
 
-// Apple10 / M5 Max NAX 128x64x4 device-tensor MPP GEMM (~50.6 TFLOPS on M5 Max vs 27 TFLOPS 1-pass!)
+// Apple10 / M5 Max NAX 128x64x4 device-tensor MPP GEMM (~64-65 TFLOPS with 4-N-tile grouped SLC swizzle!)
+static inline int2 qmm_mpp_128_64_tile(constant QmmMppArgs& a, uint3 tg) {
+    if (a.swap_xy == 2) {
+        const int gx = (a.N + 63) >> 6;
+        const int gy = (a.M + 127) >> 7;
+        const int lid = int(tg.y) * gx + int(tg.x);
+        constexpr int gN = 4;
+        const int strip = lid / (gy * gN);
+        const int rem   = lid - strip * (gy * gN);
+        const int b0    = strip * gN;
+        const int curN  = min(gN, gx - b0);
+        const int by    = rem / curN;
+        const int bx    = b0 + (rem - by * curN);
+        return int2(bx, by);
+    }
+    return (a.swap_xy == 1) ? int2(int(tg.y), int(tg.x)) : int2(int(tg.x), int(tg.y));
+}
+
 kernel void qmm_mpp_f16_128_64_4(
     device half*          A [[buffer(0)]],
     device half*          B [[buffer(1)]],
@@ -558,8 +579,8 @@ kernel void qmm_mpp_f16_128_64_4(
     constant QmmMppArgs&  a [[buffer(3)]],
     uint3 tg [[threadgroup_position_in_grid]]
 ) {
-    const int bx = a.swap_xy ? int(tg.y) : int(tg.x);
-    const int by = a.swap_xy ? int(tg.x) : int(tg.y);
+    const int2 bxy = qmm_mpp_128_64_tile(a, tg);
+    const int bx = bxy.x, by = bxy.y;
     tensor<device half, dextents<int32_t, 2>, tensor_inline>  tA(A, dextents<int32_t, 2>(a.K, a.M));
     tensor<device half, dextents<int32_t, 2>, tensor_inline>  tB(B, dextents<int32_t, 2>(a.K, a.N));
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.N, a.M));
@@ -579,8 +600,8 @@ kernel void qmm_mpp_f16_128_64_4_acc(
     constant QmmMppArgs&  a [[buffer(3)]],
     uint3 tg [[threadgroup_position_in_grid]]
 ) {
-    const int bx = a.swap_xy ? int(tg.y) : int(tg.x);
-    const int by = a.swap_xy ? int(tg.x) : int(tg.y);
+    const int2 bxy = qmm_mpp_128_64_tile(a, tg);
+    const int bx = bxy.x, by = bxy.y;
     tensor<device half, dextents<int32_t, 2>, tensor_inline>  tA(A, dextents<int32_t, 2>(a.K, a.M));
     tensor<device half, dextents<int32_t, 2>, tensor_inline>  tB(B, dextents<int32_t, 2>(a.K, a.N));
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.N, a.M));
@@ -600,8 +621,8 @@ kernel void qmm_mpp_f16_128_64_4_out16(
     constant QmmMppArgs&  a [[buffer(3)]],
     uint3 tg [[threadgroup_position_in_grid]]
 ) {
-    const int bx = a.swap_xy ? int(tg.y) : int(tg.x);
-    const int by = a.swap_xy ? int(tg.x) : int(tg.y);
+    const int2 bxy = qmm_mpp_128_64_tile(a, tg);
+    const int bx = bxy.x, by = bxy.y;
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(a.K, a.M));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(a.K, a.N));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.N, a.M));
