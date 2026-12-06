@@ -236,7 +236,7 @@ Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, gree
 | **Gemma 4 + Vision** | `26B-A4B MoE`, `31B Dense`, `E2B` / `E4B` | PLD | Native Vision (MLX + GGUF/Ollama `mmproj`), Shared-KV, PLE, NAX/MPP |
 | **Gemma 2 / 3** | `Gemma 2 2B/9B/27B`, `Gemma 3 1B–27B` | PLD | FlashAttention + Split-K, SWA, dual RoPE, softcap, tool calling |
 | **Qwen 4 / Flash-Next** | `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next 125B` | **MTP**, **DFlash2**, PLD | NVMe SSD MoE streaming, direct-NVMe PLE, `HC-Q8`, `MICACHE3` |
-| **Qwen 3.5 / 3.6 / 3.8** | `Qwen3.8-27B`, `Qwen3.5 0.8B/9B/35B`, `Ornith`, `OmniCoder` | **MTP**, **DFlash2**, PLD | **GPU + ANE** prefill (SIP ON), 50.6 TFLOPS NAX, Vision, Ollama NVFP4 |
+| **Qwen 3.5 / 3.6 / 3.8** | `Qwen3.8-27B`, `Qwen3.5 0.8B/9B/35B`, `Ornith`, `OmniCoder` | **MTP**, **DFlash2**, PLD | **GPU + ANE** prefill (SIP ON), 63.6 TFLOPS NAX, Vision, Ollama NVFP4 |
 | **Llama 3 / 4** | `Llama 3.1/3.2/3.3`, `Llama 4 Scout / Maverick` | PLD | FlashAttention + Split-K, NoPE + QK-norm, NVMe MoE streaming, tools |
 | **Qwen 2 / 2.5 / 3** | `Qwen2.5-Coder`, `Qwen3-32B`, `30B-A3B`, `235B-A22B` | PLD | FlashAttention + Split-K, shared experts, NAX MoE, NVMe streaming |
 | **Mistral / Mixtral** | `Mistral 7B/Small`, `Mixtral 8x7B / 8x22B`, `Ministral` | PLD | Ring-buffer SWA FlashAttention, NVMe MoE streaming, tool calling |
