@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 
 #include "gemma4.hpp"
 #include "json.hpp"
@@ -293,7 +294,17 @@ void Gemma4Model::load_gguf(const std::string& model_spec, size_t& total_mapped_
     rope_base_swa_  = meta.rope_freq_base_swa > 0.0 ? meta.rope_freq_base_swa : 10000.0;
     rope_partial_full_ = 1.0;
     sliding_window_ = meta.sliding_window > 0 ? meta.sliding_window : 1024;
-    swa_kv_cap_     = sliding_window_ + MAX_WIN + 8;
+    {
+        const uint64_t ws_bytes = ctx_.recommended_max_working_set_size();
+        if (is_moe_) {
+            pf_max_chunk_ = (ws_bytes >= (32ull << 30)) ? PF_CHUNK
+                          : (ws_bytes >= (24ull << 30)) ? 2048 : 1024;
+            pf_max_chunk_ = std::min(pf_max_chunk_, 32768 / std::max(1, topk_));
+        } else {
+            pf_max_chunk_ = (ws_bytes >= (32ull << 30) && n_ff_ <= 16384) ? 2048 : 1024;
+        }
+        swa_kv_cap_ = sliding_window_ + pf_max_chunk_ + MAX_WIN + 8;
+    }
     shared_kv_layers_ = std::max(0, meta.shared_kv_layers);
     ple_dim_        = std::max(0, meta.gemma4_ple_dim);
     vocab_size_     = meta.vocab_size;
@@ -487,7 +498,17 @@ void Gemma4Model::load_mlx_safetensors(const std::string& dir, size_t& total_map
         }
     }
     sliding_window_   = static_cast<int>(tc["sliding_window"].as_int(1024));
-    swa_kv_cap_       = sliding_window_ + MAX_WIN + 8;
+    {
+        const uint64_t ws_bytes = ctx_.recommended_max_working_set_size();
+        if (is_moe_) {
+            pf_max_chunk_ = (ws_bytes >= (32ull << 30)) ? PF_CHUNK
+                          : (ws_bytes >= (24ull << 30)) ? 2048 : 1024;
+            pf_max_chunk_ = std::min(pf_max_chunk_, 32768 / std::max(1, topk_));
+        } else {
+            pf_max_chunk_ = (ws_bytes >= (32ull << 30) && n_ff_ <= 16384) ? 2048 : 1024;
+        }
+        swa_kv_cap_ = sliding_window_ + pf_max_chunk_ + MAX_WIN + 8;
+    }
     shared_kv_layers_ = static_cast<int>(tc["num_kv_shared_layers"].as_int(0));
     ple_dim_          = static_cast<int>(tc["hidden_size_per_layer_input"].as_int(0));
     vocab_size_       = static_cast<int>(tc["vocab_size"].as_int(0));
@@ -835,7 +856,12 @@ void Gemma4Model::alloc_runtime_buffers() {
 }
 
 void Gemma4Model::ensure_pf_buffers(int chunk_cap) {
-    chunk_cap = ((chunk_cap + 63) & ~63);
+    if (chunk_cap > 1024) {
+        chunk_cap = ((chunk_cap + 511) / 512) * 512;
+    } else {
+        chunk_cap = ((chunk_cap + 63) & ~63);
+    }
+    if (chunk_cap > PF_CHUNK) chunk_cap = PF_CHUNK;
     if (pf_.cap >= chunk_cap) return;
     const size_t C = static_cast<size_t>(chunk_cap);
     const size_t H = static_cast<size_t>(n_embd_);
@@ -947,7 +973,7 @@ void Gemma4Model::fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_
         const uint8_t* emb_b = tok_embd_.is_mlx()
             ? (static_cast<const uint8_t*>([(id<MTLBuffer>)tok_embd_.biases_buf contents]) + tok_embd_.biases_off) : nullptr;
         const float emb_scale = std::sqrt(static_cast<float>(n_embd_));
-        for (int t = 0; t < ntok; ++t) {
+        auto do_tok = [&](int t) {
             const int tok = std::clamp(tokens[t], 0, vocab_size_ - 1);
             float* row = x_ptr + static_cast<size_t>(t) * H;
             if (tok_embd_.is_mlx()) {
@@ -960,6 +986,16 @@ void Gemma4Model::fill_embeddings(const int* tokens, int ntok, id dst_x, id dst_
                                            row, H);
             }
             for (size_t i = 0; i < H; ++i) row[i] *= emb_scale;
+        };
+        if (ntok >= 64) {
+            const int n_blk = (ntok + 15) / 16;
+            dispatch_apply(static_cast<size_t>(n_blk), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t bi) {
+                const int ta = static_cast<int>(bi) * 16;
+                const int tb = std::min(ntok, ta + 16);
+                for (int t = ta; t < tb; ++t) do_tok(t);
+            });
+        } else {
+            for (int t = 0; t < ntok; ++t) do_tok(t);
         }
     }
     if (ple_dim_ > 0 && dst_ple_tok != nil && ple_tok_embd_.buf != nil) {
@@ -1113,7 +1149,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         uint32_t tm = 64u, tn = 64u, sg = 4u;
         if (out_f16) {
             if (ntok <= 32) { mpp_fn = "fnx_mpp_32_64_4_f16"; tm = 32u; tn = 64u; }
-            else if (prefer_128 && ntok >= 128 && w.rows >= 2048u) { mpp_fn = "fnx_mpp_128_64_4_f16"; tm = 128u; tn = 64u; }
+            else if (prefer_128 && ntok >= 128 && w.rows >= 256u) { mpp_fn = "fnx_mpp_128_64_4_f16"; tm = 128u; tn = 64u; }
             else { mpp_fn = "fnx_mpp_64_64_4_f16"; tm = 64u; tn = 64u; }
         } else if (ntok <= 32) {
             if (w.rows <= 1024u) { mpp_fn = "fnx_mpp_16_32_4"; tm = 16u; tn = 32u; }
@@ -1121,23 +1157,29 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         } else if (ntok <= 64) {
             if (w.rows <= 1024u) { mpp_fn = "fnx_mpp_16_32_4"; tm = 16u; tn = 32u; }
             else { mpp_fn = "fnx_mpp_64_64_4"; tm = 64u; tn = 64u; }
+        } else if (prefer_128 && ntok >= 256 && w.rows >= 256u) {
+            mpp_fn = "fnx_mpp_128_64_4"; tm = 128u; tn = 64u;
         } else if (ntok <= 128 && w.rows <= 1024u) {
             mpp_fn = "fnx_mpp_32_32_4"; tm = 32u; tn = 32u;
         } else if (w.rows <= 512u) {
-            mpp_fn = "fnx_mpp_64_32_4"; tm = 64u; tn = 32u;
+            mpp_fn = ctx_.is_apple10_m5() ? "fnx_mpp_64_64_4" : "fnx_mpp_64_32_4";
+            tm = 64u; tn = ctx_.is_apple10_m5() ? 64u : 32u;
         } else if (prefer_128 && ntok >= 128 && w.rows >= 2048u) {
             mpp_fn = "fnx_mpp_128_64_4"; tm = 128u; tn = 64u;
         }
         const uint32_t gx = (w.rows + tn - 1u) / tn;
         const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
-        const int32_t swap_xy = (!ctx_.is_apple10_m5() && gy >= 2u && gx >= 4u) ? 1 : 0;
+        const uint64_t wh_bytes = static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * 2ull;
+        const int32_t swap_xy = ctx_.is_apple10_m5()
+            ? ((wh_bytes >= (32ull << 20) && gx >= 8u && gy >= 8u) ? 2 : 0)
+            : ((gy >= 2u && gx >= 4u) ? 1 : 0);
         struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         [enc setComputePipelineState:ctx_.pipeline("fnx_m4", mpp_fn)];
         [enc setBuffer:(id<MTLBuffer>)xh_use offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)y_buf  offset:static_cast<NSUInteger>(y_off) atIndex:2];
         [enc setBytes:&ma length:sizeof(ma) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gy : gx, swap_xy ? gx : gy, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(swap_xy == 1 ? gy : gx, swap_xy == 1 ? gx : gy, 1)
             threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(sg * 32u), 1, 1)];
         return;
     }
@@ -1286,7 +1328,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         uint32_t tm = 64u, tn = 64u, sg = 4u;
         if (out_f16) {
             if (ntok <= 32) { mpp_fn = "fnx_mpp_32_64_4_f16"; tm = 32u; tn = 64u; }
-            else if (prefer_128 && ntok >= 128 && w.rows >= 2048u) { mpp_fn = "fnx_mpp_128_64_4_f16"; tm = 128u; tn = 64u; }
+            else if (prefer_128 && ntok >= 128 && w.rows >= 256u) { mpp_fn = "fnx_mpp_128_64_4_f16"; tm = 128u; tn = 64u; }
             else { mpp_fn = "fnx_mpp_64_64_4_f16"; tm = 64u; tn = 64u; }
         } else if (ntok <= 32) {
             if (w.rows <= 1024u) { mpp_fn = "fnx_mpp_16_32_4"; tm = 16u; tn = 32u; }
@@ -1294,17 +1336,23 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         } else if (ntok <= 64) {
             if (w.rows <= 1024u) { mpp_fn = "fnx_mpp_16_32_4"; tm = 16u; tn = 32u; }
             else { mpp_fn = "fnx_mpp_64_64_4"; tm = 64u; tn = 64u; }
+        } else if (prefer_128 && ntok >= 256 && w.rows >= 256u) {
+            mpp_fn = "fnx_mpp_128_64_4"; tm = 128u; tn = 64u;
         } else if (ntok <= 128 && w.rows <= 1024u) {
             mpp_fn = "fnx_mpp_32_32_4"; tm = 32u; tn = 32u;
         } else if (w.rows <= 512u) {
-            mpp_fn = "fnx_mpp_64_32_4"; tm = 64u; tn = 32u;
+            mpp_fn = ctx_.is_apple10_m5() ? "fnx_mpp_64_64_4" : "fnx_mpp_64_32_4";
+            tm = 64u; tn = ctx_.is_apple10_m5() ? 64u : 32u;
         } else if (prefer_128 && ntok >= 128 && w.rows >= 2048u) {
             mpp_fn = "fnx_mpp_128_64_4"; tm = 128u; tn = 64u;
         }
         const uint32_t gx = (w.rows + tn - 1u) / tn;
         const uint32_t gy = (static_cast<uint32_t>(ntok) + tm - 1u) / tm;
-        // Swap tg.x/tg.y when multiple M-tiles exist so all M-tiles share each N-tile of Wh in SLC/L2 (2.34x on large K!)
-        const int32_t swap_xy = (!ctx_.is_apple10_m5() && gy >= 2u && gx >= 4u) ? 1 : 0;
+        // Swap tg.x/tg.y on Apple7-9; use 4-N-tile SLC swizzle (pad=2) on Apple10 for large Wh!
+        const uint64_t wh_bytes = static_cast<uint64_t>(w.rows) * static_cast<uint64_t>(w.cols) * 2ull;
+        const int32_t swap_xy = ctx_.is_apple10_m5()
+            ? ((wh_bytes >= (32ull << 20) && gx >= 8u && gy >= 8u) ? 2 : 0)
+            : ((gy >= 2u && gx >= 4u) ? 1 : 0);
         struct { int32_t M, N, K, pad; } ma{ntok, static_cast<int32_t>(w.rows), static_cast<int32_t>(w.cols), swap_xy};
         id<MTLComputePipelineState> p_mm = ctx_.pipeline("fnx_m4", mpp_fn);
         [enc setComputePipelineState:p_mm];
@@ -1312,7 +1360,7 @@ void Gemma4Model::encode_gemm_pf(id enc_id, const TensorRef& w, id x_buf, uint64
         [enc setBuffer:(id<MTLBuffer>)pf_.wh offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)y_buf offset:static_cast<NSUInteger>(y_off) atIndex:2];
         [enc setBytes:&ma length:sizeof(ma) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gy : gx, swap_xy ? gx : gy, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(swap_xy == 1 ? gy : gx, swap_xy == 1 ? gx : gy, 1)
             threadsPerThreadgroup:MTLSizeMake(static_cast<NSUInteger>(sg * 32u), 1, 1)];
         return;
     }
@@ -1413,7 +1461,7 @@ void Gemma4Model::encode_mlx_moe_gu(id enc_id, const LayerWeights& lw, id x_buf,
 }
 
 void Gemma4Model::encode_mlx_moe_dn(id enc_id, const LayerWeights& lw, id moe_h_buf, id moe_ye_buf,
-                                    int ntok, uint32_t max_act, bool prefill_m4) {
+                                    int ntok, uint32_t max_act, bool prefill_m4, bool ye_f16) {
     id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
     const char* suf = g4_mlx_suffix(lw.exp_down.mlx_bits);
     G4MlxMoeArgs ma{};
@@ -1432,7 +1480,7 @@ void Gemma4Model::encode_mlx_moe_dn(id enc_id, const LayerWeights& lw, id moe_h_
     ma.n_expert         = static_cast<uint32_t>(n_expert_);
     ma.group_shift      = mlx_group_shift(lw.exp_down.mlx_group);
     ma.sb_is_f16        = lw.exp_down.mlx_sb_f16;
-    ma.tile_m           = prefill_m4 ? (64u | (1u << 17)) : 0u;
+    ma.tile_m           = prefill_m4 ? (64u | (1u << 17) | (ye_f16 ? (1u << 18) : 0u)) : 0u;
 
     const char* lib_name = prefill_m4 ? "fnx_m4" : "gemma4";
     const std::string fn = prefill_m4
@@ -2250,9 +2298,34 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        // Layer 0 initial attn_norm
+        // Helper: true iff encode_gemm_pf consumes FP16 xh_ready directly without needing FP32 x_buf
+        auto w_takes_xh = [&](const TensorRef& w) -> bool {
+            if (ntok < 16) return false;
+            if (w.is_mlx()) return m4_loaded_;
+            if (w.ggml_type == static_cast<uint32_t>(GgmlType::BF16) &&
+                (w.rows <= 64u || (w.rows <= 128u && ntok <= 64)) &&
+                w.row_bytes == w.cols * 2u && (w.cols & 7u) == 0u &&
+                (w.offset & 1ull) == 0ull) {
+                return false;
+            }
+            if (m4_loaded_ && g4_m4_dq_supported(w.ggml_type)) return true;
+            return false;
+        };
+        auto layer_qkv_takes_xh = [&](int layer_idx) -> bool {
+            if (layer_idx < 0 || layer_idx >= n_layers_) return false;
+            const LayerWeights& l = layers_[static_cast<size_t>(layer_idx)];
+            if (!w_takes_xh(l.attn_q)) return false;
+            if (l.has_kv) {
+                if (!w_takes_xh(l.attn_k)) return false;
+                if (l.has_v && !w_takes_xh(l.attn_v)) return false;
+            }
+            return true;
+        };
+
+        // Layer 0 initial attn_norm (emit FP16 pf_.h directly when layer 0 Q/K/V consumes FP16!)
+        bool h_is_f16 = layer_qkv_takes_xh(0);
         {
-            G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, 0u, 0u};
+            G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, h_is_f16 ? 2u : 0u, 0u};
             [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_rmsnorm")];
             [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
             [enc setBuffer:(id<MTLBuffer>)layers_[0].attn_norm.buf offset:static_cast<NSUInteger>(layers_[0].attn_norm.offset) atIndex:1];
@@ -2265,9 +2338,9 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
             const LayerWeights& lw = layers_[static_cast<size_t>(il)];
             const KvLayerBuf& kv   = kv_[static_cast<size_t>(lw.kv_source)];
 
-            // 1. Q / K / V projections (share pf_.xh cast once!)
-            id xh_h = nil;
-            if (ntok >= 16) {
+            // 1. Q / K / V projections (zero-copy FP16 pf_.h when emitted directly by norm!)
+            id xh_h = h_is_f16 ? pf_.h : nil;
+            if (!h_is_f16 && ntok >= 16) {
                 encode_act_f16(enc, pf_.h, H);
                 xh_h = pf_.xh;
             }
@@ -2312,6 +2385,7 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
             pf_flush(ms_prep);
 
             // 3. Hardware MMA / Metal 4 NAX FlashAttention Prefill (SWA hd=256 / Full hd=512; fallback for custom dims)
+            bool attn_y_f16 = false;
             {
                 static const bool kDisableG4M4Fa = [] {
                     const char* e = std::getenv("RAWMETAL_G4_NO_M4_FA");
@@ -2321,18 +2395,26 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                     const char* e = std::getenv("RAWMETAL_G4_FORCE_M4_FA");
                     return e && std::atoi(e) != 0;
                 }();
+                static const int kFa512Bk32 = [] {
+                    const char* e = std::getenv("RAWMETAL_G4_FA512_BK32");
+                    return (e && *e) ? std::atoi(e) : 1;
+                }();
                 const bool use_m4_fa = m4_loaded_ && !kDisableG4M4Fa && T >= 16u &&
                                        (lw.head_dim == 256 || lw.head_dim == 512) &&
                                        (kForceG4M4Fa || ctx_.is_apple10_m5());
+                attn_y_f16 = use_m4_fa && w_takes_xh(lw.attn_output);
                 G4AttnArgs aa{
                     static_cast<uint32_t>(pos_), T,
                     static_cast<uint32_t>(n_head_), static_cast<uint32_t>(lw.n_head_kv),
                     static_cast<uint32_t>(lw.head_dim), kv.kv_cap,
                     lw.is_swa ? 1u : 0u, static_cast<uint32_t>(sliding_window_),
-                    static_cast<uint32_t>(kv_bits_), 1u, bidir_chunk ? 1u : 0u, M_pad
+                    static_cast<uint32_t>(kv_bits_), attn_y_f16 ? 2u : 1u, bidir_chunk ? 1u : 0u, M_pad
                 };
                 if (use_m4_fa) {
-                    const char* fn = (lw.head_dim == 256) ? "g4_attn_pf_m4_256" : "g4_attn_pf_m4_512";
+                    const bool use_bk32_512 = (lw.head_dim == 512 && kFa512Bk32 != 0);
+                    const char* fn = (lw.head_dim == 256)
+                        ? "g4_attn_pf_m4_256"
+                        : (use_bk32_512 ? "g4_attn_pf_m4_512_bk32" : "g4_attn_pf_m4_512");
                     [enc setComputePipelineState:ctx_.pipeline("fnx_m4", fn)];
                     [enc setBuffer:(id<MTLBuffer>)pf_.q_rot offset:0 atIndex:0];
                     [enc setBuffer:(id<MTLBuffer>)kv.k offset:0 atIndex:1];
@@ -2380,15 +2462,17 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
             }
             pf_flush(ms_attn);
 
-            // 4. Attention output projection
-            encode_gemm_pf(enc, lw.attn_output, pf_.attn_y, 0, pf_.attn_proj, 0, ntok);
+            // 4. Attention output projection (reads FP16 pf_.attn_y directly when emitted by NAX FA!)
+            encode_gemm_pf(enc, lw.attn_output, pf_.attn_y, 0, pf_.attn_proj, 0, ntok, attn_y_f16 ? pf_.attn_y : nil);
             pf_flush(ms_ao);
 
             // 5. Post-attention norm + FFN / MoE + Post-FFN norm
             const TensorRef& next_norm = (il + 1 < n_layers_) ? layers_[static_cast<size_t>(il + 1)].attn_norm : output_norm_;
             const bool layer_has_ple = (ple_dim_ > 0);
+            const bool next_layer_h_f16 = (il + 1 < n_layers_) && layer_qkv_takes_xh(il + 1);
             if (!lw.is_moe) {
-                G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, 0u, 0u};
+                const bool ffn_in_f16 = w_takes_xh(lw.ffn_gate) && w_takes_xh(lw.ffn_up);
+                G4RmsArgs ra{H, T, rms_eps_, 1.0f, 1u, 0u, ffn_in_f16 ? 2u : 0u, 0u};
                 [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_dense")];
                 [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)pf_.attn_proj offset:0 atIndex:1];
@@ -2400,8 +2484,8 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 pf_flush(ms_norm);
 
-                id xh_f = nil;
-                if (ntok >= 16) {
+                id xh_f = ffn_in_f16 ? pf_.h : nil;
+                if (!ffn_in_f16 && ntok >= 16) {
                     encode_act_f16(enc, pf_.h, H);
                     xh_f = pf_.xh;
                 }
@@ -2421,9 +2505,10 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 encode_gemm_pf(enc, lw.ffn_down, pf_.ffn_mid, 0, pf_.ffn_y, 0, ntok, ffn_f16 ? pf_.ffn_mid : nil);
                 pf_flush(ms_ffn);
 
+                const uint32_t next_flags = layer_has_ple ? 0u : (1u | (next_layer_h_f16 ? 2u : 0u));
                 G4RmsArgs ra2{H, T, rms_eps_, 1.0f, 1u,
                               (!layer_has_ple && lw.has_out_scale) ? 1u : 0u,
-                              layer_has_ple ? 0u : 1u, 0u};
+                              next_flags, 0u};
                 [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_dense")];
                 [enc setBuffer:(id<MTLBuffer>)pf_.attn_out offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)pf_.ffn_y offset:0 atIndex:1];
@@ -2437,49 +2522,6 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 pf_flush(ms_norm);
             } else {
-                G4RmsArgs ra{H, T, rms_eps_, inv_sqrt_H, 1u, 0u, 0u, 0u};
-                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_moe")];
-                [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)pf_.attn_proj offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)lw.attn_post_norm.buf offset:static_cast<NSUInteger>(lw.attn_post_norm.offset) atIndex:2];
-                [enc setBuffer:(id<MTLBuffer>)lw.ffn_norm.buf offset:static_cast<NSUInteger>(lw.ffn_norm.offset) atIndex:3];
-                [enc setBuffer:(id<MTLBuffer>)lw.ffn_pre_norm_2.buf offset:static_cast<NSUInteger>(lw.ffn_pre_norm_2.offset) atIndex:4];
-                [enc setBuffer:(id<MTLBuffer>)lw.router_scale.buf offset:static_cast<NSUInteger>(lw.router_scale.offset) atIndex:5];
-                [enc setBuffer:(id<MTLBuffer>)pf_.attn_out offset:0 atIndex:6];
-                [enc setBuffer:(id<MTLBuffer>)pf_.h offset:0 atIndex:7];
-                [enc setBuffer:(id<MTLBuffer>)pf_.h_moe offset:0 atIndex:8];
-                [enc setBuffer:(id<MTLBuffer>)pf_.r_in offset:0 atIndex:9];
-                [enc setBytes:&ra length:sizeof(ra) atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                pf_flush(ms_norm);
-
-                // Shared MLP
-                id xh_f = nil;
-                if (ntok >= 16) {
-                    encode_act_f16(enc, pf_.h, H);
-                    xh_f = pf_.xh;
-                }
-                auto can_ffn_mpp = [&](const TensorRef& w) {
-                    return m4_loaded_ && (w.is_mlx() ? (ntok >= 16) : (ntok > 64 && g4_m4_dq_supported(w.ggml_type)));
-                };
-                const bool ffn_f16 = can_ffn_mpp(lw.ffn_gate) && can_ffn_mpp(lw.ffn_up) && can_ffn_mpp(lw.ffn_down);
-                encode_gemm_pf(enc, lw.ffn_gate, pf_.h, 0, pf_.ffn_gate, 0, ntok, xh_f, ffn_f16);
-                encode_gemm_pf(enc, lw.ffn_up,   pf_.h, 0, pf_.ffn_up,   0, ntok, xh_f, ffn_f16);
-                const uint32_t ne = static_cast<uint32_t>(n_ff_) * T;
-                [enc setComputePipelineState:ctx_.pipeline("gemma4", ffn_f16 ? "g4_geglu_f16" : "g4_geglu")];
-                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_gate offset:0 atIndex:0];
-                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_up   offset:0 atIndex:1];
-                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_mid  offset:0 atIndex:2];
-                [enc setBytes:&ne length:sizeof(ne) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((ne + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                encode_gemm_pf(enc, lw.ffn_down, pf_.ffn_mid, 0, pf_.ffn_y, 0, ntok, ffn_f16 ? pf_.ffn_mid : nil);
-                pf_flush(ms_ffn);
-
-                // MoE router + deduplicated grouped GU + Down:
-                //   - MLX Affine (Q4/Q8): Metal 4 matmul2d (NAX on M5 Max, MPP on M1-M4) with tile_m=32
-                //   - GGUF on Apple7-9 ntok > 64 (or NO_M4): Apple7 SG BM=48 STR=36 4-tier (8,160 B = 4 TGs/core, FP16 moe_h)
-                //   - GGUF on Apple10 (M5 NAX) or ntok <= 64: g4_m4_moe (NAX matmul2d + zero-barrier small<1,2,3>)
-                encode_gemm_pf(enc, lw.router_w, pf_.r_in, 0, pf_.rt_logits, 0, ntok);
                 const bool is_mlx_moe = lw.exp_gu.is_mlx() && lw.exp_down.is_mlx();
                 const bool use_m4_mlx = is_mlx_moe && m4_loaded_ && (ntok >= 16) &&
                                         ((H & 31u) == 0u) && ((static_cast<uint32_t>(n_ff_exp_) & 31u) == 0u);
@@ -2503,6 +2545,51 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                                          (lw.exp_down.ggml_type == static_cast<uint32_t>(GgmlType::Q8_0)) &&
                                          ((H & 31u) == 0u) && ((static_cast<uint32_t>(n_ff_exp_) & 31u) == 0u) &&
                                          (ntok >= 16);
+                const bool pa_h_f16   = w_takes_xh(lw.ffn_gate) && w_takes_xh(lw.ffn_up);
+                const bool pa_hm_f16  = (use_m4_mlx || use_sg_moe || use_m4_moe);
+                const bool pa_ri_f16  = w_takes_xh(lw.router_w);
+                const uint32_t pa_flags = (pa_h_f16 ? 2u : 0u) | (pa_hm_f16 ? 4u : 0u) | (pa_ri_f16 ? 8u : 0u);
+
+                G4RmsArgs ra{H, T, rms_eps_, inv_sqrt_H, 1u, 0u, pa_flags, 0u};
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_attn_moe")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.attn_proj offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)lw.attn_post_norm.buf offset:static_cast<NSUInteger>(lw.attn_post_norm.offset) atIndex:2];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_norm.buf offset:static_cast<NSUInteger>(lw.ffn_norm.offset) atIndex:3];
+                [enc setBuffer:(id<MTLBuffer>)lw.ffn_pre_norm_2.buf offset:static_cast<NSUInteger>(lw.ffn_pre_norm_2.offset) atIndex:4];
+                [enc setBuffer:(id<MTLBuffer>)lw.router_scale.buf offset:static_cast<NSUInteger>(lw.router_scale.offset) atIndex:5];
+                [enc setBuffer:(id<MTLBuffer>)pf_.attn_out offset:0 atIndex:6];
+                [enc setBuffer:(id<MTLBuffer>)pf_.h offset:0 atIndex:7];
+                [enc setBuffer:(id<MTLBuffer>)pf_.h_moe offset:0 atIndex:8];
+                [enc setBuffer:(id<MTLBuffer>)pf_.r_in offset:0 atIndex:9];
+                [enc setBytes:&ra length:sizeof(ra) atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                pf_flush(ms_norm);
+
+                // Shared MLP (zero-copy FP16 pf_.h when pa_h_f16!)
+                id xh_f = pa_h_f16 ? pf_.h : nil;
+                if (!pa_h_f16 && ntok >= 16) {
+                    encode_act_f16(enc, pf_.h, H);
+                    xh_f = pf_.xh;
+                }
+                auto can_ffn_mpp = [&](const TensorRef& w) {
+                    return m4_loaded_ && (w.is_mlx() ? (ntok >= 16) : (ntok > 64 && g4_m4_dq_supported(w.ggml_type)));
+                };
+                const bool ffn_f16 = can_ffn_mpp(lw.ffn_gate) && can_ffn_mpp(lw.ffn_up) && can_ffn_mpp(lw.ffn_down);
+                encode_gemm_pf(enc, lw.ffn_gate, pf_.h, 0, pf_.ffn_gate, 0, ntok, xh_f, ffn_f16);
+                encode_gemm_pf(enc, lw.ffn_up,   pf_.h, 0, pf_.ffn_up,   0, ntok, xh_f, ffn_f16);
+                const uint32_t ne = static_cast<uint32_t>(n_ff_) * T;
+                [enc setComputePipelineState:ctx_.pipeline("gemma4", ffn_f16 ? "g4_geglu_f16" : "g4_geglu")];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_gate offset:0 atIndex:0];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_up   offset:0 atIndex:1];
+                [enc setBuffer:(id<MTLBuffer>)pf_.ffn_mid  offset:0 atIndex:2];
+                [enc setBytes:&ne length:sizeof(ne) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((ne + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_gemm_pf(enc, lw.ffn_down, pf_.ffn_mid, 0, pf_.ffn_y, 0, ntok, ffn_f16 ? pf_.ffn_mid : nil);
+                pf_flush(ms_ffn);
+
+                // MoE router + deduplicated grouped GU + Down
+                encode_gemm_pf(enc, lw.router_w, pf_.r_in, 0, pf_.rt_logits, 0, ntok, pa_ri_f16 ? pf_.r_in : nil);
                 G4MoeArgs ma{};
                 ma.up_off         = lw.separate_up_exps ? 0ull : (static_cast<uint64_t>(n_ff_exp_) * static_cast<uint64_t>(lw.exp_gu.row_bytes));
                 ma.gu_stride      = lw.exp_gu_stride;
@@ -2517,8 +2604,9 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 ma.gx_gu          = (use_m4_mlx || use_sg_moe || use_m4_moe || use_moe_mma)
                                         ? static_cast<uint32_t>((n_ff_exp_ + 31) / 32)
                                         : static_cast<uint32_t>((n_ff_exp_ + 15) / 16);
-                ma.gx_dn          = (use_m4_mlx || use_sg_moe || use_m4_moe || use_moe_mma) ? static_cast<uint32_t>((n_embd_ + 63) / 64)
-                                                                                            : static_cast<uint32_t>((n_embd_ + 31) / 32);
+                ma.gx_dn          = (use_m4_mlx || use_sg_moe || use_m4_moe || use_moe_mma)
+                                        ? static_cast<uint32_t>((n_embd_ + 63) / 64)
+                                        : static_cast<uint32_t>((n_embd_ + 31) / 32);
                 ma.has_down_scale = (lw.exp_down_scale.buf != nil) ? 1u : 0u;
                 ma.separate_up    = lw.separate_up_exps ? 1u : 0u;
                 static const int kG4TileMEnv = [] {
@@ -2546,19 +2634,32 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 pf_flush(ms_rt);
 
+                static const bool kYeBf16 = [] {
+                    const char* e = std::getenv("RAWMETAL_G4_YE_BF16");
+                    return e && std::atoi(e) != 0;
+                }();
+                const bool ye_f16 = use_m4_mlx && kYeBf16;
                 if (is_mlx_moe) {
-                    if (use_m4_mlx) encode_act_f16(enc, pf_.h_moe, H);
-                    encode_mlx_moe_gu(enc, lw, use_m4_mlx ? pf_.xh : pf_.h_moe, pf_.moe_h, ntok, 0u, use_m4_mlx);
+                    id moe_x_in = pf_.h_moe;
+                    if (use_m4_mlx && !pa_hm_f16) {
+                        encode_act_f16(enc, pf_.h_moe, H);
+                        moe_x_in = pf_.xh;
+                    }
+                    encode_mlx_moe_gu(enc, lw, moe_x_in, pf_.moe_h, ntok, 0u, use_m4_mlx);
                     pf_flush(ms_moe_gu);
-                    encode_mlx_moe_dn(enc, lw, pf_.moe_h, pf_.moe_ye, ntok, 0u, use_m4_mlx);
+                    encode_mlx_moe_dn(enc, lw, pf_.moe_h, pf_.moe_ye, ntok, 0u, use_m4_mlx, ye_f16);
                     pf_flush(ms_moe_dn);
                 } else if (use_sg_moe || use_m4_moe) {
-                    encode_act_f16(enc, pf_.h_moe, H);
+                    id moe_x_in = pf_.h_moe;
+                    if (!pa_hm_f16) {
+                        encode_act_f16(enc, pf_.h_moe, H);
+                        moe_x_in = pf_.xh;
+                    }
                     const char* lib_name = use_sg_moe ? "gemma4" : "fnx_m4";
                     const std::string gu_fn = std::string(use_sg_moe ? "g4_sg_moe_gu_pf_" : "g4_m4_moe_gu_pf_") + g4_gemv_suffix(lw.exp_gu.ggml_type);
                     [enc setComputePipelineState:ctx_.pipeline(lib_name, gu_fn)];
                     [enc setBuffer:(id<MTLBuffer>)lw.exp_gu.buf offset:static_cast<NSUInteger>(lw.exp_gu.offset) atIndex:0];
-                    [enc setBuffer:(id<MTLBuffer>)pf_.xh offset:0 atIndex:1];
+                    [enc setBuffer:(id<MTLBuffer>)moe_x_in offset:0 atIndex:1];
                     [enc setBuffer:(id<MTLBuffer>)pf_.moe_h offset:0 atIndex:2];
                     [enc setBuffer:(id<MTLBuffer>)buf_moe_plan_ offset:0 atIndex:3];
                     [enc setBytes:&ma length:sizeof(ma) atIndex:4];
@@ -2610,9 +2711,10 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                     pf_flush(ms_moe_dn);
                 }
 
+                const uint32_t next_flags = (layer_has_ple ? 0u : (1u | (next_layer_h_f16 ? 2u : 0u))) | (ye_f16 ? 4u : 0u);
                 G4RmsArgs ra2{H, T, rms_eps_, 1.0f, 1u,
                               (!layer_has_ple && lw.has_out_scale) ? 1u : 0u,
-                              layer_has_ple ? 0u : 1u, static_cast<uint32_t>(topk_)};
+                              next_flags, static_cast<uint32_t>(topk_)};
                 [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_moe")];
                 [enc setBuffer:(id<MTLBuffer>)pf_.attn_out offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)pf_.ffn_y offset:0 atIndex:1];
@@ -2643,7 +2745,7 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 [enc dispatchThreadgroups:MTLSizeMake((static_cast<uint32_t>(ple_dim_) + 15u) / 16u, T, 1)
                     threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
                 encode_gemm_pf(enc, lw.ple_proj, pf_.ple_gate, 0, pf_.ple_y, 0, ntok);
-                G4RmsArgs ra3{H, T, rms_eps_, 1.0f, 1u, lw.has_out_scale ? 1u : 0u, 1u, 0u};
+                G4RmsArgs ra3{H, T, rms_eps_, 1.0f, 1u, lw.has_out_scale ? 1u : 0u, 1u | (next_layer_h_f16 ? 2u : 0u), 0u};
                 [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_post_ffn_dense")];
                 [enc setBuffer:(id<MTLBuffer>)pf_.x offset:0 atIndex:0];
                 [enc setBuffer:(id<MTLBuffer>)pf_.ple_y offset:0 atIndex:1];
@@ -2656,6 +2758,7 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 [enc setBytes:&ra3 length:sizeof(ra3) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            h_is_f16 = next_layer_h_f16;
         }
 
         if (need_logits || need_argmax) {
@@ -2713,9 +2816,10 @@ const float* Gemma4Model::forward(const int* tokens, int n_tokens, int* out_argm
 
     static const int kG4MaxPf = [] {
         const char* e = std::getenv("RAWMETAL_G4_MAX_PF");
-        return (e && *e) ? std::clamp(std::atoi(e), 64, PF_CHUNK) : PF_CHUNK;
+        return (e && *e) ? std::clamp(std::atoi(e), 64, PF_CHUNK) : -1;
     }();
-    const int pf_chunk_cap = (swa_kv_cap_ > 0) ? std::min(kG4MaxPf, swa_kv_cap_) : kG4MaxPf;
+    const int swa_safe = (swa_kv_cap_ > sliding_window_) ? (swa_kv_cap_ - sliding_window_) : PF_CHUNK;
+    const int pf_chunk_cap = std::min((kG4MaxPf > 0) ? kG4MaxPf : pf_max_chunk_, swa_safe);
     int off = 0;
     while (off < n_tokens) {
         const int rem = n_tokens - off;
@@ -2782,9 +2886,10 @@ const float* Gemma4Model::forward_multimodal(
     }();
     static const int kG4MaxPf = [] {
         const char* e = std::getenv("RAWMETAL_G4_MAX_PF");
-        return (e && *e) ? std::clamp(std::atoi(e), 64, PF_CHUNK) : PF_CHUNK;
+        return (e && *e) ? std::clamp(std::atoi(e), 64, PF_CHUNK) : -1;
     }();
-    const int pf_chunk_cap = (swa_kv_cap_ > 0) ? std::min(kG4MaxPf, swa_kv_cap_) : kG4MaxPf;
+    const int swa_safe = (swa_kv_cap_ > sliding_window_) ? (swa_kv_cap_ - sliding_window_) : PF_CHUNK;
+    const int pf_chunk_cap = std::min((kG4MaxPf > 0) ? kG4MaxPf : pf_max_chunk_, swa_safe);
     const bool use_bidir = vision_->use_bidirectional_image_attn();
 
     size_t img_idx = 0;

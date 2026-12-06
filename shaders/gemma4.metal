@@ -92,10 +92,10 @@ static inline float g4_tg_rms_inv(float ss, uint n_embd, float eps,
     return sm[8];
 }
 
-// Standalone RMSNorm (256 threads/TG, grid=(n_tok, 1, 1))
+// Standalone RMSNorm (256 threads/TG, grid=(n_tok, 1, 1); has_next_norm bit 1 => FP16 output)
 kernel void g4_rmsnorm(device const float* x      [[buffer(0)]],
                        device const float* w      [[buffer(1)]],
-                       device float* y            [[buffer(2)]],
+                       device uchar* y_raw        [[buffer(2)]],
                        constant G4RmsArgs& a      [[buffer(3)]],
                        uint tg                    [[threadgroup_position_in_grid]],
                        ushort sg                  [[simdgroup_index_in_threadgroup]],
@@ -104,8 +104,9 @@ kernel void g4_rmsnorm(device const float* x      [[buffer(0)]],
     const uint t = tg;
     if (t >= a.n_tok) return;
     const uint H = a.n_embd;
-    device const float* xt = x + ulong(t) * H;
-    device float* yt = y + ulong(t) * H;
+    const ulong off = ulong(t) * H;
+    device const float* xt = x + off;
+    const bool out_f16 = ((a.has_next_norm & 2u) != 0u);
 
     threadgroup float sm[9];
     float ss = 0.0f;
@@ -120,18 +121,32 @@ kernel void g4_rmsnorm(device const float* x      [[buffer(0)]],
         ss = fma(v, v, ss);
     }
     const float inv = g4_tg_rms_inv(ss, H, a.eps, sg, lane, sm) * a.scale;
-    device float4* y4 = (device float4*)yt;
-    if (a.has_weight) {
-        device const float4* w4 = (device const float4*)w;
-        for (uint i = tid; i < H4; i += 256u) y4[i] = x4[i] * inv * w4[i];
-        for (uint i = (H4 << 2) + tid; i < H; i += 256u) yt[i] = xt[i] * inv * w[i];
+    if (out_f16) {
+        device half* yt = ((device half*)y_raw) + off;
+        device half4* y4 = (device half4*)yt;
+        if (a.has_weight) {
+            device const float4* w4 = (device const float4*)w;
+            for (uint i = tid; i < H4; i += 256u) y4[i] = half4(clamp(x4[i] * inv * w4[i], -65500.0f, 65500.0f));
+            for (uint i = (H4 << 2) + tid; i < H; i += 256u) yt[i] = half(clamp(xt[i] * inv * w[i], -65500.0f, 65500.0f));
+        } else {
+            for (uint i = tid; i < H4; i += 256u) y4[i] = half4(clamp(x4[i] * inv, -65500.0f, 65500.0f));
+            for (uint i = (H4 << 2) + tid; i < H; i += 256u) yt[i] = half(clamp(xt[i] * inv, -65500.0f, 65500.0f));
+        }
     } else {
-        for (uint i = tid; i < H4; i += 256u) y4[i] = x4[i] * inv;
-        for (uint i = (H4 << 2) + tid; i < H; i += 256u) yt[i] = xt[i] * inv;
+        device float* yt = ((device float*)y_raw) + off;
+        device float4* y4 = (device float4*)yt;
+        if (a.has_weight) {
+            device const float4* w4 = (device const float4*)w;
+            for (uint i = tid; i < H4; i += 256u) y4[i] = x4[i] * inv * w4[i];
+            for (uint i = (H4 << 2) + tid; i < H; i += 256u) yt[i] = xt[i] * inv * w[i];
+        } else {
+            for (uint i = tid; i < H4; i += 256u) y4[i] = x4[i] * inv;
+            for (uint i = (H4 << 2) + tid; i < H; i += 256u) yt[i] = xt[i] * inv;
+        }
     }
 }
 
-// Super-fused Post-Attention for Dense layers:
+// Super-fused Post-Attention for Dense layers (has_next_norm bit 1 => FP16 h_ffn):
 //   attn_out = x + rms_norm(attn_y, post_attn_w)
 //   h_ffn    = rms_norm(attn_out, ffn_norm_w)
 kernel void g4_post_attn_dense(device const float* x           [[buffer(0)]],
@@ -139,7 +154,7 @@ kernel void g4_post_attn_dense(device const float* x           [[buffer(0)]],
                                device const float* post_attn_w [[buffer(2)]],
                                device const float* ffn_norm_w  [[buffer(3)]],
                                device float* attn_out          [[buffer(4)]],
-                               device float* h_ffn             [[buffer(5)]],
+                               device uchar* h_ffn_raw         [[buffer(5)]],
                                constant G4RmsArgs& a           [[buffer(6)]],
                                uint tg                         [[threadgroup_position_in_grid]],
                                ushort sg                       [[simdgroup_index_in_threadgroup]],
@@ -155,9 +170,37 @@ kernel void g4_post_attn_dense(device const float* x           [[buffer(0)]],
     device const float4* paw4 = (device const float4*)post_attn_w;
     device const float4* fnw4 = (device const float4*)ffn_norm_w;
     device float4* ao4        = (device float4*)(attn_out + off);
-    device float4* hf4        = (device float4*)(h_ffn + off);
+    const bool out_f16        = ((a.has_next_norm & 2u) != 0u);
+    device float4* hf4        = (device float4*)(((device float*)h_ffn_raw) + off);
+    device half4*  hfh4       = (device half4*)(((device half*)h_ffn_raw) + off);
 
     threadgroup float sm[9];
+    if (H4 <= 1024u) {
+        float4 ay_r[4];
+        float ss1 = 0.0f;
+        uint n_it = 0u;
+        for (uint i = tid; i < H4; i += 256u, ++n_it) {
+            float4 v = ay4[i];
+            ay_r[n_it] = v;
+            ss1 += dot(v, v);
+        }
+        const float inv1 = g4_tg_rms_inv(ss1, H, a.eps, sg, lane, sm);
+        float ss2 = 0.0f;
+        for (uint j = 0u, i = tid; j < n_it; ++j, i += 256u) {
+            float4 aov = x4[i] + ay_r[j] * inv1 * paw4[i];
+            ao4[i] = aov;
+            ay_r[j] = aov;
+            ss2 += dot(aov, aov);
+        }
+        const float inv2 = g4_tg_rms_inv(ss2, H, a.eps, sg, lane, sm);
+        for (uint j = 0u, i = tid; j < n_it; ++j, i += 256u) {
+            float4 hv = ay_r[j] * inv2 * fnw4[i];
+            if (out_f16) hfh4[i] = half4(clamp(hv, -65500.0f, 65500.0f));
+            else         hf4[i]  = hv;
+        }
+        return;
+    }
+
     float ss1 = 0.0f;
     for (uint i = tid; i < H4; i += 256u) {
         float4 v = ay4[i];
@@ -173,11 +216,13 @@ kernel void g4_post_attn_dense(device const float* x           [[buffer(0)]],
     }
     const float inv2 = g4_tg_rms_inv(ss2, H, a.eps, sg, lane, sm);
     for (uint i = tid; i < H4; i += 256u) {
-        hf4[i] = ao4[i] * inv2 * fnw4[i];
+        float4 hv = ao4[i] * inv2 * fnw4[i];
+        if (out_f16) hfh4[i] = half4(clamp(hv, -65500.0f, 65500.0f));
+        else         hf4[i]  = hv;
     }
 }
 
-// Super-fused Post-Attention for MoE layers (4 outputs in 1 dispatch!):
+// Super-fused Post-Attention for MoE layers (4 outputs in 1 dispatch; has_next_norm bit 1 => FP16 h_mlp/h_moe/r_in!):
 //   attn_out = x + rms_norm(attn_y, post_attn_w)
 //   h_mlp    = rms_norm(attn_out, ffn_norm_w)
 //   h_moe    = rms_norm(attn_out, pre_ffw_norm_2_w)
@@ -189,9 +234,9 @@ kernel void g4_post_attn_moe(device const float* x            [[buffer(0)]],
                              device const float* pre_ffw_n2_w [[buffer(4)]],
                              device const float* router_sc_w  [[buffer(5)]],
                              device float* attn_out           [[buffer(6)]],
-                             device float* h_mlp              [[buffer(7)]],
-                             device float* h_moe              [[buffer(8)]],
-                             device float* r_in               [[buffer(9)]],
+                             device uchar* h_mlp_raw          [[buffer(7)]],
+                             device uchar* h_moe_raw          [[buffer(8)]],
+                             device uchar* r_in_raw           [[buffer(9)]],
                              constant G4RmsArgs& a            [[buffer(10)]],
                              uint tg                          [[threadgroup_position_in_grid]],
                              ushort sg                        [[simdgroup_index_in_threadgroup]],
@@ -209,11 +254,50 @@ kernel void g4_post_attn_moe(device const float* x            [[buffer(0)]],
     device const float4* fn2  = (device const float4*)pre_ffw_n2_w;
     device const float4* rsc  = (device const float4*)router_sc_w;
     device float4* ao4        = (device float4*)(attn_out + off);
-    device float4* hm4        = (device float4*)(h_mlp + off);
-    device float4* he4        = (device float4*)(h_moe + off);
-    device float4* ri4        = (device float4*)(r_in + off);
+    const bool h_f16          = ((a.has_next_norm & 2u) != 0u);
+    const bool hm_f16         = ((a.has_next_norm & 4u) != 0u);
+    const bool ri_f16         = ((a.has_next_norm & 8u) != 0u);
+    device float4* hm4        = (device float4*)(((device float*)h_mlp_raw) + off);
+    device float4* he4        = (device float4*)(((device float*)h_moe_raw) + off);
+    device float4* ri4        = (device float4*)(((device float*)r_in_raw) + off);
+    device half4*  hmh4       = (device half4*)(((device half*)h_mlp_raw) + off);
+    device half4*  heh4       = (device half4*)(((device half*)h_moe_raw) + off);
+    device half4*  rih4       = (device half4*)(((device half*)r_in_raw) + off);
 
     threadgroup float sm[9];
+    if (H4 <= 1024u) {
+        // Register-resident path (H <= 4096): eliminates ay4 re-read and ao4 re-read!
+        float4 rbuf[4];
+        float ss1 = 0.0f;
+        uint n_it = 0u;
+        for (uint i = tid; i < H4; i += 256u, ++n_it) {
+            float4 v = ay4[i];
+            rbuf[n_it] = v;
+            ss1 += dot(v, v);
+        }
+        const float inv1 = g4_tg_rms_inv(ss1, H, a.eps, sg, lane, sm);
+
+        float ss2 = 0.0f;
+        for (uint j = 0u, i = tid; j < n_it; ++j, i += 256u) {
+            float4 aov = x4[i] + rbuf[j] * inv1 * paw4[i];
+            ao4[i] = aov;
+            rbuf[j] = aov;
+            ss2 += dot(aov, aov);
+        }
+        const float inv2 = g4_tg_rms_inv(ss2, H, a.eps, sg, lane, sm);
+        const float r_inv = inv2 * a.scale;
+        for (uint j = 0u, i = tid; j < n_it; ++j, i += 256u) {
+            float4 aov = rbuf[j];
+            float4 v1 = aov * inv2  * fn1[i];
+            float4 v2 = aov * inv2  * fn2[i];
+            float4 v3 = aov * r_inv * rsc[i];
+            if (h_f16)  hmh4[i] = half4(clamp(v1, -65500.0f, 65500.0f)); else hm4[i] = v1;
+            if (hm_f16) heh4[i] = half4(clamp(v2, -65500.0f, 65500.0f)); else he4[i] = v2;
+            if (ri_f16) rih4[i] = half4(clamp(v3, -65500.0f, 65500.0f)); else ri4[i] = v3;
+        }
+        return;
+    }
+
     float ss1 = 0.0f;
     for (uint i = tid; i < H4; i += 256u) {
         float4 v = ay4[i];
@@ -231,22 +315,25 @@ kernel void g4_post_attn_moe(device const float* x            [[buffer(0)]],
     const float r_inv = inv2 * a.scale; // inv_rms * (1 / sqrt(H))
     for (uint i = tid; i < H4; i += 256u) {
         float4 aov = ao4[i];
-        hm4[i] = aov * inv2 * fn1[i];
-        he4[i] = aov * inv2 * fn2[i];
-        ri4[i] = aov * r_inv * rsc[i];
+        float4 v1 = aov * inv2  * fn1[i];
+        float4 v2 = aov * inv2  * fn2[i];
+        float4 v3 = aov * r_inv * rsc[i];
+        if (h_f16)  hmh4[i] = half4(clamp(v1, -65500.0f, 65500.0f)); else hm4[i] = v1;
+        if (hm_f16) heh4[i] = half4(clamp(v2, -65500.0f, 65500.0f)); else he4[i] = v2;
+        if (ri_f16) rih4[i] = half4(clamp(v3, -65500.0f, 65500.0f)); else ri4[i] = v3;
     }
 }
 
-// Super-fused Post-FFN for Dense layers:
+// Super-fused Post-FFN for Dense layers (has_next_norm bit 0 => compute h_next, bit 1 => FP16 h_next):
 //   x = (attn_out + rms_norm(ffn_y, post_ffw_w)) * out_scale
-//   if (has_next_norm) h_next = rms_norm(x, next_norm_w)
+//   if (has_next_norm & 1) h_next = rms_norm(x, next_norm_w)
 kernel void g4_post_ffn_dense(device const float* attn_out    [[buffer(0)]],
                               device const float* ffn_y       [[buffer(1)]],
                               device const float* post_ffw_w  [[buffer(2)]],
                               device const float* out_scale_p [[buffer(3)]],
                               device const float* next_norm_w [[buffer(4)]],
                               device float* x_out             [[buffer(5)]],
-                              device float* h_next            [[buffer(6)]],
+                              device uchar* h_next_raw        [[buffer(6)]],
                               constant G4RmsArgs& a           [[buffer(7)]],
                               uint tg                         [[threadgroup_position_in_grid]],
                               ushort sg                       [[simdgroup_index_in_threadgroup]],
@@ -261,6 +348,8 @@ kernel void g4_post_ffn_dense(device const float* attn_out    [[buffer(0)]],
     device const float4* fy4 = (device const float4*)(ffn_y + off);
     device const float4* pw4 = (device const float4*)post_ffw_w;
     device float4* xo4       = (device float4*)(x_out + off);
+    const bool do_next       = ((a.has_next_norm & 1u) != 0u);
+    const bool out_f16       = ((a.has_next_norm & 2u) != 0u);
 
     threadgroup float sm[9];
     float ss1 = 0.0f;
@@ -275,26 +364,30 @@ kernel void g4_post_ffn_dense(device const float* attn_out    [[buffer(0)]],
     for (uint i = tid; i < H4; i += 256u) {
         float4 xv = (ao4[i] + fy4[i] * inv1 * pw4[i]) * ls;
         xo4[i] = xv;
-        if (a.has_next_norm) ss2 += dot(xv, xv);
+        if (do_next) ss2 += dot(xv, xv);
     }
-    if (a.has_next_norm) {
+    if (do_next) {
         const float inv2 = g4_tg_rms_inv(ss2, H, a.eps, sg, lane, sm);
         device const float4* nw4 = (device const float4*)next_norm_w;
-        device float4* hn4       = (device float4*)(h_next + off);
-        for (uint i = tid; i < H4; i += 256u) {
-            hn4[i] = xo4[i] * inv2 * nw4[i];
+        if (out_f16) {
+            device half4* hn4 = (device half4*)(((device half*)h_next_raw) + off);
+            for (uint i = tid; i < H4; i += 256u) hn4[i] = half4(clamp(xo4[i] * inv2 * nw4[i], -65500.0f, 65500.0f));
+        } else {
+            device float4* hn4 = (device float4*)(((device float*)h_next_raw) + off);
+            for (uint i = tid; i < H4; i += 256u) hn4[i] = xo4[i] * inv2 * nw4[i];
         }
     }
 }
 
 // Super-fused MoE combine + Post-FFN (all 3 post-norms + combine + residual + layer_scale + next attn_norm in 1 pass!):
+//   has_next_norm flags: bit 0 => compute h_next, bit 1 => FP16 h_next, bit 2 => FP16 moe_ye input!
 //   y_moe = sum_{k=0..topk-1} w[t,k] * moe_ye[t,k]   (when topk > 0; if topk == 0, reads pre-combined y_moe at moe_ye)
 //   c     = rms_norm(y_mlp, post_ffw_n1) + rms_norm(y_moe, post_ffw_n2)
 //   x     = (attn_out + rms_norm(c, post_ffw_norm)) * out_scale
-//   if (has_next_norm) h_next = rms_norm(x, next_norm_w)
+//   if (has_next_norm & 1) h_next = rms_norm(x, next_norm_w)
 kernel void g4_post_ffn_moe(device const float* attn_out     [[buffer(0)]],
                             device const float* y_mlp        [[buffer(1)]],
-                            device const float* moe_ye       [[buffer(2)]],
+                            device const uchar* moe_ye_raw   [[buffer(2)]],
                             device const float* rt_wts       [[buffer(3)]],
                             device const float* post_ffw_n1  [[buffer(4)]],
                             device const float* post_ffw_n2  [[buffer(5)]],
@@ -302,7 +395,7 @@ kernel void g4_post_ffn_moe(device const float* attn_out     [[buffer(0)]],
                             device const float* out_scale_p  [[buffer(7)]],
                             device const float* next_norm_w  [[buffer(8)]],
                             device float* x_out              [[buffer(9)]],
-                            device float* h_next             [[buffer(10)]],
+                            device uchar* h_next_raw         [[buffer(10)]],
                             constant G4RmsArgs& a            [[buffer(11)]],
                             uint tg                          [[threadgroup_position_in_grid]],
                             ushort sg                        [[simdgroup_index_in_threadgroup]],
@@ -319,6 +412,11 @@ kernel void g4_post_ffn_moe(device const float* attn_out     [[buffer(0)]],
     device const float4* pn2  = (device const float4*)post_ffw_n2;
     device const float4* pw   = (device const float4*)post_ffw_w;
     device float4* xo4        = (device float4*)(x_out + off);
+    const bool do_next        = ((a.has_next_norm & 1u) != 0u);
+    const bool out_f16        = ((a.has_next_norm & 2u) != 0u);
+    const bool ye_bf16        = ((a.has_next_norm & 4u) != 0u);
+    device const float*  moe_yef = (device const float*)moe_ye_raw;
+    device const ushort* moe_yeb = (device const ushort*)moe_ye_raw;
 
     threadgroup float sm[9];
     const uint K = a.topk;
@@ -336,12 +434,28 @@ kernel void g4_post_ffn_moe(device const float* attn_out     [[buffer(0)]],
             ss_mlp += dot(vm, vm);
             float4 ve = float4(0.0f);
             if (K > 0u) {
-                for (uint k = 0u; k < K; ++k) {
-                    device const float4* ek = (device const float4*)(moe_ye + (ulong(t) * K + k) * H);
-                    ve = fma(float4(wt[k]), ek[i], ve);
+                if (ye_bf16) {
+                    for (uint k = 0u; k < K; ++k) {
+                        device const ushort4* ek = (device const ushort4*)(moe_yeb + (ulong(t) * K + k) * H);
+                        ushort4 b = ek[i];
+                        float4 ev = float4(as_type<float>(uint(b.x) << 16), as_type<float>(uint(b.y) << 16),
+                                           as_type<float>(uint(b.z) << 16), as_type<float>(uint(b.w) << 16));
+                        ve = fma(float4(wt[k]), ev, ve);
+                    }
+                } else {
+                    for (uint k = 0u; k < K; ++k) {
+                        device const float4* ek = (device const float4*)(moe_yef + (ulong(t) * K + k) * H);
+                        ve = fma(float4(wt[k]), ek[i], ve);
+                    }
                 }
             } else {
-                ve = ((device const float4*)(moe_ye + off))[i];
+                if (ye_bf16) {
+                    ushort4 b = ((device const ushort4*)(moe_yeb + off))[i];
+                    ve = float4(as_type<float>(uint(b.x) << 16), as_type<float>(uint(b.y) << 16),
+                                as_type<float>(uint(b.z) << 16), as_type<float>(uint(b.w) << 16));
+                } else {
+                    ve = ((device const float4*)(moe_yef + off))[i];
+                }
             }
             ve_r[n_it] = ve;
             ss_moe += dot(ve, ve);
@@ -362,14 +476,17 @@ kernel void g4_post_ffn_moe(device const float* attn_out     [[buffer(0)]],
             float4 xv = (ao4[i] + ve_r[j] * inv_c * pw[i]) * ls;
             xo4[i] = xv;
             ve_r[j] = xv;
-            if (a.has_next_norm) ss_x += dot(xv, xv);
+            if (do_next) ss_x += dot(xv, xv);
         }
-        if (a.has_next_norm) {
+        if (do_next) {
             const float inv_x = g4_tg_rms_inv(ss_x, H, a.eps, sg, lane, sm);
             device const float4* nw4 = (device const float4*)next_norm_w;
-            device float4* hn4       = (device float4*)(h_next + off);
+            device half4*  hnh4      = (device half4*)(((device half*)h_next_raw) + off);
+            device float4* hnf4      = (device float4*)(((device float*)h_next_raw) + off);
             for (uint j = 0u, i = tid; j < n_it; ++j, i += 256u) {
-                hn4[i] = ve_r[j] * inv_x * nw4[i];
+                float4 hv = ve_r[j] * inv_x * nw4[i];
+                if (out_f16) hnh4[i] = half4(clamp(hv, -65500.0f, 65500.0f));
+                else         hnf4[i] = hv;
             }
         }
         return;
@@ -383,12 +500,28 @@ kernel void g4_post_ffn_moe(device const float* attn_out     [[buffer(0)]],
         ss_mlp += dot(vm, vm);
         float4 ve = float4(0.0f);
         if (K > 0u) {
-            for (uint k = 0u; k < K; ++k) {
-                device const float4* ek = (device const float4*)(moe_ye + (ulong(t) * K + k) * H);
-                ve = fma(float4(wt[k]), ek[i], ve);
+            if (ye_bf16) {
+                for (uint k = 0u; k < K; ++k) {
+                    device const ushort4* ek = (device const ushort4*)(moe_yeb + (ulong(t) * K + k) * H);
+                    ushort4 b = ek[i];
+                    float4 ev = float4(as_type<float>(uint(b.x) << 16), as_type<float>(uint(b.y) << 16),
+                                       as_type<float>(uint(b.z) << 16), as_type<float>(uint(b.w) << 16));
+                    ve = fma(float4(wt[k]), ev, ve);
+                }
+            } else {
+                for (uint k = 0u; k < K; ++k) {
+                    device const float4* ek = (device const float4*)(moe_yef + (ulong(t) * K + k) * H);
+                    ve = fma(float4(wt[k]), ek[i], ve);
+                }
             }
         } else {
-            ve = ((device const float4*)(moe_ye + off))[i];
+            if (ye_bf16) {
+                ushort4 b = ((device const ushort4*)(moe_yeb + off))[i];
+                ve = float4(as_type<float>(uint(b.x) << 16), as_type<float>(uint(b.y) << 16),
+                            as_type<float>(uint(b.z) << 16), as_type<float>(uint(b.w) << 16));
+            } else {
+                ve = ((device const float4*)(moe_yef + off))[i];
+            }
         }
         xo4[i] = ve;
         ss_moe += dot(ve, ve);
@@ -410,14 +543,17 @@ kernel void g4_post_ffn_moe(device const float* attn_out     [[buffer(0)]],
     for (uint i = tid; i < H4; i += 256u) {
         float4 xv = (ao4[i] + xo4[i] * inv_c * pw[i]) * ls;
         xo4[i] = xv;
-        if (a.has_next_norm) ss_x += dot(xv, xv);
+        if (do_next) ss_x += dot(xv, xv);
     }
-    if (a.has_next_norm) {
+    if (do_next) {
         const float inv_x = g4_tg_rms_inv(ss_x, H, a.eps, sg, lane, sm);
         device const float4* nw4 = (device const float4*)next_norm_w;
-        device float4* hn4       = (device float4*)(h_next + off);
-        for (uint i = tid; i < H4; i += 256u) {
-            hn4[i] = xo4[i] * inv_x * nw4[i];
+        if (out_f16) {
+            device half4* hn4 = (device half4*)(((device half*)h_next_raw) + off);
+            for (uint i = tid; i < H4; i += 256u) hn4[i] = half4(clamp(xo4[i] * inv_x * nw4[i], -65500.0f, 65500.0f));
+        } else {
+            device float4* hn4 = (device float4*)(((device float*)h_next_raw) + off);
+            for (uint i = tid; i < H4; i += 256u) hn4[i] = xo4[i] * inv_x * nw4[i];
         }
     }
 }

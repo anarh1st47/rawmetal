@@ -65,7 +65,7 @@ public:
 
 private:
     static constexpr int MAX_WIN = 8;
-    static constexpr int PF_CHUNK = 1024;
+    static constexpr int PF_CHUNK = 4096;
 
     struct TensorRef {
         id buf = nil;
@@ -178,7 +178,8 @@ private:
     double rope_base_swa_ = 10000.0;
     double rope_partial_full_ = 1.0;
     int sliding_window_ = 1024;
-    int swa_kv_cap_ = 1040;
+    int pf_max_chunk_ = 1024;
+    int swa_kv_cap_ = 2064;
     int shared_kv_layers_ = 0;
     int ple_dim_ = 0;
     int vocab_size_ = 0;
@@ -287,7 +288,7 @@ private:
     void encode_mlx_moe_gu(id enc, const LayerWeights& lw, id x_buf, id moe_h_buf,
                            int ntok, uint32_t max_act, bool prefill_m4);
     void encode_mlx_moe_dn(id enc, const LayerWeights& lw, id moe_h_buf, id moe_ye_buf,
-                           int ntok, uint32_t max_act, bool prefill_m4);
+                           int ntok, uint32_t max_act, bool prefill_m4, bool ye_f16 = false);
     void run_window(const int* tokens, int ntok, bool need_logits, bool need_argmax,
                     bool head_last_only, int commit_n, StepStats* stats);
     void run_prefill_chunk(const int* tokens, int ntok, bool need_logits, bool need_argmax, StepStats* stats,
