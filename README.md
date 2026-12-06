@@ -55,7 +55,7 @@ Maps your existing Ollama, LM Studio, HuggingFace, and `.gguf` weights straight 
 <td width="50%" valign="top">
 
 **Multi-Model Coding Agent Router**
-Drop-in **OpenAI** (`/v1/responses`, `/v1/chat/completions`) and **Anthropic** (`/v1/messages`) server with **on-demand auto-swap**, native **Vision**, tool calling, reasoning channels, and SSD prefix cache (`MICACHE3`).
+Drop-in **OpenAI** (`/v1/responses`, `/v1/chat/completions`) and **Anthropic** (`/v1/messages`) server with **on-demand auto-swap**, native **Vision**, tool calling, reasoning channels, and unified 4-engine checksummed SSD prefix cache (`MICACHE3` V3).
 
 </td>
 </tr>
@@ -131,11 +131,11 @@ Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, gree
 
 | Model | Format | Warm Load | Prefill (`tok/s`) | Decode (`tok/s`) | vs Baseline |
 |---|---|---:|---:|---:|---|
-| **`Qwen4-35B-A3B-oQ4e-mtp`** (`12–13 GiB` fp) | MLX `4/8-bit` *(+MTP)* | **`0.95 s`** | **`3,652–4,141`** *(`4,572` CLI)* | **`121.7`** *(M=1)* / **`163–171`** *(MTP)* / **`178–211`** *(+PLD)* | **Beats Sushi `1.9.2` (`STQ-4bpw`), Saetta & oMLX decode** |
+| **`Qwen4-35B-A3B-oQ4e-mtp`** (`12–13 GiB` fp) | MLX `4/8-bit` *(+MTP)* | **`0.95 s`** | **`3,652–4,642`** *(`4,743` CLI)* | **`121.7`** *(M=1)* / **`163–171`** *(MTP)* / **`178–211`** *(+PLD)* | **Beats Sushi `1.9.2` (`STQ-4bpw`), Saetta & warm oMLX** |
 | **`Qwen4-35B-A3B`** (`23 GiB` mmap) | GGUF `UD-Q4_K_XL` | **`0.11–0.43 s`** | **`3,305–3,629`** *(`3,718 @4K`)* | **`110.3`** *(M=1)* / **`164–172`** *(MTP)* | **2.3×** vs `llama.cpp` (`74.8`) |
 | **`Qwen4-35B-A3B`** (`20.95 GiB` mmap) | MLX `4/5/8-bit` | **`0.09–0.27 s`** | **`3,604–4,090`** | **`113.6–116.9`** *(M=1)* | **+12% M=1 `tg` · +36–65% `pp`** vs Saetta |
 | **`Qwen3.8-Flash-Next 125B`** (`70.6 GiB`) | GGUF `IQ3_XXS` | `1.4 s` | **`402`** *(`pp2048`)* | **`36.3`** / **`47.3`** *(DFlash2)* | **Runs on 48 GB** (`llama.cpp` OOM) |
-| **`gemma-4-26B-A4B-it`** (`15.4 GiB`) | MLX `4-bit` | **`0.87 s`** | **`3,937–4,427`** *(`4,108 @4K`)* | **`121.6–139.1`** | **+124% `pp2048` · +26% `tg`** vs LM Studio |
+| **`gemma-4-26B-A4B-it`** (`15.4 GiB`) | MLX `4-bit` | **`0.87 s`** | **`4,795–5,457`** *(`5,338 @2727`, `5,222 @4K`)* | **`121.6–139.1`** | **Beats warm oMLX (`5,123`) & +176% vs LM Studio** |
 | **`ornith-1.5-35b`** (`20.2 GiB` MoE) | GGUF `Q4_K_M` | `0.4 s` | **`2,702`** *(`3,058 @2K`)* | **`149.9`** | **+24.7% `tg`** vs `llama.cpp` (`120.2`) |
 | **`Qwen3.8-27B`** (`13.4 GiB` Dense) | MLX `4-bit` | **`0.17–0.73 s`** | **`873–972`** *(GPU NAX)* | **`33.8`** / **`77–125`** *(DFlash2)* | **2.5× `tg` (`DFlash2`)** vs oMLX & Saetta |
 | **`omnicoder-9b`** (`5.3 GiB` Dense) | GGUF `Q4_K_M` | `0.2 s` | **`2,585`** | **`87.0`** | **+15% `pp` · +18.4% `tg`** vs `llama.cpp` |
@@ -149,7 +149,7 @@ Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, gree
 
 | Engine / Weights / Mode | Out-of-Box? | Ready + Warmup | RAM (`fp` / `rss`) | `pp~760` (`r1→r2`) | `pp~2550` (`r1→r2`) | `tg @760` (`r1/r2`) | `tg @2550` (`r1/r2`) |
 |---|---|---:|---|---:|---:|---:|---:|
-| **`RawMetal`** (`oQ4e-mtp`, Default MTP+PLD) | ✅ Native | **`0.95s + 0.05s`** | **`12–13 / 11.9 GB`** | **`3,407→3,652`** | **`3,952→4,104`** | **`160.3 / 210.8`** | **`176.3 / 178.1`** |
+| **`RawMetal`** (`oQ4e-mtp`, Default MTP+PLD) | ✅ Native | **`0.95s + 0.05s`** | **`12–13 / 11.9 GB`** | **`3,407→3,652`** | **`3,952→4,642`** *(`4,743` CLI)* | **`160.3 / 210.8`** | **`176.3 / 178.1`** |
 | **`RawMetal`** (`oQ4e-mtp`, Pure MTP `--no-pld`) | ✅ Native | **`0.98s + 0.06s`** | **`12–13 / 11.9 GB`** | `2,725→3,583` | **`3,923→4,127`** | **`168.5 / 171.1`** | **`160.2 / 163.4`** |
 | **`RawMetal`** (`oQ4e-mtp`, M=1 `--mtp off --no-pld`) | ✅ Native | **`0.90s + 0.05s`** | **`12–13 / 11.8 GB`** | **`3,366→3,681`** | **`4,002→4,141`** | **`121.6 / 121.7`** | **`117.6 / 113.5`** |
 | **`Sushi 1.9.2`** (`STQ-4bpw` `56.8G`, Default, Warm) | ⚠️ Bespoke STQ\* | `1.89s` *(cold ~38s)* | `21.0 / 19.7 GB` | `2,770→2,744` | `4,020→4,018` | `167.6 / 161.3` | `150.0 / 148.1` |
@@ -172,7 +172,7 @@ Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, gree
 | | Prefill `pp512–741` / `pp2048–2617` *(GPU)* | `773` / `875` | **`933`** / **`980`** | `873` / **`972`** *(CLI)* |
 | | Decode **M=1** / **Spec** | `32.1` / `38.1`\*\* | `31.8` / — | **`33.8`** / **`77–125`** *(DFlash2)* |
 | **`gemma-4-26B-A4B-it-MLX-4bit`** *(15.4 GiB)* | Warm Ready + Load | ❌ unsupported | `7.08 s` | **`0.87 s`** *(CLI)* |
-| | Prefill `pp~775` / `pp2048–3551` | ❌ | `876→`**`4,671`** / `1,665→`**`5,123`**\*\*\* | `3,758` / `3,937–4,427` |
+| | Prefill `pp~775` / `pp2048–2727` | ❌ | `876→4,671` / `1,665→5,123`\*\*\* | **`4,795`** / **`5,338–5,457`** *(CLI)* |
 | | Decode **M=1** (`@775` / `@2727`) | ❌ | `129.3` / **`117.9`** | **`131.2`** / `116.6` |
 | **`DeepSeek-V2-Lite-Chat-4bit`** *(MLA+64E)* | Load / `pp~650` / `tg` | ❌ | `0.87 s` / **`6,673`** / **`204.4`** | **`0.72 s`** / `5,112` / `191.8` *(`9.0 GB`)* |
 | **`gemma-3-4b-it-4bit`** *(5:1 SWA)* | Load / `pp~650` / `tg` | ❌ | `3.39 s` / **`6,055`** / **`168.6`** | **`0.36 s`** / `5,229` / `154.0` *(`4.0 GB`)* |
@@ -210,11 +210,12 @@ Measured directly on hardware with **SIP enabled**, **no `sysctl` tuning**, gree
 | Model | `llama.cpp` `pp512` | `rawmetal` `pp512` | `llama.cpp` `tg128` | `rawmetal` `tg` (`M=1` / Spec) | vs `llama.cpp` |
 |---|---:|---:|---:|---:|---:|
 | **`Qwen3.8-Flash-Next 125B IQ3_XXS`** *(Resident)* | `311.1` | **`329.1`** | `25.7–26.1` | **`34.9`** / **`42.3–58.9`** *(DF2+PLD+Tree)* | **1.35×–2.28×** |
-| **`Qwen4-35B-A3B UD-Q4_K_XL`** | `354.8` | **`636.5–657.3`** | `43.96` | **`64.2–65.6`** / **`75.3–85.2`** *(MTP)* | **1.85× `pp` · 1.49×–1.94× `tg`** |
+| **`Qwen4-35B-A3B UD-Q4_K_XL`** | `354.8` | **`658–868`** *(`819 @2K`, `868 @2.5K`)* | `43.96` | **`64.2–65.6`** / **`75.3–85.2`** *(MTP)* | **2.45× `pp` · 1.49×–1.94× `tg`** |
 | **`Gemma 4 31B Dense Q5_K_M`** | `101.1` | **`129.8`** | `9.13` | **`11.5–12.1`** / **`12.4–19.6`** *(PLD)* | **1.28× `pp` · 1.26×–2.15× `tg`** |
-| **`Gemma 4 26B-A4B MoE Q8_0`** | `973.0` | **`913–966`** *(`+5.8% @2K`)* | `53.60` | **`59.7–64.6`** / **`66.0–88.4`** *(PLD)* | **1.11×–1.65× `tg`** |
+| **`Gemma 4 26B-A4B MoE Q8_0`** | `973.0` | **`927–997`** *(`997 @2K`, `969 @2.7K`)* | `53.60` | **`58.6–64.6`** / **`66.0–88.4`** *(PLD)* | **1.11×–1.65× `tg`** |
 | **`ornith-1.5:35b`** (`qwen35moe`) | `892.9` | **`925.8–965.0`** | `73.50` | **`101.2`** | **+37.7% `tg`** |
-| **`omnicoder-9b` / `ornith-1.5:9b`** *(GPU+ANE)* | `487.9` | **`747.5–764.4`** | `43.13` | **`60.6–60.9`** | **1.57× `pp` · 1.41× `tg`** |
+| **`omnicoder-9b` / `ornith-1.5:9b`** *(GPU+ANE)* | `487.9` | **`747.5–908.5`** *(`909 @2K`)* | `43.13` | **`60.1–60.9`** | **1.57–1.86× `pp` · 1.41× `tg`** |
+| **`Llama-3.2-3B-Instruct-4bit`** *(MLX Q4)* | — | **`1,302`** *(`pp650`)* / **`1,229`** *(`pp2600`)* | — | **`119.2–125.2`** *(M=1)* | **`0.000000` KL · `9.5×–24.5×` `MICACHE3` TTFT** |
 
 </details>
 
@@ -325,7 +326,7 @@ OPENAI_API_KEY=rawmetal codex
   <img src="docs/architecture.svg" alt="RawMetal Engine Architecture on Apple Silicon" width="100%">
 </p>
 
-- **Metal 3 & Metal 4 NAX/MPP Kernels:** Dedicated paths for Apple7–Apple9 (`simdgroup` MMA, coalesced 128-bit streaming dequant) and Apple10 / M5 Max (`128×64` 63.6 TFLOPS SLC-swizzled NAX GEMM, `BM=64` MLX MoE MPP, Metal 4 NAX FlashAttention2, and Chunkwise Parallel GDN) with persistent `MTLBinaryArchive` PSO caching.
+- **Metal 3 & Metal 4 NAX/MPP Kernels:** Dedicated paths for Apple7–Apple9 (`simdgroup` MMA, coalesced 128-bit streaming dequant, 1-pass TGSM MLX Q4/Q8 GEMM) and Apple10 / M5 Max (`128×64` 63.6 TFLOPS SLC-swizzled NAX GEMM, tile-aligned `M_pad` `matmul2d`, `BM=64` MLX MoE MPP, split-256 `BK=32` NAX FlashAttention2, `BQ=32` reverse-tiled QSA, and Chunkwise Parallel GDN) with persistent `MTLBinaryArchive` PSO caching and unified 4-engine 64-bit checksummed `MICACHE3` V3 SSD prefix caching (with compact active-window SWA serialization).
 - **Zero-Copy `mmap` Loader:** Maps GGUF shards, MLX safetensors, and Ollama blobs directly into unified-memory `MTLBuffer`s without Python or weight conversion.
 - **Wired NVMe SSD MoE Arena:** Pins shared layers and hot experts within a safe physical budget (`--expert-cache-gb auto`, below macOS VM compressor cliffs) while streaming cold experts and `PLE` tables directly from NVMe with `F_NOCACHE`.
 - **GPU + Apple Neural Engine (`h13g`–`h17g+`) Co-Execution:** Offloads dense MLP prefill to CoreML ANE via zero-copy `IOSurface` shared directly with Metal — up to **+35% prefill** with **SIP ON**.
