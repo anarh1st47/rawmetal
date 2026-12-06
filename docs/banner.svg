@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="220" viewBox="0 0 960 220" role="img" aria-label="RawMetal — Native Apple Silicon LLM Inference Engine">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1017"/>
+      <stop offset="55%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#0c1420"/>
+    </linearGradient>
+    <radialGradient id="glowCyan" cx="22%" cy="48%" r="44%">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#0ea5e9" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowEmerald" cx="82%" cy="55%" r="38%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#10b981" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="metalGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e2e8f0"/>
+      <stop offset="45%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="wordGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="65%" stop-color="#e6edf3"/>
+      <stop offset="100%" stop-color="#7dd3fc"/>
+    </linearGradient>
+    <linearGradient id="chipRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="topLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#38bdf8" stop-opacity="0.9"/>
+      <stop offset="75%" stop-color="#34d399" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1e293b" stroke-width="0.6" stroke-opacity="0.45"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="1" y="1" width="958" height="218" rx="16"/>
+    </clipPath>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <!-- Base dark-metal canvas + subtle silicon grid + ambient glows -->
+    <rect x="0" y="0" width="960" height="220" fill="url(#bg)"/>
+    <rect x="0" y="0" width="960" height="220" fill="url(#grid)"/>
+    <rect x="0" y="0" width="960" height="220" fill="url(#glowCyan)"/>
+    <rect x="0" y="0" width="960" height="220" fill="url(#glowEmerald)"/>
+
+    <!-- Subtle top highlight shimmer -->
+    <rect x="0" y="1" width="960" height="2" fill="url(#topLine)"/>
+
+    <!-- Left Geometric Apple Silicon Die Emblem -->
+    <g transform="translate(64, 52)">
+      <!-- Silicon pins (top/bottom/left/right) -->
+      <g stroke="#334155" stroke-width="2.5" stroke-linecap="round">
+        <line x1="28" y1="0" x2="28" y2="10"/>
+        <line x1="46" y1="0" x2="46" y2="10"/>
+        <line x1="64" y1="0" x2="64" y2="10"/>
+        <line x1="82" y1="0" x2="82" y2="10"/>
+
+        <line x1="28" y1="106" x2="28" y2="116"/>
+        <line x1="46" y1="106" x2="46" y2="116"/>
+        <line x1="64" y1="106" x2="64" y2="116"/>
+        <line x1="82" y1="106" x2="82" y2="116"/>
+
+        <line x1="0" y1="31" x2="10" y2="31"/>
+        <line x1="0" y1="49" x2="10" y2="49"/>
+        <line x1="0" y1="67" x2="10" y2="67"/>
+        <line x1="0" y1="85" x2="10" y2="85"/>
+
+        <line x1="100" y1="31" x2="110" y2="31"/>
+        <line x1="100" y1="49" x2="110" y2="49"/>
+        <line x1="100" y1="67" x2="110" y2="67"/>
+        <line x1="100" y1="85" x2="110" y2="85"/>
+      </g>
+      <!-- Outer die package -->
+      <rect x="10" y="10" width="90" height="96" rx="16" fill="#111827" stroke="url(#chipRim)" stroke-width="2"/>
+      <!-- Inner anodized core -->
+      <rect x="20" y="20" width="70" height="76" rx="10" fill="#0d1117" stroke="#1e293b" stroke-width="1"/>
+      <!-- Stylized sharp metallic "RM" / chevron blades -->
+      <path d="M 32 76 L 32 40 L 49 40 C 57 40 61 44.5 61 50.5 C 61 55.5 58 59 52.5 60.5 L 62 76 L 53.5 76 L 45 61.5 L 39.5 61.5 L 39.5 76 Z M 39.5 46.5 L 39.5 55.2 L 48.2 55.2 C 51.8 55.2 53.6 53.5 53.6 50.8 C 53.6 48.1 51.8 46.5 48.2 46.5 Z" fill="url(#metalGrad)"/>
+      <!-- Acceleration slash / lightning spark -->
+      <path d="M 76 34 L 66 56 L 73 56 L 64 81 L 80 52 L 73 52 Z" fill="#34d399"/>
+    </g>
+
+    <!-- Main Wordmark & Tagline -->
+    <text x="204" y="103" class="sans" font-size="52" font-weight="800" letter-spacing="-1.2" fill="url(#wordGrad)">RawMetal</text>
+    <text x="206" y="135" class="sans" font-size="16.5" font-weight="500" fill="#94a3b8">Native C++20 / Metal LLM inference engine for Apple Silicon</text>
+
+    <!-- Crisp Capability Pills -->
+    <g transform="translate(206, 154)">
+      <rect x="0" y="0" width="122" height="24" rx="12" fill="#0ea5e9" fill-opacity="0.14" stroke="#0ea5e9" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="61" y="15.5" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#38bdf8">Metal 3 &amp; 4 NAX</text>
+
+      <rect x="132" y="0" width="98" height="24" rx="12" fill="#10b981" fill-opacity="0.14" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="181" y="15.5" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#34d399">ANE + GPU</text>
+
+      <rect x="240" y="0" width="126" height="24" rx="12" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="303" y="15.5" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#fbbf24">NVMe MoE Arena</text>
+
+      <rect x="376" y="0" width="126" height="24" rx="12" fill="#8b5cf6" fill-opacity="0.14" stroke="#8b5cf6" stroke-opacity="0.45" stroke-width="1"/>
+      <text x="439" y="15.5" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#c4b5fd">Zero Deps · SIP</text>
+    </g>
+
+    <!-- Right-side Telemetry Accent Strip (clean vertical hardware readout) -->
+    <g transform="translate(736, 44)">
+      <rect x="0" y="0" width="184" height="132" rx="12" fill="#161b22" fill-opacity="0.88" stroke="#30363d" stroke-width="1"/>
+      <text x="16" y="25" class="mono" font-size="10" font-weight="700" letter-spacing="0.8" fill="#64748b">M5 MAX · 48 GB</text>
+      <line x1="16" y1="34" x2="168" y2="34" stroke="#21262d" stroke-width="1"/>
+
+      <text x="16" y="57" class="mono" font-size="19" font-weight="800" fill="#38bdf8">146.3</text>
+      <text x="86" y="57" class="mono" font-size="11" fill="#8b949e">tok/s</text>
+      <text x="16" y="71" class="sans" font-size="10" fill="#8b949e">Qwen4-35B-A3B + MTP</text>
+
+      <line x1="16" y1="83" x2="168" y2="83" stroke="#21262d" stroke-width="1"/>
+
+      <text x="16" y="106" class="mono" font-size="19" font-weight="800" fill="#34d399">125B</text>
+      <text x="76" y="106" class="mono" font-size="11" fill="#8b949e">@ 40+ tok/s</text>
+      <text x="16" y="120" class="sans" font-size="10" fill="#8b949e">71 GiB MoE on 48 GB</text>
+    </g>
+  </g>
+
+  <!-- Crisp outer border -->
+  <rect x="1" y="1" width="958" height="218" rx="16" fill="none" stroke="#30363d" stroke-width="1.5"/>
+</svg>
