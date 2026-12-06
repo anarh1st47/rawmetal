@@ -1672,20 +1672,20 @@ G4_FFN_GU1_INST(f32,  G4_F32)
 //   [0]     n_active
 //   [1..3]  indirect GU grid (gx_gu, n_active, 1)
 //   [4..6]  indirect DN grid (gx_dn, n_active, 1)
-//   [8..]   exp_id[n_active]            (at P_EID = 8)
-//   [P_OFF] exp_off[n_active]           (at P_OFF = 264)
-//   [P_CNT] exp_cnt[n_active]           (at P_CNT = 520)
-//   [P_TOK] pair_tok[max_pairs]         (at P_TOK = 776)
-//   [P_SLT] pair_slt[max_pairs]         (at P_SLT = 776 + max_pairs)
-//   where max_pairs = 4096 (supports up to n_tok=512 * topk=8!)
+//   [8..]   exp_id[n_active]            (at P_EID = 8, up to 4096 work items)
+//   [P_OFF] exp_off[n_active]           (at P_OFF = 4104)
+//   [P_CNT] exp_cnt[n_active]           (at P_CNT = 8200)
+//   [P_TOK] pair_tok[max_pairs]         (at P_TOK = 12296)
+//   [P_SLT] pair_slt[max_pairs]         (at P_SLT = 28680)
+//   where max_pairs = 16384 (supports up to n_tok=1024 * topk=16 or n_tok=2048 * topk=8!)
 #define G4_P_NACT 0u
 #define G4_P_IGU  1u
 #define G4_P_IDN  4u
 #define G4_P_EID  8u
-#define G4_P_OFF  1032u
-#define G4_P_CNT  2056u
-#define G4_P_TOK  3080u
-#define G4_P_SLT  7176u
+#define G4_P_OFF  4104u
+#define G4_P_CNT  8200u
+#define G4_P_TOK  12296u
+#define G4_P_SLT  28680u
 
 struct G4MoeArgs {
     ulong gate_off;     // byte offset within expert slice for gate (0 for fused gate_up_exps)

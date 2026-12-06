@@ -161,7 +161,7 @@ static bool is_mlx_safetensors_dir(const std::string& spec) {
 
 constexpr uint32_t G4_P_IGU = 1u;
 constexpr uint32_t G4_P_IDN = 4u;
-constexpr uint32_t G4_PLAN_UINTS = 7176u + 4096u; // up to 1024 tile-split work items (<=512 experts) + 4096 pairs
+constexpr uint32_t G4_PLAN_UINTS = 28680u + 16384u; // up to 4096 tile-split work items (<=512 experts) + 16384 pairs
 
 } // namespace
 
@@ -1375,7 +1375,7 @@ void Gemma4Model::encode_mlx_moe_gu(id enc_id, const LayerWeights& lw, id x_buf,
     ma.n_expert         = static_cast<uint32_t>(n_expert_);
     ma.group_shift      = mlx_group_shift(lw.exp_gu.mlx_group);
     ma.sb_is_f16        = lw.exp_gu.mlx_sb_f16;
-    ma.tile_m           = prefill_m4 ? 64u : 0u;
+    ma.tile_m           = prefill_m4 ? (64u | (1u << 17)) : 0u;
 
     const char* lib_name = prefill_m4 ? "fnx_m4" : "gemma4";
     const std::string fn = prefill_m4
@@ -1424,7 +1424,7 @@ void Gemma4Model::encode_mlx_moe_dn(id enc_id, const LayerWeights& lw, id moe_h_
     ma.n_expert         = static_cast<uint32_t>(n_expert_);
     ma.group_shift      = mlx_group_shift(lw.exp_down.mlx_group);
     ma.sb_is_f16        = lw.exp_down.mlx_sb_f16;
-    ma.tile_m           = prefill_m4 ? 64u : 0u;
+    ma.tile_m           = prefill_m4 ? (64u | (1u << 17)) : 0u;
 
     const char* lib_name = prefill_m4 ? "fnx_m4" : "gemma4";
     const std::string fn = prefill_m4
@@ -2475,13 +2475,20 @@ void Gemma4Model::run_prefill_chunk(const int* tokens, int ntok, bool need_logit
                 ma.n_tok          = T;
                 ma.topk           = static_cast<uint32_t>(topk_);
                 ma.n_expert       = static_cast<uint32_t>(n_expert_);
-                ma.gx_gu          = (use_m4_mlx || use_sg_moe || use_m4_moe || use_moe_mma) ? static_cast<uint32_t>((n_ff_exp_ + 31) / 32)
-                                                                                            : static_cast<uint32_t>((n_ff_exp_ + 15) / 16);
+                ma.gx_gu          = (use_m4_mlx || use_sg_moe || use_m4_moe || use_moe_mma)
+                                        ? static_cast<uint32_t>((n_ff_exp_ + 31) / 32)
+                                        : static_cast<uint32_t>((n_ff_exp_ + 15) / 16);
                 ma.gx_dn          = (use_m4_mlx || use_sg_moe || use_m4_moe || use_moe_mma) ? static_cast<uint32_t>((n_embd_ + 63) / 64)
                                                                                             : static_cast<uint32_t>((n_embd_ + 31) / 32);
                 ma.has_down_scale = (lw.exp_down_scale.buf != nil) ? 1u : 0u;
                 ma.separate_up    = lw.separate_up_exps ? 1u : 0u;
-                ma.tile_m         = use_sg_moe ? 48u : ((use_m4_mlx || use_moe_mma) ? 64u : (use_m4_moe ? 32u : 0u));
+                static const int kG4TileMEnv = [] {
+                    const char* e = std::getenv("RAWMETAL_G4_MOE_TILE_M");
+                    return (e && *e) ? std::atoi(e) : -1;
+                }();
+                ma.tile_m         = (use_m4_mlx && kG4TileMEnv >= 0)
+                                        ? static_cast<uint32_t>(kG4TileMEnv)
+                                        : (use_sg_moe ? 48u : ((use_moe_mma || use_m4_mlx) ? 64u : (use_m4_moe ? 32u : 0u)));
 
                 [enc setComputePipelineState:ctx_.pipeline("gemma4", "g4_moe_route_topk")];
                 [enc setBuffer:(id<MTLBuffer>)pf_.rt_logits offset:0 atIndex:0];
@@ -2665,7 +2672,11 @@ const float* Gemma4Model::forward(const int* tokens, int n_tokens, int* out_argm
         return e && std::atoi(e) != 0;
     }();
 
-    const int pf_chunk_cap = (swa_kv_cap_ > 0) ? std::min(PF_CHUNK, swa_kv_cap_) : PF_CHUNK;
+    static const int kG4MaxPf = [] {
+        const char* e = std::getenv("RAWMETAL_G4_MAX_PF");
+        return (e && *e) ? std::clamp(std::atoi(e), 64, PF_CHUNK) : PF_CHUNK;
+    }();
+    const int pf_chunk_cap = (swa_kv_cap_ > 0) ? std::min(kG4MaxPf, swa_kv_cap_) : kG4MaxPf;
     int off = 0;
     while (off < n_tokens) {
         const int rem = n_tokens - off;
@@ -2730,7 +2741,11 @@ const float* Gemma4Model::forward_multimodal(
         const char* e = std::getenv("RAWMETAL_G4_NO_PF");
         return e && std::atoi(e) != 0;
     }();
-    const int pf_chunk_cap = (swa_kv_cap_ > 0) ? std::min(PF_CHUNK, swa_kv_cap_) : PF_CHUNK;
+    static const int kG4MaxPf = [] {
+        const char* e = std::getenv("RAWMETAL_G4_MAX_PF");
+        return (e && *e) ? std::clamp(std::atoi(e), 64, PF_CHUNK) : PF_CHUNK;
+    }();
+    const int pf_chunk_cap = (swa_kv_cap_ > 0) ? std::min(kG4MaxPf, swa_kv_cap_) : kG4MaxPf;
     const bool use_bidir = vision_->use_bidirectional_image_attn();
 
     size_t img_idx = 0;

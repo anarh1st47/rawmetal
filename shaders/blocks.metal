@@ -6,15 +6,15 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Mirrors G4_P_* layout in shaders/gemma4.metal & shaders/flashnext_m4.metal (1024 work-item slots!)
+// Mirrors G4_P_* layout in shaders/gemma4.metal & shaders/flashnext_m4.metal (4096 work-item slots + 16384 pairs!)
 #define BLK_P_NACT 0u
 #define BLK_P_IGU  1u
 #define BLK_P_IDN  4u
 #define BLK_P_EID  8u
-#define BLK_P_OFF  1032u
-#define BLK_P_CNT  2056u
-#define BLK_P_TOK  3080u
-#define BLK_P_SLT  7176u
+#define BLK_P_OFF  4104u
+#define BLK_P_CNT  8200u
+#define BLK_P_TOK  12296u
+#define BLK_P_SLT  28680u
 
 inline float blk_tg_rms_inv(float ss, uint n, float eps, ushort sg, ushort lane, threadgroup float* sm) {
     float s = simd_sum(ss);

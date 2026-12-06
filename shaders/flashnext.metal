@@ -5088,16 +5088,16 @@ kernel void fnx_gr_mix_pf_h(device const half4* xnh [[buffer(0)]],
     mixed[t * n4 + d4] = m * (1.0f / float(a.hc));
 }
 
-// Grouped MoE Prefill plan layout (supports PF <= 512 tokens, 5120 entries, 512 experts)
+// Grouped MoE Prefill plan layout (supports PF <= 1024 tokens, 16384 entries, 512 experts)
 #define PF_NG      0
 #define PF_IGU     4
 #define PF_IDN     8
 #define PF_GEXP    16
 #define PF_GSTART  (PF_GEXP + 512)
 #define PF_ETOK    (PF_GSTART + 516)
-#define PF_EW      (PF_ETOK + 5120)
-#define PF_TOKENT  (PF_EW + 5120)
-#define PF_INTS    (PF_TOKENT + 5120)
+#define PF_EW      (PF_ETOK + 16384)
+#define PF_TOKENT  (PF_EW + 16384)
+#define PF_INTS    (PF_TOKENT + 16384)
 #define PF_CNT     PF_INTS
 #define PF_CUR     (PF_CNT + 512)
 
@@ -6721,10 +6721,10 @@ kernel void fnx_ane_unpack_c4d(device const half* ane_out [[buffer(0)]],
 // =================================================================================================
 #define FNX_G4_P_NACT 0u
 #define FNX_G4_P_EID  8u
-#define FNX_G4_P_OFF  1032u
-#define FNX_G4_P_CNT  2056u
-#define FNX_G4_P_TOK  3080u
-#define FNX_G4_P_SLT  7176u
+#define FNX_G4_P_OFF  4104u
+#define FNX_G4_P_CNT  8200u
+#define FNX_G4_P_TOK  12296u
+#define FNX_G4_P_SLT  28680u
 
 struct FnxG4MoeArgs {
     ulong gate_off;

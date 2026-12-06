@@ -463,7 +463,7 @@ static void test_suite1_linear_ops(MetalContext& ctx) {
         id buf_rlog = ctx.alloc_shared_copy(rlog.data(), rlog.size() * 4u);
         id buf_rids = ctx.alloc_shared(32u * TOPK * 4u);
         id buf_rwts = ctx.alloc_shared(32u * TOPK * 4u);
-        id buf_plan = ctx.alloc_private(11272u * 4u);
+        id buf_plan = ctx.alloc_private(45064u * 4u);
         id buf_mh   = ctx.alloc_private(32u * TOPK * FF * 4u);
         id buf_mye  = ctx.alloc_shared(32u * TOPK * H * 4u);
         id buf_dum  = ctx.alloc_shared(64u);

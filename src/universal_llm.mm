@@ -33,7 +33,7 @@ bool is_universal_llm_arch(const std::string& a) {
 
 namespace {
 
-constexpr uint32_t kPlanUints = 11272u; // matches G4_P_* 1024-work-item plan
+constexpr uint32_t kPlanUints = 45064u; // matches G4_P_* 4096-work-item + 16384-pair plan
 
 inline double now_ms() {
     using clk = std::chrono::steady_clock;
@@ -1447,7 +1447,7 @@ const float* UniversalLLM::forward(const int* tokens, int n_tokens, int* out_arg
         throw std::runtime_error("UniversalLLM: sequence length exceeds max_seq_len=" + std::to_string(max_seq_len_));
     }
 
-    const int max_chunk = is_moe_ ? std::min(256, std::max(32, 4096 / std::max(1, topk_))) : 512;
+    const int max_chunk = is_moe_ ? std::min(512, std::max(32, 16384 / std::max(1, topk_))) : 512;
     int off = 0;
     while (off < n_tokens) {
         const int chunk = std::min(n_tokens - off, max_chunk);

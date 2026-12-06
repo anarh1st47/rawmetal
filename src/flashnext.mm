@@ -341,9 +341,11 @@ struct FnxG4MoeArgs {
     uint32_t gx_gu, gx_dn, has_down_scale, separate_up, tile_m;
 };
 
-constexpr uint32_t FNX_G4_PLAN_UINTS = 11272u; // up to 1024 tile-split work items (<=512 experts) + 4096 pairs
+constexpr uint32_t FNX_G4_PLAN_UINTS = 45064u; // up to 4096 tile-split work items (<=512 experts) + 16384 pairs
 constexpr uint32_t FNX_G4_P_IGU = 1u;
 constexpr uint32_t FNX_G4_P_IDN = 4u;
+constexpr uint32_t FNX_PF_PLAN_CNT_OFF = 50196u; // PF_INTS = 16 + 512 + 516 + 3 * 16384
+constexpr uint32_t FNX_PF_PLAN_INTS    = 52224u; // PF_INTS + 512 cnt + 512 cur + padding
 
 inline float fnx_bf16_to_f32(uint16_t b) {
     uint32_t u = static_cast<uint32_t>(b) << 16;
@@ -2030,7 +2032,7 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             std::vector<int64_t> shape;
         };
         std::unordered_map<std::string, StMeta> ple_entries;
-        std::unordered_map<std::string, int> opened_shards;
+        std::unordered_map<int, int> ple_fd_to_sb;
         const std::string ng_pfx = ple_pfx + "ple_embedding.ngram_embedding.";
 
         std::vector<std::string> candidate_files;
@@ -2087,13 +2089,23 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 used = true;
             }
             if (used) {
-                // Keep F_NOCACHE=1 by default: random 128B PLE reads would otherwise pull 16 KB OS pages (128x amp)
-                // and evict mmap'd model weights from macOS page cache; opt-out via RAWMETAL_FNX_PLE_NOCACHE=0.
+                // Keep F_NOCACHE=1 on weight fd so random 64B weight reads never pollute OS page cache,
+                // while opening a separate cached fd (F_RDAHEAD=0) for dense 4B scales/biases (4096 rows/page -> 3x fewer NVMe IOPS!).
                 const char* nc_env = std::getenv("RAWMETAL_FNX_PLE_NOCACHE");
                 const bool use_ple_nocache = (!nc_env || !*nc_env || std::atoi(nc_env) != 0);
                 if (use_ple_nocache) fcntl(fd, F_NOCACHE, 1);
                 fcntl(fd, F_RDAHEAD, 0);
                 ple_shard_fds_.push_back(fd);
+                int fd_sb = fd;
+                if (use_ple_nocache) {
+                    int sb = ::open(spath.c_str(), O_RDONLY);
+                    if (sb >= 0) {
+                        fcntl(sb, F_RDAHEAD, 0);
+                        ple_shard_fds_.push_back(sb);
+                        fd_sb = sb;
+                    }
+                }
+                ple_fd_to_sb[fd] = fd_sb;
             } else {
                 ::close(fd);
             }
@@ -2124,8 +2136,8 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
                 const StMeta& mb = it_b->second;
                 hf.is_mlx = true;
                 hf.fd_w = mw.fd; hf.off_w = mw.off;
-                hf.fd_s = ms.fd; hf.off_s = ms.off;
-                hf.fd_b = mb.fd; hf.off_b = mb.off;
+                hf.fd_s = ple_fd_to_sb.count(ms.fd) ? ple_fd_to_sb[ms.fd] : ms.fd; hf.off_s = ms.off;
+                hf.fd_b = ple_fd_to_sb.count(mb.fd) ? ple_fd_to_sb[mb.fd] : mb.fd; hf.off_b = mb.off;
                 hf.w_row_bytes  = static_cast<uint32_t>(mw.shape[1]) * 4u;
                 hf.sb_row_bytes = static_cast<uint32_t>(ms.shape[1]) * 2u;
                 hf.sb_is_f16    = (ms.dtype == "F16") ? 1u : 0u;
@@ -3363,8 +3375,8 @@ void FlashNextModel::alloc_prefill_scratch(int need_ntok) {
 
     if (pf_.wh == nil)       pf_.wh       = ctx_.alloc_private(max_dq * 2u);
     if (pf_.moe_plan == nil) {
-        pf_.moe_plan = ctx_.alloc_shared(18432u * 4u); // PF_INTS + 512 cnt + 512 cur for PF <= 512
-        std::memset([(id<MTLBuffer>)pf_.moe_plan contents], 0, 18432u * 4u);
+        pf_.moe_plan = ctx_.alloc_shared(static_cast<size_t>(FNX_PF_PLAN_INTS) * 4u); // PF_INTS + 512 cnt + 512 cur for PF <= 1024
+        std::memset([(id<MTLBuffer>)pf_.moe_plan contents], 0, static_cast<size_t>(FNX_PF_PLAN_INTS) * 4u);
     }
     const size_t qsa_sub_cap = static_cast<size_t>(std::min(target_cap, PF_QSA_SUB));
     if (pf_.qsa_part == nil || pf_.cap < PF_QSA_SUB) {
@@ -3908,9 +3920,14 @@ void FlashNextModel::encode_g4_moe_pf(G4MoeCmd& cmd, int layer_idx,
     const bool m4_dims_ok = m4_loaded_ && (ntok >= 16) && ((H & 31u) == 0u) && ((FF & 31u) == 0u);
     const bool use_m4_gu = m4_dims_ok && (lw.exp_gate_ref.is_mlx() || linear_g4_fused_supported(lw.exp_gate_ref.ggml_type));
     const bool use_m4_dn = m4_dims_ok && (lw.exp_down_ref.is_mlx() || linear_g4_fused_supported(lw.exp_down_ref.ggml_type));
+    static const int kFnxTileMEnv = [] {
+        const char* e = std::getenv("RAWMETAL_FNX_MOE_TILE_M");
+        return (e && *e) ? std::atoi(e) : -1;
+    }();
     const uint32_t base_tile_m = (use_m4_gu || use_m4_dn)
-        ? ((lw.exp_gate_ref.is_mlx() && lw.exp_down_ref.is_mlx()) ? 64u : 32u)
+        ? ((kFnxTileMEnv >= 0) ? static_cast<uint32_t>(kFnxTileMEnv) : 64u)
         : 0u;
+    const bool moe_h16 = use_m4_gu && use_m4_dn && lw.exp_gate_ref.is_mlx() && lw.exp_down_ref.is_mlx();
 
     FnxG4MoeArgs ma{};
     ma.gate_off       = 0ull;
@@ -4024,7 +4041,7 @@ void FlashNextModel::encode_g4_moe_pf(G4MoeCmd& cmd, int layer_idx,
         mma.n_expert         = eff_ne;
         mma.group_shift      = fnx_mlx_group_shift(use_lw->exp_gate_ref.mlx_group);
         mma.sb_is_f16        = use_lw->exp_gate_ref.mlx_sb_f16;
-        mma.tile_m           = base_tile_m | (1u << 16);
+        mma.tile_m           = base_tile_m | (1u << 16) | (moe_h16 ? (1u << 17) : 0u);
         const char* lib_name = use_m4_gu ? "fnx_m4" : "gemma4";
         const std::string fn = use_m4_gu
             ? (std::string("g4_m4_moe_gu_pf_mlx_") + fnx_mlx_suffix(use_lw->exp_gate_ref.mlx_bits))
@@ -4078,7 +4095,7 @@ void FlashNextModel::encode_g4_moe_pf(G4MoeCmd& cmd, int layer_idx,
         mma.n_expert         = eff_ne;
         mma.group_shift      = fnx_mlx_group_shift(use_lw->exp_down_ref.mlx_group);
         mma.sb_is_f16        = use_lw->exp_down_ref.mlx_sb_f16;
-        mma.tile_m           = base_tile_m | (1u << 16);
+        mma.tile_m           = base_tile_m | (1u << 16) | (moe_h16 ? (1u << 17) : 0u);
         const char* lib_name = use_m4_dn ? "fnx_m4" : "gemma4";
         const std::string fn = use_m4_dn
             ? (std::string("g4_m4_moe_dn_pf_mlx_") + fnx_mlx_suffix(use_lw->exp_down_ref.mlx_bits))
@@ -6873,7 +6890,7 @@ void FlashNextModel::run_prefill_chunk(const int* tokens, int ntok, bool need_lo
     if (!overlap_ple_l0) maybe_start_next_ple();
 
     // Ensure PF_CNT histogram slots in pf_.moe_plan start clean (2 KB shared memset)
-    std::memset(static_cast<int32_t*>([(id<MTLBuffer>)pf_.moe_plan contents]) + 16404, 0, 512u * sizeof(int32_t));
+    std::memset(static_cast<int32_t*>([(id<MTLBuffer>)pf_.moe_plan contents]) + FNX_PF_PLAN_CNT_OFF, 0, 512u * sizeof(int32_t));
 
     const uint32_t conv_ch = static_cast<uint32_t>((2 * ssm_k_heads_ + ssm_v_heads_) * ssm_state_size_);
 
@@ -7588,9 +7605,16 @@ const float* FlashNextModel::forward(const int* tokens, int n_tokens, int* out_a
         const char* e = std::getenv("RAWMETAL_FNX_NO_PF");
         return e && std::atoi(e) != 0;
     }();
-    int max_pf_chunk = kDisablePf ? MAX_WIN : MAX_PF;
+    static const int kMaxPfEnv = [] {
+        const char* e = std::getenv("RAWMETAL_FNX_MAX_PF");
+        return (e && *e) ? std::clamp(std::atoi(e), 32, MAX_PF) : MAX_PF;
+    }();
+    int max_pf_chunk = kDisablePf ? MAX_WIN : kMaxPfEnv;
     if (is_mlx_safetensors_) {
-        max_pf_chunk = std::min(max_pf_chunk, 4096 / std::max(1, topk_));
+        max_pf_chunk = std::min(max_pf_chunk, 16384 / std::max(1, topk_));
+        if (mlx_ssd_moe_) max_pf_chunk = std::min(max_pf_chunk, 512);
+    } else {
+        max_pf_chunk = std::min(max_pf_chunk, 16384 / std::max(1, topk_));
     }
     if (streaming_ && !arena_classes_.empty()) {
         size_t min_slots = arena_classes_[0].slots.size();
@@ -7668,16 +7692,18 @@ void FlashNextModel::plan_spec_window(int anchor_token, int cap, int* out_toks, 
     // 1. Zero-cost SuffixCache (Prompt-Lookup) check (linear or 2-branch tree when runner-up is competitive!)
     if (enable_pld_ && cap >= 2 && !force_tree) {
         out_sr = suffix_cache_.lookup(token_history_, anchor_token, -1, cap, pld_cursor_, pld_cursor_sess_);
+        const bool pld_cursor_active = (pld_cursor_ >= 0);
         const bool strong_hit = (out_sr.n_branches > 0) &&
             (df2_loaded_
                 ? ((out_sr.b[0].match_len >= 4 && out_sr.b[0].cont_len >= 3) || (out_sr.b[0].match_len >= 3 && out_sr.b[0].cont_len >= 4))
                 : (mtp_loaded_
                     ? (out_sr.b[0].match_len >= 8 && out_sr.b[0].cont_len >= 4)
-                    : (out_sr.b[0].match_len >= 3 && out_sr.b[0].cont_len >= 2)));
+                    : ((out_sr.b[0].match_len >= 4 && out_sr.b[0].cont_len >= 3) ||
+                       (pld_cursor_active && out_sr.b[0].match_len >= 3 && out_sr.b[0].cont_len >= 2))));
         if (strong_hit) {
             // Fork 2-branch PLD tree only on a genuine match-length tie (never cut a strictly longer primary match short!)
             const bool want_pld_tree = allow_tree && out_sr.n_branches >= 2 && cap >= 4 &&
-                out_sr.b[0].match_len <= 5 &&
+                out_sr.b[0].match_len >= 4 && out_sr.b[0].match_len <= 5 &&
                 out_sr.b[1].match_len >= out_sr.b[0].match_len &&
                 out_sr.b[1].cont_len >= 2 &&
                 out_sr.b[1].cont[0] != out_sr.b[0].cont[0];
@@ -7698,7 +7724,9 @@ void FlashNextModel::plan_spec_window(int anchor_token, int cap, int* out_toks, 
                 out_used_pld = true;
                 return;
             }
-            const int nd = std::min(cap, out_sr.b[0].cont_len);
+            const int pld_max = (!df2_loaded_ && !mtp_loaded_ && out_sr.b[0].match_len < 5 && !pld_cursor_active)
+                ? std::min(3, cap) : cap;
+            const int nd = std::min(pld_max, out_sr.b[0].cont_len);
             for (int i = 0; i < nd; ++i) {
                 out_toks[1 + i] = out_sr.b[0].cont[i];
                 out_parent[1 + i] = i;

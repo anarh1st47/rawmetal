@@ -25,7 +25,7 @@ namespace mi {
 namespace {
 
 constexpr uint64_t kPage16K = 16384ull;
-constexpr uint32_t kG4PlanUints = 11272u; // matches G4_P_* in shaders/gemma4.metal
+constexpr uint32_t kG4PlanUints = 45064u; // matches G4_P_* in shaders/gemma4.metal
 
 struct Q35RmsArgs {
     uint32_t n_embd, n_tok;

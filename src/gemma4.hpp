@@ -65,7 +65,7 @@ public:
 
 private:
     static constexpr int MAX_WIN = 8;
-    static constexpr int PF_CHUNK = 512;
+    static constexpr int PF_CHUNK = 1024;
 
     struct TensorRef {
         id buf = nil;
