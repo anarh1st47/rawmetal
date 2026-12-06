@@ -146,6 +146,8 @@ private:
     std::string arch_;
     bool use_nfc_ = false;
     bool ignore_merges_ = false;
+    bool is_tiktoken_ = false;
+    int tiktoken_num_base_ = 0;
     bool is_spm_bpe_ = false;
     bool spm_prepend_space_ = false;
     bool qwen_has_reasoning_effort_ = true;

@@ -2274,6 +2274,31 @@ int Tokenizer::find_token_id(std::string_view sv) const {
 }
 
 uint64_t Tokenizer::find_merge(uint64_t key) const {
+    if (is_tiktoken_) {
+        const int ia = static_cast<int>(key >> 32);
+        const int ib = static_cast<int>(static_cast<uint32_t>(key));
+        std::string_view sa = token_sv(ia);
+        std::string_view sb = token_sv(ib);
+        const size_t tot = sa.size() + sb.size();
+        int mid = -1;
+        if (tot <= 256u) {
+            char buf[256];
+            std::memcpy(buf, sa.data(), sa.size());
+            std::memcpy(buf + sa.size(), sb.data(), sb.size());
+            mid = find_token_id(std::string_view(buf, tot));
+        } else {
+            std::string buf;
+            buf.reserve(tot);
+            buf.append(sa.data(), sa.size());
+            buf.append(sb.data(), sb.size());
+            mid = find_token_id(buf);
+        }
+        if (mid >= 0 && mid < tiktoken_num_base_) {
+            return (static_cast<uint64_t>(static_cast<uint32_t>(mid)) << 32) |
+                   static_cast<uint32_t>(mid);
+        }
+        return UINT64_MAX;
+    }
     if (merge_ht_.empty()) return UINT64_MAX;
     size_t slot = static_cast<size_t>(hash_u64_mix(key)) & merge_ht_mask_;
     while (true) {
@@ -2300,6 +2325,8 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     arch_ = arch;
     use_nfc_ = false;
     ignore_merges_ = false;
+    is_tiktoken_ = false;
+    tiktoken_num_base_ = 0;
     is_spm_bpe_ = (arch == "gemma4" || arch == "gemma2" || arch == "gemma3");
     spm_prepend_space_ = false;
     qwen_has_reasoning_effort_ = (arch != "qwen35" && arch != "qwen3_5" && arch != "qwen3_5_moe" &&
@@ -2323,7 +2350,213 @@ void Tokenizer::load(const std::string& model_dir, const std::string& arch) {
     init_byte_level_tables();
 
     std::string tok_path = resolve_model_file(model_dir, "tokenizer.json");
-    if (tok_path.empty()) throw std::runtime_error("tokenizer.json not found for model: " + model_dir);
+    if (tok_path.empty() || !std::filesystem::exists(tok_path)) {
+        std::string tt_path = resolve_model_file(model_dir, "tiktoken.model");
+        if (tt_path.empty() || !std::filesystem::exists(tt_path)) {
+            throw std::runtime_error("Neither tokenizer.json nor tiktoken.model found for model: " + model_dir);
+        }
+        // Native tiktoken.model + tokenizer_config.json loader (e.g. Qwen4-oQ4e-mtp):
+        // Each line is "<base64(raw_bytes)> <rank_int>". Rank == token ID == BPE merge priority.
+        static const auto b64_val = [](unsigned char c) -> int {
+            if (c >= 'A' && c <= 'Z') return c - 'A';
+            if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+            if (c >= '0' && c <= '9') return c - '0' + 52;
+            if (c == '+') return 62;
+            if (c == '/') return 63;
+            return -1;
+        };
+        constexpr int64_t kMaxTiktokenId = 16 * 1024 * 1024;
+        TokMmapFile mm_tt(tt_path);
+        std::string_view src_tt = mm_tt.view();
+
+        struct TtRec {
+            int id = -1;
+            uint32_t off = 0;
+            uint32_t len = 0;
+        };
+        std::vector<TtRec> base_recs;
+        base_recs.reserve(260000);
+        vocab_arena_.reserve(src_tt.size() * 2u);
+        int max_base_id = -1;
+        std::string raw_dec;
+        std::string bl_buf;
+        raw_dec.reserve(128);
+        bl_buf.reserve(256);
+
+        const char* p = src_tt.data();
+        const char* end = p + src_tt.size();
+        while (p < end) {
+            while (p < end && (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t')) ++p;
+            if (p >= end) break;
+            const char* b64_s = p;
+            while (p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+            const char* b64_e = p;
+            while (p < end && (*p == ' ' || *p == '\t')) ++p;
+            int64_t rank = 0;
+            bool has_digit = false;
+            while (p < end && *p >= '0' && *p <= '9') {
+                has_digit = true;
+                rank = rank * 10 + (*p - '0');
+                if (rank > kMaxTiktokenId) throw std::runtime_error("tiktoken.model: rank out of range");
+                ++p;
+            }
+            while (p < end && *p != '\n') ++p;
+            if (!has_digit) continue;
+
+            // Decode RFC 4648 base64 -> raw bytes
+            raw_dec.clear();
+            int val = 0, valb = -8;
+            for (const char* q = b64_s; q < b64_e; ++q) {
+                unsigned char c = static_cast<unsigned char>(*q);
+                if (c == '=') break;
+                int d = b64_val(c);
+                if (d < 0) continue;
+                val = (val << 6) | d;
+                valb += 6;
+                if (valb >= 0) {
+                    raw_dec.push_back(static_cast<char>((val >> valb) & 0xFF));
+                    valb -= 8;
+                }
+            }
+            // Encode raw bytes to GPT-2 byte-level UTF-8 (matches decode() & token_sv()!)
+            bl_buf.clear();
+            for (unsigned char b : raw_dec) bl_buf.append(byte_to_utf8_[b]);
+            uint32_t off = static_cast<uint32_t>(vocab_arena_.size());
+            vocab_arena_.insert(vocab_arena_.end(), bl_buf.begin(), bl_buf.end());
+            int id = static_cast<int>(rank);
+            if (id > max_base_id) max_base_id = id;
+            base_recs.push_back(TtRec{id, off, static_cast<uint32_t>(bl_buf.size())});
+        }
+
+        is_tiktoken_ = true;
+        ignore_merges_ = true;
+        tiktoken_num_base_ = max_base_id + 1;
+        int max_id = max_base_id;
+
+        struct AddedRec {
+            int id = -1;
+            std::string content;
+            bool is_sp = false;
+        };
+        std::vector<AddedRec> added_recs;
+        std::string pretok_pat;
+        std::string tok_cfg_path = resolve_model_file(model_dir, "tokenizer_config.json");
+        if (!tok_cfg_path.empty()) {
+            std::ifstream f(tok_cfg_path, std::ios::binary);
+            if (f) {
+                std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                try {
+                    Json tc = parse_json(raw);
+                    if (tc.is_object()) {
+                        if (tc.contains("pretokenize_regex") && tc["pretokenize_regex"].is_string()) {
+                            pretok_pat = tc["pretokenize_regex"].as_string();
+                        }
+                        if (tc.contains("tokenizer_class") && tc["tokenizer_class"].is_string()) {
+                            const std::string tcls = tc["tokenizer_class"].as_string();
+                            if (tcls == "Qwen4Tokenizer") {
+                                qwen4_tool_role_ = true;
+                                qwen_has_reasoning_effort_ = true;
+                                qwen_preserve_thinking_ = true;
+                            }
+                        }
+                        if (tc.contains("added_tokens_decoder") && tc["added_tokens_decoder"].is_object()) {
+                            for (const auto& kv : tc["added_tokens_decoder"].as_object()) {
+                                int id = -1;
+                                try { id = std::stoi(kv.first); } catch (...) { continue; }
+                                if (id < 0 || id > kMaxTiktokenId) continue;
+                                const Json& at = kv.second;
+                                std::string content = (at.is_object() && at.contains("content")) ? at["content"].as_string() : "";
+                                bool is_sp = (at.is_object() && at.contains("special")) ? at["special"].as_bool(true) : true;
+                                if (id > max_id) max_id = id;
+                                added_recs.push_back(AddedRec{id, std::move(content), is_sp});
+                            }
+                        }
+                    }
+                } catch (...) {}
+            }
+        }
+        if (arch_ == "qwen4exp" || arch_ == "qwen4_moe") {
+            qwen4_tool_role_ = true;
+            qwen_has_reasoning_effort_ = true;
+            qwen_preserve_thinking_ = true;
+        }
+
+        if (pretok_pat.empty() || pretok_pat == kPatQwen35) {
+            fast_pretok_ = FastPreTok::QWEN35;
+        } else if (pretok_pat == kPatQwen2) {
+            fast_pretok_ = FastPreTok::QWEN2;
+        } else if (pretok_pat == kPatCl100k) {
+            fast_pretok_ = FastPreTok::CL100K;
+        } else if (pretok_pat == kPatO200k) {
+            fast_pretok_ = FastPreTok::O200K;
+        } else {
+            @autoreleasepool {
+                NSString* ns_pat = [[NSString alloc] initWithBytes:pretok_pat.data()
+                                                            length:pretok_pat.size()
+                                                          encoding:NSUTF8StringEncoding];
+                NSError* err = nil;
+                NSRegularExpression* re = ns_pat
+                    ? [NSRegularExpression regularExpressionWithPattern:ns_pat options:0 error:&err]
+                    : nil;
+                if (!re) throw std::runtime_error("Failed to compile tiktoken pretokenize_regex");
+                regex_handle_ = (void*)CFBridgingRetain(re);
+            }
+        }
+
+        id_to_span_.assign(static_cast<size_t>(max_id + 1), TokenSpan{});
+        for (const auto& r : base_recs) {
+            if (r.id >= 0 && r.id < static_cast<int>(id_to_span_.size())) {
+                id_to_span_[static_cast<size_t>(r.id)] = TokenSpan{r.off, r.len};
+            }
+        }
+        for (const auto& rec : added_recs) {
+            if (!rec.content.empty()) {
+                if (added_to_id_.find(rec.content) == added_to_id_.end()) {
+                    added_tokens_sorted_.push_back(rec.content);
+                }
+                added_to_id_[rec.content] = rec.id;
+                added_ids_.insert(rec.id);
+                added_first_byte_[static_cast<unsigned char>(rec.content[0])] = true;
+            }
+            if (rec.is_sp) special_ids_.insert(rec.id);
+            if (rec.id >= 0 && rec.id < static_cast<int>(id_to_span_.size())) {
+                uint32_t off = static_cast<uint32_t>(vocab_arena_.size());
+                vocab_arena_.insert(vocab_arena_.end(), rec.content.begin(), rec.content.end());
+                id_to_span_[static_cast<size_t>(rec.id)] = TokenSpan{off, static_cast<uint32_t>(rec.content.size())};
+            }
+        }
+        std::sort(added_tokens_sorted_.begin(), added_tokens_sorted_.end(),
+                  [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+        for (const auto& sp : added_tokens_sorted_) {
+            added_by_first_byte_[static_cast<unsigned char>(sp[0])].emplace_back(sp, added_to_id_.at(sp));
+        }
+
+        size_t tcap = next_pow2((base_recs.size() + added_recs.size() + 1u) * 2u);
+        tok_ht_ids_.assign(tcap, -1);
+        tok_ht_mask_ = tcap - 1u;
+        auto insert_tok = [&](std::string_view sv, int id) {
+            size_t slot = static_cast<size_t>(hash_sv_fnv1a(sv)) & tok_ht_mask_;
+            while (true) {
+                int32_t cur_id = tok_ht_ids_[slot];
+                if (cur_id < 0 || token_sv(cur_id) == sv) {
+                    tok_ht_ids_[slot] = id;
+                    return;
+                }
+                slot = (slot + 1u) & tok_ht_mask_;
+            }
+        };
+        for (int id = 0; id < static_cast<int>(id_to_span_.size()); ++id) {
+            if (id_to_span_[static_cast<size_t>(id)].off != UINT32_MAX) {
+                insert_tok(token_sv(id), id);
+            }
+        }
+        for (int b = 0; b < 256; ++b) {
+            byte_to_id_[b] = find_token_id(byte_to_utf8_[b]);
+            spm_byte_to_id_[b] = -1;
+        }
+        malloc_zone_pressure_relief(nullptr, 0);
+        return;
+    }
     TokMmapFile mm(tok_path);
     std::string_view src = mm.view();
 
@@ -2890,7 +3123,7 @@ void Tokenizer::bpe_encode_piece_into(std::string_view raw_bytes, std::vector<in
         bl.reserve(raw_n * 2u);
         for (unsigned char b : raw_bytes) bl.append(byte_to_utf8_[b]);
         const int whole_id = find_token_id(bl);
-        if (whole_id >= 0) {
+        if (whole_id >= 0 && (!is_tiktoken_ || whole_id < tiktoken_num_base_)) {
             out.push_back(whole_id);
             store_cache(out_start);
             return;

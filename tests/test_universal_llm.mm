@@ -1907,7 +1907,71 @@ static void test_suite_i_realworld_regressions(MetalContext& ctx, const std::str
                 "DeepSeek-V2 chat template should use User:/Assistant: when special role tokens absent: " + tpl);
     }
 
-    std::fprintf(stderr, "  [PASS] Stale-index fallback, Gemma3 inferred dims, mod4==2 RAM-dedup, Mistral Metaspace, and DeepSeek-V2 YaRN/Sequence verified!\n");
+    // 5) Native tiktoken.model + tokenizer_config.json loader (Qwen4-35B-A3B-oQ4e-mtp)
+    {
+        const std::string ttdir = tmp + "/tok_tiktoken";
+        std::filesystem::create_directories(ttdir);
+        auto b64_enc = [](const std::string& s) {
+            static const char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            int val = 0, valb = -6;
+            for (unsigned char c : s) {
+                val = (val << 8) + c;
+                valb += 8;
+                while (valb >= 0) {
+                    out.push_back(kTab[(val >> valb) & 0x3F]);
+                    valb -= 6;
+                }
+            }
+            if (valb > -6) out.push_back(kTab[((val << 8) >> (valb + 8)) & 0x3F]);
+            while (out.size() % 4u) out.push_back('=');
+            return out;
+        };
+        {
+            std::ofstream mf(ttdir + "/tiktoken.model");
+            for (int b = 0; b < 256; ++b) {
+                std::string one(1, static_cast<char>(b));
+                mf << b64_enc(one) << " " << b << "\n";
+            }
+            // Rank order: "he" (256) < "ll" (257) < "lo" (258) < "hell" (259) < "hello" (260) < " world" (261)
+            mf << b64_enc("he") << " 256\n";
+            mf << b64_enc("ll") << " 257\n";
+            mf << b64_enc("lo") << " 258\n";
+            mf << b64_enc("hell") << " 259\n";
+            mf << b64_enc("hello") << " 260\n";
+            mf << b64_enc(" world") << " 261\n";
+        }
+        {
+            std::ofstream cf(ttdir + "/tokenizer_config.json");
+            cf << R"({
+  "tokenizer_class": "Qwen4Tokenizer",
+  "eos_token": "<|im_end|>",
+  "added_tokens_decoder": {
+    "262": {"content": "<|endoftext|>", "special": true},
+    "263": {"content": "<|im_start|>", "special": true},
+    "264": {"content": "<|im_end|>", "special": true}
+  }
+})" << "\n";
+        }
+        Tokenizer tok;
+        tok.load(ttdir, "qwen4exp");
+        // Whole-piece match ("hello" -> 260, " world" -> 261) + special token (<|im_end|> -> 264)
+        auto ids = tok.encode("hello world<|im_end|>", true);
+        require(ids.size() == 3 && ids[0] == 260 && ids[1] == 261 && ids[2] == 264,
+                "tiktoken.model whole-piece + special encode mismatch");
+        require(tok.decode(ids, false) == "hello world<|im_end|>", "tiktoken.model decode mismatch");
+        require(tok.decode(ids, true) == "hello world", "tiktoken.model skip_special decode mismatch");
+        // Multi-step rank-priority merge ("hello!" -> "hello" (260) + "!" (33) via pretok, and "hellx" -> "hell" (259) + 'x' (120))
+        auto ids2 = tok.encode("hellx", false);
+        require(ids2.size() == 2 && ids2[0] == 259 && ids2[1] == static_cast<int>('x'),
+                "tiktoken.model rank-priority BPE merge mismatch");
+        // parse_special=false must NOT emit special ID 264
+        auto ids3 = tok.encode("<|im_end|>", false);
+        require(!ids3.empty() && std::find(ids3.begin(), ids3.end(), 264) == ids3.end(),
+                "tiktoken.model parse_special=false leaked special token");
+    }
+
+    std::fprintf(stderr, "  [PASS] Stale-index fallback, Gemma3 inferred dims, mod4==2 RAM-dedup, Mistral Metaspace, DeepSeek-V2 YaRN/Sequence, and tiktoken.model verified!\n");
 }
 
 } // namespace

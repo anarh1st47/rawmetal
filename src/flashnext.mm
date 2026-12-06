@@ -2406,12 +2406,13 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
 
     // Materialize single contiguous F32 buffer for all 1D norms, biases, conv1d, and -exp(A_log)
     // Auto-detect zero-centered Qwen4ExpRMSNorm (mlx-vlm / oQ4e-mtp stores w around 0 and applies (1 + w);
-    // mlx-lm / Unsloth pre-adds +1.0 so median ~ 1.0). linear_attn.norm (Qwen4ExpRMSNormGated) is ALWAYS ones-centered!
+    // mlx-lm / Unsloth pre-adds +1.0 so median ~ 1.0). Vote across ALL is_rms tensors so a single large-scale
+    // output mixer norm (median ~ 2.4 even when zero-centered!) never misclassifies the model.
     bool zero_centered_rms = false;
     if (f32_total_bytes > 0) {
         mlx_f32_norms_buf_ = ctx_.alloc_shared_uninit(static_cast<size_t>(f32_total_bytes));
         uint8_t* base = static_cast<uint8_t*>([(id<MTLBuffer>)mlx_f32_norms_buf_ contents]);
-        bool checked_rms = false;
+        size_t rms_total = 0, rms_below_half = 0;
         for (const auto& pn : pending_f32) {
             float* dst = reinterpret_cast<float*>(base + pn.f32_off);
             const size_t n = static_cast<size_t>(pn.tv.numel());
@@ -2426,19 +2427,25 @@ void FlashNextModel::load_mlx_safetensors(const std::string& dir, std::string& d
             } else {
                 throw std::runtime_error("FlashNext MLX: unsupported 1D F32-converted tensor dtype");
             }
-            if (pn.is_rms && !checked_rms && n > 0) {
+            if (pn.is_rms && n > 0) {
                 std::vector<float> tmp(dst, dst + n);
                 std::nth_element(tmp.begin(), tmp.begin() + tmp.size() / 2u, tmp.end());
-                zero_centered_rms = (tmp[tmp.size() / 2u] < 0.5f);
-                checked_rms = true;
-            }
-            if (pn.is_rms && zero_centered_rms) {
-                for (size_t i = 0; i < n; ++i) dst[i] += 1.0f;
+                ++rms_total;
+                if (tmp[tmp.size() / 2u] < 0.5f) ++rms_below_half;
             }
             if (pn.neg_exp) {
                 for (size_t i = 0; i < n; ++i) dst[i] = -std::exp(dst[i]);
             }
             pn.dst->buf = mlx_f32_norms_buf_;
+        }
+        zero_centered_rms = (rms_total > 0 && rms_below_half * 2u > rms_total);
+        if (zero_centered_rms) {
+            for (const auto& pn : pending_f32) {
+                if (!pn.is_rms) continue;
+                float* dst = reinterpret_cast<float*>(base + pn.f32_off);
+                const size_t n = static_cast<size_t>(pn.tv.numel());
+                for (size_t i = 0; i < n; ++i) dst[i] += 1.0f;
+            }
         }
         total_weight_bytes += f32_total_bytes;
     }
