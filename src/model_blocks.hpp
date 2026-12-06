@@ -127,6 +127,10 @@ public:
                    std::vector<int>& out_tokens,
                    const std::vector<StateBufferDesc>& state_bufs,
                    int* out_extra_meta = nullptr);
+    static bool peek_disk_meta(const std::string& path,
+                               uint32_t arch_hash,
+                               int* out_extra_meta,
+                               uint32_t* out_ntok = nullptr);
 
 private:
     struct RamSlot {
@@ -166,6 +170,8 @@ public:
     void encode_add_inplace(id enc, id a, uint64_t a_off, id b, uint64_t b_off, uint32_t N);
     void encode_ffn_act(id enc, id g, uint64_t g_off, id u, uint64_t u_off, id out, uint64_t out_off,
                         uint32_t N, uint32_t act_mode = 0u);
+    void encode_ffn_act_f16(id enc, id g_f16, uint64_t g_off, id u_f16, uint64_t u_off,
+                            uint32_t N, uint32_t act_mode = 0u);
 
     // 2. Attention
     void encode_qkv_prep(id enc, id q_in, id k_in, id v_in,
@@ -205,6 +211,7 @@ public:
 
 private:
     MetalContext& ctx_;
+    LinearOps& lin_;
     bool initialized_ = false;
     id dummy_ = nil;
     id buf_attn_part_ = nil;
@@ -215,6 +222,7 @@ private:
     std::unordered_map<std::string, id> pso_;
 
     id pso_blk(const std::string& name);
+    id pso_m4(const std::string& name);
     void ensure_attn_part(size_t bytes);
     void ensure_am_part(size_t count);
 };

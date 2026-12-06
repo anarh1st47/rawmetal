@@ -871,6 +871,67 @@ void LinearOps::encode_linear(id enc_id, const LinearWeight& w,
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+bool LinearOps::encode_linear_f16(id enc_id, const LinearWeight& w,
+                                  id x_f16_buf, uint64_t x_f16_off,
+                                  id y_f16_buf, uint64_t y_f16_off,
+                                  uint32_t M,
+                                  id dq_buf) {
+    if (!has_metal4_ || !w.valid() || x_f16_buf == nil || y_f16_buf == nil ||
+        M < 32u || w.rows < 512u || (w.cols & 15u) != 0u) {
+        return false;
+    }
+    if (!w.is_mlx() && linear_ggml_suffix(w.type) == nullptr) {
+        return false;
+    }
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    const bool direct_f16 = (!w.is_mlx()) && (w.type == static_cast<uint32_t>(GgmlType::F16)) && ((w.offset % 16u) == 0u);
+    id b_buf = nil;
+    uint64_t b_off = 0u;
+    if (direct_f16) {
+        b_buf = w.buf;
+        b_off = w.offset;
+    } else {
+        const size_t w_elems = static_cast<size_t>(w.rows) * static_cast<size_t>(w.cols);
+        id use_dq = dq_buf;
+        if (use_dq == nil) {
+            ensure_scratch(w_elems, 0u);
+            use_dq = dq_scratch_;
+        }
+        encode_dq_f16(enc_id, w, use_dq, 0u);
+        b_buf = use_dq;
+        b_off = 0u;
+    }
+
+    const char* kname = "fnx_mpp_64_64_4_f16";
+    uint32_t tm = 64u, tn = 64u;
+    if (M <= 32u) {
+        kname = "fnx_mpp_32_64_4_f16";
+        tm = 32u; tn = 64u;
+    } else if (ctx_.is_apple10_m5() && M >= 64u && w.rows >= 1024u) {
+        kname = "fnx_mpp_64_128_4_f16";
+        tm = 64u; tn = 128u;
+    } else if (!ctx_.is_apple10_m5() && w.rows >= 4096u && M <= 128u) {
+        kname = "fnx_mpp_64_128_4_f16";
+        tm = 64u; tn = 128u;
+    }
+    const uint32_t gn = (w.rows + tn - 1u) / tn;
+    const uint32_t gm = (M + tm - 1u) / tm;
+    const bool swap_xy = (!ctx_.is_apple10_m5() && gm >= 2u && gn >= 4u);
+    FnxMppArgsCPU a{};
+    a.M   = static_cast<int32_t>(M);
+    a.N   = static_cast<int32_t>(w.rows);
+    a.K   = static_cast<int32_t>(w.cols);
+    a.pad = swap_xy ? 1 : 0;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4(kname)];
+    [enc setBuffer:(id<MTLBuffer>)x_f16_buf offset:x_f16_off atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)b_buf     offset:b_off     atIndex:1];
+    [enc setBuffer:(id<MTLBuffer>)y_f16_buf offset:y_f16_off atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(swap_xy ? gm : gn, swap_xy ? gn : gm, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return true;
+}
+
 void LinearOps::encode_fused_gu1(id enc_id, const LinearWeight& w_gate, const LinearWeight& w_up,
                                  id x_buf, uint64_t x_off,
                                  id out_buf, uint64_t out_off,

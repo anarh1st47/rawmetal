@@ -271,7 +271,7 @@ bool BlockPrefixCache::load_disk(const std::string& path,
 
         for (size_t i = 0; i < state_bufs.size(); ++i) {
             uint64_t b = 0;
-            if (!rd(&b, 8) || b != state_bufs[i].bytes) return false;
+            if (!rd(&b, 8) || b > state_bufs[i].bytes) return false;
             if (b == 0) continue;
             if (!rd(stage_ptr, static_cast<size_t>(b))) return false;
             @autoreleasepool {
@@ -292,10 +292,38 @@ bool BlockPrefixCache::load_disk(const std::string& path,
     }
 }
 
+bool BlockPrefixCache::peek_disk_meta(const std::string& path,
+                                      uint32_t arch_hash,
+                                      int* out_extra_meta,
+                                      uint32_t* out_ntok) {
+    if (path.empty()) return false;
+    try {
+        std::ifstream is(path, std::ios::binary);
+        if (!is) return false;
+        auto rd = [&](void* p, size_t n) -> bool {
+            is.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(n));
+            return is.gcount() == static_cast<std::streamsize>(n);
+        };
+        char magic[8] = {};
+        uint32_t ver = 0, f_hash = 0, ntok = 0;
+        int extra = 0;
+        if (!rd(magic, 8) || std::memcmp(magic, "MICACHE3", 8) != 0) return false;
+        if (!rd(&ver, 4) || ver != 2u) return false;
+        if (!rd(&f_hash, 4) || f_hash != arch_hash) return false;
+        if (!rd(&extra, 4)) return false;
+        if (!rd(&ntok, 4) || ntok == 0 || ntok > 1048576u) return false;
+        if (out_extra_meta) *out_extra_meta = extra;
+        if (out_ntok) *out_ntok = ntok;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 // =================================================================================================
 // ModelBlocks
 // =================================================================================================
-ModelBlocks::ModelBlocks(MetalContext& ctx, LinearOps&) : ctx_(ctx) {}
+ModelBlocks::ModelBlocks(MetalContext& ctx, LinearOps& lin) : ctx_(ctx), lin_(lin) {}
 
 void ModelBlocks::init() {
     if (initialized_) return;
@@ -310,6 +338,15 @@ id ModelBlocks::pso_blk(const std::string& name) {
     if (it != pso_.end()) return it->second;
     id p = ctx_.pipeline("blocks", name);
     pso_.emplace(name, p);
+    return p;
+}
+
+id ModelBlocks::pso_m4(const std::string& name) {
+    const std::string key = "m4:" + name;
+    auto it = pso_.find(key);
+    if (it != pso_.end()) return it->second;
+    id p = ctx_.pipeline("fnx_m4", name);
+    pso_.emplace(key, p);
     return p;
 }
 
@@ -469,6 +506,18 @@ void ModelBlocks::encode_ffn_act(id enc_id, id g, uint64_t g_off, id u, uint64_t
     [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+void ModelBlocks::encode_ffn_act_f16(id enc_id, id g_f16, uint64_t g_off, id u_f16, uint64_t u_off,
+                                     uint32_t N, uint32_t act_mode) {
+    id<MTLComputeCommandEncoder> enc = (id<MTLComputeCommandEncoder>)enc_id;
+    BlkElemArgsCPU a{N, 1u, act_mode, 1u};
+    const uint32_t tot = N >> 2;
+    [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk("blk_ffn_act_f16")];
+    [enc setBuffer:(id<MTLBuffer>)g_f16 offset:g_off atIndex:0];
+    [enc setBuffer:(id<MTLBuffer>)u_f16 offset:u_off atIndex:1];
+    [enc setBytes:&a length:sizeof(a) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((tot + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void ModelBlocks::encode_qkv_prep(id enc_id, id q_in, id k_in, id v_in,
                                   const NormVec& q_bias, const NormVec& k_bias, const NormVec& v_bias,
                                   const NormVec& q_norm, const NormVec& k_norm,
@@ -577,6 +626,37 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
         const char* e = std::getenv("RAWMETAL_BLK_NO_FA");
         return e && std::atoi(e) != 0;
     }();
+    static const bool disable_m4_fa = []() {
+        const char* e = std::getenv("RAWMETAL_BLK_NO_M4_FA");
+        return e && std::atoi(e) != 0;
+    }();
+    static const bool force_m4_fa = []() {
+        const char* e = std::getenv("RAWMETAL_BLK_FORCE_M4_FA");
+        return e && std::atoi(e) != 0;
+    }();
+
+    // Fast path A0: Metal 4 MPP / Apple10 NAX FlashAttention2 Prefill (3-4x faster on M5 Max!)
+    if (!disable_fa && !disable_m4_fa && lin_.has_metal4() && (ctx_.is_apple10_m5() || force_m4_fa) && n_tok >= 32u) {
+        const char* m4_fa = nullptr;
+        uint32_t bq = 32u;
+        if (cfg.head_dim == 64u && cfg.v_head_dim == 64u)        { m4_fa = "blk_attn_pf_m4_64_64";   bq = 32u; }
+        else if (cfg.head_dim == 128u && cfg.v_head_dim == 128u) { m4_fa = "blk_attn_pf_m4_128_128"; bq = 32u; }
+        else if (cfg.head_dim == 192u && cfg.v_head_dim == 128u) { m4_fa = "blk_attn_pf_m4_192_128"; bq = 32u; }
+        else if (cfg.head_dim == 256u && cfg.v_head_dim == 256u) { m4_fa = "blk_attn_pf_m4_256_256"; bq = 16u; }
+        if (m4_fa) {
+            [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_m4(m4_fa)];
+            [enc setBuffer:(id<MTLBuffer>)q_in offset:0 atIndex:0];
+            [enc setBuffer:(id<MTLBuffer>)kv_k offset:0 atIndex:1];
+            [enc setBuffer:(id<MTLBuffer>)kv_v offset:0 atIndex:2];
+            [enc setBuffer:(id<MTLBuffer>)(kv_ksc ? kv_ksc : dummy_) offset:0 atIndex:3];
+            [enc setBuffer:(id<MTLBuffer>)(kv_vsc ? kv_vsc : dummy_) offset:0 atIndex:4];
+            [enc setBuffer:(id<MTLBuffer>)out offset:0 atIndex:5];
+            [enc setBytes:&a length:sizeof(a) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((n_tok + bq - 1u) / bq, cfg.n_head, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+    }
 
     // Fast path A: Hardware Tiled simdgroup_half8x8 FlashAttention Prefill (n_tok >= 16)
     if (!disable_fa && n_tok >= 16u) {

@@ -248,6 +248,8 @@ private:
     void load_gguf(const std::string& spec, size_t& total_bytes, std::string& display_name,
                    std::vector<int>& eos_ids, RopeSpec& rope_spec);
     void alloc_kv_cache();
+    void ensure_kv_capacity(uint32_t need_len);
+    void rebuild_state_descs();
     void ensure_scratch(uint32_t T);
     void fill_embeddings(const int* tokens, uint32_t T, id dst_buf);
     void run_batch(const int* tokens, uint32_t T, int logits_mode, int* out_argmax);

@@ -1007,18 +1007,39 @@ void UniversalLLM::load_gguf(const std::string& spec,
     }
 }
 
-void UniversalLLM::alloc_kv_cache() {
-    kv_.resize(static_cast<size_t>(n_layers_));
+void UniversalLLM::rebuild_state_descs() {
     state_descs_.clear();
     const size_t eb = (kv_bits_ == 16) ? 2u : 1u;
+    size_t kv_tot = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        const KvLayer& kvl = kv_[static_cast<size_t>(l)];
+        const size_t kb = static_cast<size_t>(kvl.kv_cap) * kvl.n_head_kv * kvl.k_dim * eb;
+        const size_t vb = static_cast<size_t>(kvl.kv_cap) * kvl.n_head_kv * kvl.v_dim * eb;
+        state_descs_.push_back({kvl.k, kb});
+        state_descs_.push_back({kvl.v, vb});
+        kv_tot += kb + vb;
+        if (kv_bits_ == 8) {
+            const size_t ksb = static_cast<size_t>(kvl.kv_cap) * kvl.n_head_kv * (kvl.k_dim / 32u) * 2u;
+            const size_t vsb = static_cast<size_t>(kvl.kv_cap) * kvl.n_head_kv * (kvl.v_dim / 32u) * 2u;
+            state_descs_.push_back({kvl.ksc, ksb});
+            state_descs_.push_back({kvl.vsc, vsb});
+            kv_tot += ksb + vsb;
+        }
+    }
+    info_.kv_cache_bytes = kv_tot;
+}
+
+void UniversalLLM::alloc_kv_cache() {
+    kv_.resize(static_cast<size_t>(n_layers_));
+    const size_t eb = (kv_bits_ == 16) ? 2u : 1u;
+    const uint32_t swa_pad = ctx_.is_apple10_m5() ? 1024u : 512u;
+    const uint32_t init_full_cap = std::min<uint32_t>(2560u, static_cast<uint32_t>(max_seq_len_));
     for (int l = 0; l < n_layers_; ++l) {
         KvLayer& kvl = kv_[static_cast<size_t>(l)];
-        // Keep at least swa_win + 512 slots in the ring buffer so a single prefill chunk (<= 512 tokens)
-        // never overwrites tokens still within token 0's sliding window!
-        const uint32_t swa_pad = ctx_.is_apple10_m5() ? 1024u : 512u;
+        // SWA layers use a bounded ring buffer; full-attention layers start lean (<=2048) and grow lazily on demand!
         kvl.kv_cap = (layers_[static_cast<size_t>(l)].swa_win > 0)
                          ? std::min<uint32_t>(layers_[static_cast<size_t>(l)].swa_win + swa_pad, static_cast<uint32_t>(max_seq_len_))
-                         : static_cast<uint32_t>(max_seq_len_);
+                         : init_full_cap;
         kvl.k_dim = static_cast<uint32_t>(head_dim_);
         kvl.v_dim = static_cast<uint32_t>(v_head_dim_);
         kvl.n_head_kv = static_cast<uint32_t>(n_head_kv_);
@@ -1027,17 +1048,70 @@ void UniversalLLM::alloc_kv_cache() {
         const size_t vb = static_cast<size_t>(kvl.kv_cap) * kvl.n_head_kv * kvl.v_dim * eb;
         kvl.k = ctx_.alloc_private(kb);
         kvl.v = ctx_.alloc_private(vb);
-        state_descs_.push_back({kvl.k, kb});
-        state_descs_.push_back({kvl.v, vb});
         if (kv_bits_ == 8) {
             const size_t ksb = static_cast<size_t>(kvl.kv_cap) * kvl.n_head_kv * (kvl.k_dim / 32u) * 2u;
             const size_t vsb = static_cast<size_t>(kvl.kv_cap) * kvl.n_head_kv * (kvl.v_dim / 32u) * 2u;
             kvl.ksc = ctx_.alloc_private(ksb);
             kvl.vsc = ctx_.alloc_private(vsb);
-            state_descs_.push_back({kvl.ksc, ksb});
-            state_descs_.push_back({kvl.vsc, vsb});
         }
     }
+    rebuild_state_descs();
+}
+
+void UniversalLLM::ensure_kv_capacity(uint32_t need_len) {
+    const uint32_t clamped = std::min<uint32_t>(need_len, static_cast<uint32_t>(max_seq_len_));
+    bool need_grow = false;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (layers_[static_cast<size_t>(l)].swa_win == 0 && kv_[static_cast<size_t>(l)].kv_cap < clamped) {
+            need_grow = true;
+            break;
+        }
+    }
+    if (!need_grow) return;
+
+    const size_t eb = (kv_bits_ == 16) ? 2u : 1u;
+    const uint32_t copy_rows = static_cast<uint32_t>(std::max(0, pos_));
+    std::vector<KvLayer> next_kv = kv_;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (layers_[static_cast<size_t>(l)].swa_win != 0 || kv_[static_cast<size_t>(l)].kv_cap >= clamped) continue;
+        KvLayer& dst = next_kv[static_cast<size_t>(l)];
+        uint32_t nc = std::max<uint32_t>(2048u, dst.kv_cap);
+        while (nc < clamped) nc = (nc <= static_cast<uint32_t>(max_seq_len_) / 2u) ? (nc * 2u) : static_cast<uint32_t>(max_seq_len_);
+        nc = std::min<uint32_t>(nc, static_cast<uint32_t>(max_seq_len_));
+        dst.kv_cap = nc;
+        dst.k = ctx_.alloc_private(static_cast<size_t>(nc) * dst.n_head_kv * dst.k_dim * eb);
+        dst.v = ctx_.alloc_private(static_cast<size_t>(nc) * dst.n_head_kv * dst.v_dim * eb);
+        if (kv_bits_ == 8) {
+            dst.ksc = ctx_.alloc_private(static_cast<size_t>(nc) * dst.n_head_kv * (dst.k_dim / 32u) * 2u);
+            dst.vsc = ctx_.alloc_private(static_cast<size_t>(nc) * dst.n_head_kv * (dst.v_dim / 32u) * 2u);
+        }
+    }
+    if (copy_rows > 0u) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            for (int l = 0; l < n_layers_; ++l) {
+                if (next_kv[static_cast<size_t>(l)].kv_cap == kv_[static_cast<size_t>(l)].kv_cap) continue;
+                const KvLayer& src = kv_[static_cast<size_t>(l)];
+                const KvLayer& dst = next_kv[static_cast<size_t>(l)];
+                const uint32_t rows = std::min(copy_rows, src.kv_cap);
+                const size_t kb = static_cast<size_t>(rows) * src.n_head_kv * src.k_dim * eb;
+                const size_t vb = static_cast<size_t>(rows) * src.n_head_kv * src.v_dim * eb;
+                [bl copyFromBuffer:(id<MTLBuffer>)src.k sourceOffset:0 toBuffer:(id<MTLBuffer>)dst.k destinationOffset:0 size:kb];
+                [bl copyFromBuffer:(id<MTLBuffer>)src.v sourceOffset:0 toBuffer:(id<MTLBuffer>)dst.v destinationOffset:0 size:vb];
+                if (kv_bits_ == 8) {
+                    const size_t ksb = static_cast<size_t>(rows) * src.n_head_kv * (src.k_dim / 32u) * 2u;
+                    const size_t vsb = static_cast<size_t>(rows) * src.n_head_kv * (src.v_dim / 32u) * 2u;
+                    [bl copyFromBuffer:(id<MTLBuffer>)src.ksc sourceOffset:0 toBuffer:(id<MTLBuffer>)dst.ksc destinationOffset:0 size:ksb];
+                    [bl copyFromBuffer:(id<MTLBuffer>)src.vsc sourceOffset:0 toBuffer:(id<MTLBuffer>)dst.vsc destinationOffset:0 size:vsb];
+                }
+            }
+            [bl endEncoding];
+            ctx_.commit_and_wait(cb, "univ_llm_kv_grow");
+        }
+    }
+    kv_ = std::move(next_kv);
+    rebuild_state_descs();
 }
 
 void UniversalLLM::ensure_scratch(uint32_t T) {
@@ -1149,6 +1223,7 @@ void UniversalLLM::fill_embeddings(const int* tokens, uint32_t T, id dst_buf) {
 }
 
 void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int* out_argmax) {
+    ensure_kv_capacity(static_cast<uint32_t>(pos_) + T);
     ensure_scratch(T);
     if (logits_mode == 2 && (T > pld_cap_b_ || buf_pld_logits_ == nil)) {
         pld_cap_b_ = std::max<uint32_t>(8u, T);
@@ -1301,9 +1376,33 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
                 const bool can_fused = (T == 1u) && (lw.ffn_gate.type == lw.ffn_up.type) &&
                                        (lw.ffn_gate.mlx_bits == lw.ffn_up.mlx_bits) &&
                                        (lw.ffn_gate.is_mlx() || linear_g4_fused_supported(lw.ffn_gate.type));
+                const bool down_reads_f16 = lw.ffn_down.rows > 8u &&
+                    (lw.ffn_down.is_mlx()
+                        ? ((lw.ffn_down.cols & 15u) == 0u)
+                        : ((T <= 64u)
+                            ? (((lw.ffn_down.cols & 31u) == 0u) && linear_g4_fused_supported(lw.ffn_down.type))
+                            : ((lw.ffn_down.cols & 15u) == 0u)));
+                const bool can_f16_ffn = (T >= 32u) && lin_.has_metal4() && (xh_ffn != nil) &&
+                                         down_reads_f16 &&
+                                         (lw.ffn_gate.rows >= 512u) && ((lw.ffn_gate.cols & 15u) == 0u) &&
+                                         (lw.ffn_up.rows == lw.ffn_gate.rows) && (lw.ffn_up.cols == lw.ffn_gate.cols) &&
+                                         (((T * lw.ffn_gate.rows) & 3u) == 0u) &&
+                                         (lw.ffn_gate.is_mlx() || linear_ggml_suffix(lw.ffn_gate.type) != nullptr) &&
+                                         (lw.ffn_up.is_mlx()   || linear_ggml_suffix(lw.ffn_up.type)   != nullptr);
                 if (can_fused) {
                     lin_.encode_fused_gu1(enc, lw.ffn_gate, lw.ffn_up, buf_norm_, 0, buf_ffn_h_, 0,
                                           /*is_silu=*/ffn_act_mode_ == 0u, buf_ffn_g_, buf_ffn_u_);
+                    barrier();
+                    lin_.encode_linear(enc, lw.ffn_down, buf_ffn_h_, 0, buf_proj_out_, 0, T);
+                    barrier();
+                } else if (can_f16_ffn) {
+                    // Direct FP16 MPP Gate+Up -> in-place FP16 act*mul -> FP16-input Down (3x less FFN DRAM traffic!)
+                    lin_.encode_linear_f16(enc, lw.ffn_gate, xh_ffn, 0, buf_ffn_g_, 0, T);
+                    lin_.encode_linear_f16(enc, lw.ffn_up,   xh_ffn, 0, buf_ffn_u_, 0, T);
+                    barrier();
+                    blk_.encode_ffn_act_f16(enc, buf_ffn_g_, 0, buf_ffn_u_, 0, T * lw.ffn_gate.rows, ffn_act_mode_);
+                    barrier();
+                    lin_.encode_linear(enc, lw.ffn_down, buf_ffn_g_, 0, buf_proj_out_, 0, T, buf_ffn_g_, 0);
                     barrier();
                 } else {
                     lin_.encode_linear(enc, lw.ffn_gate, buf_norm_, 0, buf_ffn_g_, 0, T, xh_ffn);
@@ -1311,9 +1410,9 @@ void UniversalLLM::run_batch(const int* tokens, uint32_t T, int logits_mode, int
                     barrier();
                     blk_.encode_ffn_act(enc, buf_ffn_g_, 0, buf_ffn_u_, 0, buf_ffn_h_, 0, T * lw.ffn_gate.rows, ffn_act_mode_);
                     barrier();
+                    lin_.encode_linear(enc, lw.ffn_down, buf_ffn_h_, 0, buf_proj_out_, 0, T);
+                    barrier();
                 }
-                lin_.encode_linear(enc, lw.ffn_down, buf_ffn_h_, 0, buf_proj_out_, 0, T);
-                barrier();
                 if (lw.has_post_norms && lw.post_ffn_norm.valid()) {
                     blk_.encode_post_norm_add(enc, buf_x_, 0, buf_proj_out_, 0, lw.post_ffn_norm, H, T, rms_eps_);
                 } else {
@@ -1472,6 +1571,8 @@ const float* UniversalLLM::forward(const int* tokens, int n_tokens, int* out_arg
     if (pos_ + n_tokens > max_seq_len_) {
         throw std::runtime_error("UniversalLLM: sequence length exceeds max_seq_len=" + std::to_string(max_seq_len_));
     }
+    // Pre-grow KV capacity once before prefill chunks (+256 decode headroom) so Decode token #1 never stalls!
+    ensure_kv_capacity(static_cast<uint32_t>(pos_ + n_tokens) + (n_tokens > 1 ? 256u : 0u));
 
     const int cap_chunk = ctx_.is_apple10_m5() ? 1024 : 512;
     const int max_chunk = is_moe_ ? std::min(cap_chunk, std::max(32, 16384 / std::max(1, topk_))) : cap_chunk;
@@ -1562,10 +1663,30 @@ void UniversalLLM::forward_mtp_greedy(int anchor_token, std::vector<int>& out_to
 }
 
 bool UniversalLLM::save_state_to_file(const std::string& path, const std::vector<int>& tokens) {
-    return prefix_cache_.save_disk(path, arch_hash_, tokens, state_descs_, pos_);
+    std::vector<StateBufferDesc> active;
+    active.reserve(state_descs_.size());
+    const size_t eb = (kv_bits_ == 16) ? 2u : 1u;
+    const uint32_t cur_pos = static_cast<uint32_t>(std::max(0, pos_));
+    for (int l = 0; l < n_layers_; ++l) {
+        const KvLayer& kvl = kv_[static_cast<size_t>(l)];
+        const uint32_t rows = std::min(cur_pos, kvl.kv_cap);
+        active.push_back({kvl.k, static_cast<size_t>(rows) * kvl.n_head_kv * kvl.k_dim * eb});
+        active.push_back({kvl.v, static_cast<size_t>(rows) * kvl.n_head_kv * kvl.v_dim * eb});
+        if (kv_bits_ == 8) {
+            active.push_back({kvl.ksc, static_cast<size_t>(rows) * kvl.n_head_kv * (kvl.k_dim / 32u) * 2u});
+            active.push_back({kvl.vsc, static_cast<size_t>(rows) * kvl.n_head_kv * (kvl.v_dim / 32u) * 2u});
+        }
+    }
+    return prefix_cache_.save_disk(path, arch_hash_, tokens, active, pos_);
 }
 
 bool UniversalLLM::load_state_from_file(const std::string& path, std::vector<int>& out_tokens) {
+    int peek_pos = 0;
+    uint32_t peek_ntok = 0;
+    if (BlockPrefixCache::peek_disk_meta(path, arch_hash_, &peek_pos, &peek_ntok)) {
+        const uint32_t need = static_cast<uint32_t>(std::max(peek_pos, static_cast<int>(peek_ntok)));
+        if (need > 0u) ensure_kv_capacity(need);
+    }
     int loaded_pos = 0;
     if (!prefix_cache_.load_disk(path, arch_hash_, out_tokens, state_descs_, &loaded_pos)) return false;
     pos_ = (loaded_pos > 0) ? loaded_pos : static_cast<int>(out_tokens.size());

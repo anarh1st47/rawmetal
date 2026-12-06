@@ -125,6 +125,14 @@ public:
                        id x_f16_buf = nil, uint64_t x_f16_off = 0u,
                        id dq_buf = nil);
 
+    // Metal 4 FP16-output linear projection: Y_f16[M, N] = X_f16[M, K] @ W[N, K]^T.
+    // Returns true if executed via Metal 4 MPP FP16 output; returns false if caller should fall back to FP32 encode_linear.
+    bool encode_linear_f16(id enc, const LinearWeight& w,
+                           id x_f16_buf, uint64_t x_f16_off,
+                           id y_f16_buf, uint64_t y_f16_off,
+                           uint32_t M,
+                           id dq_buf = nil);
+
     // Fused M=1 Gate + Up + (SiLU | GeGLU-tanh) for dense FFN / shared expert.
     // Falls back automatically to 2 separate matmuls + activation if formats differ or are non-fused.
     void encode_fused_gu1(id enc, const LinearWeight& w_gate, const LinearWeight& w_up,
