@@ -134,6 +134,7 @@ private:
         int extra_meta = 0;
         int pin_priority = 0;
         std::vector<id> bufs;
+        std::vector<size_t> saved_bytes;
         uint64_t stamp = 0;
     };
 

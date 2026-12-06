@@ -1418,6 +1418,131 @@ kernel void blk_attn_decode_splitk(device const float* q_in  [[buffer(0)]],
     }
 }
 
+// GQA-Grouped Split-K FlashDecoding Stage 1 (kd=128, vd=128, GQA in {2,3,4}):
+// Loads each K and V row ONCE per KV head and updates all GQA Q-heads in registers -> 2-4x less KV DRAM traffic!
+// Grid: (n_head_kv, n_tok, n_part), TG: (128, 1, 1), TGSRAM: 2 KB (up to 8 TGs/core!)
+template <uint GQA>
+kernel void blk_attn_decode_splitk_gqa_t(device const float* q_in  [[buffer(0)]],
+                                         device const uchar* kv_k  [[buffer(1)]],
+                                         device const uchar* kv_v  [[buffer(2)]],
+                                         device const half* kv_ksc [[buffer(3)]],
+                                         device const half* kv_vsc [[buffer(4)]],
+                                         device float* part_buf    [[buffer(5)]],
+                                         constant BlkAttnArgs& a   [[buffer(6)]],
+                                         uint3 tg                  [[threadgroup_position_in_grid]],
+                                         ushort sg                 [[simdgroup_index_in_threadgroup]],
+                                         ushort lane               [[thread_index_in_simdgroup]],
+                                         ushort tid                [[thread_index_in_threadgroup]]) {
+    const uint kvh  = tg.x;
+    const uint t    = tg.y;
+    const uint part = tg.z;
+    if (kvh >= a.n_head_kv || t >= a.n_tok || part >= a.n_part) return;
+
+    const uint h0    = kvh * GQA;
+    const uint pos_t = a.pos0 + t;
+    const uint p_start = (a.swa_win > 0u && pos_t + 1u > a.swa_win) ? (pos_t + 1u - a.swa_win) : 0u;
+    const uint n_keys  = pos_t + 1u - p_start;
+    const uint chunk   = (n_keys + a.n_part - 1u) / a.n_part;
+    const uint p0      = p_start + part * chunk;
+    const uint p1      = min(p_start + n_keys, p0 + chunk);
+
+    const ulong part_stride = 130ul; // vd(128) + 2
+    if (p0 >= p1) {
+        if (tid < GQA) {
+            const ulong part_idx = (ulong(t) * a.n_head + (h0 + tid)) * a.n_part + part;
+            device float* p_out  = part_buf + part_idx * part_stride;
+            p_out[128] = -INFINITY;
+            p_out[129] = 0.0f;
+        }
+        return;
+    }
+
+    float4 qr[GQA];
+    float4 acc[GQA];
+    float m_sg[GQA];
+    float l_sg[GQA];
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {
+        device const float4* qp4 = (device const float4*)(q_in + (ulong(t) * a.n_head + (h0 + g)) * 128ul);
+        qr[g]   = qp4[lane];
+        acc[g]  = float4(0.0f);
+        m_sg[g] = -INFINITY;
+        l_sg[g] = 0.0f;
+    }
+
+    device const half4* kv_k16 = (device const half4*)kv_k;
+    device const char4* kv_k8  = (device const char4*)kv_k;
+    device const half4* kv_v16 = (device const half4*)kv_v;
+    device const char4* kv_v8  = (device const char4*)kv_v;
+    const bool no_wrap = (a.swa_win == 0u) || (p1 <= a.kv_cap);
+    const bool has_cap = (a.softcap > 0.0f);
+    const float inv_cap = has_cap ? (1.0f / a.softcap) : 0.0f;
+
+    for (uint p = p0 + sg; p < p1; p += 4u) {
+        const uint slot = no_wrap ? p : (p % a.kv_cap);
+        const ulong row_idx = ulong(slot) * a.n_head_kv + kvh;
+
+        float4 kv, vv;
+        if (a.kv_bits == 16u) {
+            kv = float4(kv_k16[row_idx * 32ul + lane]);
+            vv = float4(kv_v16[row_idx * 32ul + lane]);
+        } else {
+            const float ksc = float(kv_ksc[row_idx * 4ul + (lane >> 3)]);
+            const float vsc = float(kv_vsc[row_idx * 4ul + (lane >> 3)]);
+            kv = float4(kv_k8[row_idx * 32ul + lane]) * ksc;
+            vv = float4(kv_v8[row_idx * 32ul + lane]) * vsc;
+        }
+
+        #pragma unroll
+        for (uint g = 0u; g < GQA; ++g) {
+            float score = simd_sum(dot(qr[g], kv)) * a.scale;
+            if (has_cap) score = a.softcap * tanh(score * inv_cap);
+            const float m_new = max(m_sg[g], score);
+            const float alpha = isfinite(m_sg[g]) ? exp(m_sg[g] - m_new) : 0.0f;
+            const float w     = exp(score - m_new);
+            l_sg[g] = fma(l_sg[g], alpha, w);
+            m_sg[g] = m_new;
+            acc[g]  = fma(acc[g], alpha, vv * w);
+        }
+    }
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[4][128];
+
+    #pragma unroll
+    for (uint g = 0u; g < GQA; ++g) {
+        if (g > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            sm_m[sg] = m_sg[g];
+            sm_l[sg] = l_sg[g];
+        }
+        const uint ld = lane << 2;
+        sm_o[sg][ld + 0u] = acc[g].x;
+        sm_o[sg][ld + 1u] = acc[g].y;
+        sm_o[sg][ld + 2u] = acc[g].z;
+        sm_o[sg][ld + 3u] = acc[g].w;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const ulong part_idx = (ulong(t) * a.n_head + (h0 + g)) * a.n_part + part;
+        device float* p_out  = part_buf + part_idx * part_stride;
+        const float m_all = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+        const float w0 = isfinite(sm_m[0]) ? exp(sm_m[0] - m_all) : 0.0f;
+        const float w1 = isfinite(sm_m[1]) ? exp(sm_m[1] - m_all) : 0.0f;
+        const float w2 = isfinite(sm_m[2]) ? exp(sm_m[2] - m_all) : 0.0f;
+        const float w3 = isfinite(sm_m[3]) ? exp(sm_m[3] - m_all) : 0.0f;
+        if (tid == 0u) {
+            p_out[128] = m_all;
+            p_out[129] = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+        }
+        p_out[tid] = sm_o[0][tid] * w0 + sm_o[1][tid] * w1 + sm_o[2][tid] * w2 + sm_o[3][tid] * w3;
+    }
+}
+
+template [[host_name("blk_attn_decode_splitk_gqa2")]] kernel decltype(blk_attn_decode_splitk_gqa_t<2u>) blk_attn_decode_splitk_gqa_t<2u>;
+template [[host_name("blk_attn_decode_splitk_gqa3")]] kernel decltype(blk_attn_decode_splitk_gqa_t<3u>) blk_attn_decode_splitk_gqa_t<3u>;
+template [[host_name("blk_attn_decode_splitk_gqa4")]] kernel decltype(blk_attn_decode_splitk_gqa_t<4u>) blk_attn_decode_splitk_gqa_t<4u>;
+
 // Vectorized Split-K FlashDecoding Stage 2: exact online softmax merge across n_part <= 32 partitions
 // Grid: (n_head, n_tok, 1), TG: (128, 1, 1)
 kernel void blk_attn_decode_merge(device const float* part_buf [[buffer(0)]],

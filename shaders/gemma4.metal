@@ -3742,15 +3742,17 @@ template <int BITS>
 static inline void g4_mlx_unpack16_h4(device const uint* wr, uint u16, float sc, float bi, thread half4 (&out)[4]) {
     if (BITS == 4) {
         device const uint* p = wr + u16 * 2u;
+        const half2 sc_h = half2(half(sc));
+        const half2 bi_h = half2(half(bi));
         #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const uint w = p[k];
-            const half2 p0 = as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-            const half2 p1 = as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-            const half2 p2 = as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-            const half2 p3 = as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-            out[2 * k + 0] = half4(fma(float4(p0.x, p1.x, p2.x, p3.x), sc, bi));
-            out[2 * k + 1] = half4(fma(float4(p0.y, p1.y, p2.y, p3.y), sc, bi));
+            const half2 p0 = fma(as_type<half2>((w & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+            const half2 p1 = fma(as_type<half2>(((w >> 4) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+            const half2 p2 = fma(as_type<half2>(((w >> 8) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+            const half2 p3 = fma(as_type<half2>(((w >> 12) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h), sc_h, bi_h);
+            out[2 * k + 0] = half4(p0.x, p1.x, p2.x, p3.x);
+            out[2 * k + 1] = half4(p0.y, p1.y, p2.y, p3.y);
         }
     } else if (BITS == 8) {
         device const uint* p = wr + u16 * 4u;

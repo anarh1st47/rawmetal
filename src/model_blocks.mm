@@ -111,17 +111,24 @@ bool BlockPrefixCache::save_ram(const std::vector<int>& tokens,
     if (target->bufs.size() != state_bufs.size()) {
         target->bufs.resize(state_bufs.size(), nil);
     }
+    target->saved_bytes.assign(state_bufs.size(), 0u);
     @autoreleasepool {
         id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         for (size_t i = 0; i < state_bufs.size(); ++i) {
-            if (!state_bufs[i].buf || state_bufs[i].bytes == 0) continue;
-            if (!target->bufs[i] || [(id<MTLBuffer>)target->bufs[i] length] < state_bufs[i].bytes) {
-                target->bufs[i] = ctx_.alloc_private(state_bufs[i].bytes);
+            const size_t sb = state_bufs[i].bytes;
+            if (!state_bufs[i].buf || sb == 0) {
+                target->bufs[i] = nil;
+                continue;
             }
+            const size_t cur_len = target->bufs[i] ? static_cast<size_t>([(id<MTLBuffer>)target->bufs[i] length]) : 0u;
+            if (!target->bufs[i] || cur_len < sb || cur_len > sb * 2u + (1ull << 20)) {
+                target->bufs[i] = ctx_.alloc_private(sb);
+            }
+            target->saved_bytes[i] = sb;
             [blit copyFromBuffer:(id<MTLBuffer>)state_bufs[i].buf sourceOffset:0
                         toBuffer:(id<MTLBuffer>)target->bufs[i] destinationOffset:0
-                            size:state_bufs[i].bytes];
+                            size:sb];
         }
         [blit endEncoding];
         ctx_.commit_and_wait(cb, "blk_ram_save");
@@ -157,10 +164,13 @@ int BlockPrefixCache::restore_best_ram(const std::vector<int>& target_tokens,
         id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         for (size_t i = 0; i < state_bufs.size(); ++i) {
-            if (!state_bufs[i].buf || state_bufs[i].bytes == 0 || !best->bufs[i]) continue;
+            const size_t rb = (i < best->saved_bytes.size() && best->saved_bytes[i] > 0u)
+                                  ? std::min(best->saved_bytes[i], state_bufs[i].bytes)
+                                  : state_bufs[i].bytes;
+            if (!state_bufs[i].buf || rb == 0 || !best->bufs[i]) continue;
             [blit copyFromBuffer:(id<MTLBuffer>)best->bufs[i] sourceOffset:0
                         toBuffer:(id<MTLBuffer>)state_bufs[i].buf destinationOffset:0
-                            size:state_bufs[i].bytes];
+                            size:rb];
         }
         [blit endEncoding];
         ctx_.commit_and_wait(cb, "blk_ram_restore");
@@ -595,16 +605,28 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
     const uint32_t max_pos = pos0 + n_tok;
     const uint32_t eff_seq = (cfg.swa_win > 0u) ? std::min(max_pos, cfg.swa_win) : max_pos;
     if (!disable_fa && n_tok <= 8u && eff_seq >= 256u) {
+        const uint32_t gqa = (cfg.n_head_kv > 0u && (cfg.n_head % cfg.n_head_kv) == 0u)
+                                 ? (cfg.n_head / cfg.n_head_kv)
+                                 : 1u;
+        const bool use_gqa_splitk = (cfg.head_dim == 128u && cfg.v_head_dim == 128u &&
+                                     (gqa == 2u || gqa == 3u || gqa == 4u));
+        const uint32_t grid_x = use_gqa_splitk ? cfg.n_head_kv : cfg.n_head;
         const uint32_t max_p  = std::min<uint32_t>(32u, eff_seq / 64u);
         const uint32_t base_p = (eff_seq >= 1024u) ? 16u : 8u;
-        const uint32_t want_p = (256u + cfg.n_head * n_tok - 1u) / std::max<uint32_t>(1u, cfg.n_head * n_tok);
+        const uint32_t want_p = (256u + grid_x * n_tok - 1u) / std::max<uint32_t>(1u, grid_x * n_tok);
         const uint32_t n_part = std::clamp(std::max(base_p, want_p), 4u, std::max<uint32_t>(4u, max_p));
         a.n_part = n_part;
 
         const size_t need_bytes = static_cast<size_t>(n_tok) * cfg.n_head * n_part * (cfg.v_head_dim + 2u) * sizeof(float);
         ensure_attn_part(need_bytes);
 
-        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk("blk_attn_decode_splitk")];
+        const char* sk_name = "blk_attn_decode_splitk";
+        if (use_gqa_splitk) {
+            if (gqa == 2u)      sk_name = "blk_attn_decode_splitk_gqa2";
+            else if (gqa == 3u) sk_name = "blk_attn_decode_splitk_gqa3";
+            else                sk_name = "blk_attn_decode_splitk_gqa4";
+        }
+        [enc setComputePipelineState:(id<MTLComputePipelineState>)pso_blk(sk_name)];
         [enc setBuffer:(id<MTLBuffer>)q_in offset:0 atIndex:0];
         [enc setBuffer:(id<MTLBuffer>)kv_k offset:0 atIndex:1];
         [enc setBuffer:(id<MTLBuffer>)kv_v offset:0 atIndex:2];
@@ -612,7 +634,7 @@ void ModelBlocks::encode_attn_causal(id enc_id, id q_in, id kv_k, id kv_v, id kv
         [enc setBuffer:(id<MTLBuffer>)(kv_vsc ? kv_vsc : dummy_) offset:0 atIndex:4];
         [enc setBuffer:(id<MTLBuffer>)buf_attn_part_ offset:0 atIndex:5];
         [enc setBytes:&a length:sizeof(a) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(cfg.n_head, n_tok, n_part)
+        [enc dispatchThreadgroups:MTLSizeMake(grid_x, n_tok, n_part)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         if ([enc dispatchType] == MTLDispatchTypeConcurrent) {

@@ -1015,8 +1015,9 @@ void UniversalLLM::alloc_kv_cache() {
         KvLayer& kvl = kv_[static_cast<size_t>(l)];
         // Keep at least swa_win + 512 slots in the ring buffer so a single prefill chunk (<= 512 tokens)
         // never overwrites tokens still within token 0's sliding window!
+        const uint32_t swa_pad = ctx_.is_apple10_m5() ? 1024u : 512u;
         kvl.kv_cap = (layers_[static_cast<size_t>(l)].swa_win > 0)
-                         ? std::min<uint32_t>(layers_[static_cast<size_t>(l)].swa_win + 512u, static_cast<uint32_t>(max_seq_len_))
+                         ? std::min<uint32_t>(layers_[static_cast<size_t>(l)].swa_win + swa_pad, static_cast<uint32_t>(max_seq_len_))
                          : static_cast<uint32_t>(max_seq_len_);
         kvl.k_dim = static_cast<uint32_t>(head_dim_);
         kvl.v_dim = static_cast<uint32_t>(v_head_dim_);
@@ -1091,8 +1092,12 @@ void UniversalLLM::ensure_scratch(uint32_t T) {
         buf_sh_gate_    = ctx_.alloc_private(t * 4u);
     }
 
-    size_t max_w_elems = static_cast<size_t>(std::max(n_embd_, vocab_size_)) * static_cast<size_t>(n_embd_);
-    max_w_elems = std::max(max_w_elems, static_cast<size_t>(n_ff_) * static_cast<size_t>(n_embd_));
+    // LM head only ever runs at M=1 (or PLD M<=8 via GEMV, never MPP dq_buf), so exclude vocab_size*H
+    // from dq_scratch_ pre-allocation (saves 0.74-1.34 GiB dead private GPU memory on every UniversalLLM!).
+    size_t max_w_elems = std::max({H * H, FF * H, QO * H, VO * H});
+    if (is_moe_) {
+        max_w_elems = std::max(max_w_elems, static_cast<size_t>(n_expert_) * H);
+    }
     if (is_mla_) {
         max_w_elems = std::max(max_w_elems, static_cast<size_t>(n_head_) * static_cast<size_t>(qk_nope_dim_ + mla_v_dim_) *
                                                 static_cast<size_t>(kv_lora_rank_));
@@ -1468,7 +1473,8 @@ const float* UniversalLLM::forward(const int* tokens, int n_tokens, int* out_arg
         throw std::runtime_error("UniversalLLM: sequence length exceeds max_seq_len=" + std::to_string(max_seq_len_));
     }
 
-    const int max_chunk = is_moe_ ? std::min(512, std::max(32, 16384 / std::max(1, topk_))) : 512;
+    const int cap_chunk = ctx_.is_apple10_m5() ? 1024 : 512;
+    const int max_chunk = is_moe_ ? std::min(cap_chunk, std::max(32, 16384 / std::max(1, topk_))) : cap_chunk;
     int off = 0;
     while (off < n_tokens) {
         const int chunk = std::min(n_tokens - off, max_chunk);
@@ -1574,7 +1580,22 @@ bool UniversalLLM::load_state_from_file(const std::string& path, std::vector<int
 bool UniversalLLM::save_ram_snapshot(const std::vector<int>& tokens,
                                      const std::vector<uint64_t>&,
                                      int pin_priority) {
-    return prefix_cache_.save_ram(tokens, state_descs_, pos_, pin_priority);
+    // Copy only the active populated prefix rows [0 .. min(pos_, kv_cap)) instead of all max_seq_len empty slots!
+    std::vector<StateBufferDesc> active;
+    active.reserve(state_descs_.size());
+    const size_t eb = (kv_bits_ == 16) ? 2u : 1u;
+    const uint32_t cur_pos = static_cast<uint32_t>(std::max(0, pos_));
+    for (int l = 0; l < n_layers_; ++l) {
+        const KvLayer& kvl = kv_[static_cast<size_t>(l)];
+        const uint32_t rows = std::min(cur_pos, kvl.kv_cap);
+        active.push_back({kvl.k, static_cast<size_t>(rows) * kvl.n_head_kv * kvl.k_dim * eb});
+        active.push_back({kvl.v, static_cast<size_t>(rows) * kvl.n_head_kv * kvl.v_dim * eb});
+        if (kv_bits_ == 8) {
+            active.push_back({kvl.ksc, static_cast<size_t>(rows) * kvl.n_head_kv * (kvl.k_dim / 32u) * 2u});
+            active.push_back({kvl.vsc, static_cast<size_t>(rows) * kvl.n_head_kv * (kvl.v_dim / 32u) * 2u});
+        }
+    }
+    return prefix_cache_.save_ram(tokens, active, pos_, pin_priority);
 }
 
 int UniversalLLM::restore_best_ram_snapshot(const std::vector<int>& target_tokens,

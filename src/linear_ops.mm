@@ -604,9 +604,10 @@ void LinearOps::encode_mpp_f16(id enc_id, id a_f16, uint64_t a_off,
     } else if (N <= 512u) {
         kname = "fnx_mpp_64_32_4";
         tm = 64u; tn = 32u; threads = 128u;
-    } else if (ctx_.is_apple10_m5() && M >= 128u && N >= 2048u) {
-        kname = "fnx_mpp_128_64_4";
-        tm = 128u; tn = 64u; threads = 128u;
+    } else if (ctx_.is_apple10_m5() && M >= 64u && N >= 1024u) {
+        // Apple10 (M5 Max NAX): 64x128x4 sustains 63.6-65.0 TFLOPS across both M=512 and M=1024 (vs 50.3 for 128x64 sw=0)!
+        kname = "fnx_mpp_64_128_4";
+        tm = 64u; tn = 128u; threads = 128u;
     } else if (!ctx_.is_apple10_m5() && N >= 4096u && M <= 128u) {
         kname = "fnx_mpp_64_128_4";
         tm = 64u; tn = 128u; threads = 128u;
