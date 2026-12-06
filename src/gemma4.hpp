@@ -281,7 +281,7 @@ private:
     void encode_gemv(id enc, const TensorRef& w, id x_buf, uint64_t x_off,
                      id y_buf, uint64_t y_off, int ntok, bool use_nr1 = false);
     void encode_gemm_pf(id enc, const TensorRef& w, id x_buf, uint64_t x_off,
-                        id y_buf, uint64_t y_off, int ntok, id xh_ready = nil);
+                        id y_buf, uint64_t y_off, int ntok, id xh_ready = nil, bool out_f16 = false);
     void encode_ffn_gu1(id enc, const TensorRef& w_gate, const TensorRef& w_up,
                         id x_buf, id out_buf);
     void encode_mlx_moe_gu(id enc, const LayerWeights& lw, id x_buf, id moe_h_buf,

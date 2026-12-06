@@ -1223,6 +1223,16 @@ kernel void g4_geglu(device const float* gate [[buffer(0)]],
     out[gid] = g4_gelu_tanh(gate[gid]) * up[gid];
 }
 
+kernel void g4_geglu_f16(device const half* gate [[buffer(0)]],
+                         device const half* up   [[buffer(1)]],
+                         device half* out        [[buffer(2)]],
+                         constant uint& n_elems  [[buffer(3)]],
+                         uint gid                [[thread_position_in_grid]]) {
+    if (gid >= n_elems) return;
+    const float v = g4_gelu_tanh(float(gate[gid])) * float(up[gid]);
+    out[gid] = half(clamp(v, -65500.0f, 65500.0f));
+}
+
 kernel void g4_swiglu(device const float* gate [[buffer(0)]],
                       device const float* up   [[buffer(1)]],
                       device float* out        [[buffer(2)]],
