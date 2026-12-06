@@ -1034,8 +1034,12 @@ void UniversalLLM::alloc_kv_cache() {
     kv_.resize(static_cast<size_t>(n_layers_));
     const size_t eb = (kv_bits_ == 16) ? 2u : 1u;
     const uint64_t ws_gb = ctx_.recommended_max_working_set_size() >> 30;
-    const uint32_t cap_chunk = (ws_gb >= 32ull) ? 4096u : ((ws_gb >= 16ull) ? 2048u : 1024u);
-    const uint32_t swa_pad = cap_chunk + 16u;
+    const uint32_t moe_cap = (ws_gb >= 32ull) ? 4096u : ((ws_gb >= 16ull) ? 2048u : 1024u);
+    const uint32_t dense_cap = (ws_gb >= 16ull || ctx_.is_apple10_m5()) ? 1024u : 512u;
+    const uint32_t max_chunk = is_moe_
+        ? std::min(moe_cap, std::max(32u, 32768u / static_cast<uint32_t>(std::max(1, topk_))))
+        : dense_cap;
+    const uint32_t swa_pad = max_chunk + 16u;
     const uint32_t init_full_cap = std::min<uint32_t>(2560u, static_cast<uint32_t>(max_seq_len_));
     for (int l = 0; l < n_layers_; ++l) {
         KvLayer& kvl = kv_[static_cast<size_t>(l)];
@@ -1674,8 +1678,12 @@ const float* UniversalLLM::forward(const int* tokens, int n_tokens, int* out_arg
     ensure_kv_capacity(static_cast<uint32_t>(pos_ + n_tokens) + (n_tokens > 1 ? 256u : 0u));
 
     const uint64_t ws_gb = ctx_.recommended_max_working_set_size() >> 30;
-    const int cap_chunk = (ws_gb >= 32ull) ? 4096 : ((ws_gb >= 16ull) ? 2048 : 1024);
-    const int max_chunk = is_moe_ ? std::min(cap_chunk, std::max(32, 32768 / std::max(1, topk_))) : cap_chunk;
+    // Dense models saturate 40 GPU cores by M=1024 while keeping FF activations (1024*FF*2 <= 28 MiB) SLC-resident
+    // (M=2827..4096 blows SLC on FF=12288..14336 models like Qwen3-8B/Mistral-7B and bloats scratch/SWA RAM).
+    // MoE models benefit from larger batches (up to 4096) to fill per-expert GEMM tiles.
+    const int moe_cap = (ws_gb >= 32ull) ? 4096 : ((ws_gb >= 16ull) ? 2048 : 1024);
+    const int dense_cap = (ws_gb >= 16ull || ctx_.is_apple10_m5()) ? 1024 : 512;
+    const int max_chunk = is_moe_ ? std::min(moe_cap, std::max(32, 32768 / std::max(1, topk_))) : dense_cap;
     int off = 0;
     while (off < n_tokens) {
         const int chunk = std::min(n_tokens - off, max_chunk);
