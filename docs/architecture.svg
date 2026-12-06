@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="412" viewBox="0 0 800 412" role="img" aria-label="RawMetal Engine Architecture on Apple Silicon">
+  <defs>
+    <linearGradient id="cyanG" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="greenG" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="amberG" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <linearGradient id="violetG" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect x="1" y="1" width="798" height="410" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="22" y="32" class="sans" font-size="15.5" font-weight="700" fill="#f0f6fc">RawMetal Architecture — Single C++20 / Objective-C++ Binary (Zero Runtime Dependencies)</text>
+  <text x="22" y="49" class="sans" font-size="11" fill="#8b949e">Unified zero-copy mmap loader · Multi-model HTTP router · Metal 3/4 NAX + ANE + NVMe SSD MoE streaming</text>
+  <line x1="20" y1="62" x2="780" y2="62" stroke="#21262d" stroke-width="1"/>
+
+  <!-- TIER 1: CLIENTS & HTTP MULTI-MODEL ROUTER -->
+  <text x="22" y="81" class="sans" font-size="10" font-weight="700" letter-spacing="0.6" fill="#79c0ff">1 · CLIENTS &amp; MULTI-MODEL ROUTER</text>
+
+  <rect x="22" y="90" width="215" height="62" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="34" y="109" class="sans" font-size="11.5" font-weight="600" fill="#f0f6fc">Coding Agents &amp; CLI</text>
+  <text x="34" y="126" class="mono" font-size="10" fill="#8b949e">dsh · Claude Code · Codex CLI</text>
+  <text x="34" y="141" class="mono" font-size="10" fill="#38bdf8">rawmetal run / chat / bench</text>
+
+  <line x1="237" y1="121" x2="262" y2="121" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <rect x="266" y="90" width="512" height="62" rx="8" fill="#161b22" stroke="#0ea5e9" stroke-width="1.2"/>
+  <rect x="267" y="98" width="3.5" height="46" rx="1.75" fill="url(#cyanG)"/>
+  <text x="282" y="109" class="sans" font-size="11.5" font-weight="700" fill="#f0f6fc">HTTP Multi-Model Auto-Swap Server <tspan class="mono" font-size="10" font-weight="400" fill="#38bdf8">(:8089)</tspan></text>
+  <text x="282" y="126" class="mono" font-size="10" fill="#c9d1d9">/v1/chat/completions · /v1/responses · /v1/messages · /v1/models</text>
+  <text x="282" y="142" class="sans" font-size="10" fill="#34d399">0.2–1.4s zero-copy swap · Tiered RAM ring (pin_priority) · MICACHE3 SSD prefix cache · Vision &amp; Tools</text>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="522" y1="152" x2="522" y2="188" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- TIER 2: ZERO-COPY WEIGHT LAYER & MODEL ENGINES -->
+  <text x="22" y="186" class="sans" font-size="10" font-weight="700" letter-spacing="0.6" fill="#79c0ff">2 · UNIVERSAL ZERO-COPY WEIGHT LAYER &amp; MODEL ENGINES</text>
+
+  <!-- Left: Formats -->
+  <rect x="22" y="195" width="215" height="84" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="34" y="214" class="sans" font-size="11.5" font-weight="600" fill="#f0f6fc">Zero-Copy mmap Loader</text>
+  <text x="34" y="232" class="mono" font-size="10" fill="#34d399">GGUF (all 21 GGML formats)</text>
+  <text x="34" y="247" class="mono" font-size="10" fill="#38bdf8">MLX (2/3/4/5/6/8-bit + mixed)</text>
+  <text x="34" y="262" class="mono" font-size="10" fill="#c9d1d9">HF BF16/F16/F32 · Ollama</text>
+
+  <line x1="237" y1="237" x2="262" y2="237" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Right: 4 Engines -->
+  <rect x="266" y="195" width="122" height="84" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="276" y="214" class="sans" font-size="11" font-weight="700" fill="#38bdf8">Gemma 4</text>
+  <text x="276" y="230" class="sans" font-size="9.5" fill="#c9d1d9">26B MoE · 31B</text>
+  <text x="276" y="244" class="sans" font-size="9.5" fill="#c9d1d9">E2B / E4B PLE</text>
+  <text x="276" y="261" class="mono" font-size="9.5" fill="#34d399">+ Native Vision</text>
+
+  <rect x="396" y="195" width="122" height="84" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="406" y="214" class="sans" font-size="11" font-weight="700" fill="#38bdf8">Qwen 4 / Next</text>
+  <text x="406" y="230" class="sans" font-size="9.5" fill="#c9d1d9">35B-A3B · 125B</text>
+  <text x="406" y="244" class="sans" font-size="9.5" fill="#c9d1d9">GDN + QSA + PLE</text>
+  <text x="406" y="261" class="mono" font-size="9.5" fill="#34d399">HC-Q8 + MTP</text>
+
+  <rect x="526" y="195" width="122" height="84" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="536" y="214" class="sans" font-size="11" font-weight="700" fill="#38bdf8">Qwen 3.5–3.8</text>
+  <text x="536" y="230" class="sans" font-size="9.5" fill="#c9d1d9">Dense &amp; MoE</text>
+  <text x="536" y="244" class="sans" font-size="9.5" fill="#c9d1d9">Ollama NVFP4</text>
+  <text x="536" y="261" class="mono" font-size="9.5" fill="#34d399">GPU + ANE</text>
+
+  <rect x="656" y="195" width="122" height="84" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="666" y="214" class="sans" font-size="11" font-weight="700" fill="#38bdf8">UniversalLLM</text>
+  <text x="666" y="230" class="sans" font-size="9.5" fill="#c9d1d9">Llama 3/4 · Qwen 3</text>
+  <text x="666" y="244" class="sans" font-size="9.5" fill="#c9d1d9">Gemma 2/3 · Mistral</text>
+  <text x="666" y="261" class="mono" font-size="9.5" fill="#34d399">DeepSeek · GLM-4</text>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="400" y1="279" x2="400" y2="314" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- TIER 3: APPLE SILICON EXECUTION FABRICS -->
+  <text x="22" y="313" class="sans" font-size="10" font-weight="700" letter-spacing="0.6" fill="#79c0ff">3 · APPLE SILICON EXECUTION FABRICS (M1–M5+, SIP ON)</text>
+
+  <rect x="22" y="322" width="182" height="72" rx="8" fill="#161b22" stroke="#0ea5e9" stroke-width="1"/>
+  <rect x="30" y="323" width="166" height="2.5" rx="1.25" fill="url(#cyanG)"/>
+  <text x="34" y="343" class="sans" font-size="11" font-weight="700" fill="#f0f6fc">Metal 3 &amp; Metal 4 GPU</text>
+  <text x="34" y="360" class="mono" font-size="9.5" fill="#8b949e">NAX/MPP 50.6 TFLOPS</text>
+  <text x="34" y="375" class="mono" font-size="9.5" fill="#38bdf8">FlashAttn + Split-K</text>
+
+  <rect x="213" y="322" width="182" height="72" rx="8" fill="#161b22" stroke="#10b981" stroke-width="1"/>
+  <rect x="221" y="323" width="166" height="2.5" rx="1.25" fill="url(#greenG)"/>
+  <text x="225" y="343" class="sans" font-size="11" font-weight="700" fill="#f0f6fc">Apple Neural Engine</text>
+  <text x="225" y="360" class="mono" font-size="9.5" fill="#8b949e">h13g–h17g+ (CoreML)</text>
+  <text x="225" y="375" class="mono" font-size="9.5" fill="#34d399">Zero-copy IOSurface</text>
+
+  <rect x="404" y="322" width="182" height="72" rx="8" fill="#161b22" stroke="#d97706" stroke-width="1"/>
+  <rect x="412" y="323" width="166" height="2.5" rx="1.25" fill="url(#amberG)"/>
+  <text x="416" y="343" class="sans" font-size="11" font-weight="700" fill="#f0f6fc">NVMe SSD MoE Arena</text>
+  <text x="416" y="360" class="mono" font-size="9.5" fill="#8b949e">Wired LRU + F_NOCACHE</text>
+  <text x="416" y="375" class="mono" font-size="9.5" fill="#f59e0b">125B (71G) on 48 GB</text>
+
+  <rect x="595" y="322" width="183" height="72" rx="8" fill="#161b22" stroke="#8b5cf6" stroke-width="1"/>
+  <rect x="603" y="323" width="167" height="2.5" rx="1.25" fill="url(#violetG)"/>
+  <text x="607" y="343" class="sans" font-size="11" font-weight="700" fill="#f0f6fc">Speculative Decode</text>
+  <text x="607" y="360" class="mono" font-size="9.5" fill="#8b949e">MTP · DFlash2 · PLD</text>
+  <text x="607" y="375" class="mono" font-size="9.5" fill="#a78bfa">BTV Tree · up to 2.3×</text>
+</svg>
